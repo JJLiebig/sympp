@@ -132,6 +132,8 @@ test('operator attention differs from explicit blockers and settings/archive act
   expect(intake.status).toBe(201);
   const intakeId = intake.body.work_request.work_request.id;
   await browser.reload();
+  // The shelf animates open once the reloaded board has data; wait for it rather than sampling it mid-animation.
+  await expect(screen.getByText('Not started', { exact: false, visible: true })).toBeVisible();
   await screen.getByText('Not started', { exact: false, visible: true }).tap();
   await expect(browser.locator(`[data-goal="${intakeId}"]`)).toBeVisible();
 });
