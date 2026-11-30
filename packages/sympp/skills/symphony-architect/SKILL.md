@@ -44,9 +44,12 @@ conversation. A board answer already resolves the ask.
 
 ## Plan
 
-Plan one change per PR, small enough to review in one sitting. Before going
-past about 300 added backend lines or 1,000 added UI lines, ask the caller
-whether to split. Exclude tests, generated files, lockfiles and snapshots.
+Plan one change per PR, small enough to review in one sitting. Workers bring
+the split decision to the owning architect around 300 added backend lines or
+1,000 added UI lines. Exclude tests, generated files, lockfiles and snapshots.
+The architect decides how to split or review a larger coherent change and
+approves in-scope backend fixes. Escalate a change to the approved outcome, an
+explicit user limit, or missing authority to the chief.
 Prefer independent packages. Dispatch a dependent after its prerequisites deliver.
 
 Give each package a `title` (2–5 words, at most 40 characters), a `goal`,
