@@ -19,7 +19,9 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkRequestRead do
 
   @views ToolCatalog.work_request_views()
   @live_views ~w(overview plan board)
-  @overview_bytes 5_250
+  # Agents read the overview on most turns. One page fits a request with about
+  # 20 live packages; larger fan-outs continue through next_cursor.
+  @overview_bytes 4_096
   @flagged_page_size 12
   @package_fields ~w(id title goal group status kind repo base_branch branch_pattern allowed_file_globs forbidden_file_globs acceptance_criteria validation_steps review stop_conditions)
   @package_row_fields ~w(id work_request_id sequence title group status contract_revision updated_at owner_id review_mode)a
