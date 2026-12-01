@@ -4,10 +4,12 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkedOnMigrationTest do
   alias SymphonyElixir.SymphonyPlusPlus.Ownership.WorkedOn
   alias SymphonyElixir.SymphonyPlusPlus.Repo
   alias SymphonyElixir.SymphonyPlusPlus.Repo.Migrations
+  alias SymphonyElixir.SymphonyPlusPlus.WorkRequests.WorkRequest
 
   @migration_version 20_261_108_150_000
   @previous_version 20_261_108_140_000
   @release_chiefs_version 20_261_128_140_000
+  @chief_dispatch_version 20_261_201_130_000
 
   # Setup runs in the test process, so the dynamic repo stays selected for the test.
   setup do
@@ -82,6 +84,23 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkedOnMigrationTest do
     assert %WorkedOn{state: "live", role: "architect", finished_at: nil} = Repo.get!(WorkedOn, "architect")
     insert.("successor", "wr_reported", "architect")
     assert %WorkedOn{state: "live"} = Repo.get!(WorkedOn, "successor")
+  end
+
+  test "a WorkRequest without dispatched_by takes the domain of its latest chief" do
+    for {id, domain, started_at} <- [{"wo_older", "Old topic", "2026-11-08T00:00:00Z"}, {"wo_newer", "Daedalus", "2026-11-09T00:00:00Z"}] do
+      Repo.query!(
+        """
+        INSERT INTO sympp_worked_on (id, subject_kind, subject_id, terminal_key, display_address, role, domain, state, finish_reason, started_at, finished_at, inserted_at, updated_at)
+        VALUES (?1, 'work_request', 'wr_reported', ?1, ?1, 'chief', ?2, 'finished', 'taken_over', ?3, ?3, ?3, ?3)
+        """,
+        [id, domain, started_at]
+      )
+    end
+
+    assert @chief_dispatch_version in Ecto.Migrator.run(Repo, Migrations.all(), :up, to: @chief_dispatch_version, log: false)
+
+    assert %WorkRequest{dispatched_by: %{"kind" => "chief", "domain" => "Daedalus"}} = Repo.get!(WorkRequest, "wr_reported")
+    assert %WorkRequest{dispatched_by: nil} = Repo.get!(WorkRequest, "wr_quiet")
   end
 
   defp seed! do
