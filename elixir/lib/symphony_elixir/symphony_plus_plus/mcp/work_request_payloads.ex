@@ -179,6 +179,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkRequestPayloads do
       "human_description" => Redactor.redact_text(work_request.human_description),
       "constraints" => Redactor.redact_output(work_request.constraints || %{}),
       "desired_dispatch_shape" => work_request.desired_dispatch_shape,
+      "default_review_mode" => work_request.default_review_mode,
       "creator" => work_request_creator(work_request),
       "inserted_at" => timestamp(work_request.inserted_at),
       "updated_at" => timestamp(work_request.updated_at)

@@ -4,7 +4,6 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkedOnMigrationTest do
   alias SymphonyElixir.SymphonyPlusPlus.Ownership.WorkedOn
   alias SymphonyElixir.SymphonyPlusPlus.Repo
   alias SymphonyElixir.SymphonyPlusPlus.Repo.Migrations
-  alias SymphonyElixir.SymphonyPlusPlus.WorkRequests.WorkRequest
 
   @migration_version 20_261_108_150_000
   @previous_version 20_261_108_140_000
@@ -99,8 +98,10 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkedOnMigrationTest do
 
     assert @chief_dispatch_version in Ecto.Migrator.run(Repo, Migrations.all(), :up, to: @chief_dispatch_version, log: false)
 
-    assert %WorkRequest{dispatched_by: %{"kind" => "chief", "domain" => "Daedalus"}} = Repo.get!(WorkRequest, "wr_reported")
-    assert %WorkRequest{dispatched_by: nil} = Repo.get!(WorkRequest, "wr_quiet")
+    # Read the column directly: later migrations add schema fields this version lacks.
+    assert [[reported]] = rows!("SELECT dispatched_by FROM sympp_work_requests WHERE id = 'wr_reported'")
+    assert %{"kind" => "chief", "domain" => "Daedalus"} = Jason.decode!(reported)
+    assert [[nil]] = rows!("SELECT dispatched_by FROM sympp_work_requests WHERE id = 'wr_quiet'")
   end
 
   defp seed! do

@@ -4,6 +4,8 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.OperatorReport do
 
   `set_report` patches `brief`, `eta` and `parking`; `null` clears a field.
   Parking keeps its interval and records either observable targets or a chief hold.
+  The same call sets or clears the WorkRequest's `default_review_mode`, which
+  dispatch uses when a call names no review mode.
   """
 
   alias SymphonyElixir.SymphonyPlusPlus.DashboardPubSub
@@ -14,6 +16,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.OperatorReport do
   @type repo :: module()
   @type set_error :: {:error, term()} | {:tool_error, String.t()}
   @fields ["brief", "eta", "parking"]
+  @review_mode "default_review_mode"
 
   @doc "Applies a report patch and returns the WorkRequest and the field operations."
   @spec set(repo(), String.t(), map(), String.t()) :: {:ok, WorkRequest.t(), map()} | set_error()
@@ -49,9 +52,11 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.OperatorReport do
         repo.rollback(:work_request_archived)
 
       %WorkRequest{} = work_request ->
+        {mode, patch} = Map.split(patch, [@review_mode])
         patch = observe_targets(repo, work_request, patch, snapshots)
         now = DateTime.utc_now(:microsecond) |> DateTime.to_iso8601()
-        repo.update!(Ecto.Changeset.change(work_request, report: apply_patch(work_request.report || %{}, patch, now)))
+        report = if map_size(patch) == 0, do: %{}, else: %{report: apply_patch(work_request.report || %{}, patch, now)}
+        repo.update!(Ecto.Changeset.change(work_request, Map.merge(report, Map.new(mode, fn {_key, value} -> {:default_review_mode, value} end))))
     end
   end
 
@@ -138,7 +143,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.OperatorReport do
   end
 
   defp normalize_patch(arguments) do
-    patch = Map.take(arguments, @fields)
+    patch = Map.take(arguments, [@review_mode | @fields])
 
     if map_size(patch) == 0,
       do: {:tool_error, "empty_operator_report"},
@@ -154,6 +159,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.OperatorReport do
 
   defp normalize_field(_field, nil), do: {:ok, nil}
   defp normalize_field(field, text) when field in ["brief", "eta"], do: normalize_text(text)
+  defp normalize_field(@review_mode, mode), do: if(mode in WorkPackage.review_modes(), do: {:ok, mode}, else: :error)
 
   defp normalize_field("parking", %{"hold" => hold} = parking) when not is_map_key(parking, "targets") do
     with {:ok, hold} <- normalize_text(hold), do: {:ok, %{"hold" => hold}}

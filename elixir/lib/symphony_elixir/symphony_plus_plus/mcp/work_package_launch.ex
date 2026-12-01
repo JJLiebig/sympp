@@ -19,10 +19,14 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkPackageLaunch do
   alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.Service, as: WorkPackageService
   alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorkPackage
   alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorkPackageDispatch
+  alias SymphonyElixir.SymphonyPlusPlus.WorkRequests.DecisionLogEntry
+  alias SymphonyElixir.SymphonyPlusPlus.WorkRequests.Service, as: WorkRequestService
 
   @agents ["codex", "claude"]
   @assignment_file "sympp-assignment.md"
   @opening_words 80
+  @decisions_shown 5
+  @decision_chars 200
   @shell_safe ~r/\A[A-Za-z0-9_@%+=:,.\/-]+\z/
 
   @type hand_off :: %{
@@ -45,7 +49,8 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkPackageLaunch do
   def hand_off(%Config{} = config, %Terminal{} = terminal, %WorkPackage{} = work_package, agent, target_repo_root \\ nil) when agent in @agents do
     with {:ok, worktree} <- prepare_worktree(config, terminal, work_package, target_repo_root),
          {:ok, assignment} <- WorkPackageDispatch.assignment(config.repo, worktree.work_package),
-         {:ok, file} <- write_assignment(config.repo, worktree, assignment) do
+         {:ok, decisions} <- WorkRequestService.list_decisions(config.repo, work_package.work_request_id),
+         {:ok, file} <- write_assignment(config.repo, worktree, assignment, decisions) do
       line = launch_line(work_package, worktree.worktree_path, file, agent)
       {:ok, %{worktree: worktree, assignment_file: file, launch_line: line}}
     end
@@ -101,12 +106,12 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkPackageLaunch do
     })
   end
 
-  defp write_assignment(repo, worktree, assignment) do
+  defp write_assignment(repo, worktree, assignment, decisions) do
     case git_dir(worktree.worktree_path) do
       {:ok, git_dir} ->
         file = Path.join(git_dir, @assignment_file)
         package = worktree.work_package
-        contents = render_assignment(package, worktree, assignment)
+        contents = render_assignment(package, worktree, assignment, decisions)
 
         # A move can commit while an existing worktree is being checked.
         # Publish only while the revision used for the assignment is current.
@@ -154,8 +159,8 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkPackageLaunch do
   end
 
   @doc false
-  @spec render_assignment(WorkPackage.t(), map(), map()) :: String.t()
-  def render_assignment(%WorkPackage{} = work_package, worktree, assignment) do
+  @spec render_assignment(WorkPackage.t(), map(), map(), [DecisionLogEntry.t()]) :: String.t()
+  def render_assignment(%WorkPackage{} = work_package, worktree, assignment, decisions) do
     """
     # WorkPackage #{work_package.id}: #{Redactor.redact_text(work_package.title)}
 
@@ -175,6 +180,8 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkPackageLaunch do
       exact head, check and review results, and remaining risks, plus questions or blockers. Never message
       any other chief or architect, and never send status or acknowledgements. Keep messages short.
     - Follow the worker procedure's decision and escalation rules. Never print or store secrets.
+
+    #{delivery_decisions(work_package, decisions)}
 
     ## Assignment
 
@@ -208,6 +215,26 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkPackageLaunch do
   end
 
   defp opening(_text), do: ""
+
+  # The review mode and the newest WorkRequest decisions, each cut short.
+  defp delivery_decisions(%WorkPackage{review_mode: mode}, decisions) do
+    shown = decisions |> Enum.take(-@decisions_shown) |> Enum.reverse()
+    older = length(decisions) - length(shown)
+
+    lines =
+      ["- Review mode: `#{mode}`."] ++
+        Enum.map(shown, &"- `#{&1.id}`: #{clip(&1.decision)}") ++
+        if(older > 0, do: ["- #{older} older #{if older == 1, do: "decision is", else: "decisions are"} not shown."], else: [])
+
+    pointer = if decisions == [], do: [], else: ["Your parent can read any decision in full with `read_work_request` (`view: \"decision\"`, `decision_id`)."]
+
+    Enum.join(["## Delivery decisions", Enum.join(lines, "\n")] ++ pointer, "\n\n")
+  end
+
+  defp clip(text) do
+    text = text |> Redactor.redact_text() |> String.split() |> Enum.join(" ")
+    if String.length(text) > @decision_chars, do: String.slice(text, 0, @decision_chars) <> "…", else: text
+  end
 
   defp review_step(%WorkPackage{review_mode: "none"}, _worktree_path, _assignment),
     do: "- No new factory-assigned Review Suite review. Preserve review obligations in the current contract and any existing review cycle."

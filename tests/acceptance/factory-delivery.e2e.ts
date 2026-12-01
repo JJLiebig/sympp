@@ -217,7 +217,7 @@ test('large pull requests qualify with only the first page of changed files', as
   }
 });
 
-test('a ready package replays in its existing worktree and must requalify before merge', async ({ delivery: { factory, provider, root } }) => {
+test('a ready package replays in its existing worktree, switches review mode under a fresh review id and must requalify before merge', async ({ delivery: { factory, provider, root } }) => {
   const local = await repository(root, 'ready-replay');
   const architect = await factory.client();
   const request = await architect.request('Continue ready work', 'beta', local.checkout);
@@ -233,19 +233,28 @@ test('a ready package replays in its existing worktree and must requalify before
   const qualified = await architect.call('sync_pr', { work_package_id: wp, url: prUrl(113) });
   expect(qualified.work_package.status).toBe('ready');
   expect((await row(architect, request, wp)).merge_eligibility.eligible).toBe(true);
-  await architect.reject('dispatch_work_package', { ...args, review_mode: 'deep' }, 'review_mode_conflict');
-  expect((await row(architect, request, wp)).status).toBe('ready');
+  // Another mode needs its own review: the old review's pass no longer qualifies the package.
+  const deepArgs = { ...args, review_mode: 'deep' };
+  const deep = await architect.call('dispatch_work_package', deepArgs);
+  expect([deep.replay, deep.work_package.status, deep.work_package.review_mode, deep.worktree.path]).toEqual([true, 'dispatched', 'deep', first.worktree.path]);
+  const deepId = deep.work_package.review_id;
+  expect(deepId).toMatch(/^rvw_[0-9a-f]{16}$/);
+  expect(deepId).not.toBe(reviewId);
+  expect(await readFile(deep.assignment_file, 'utf8')).toContain(`--id ${deepId} --mode deep`);
+  expect((await architect.call('sync_pr', { work_package_id: wp, url: prUrl(113) })).work_package.status).toBe('dispatched');
+  await review.answer({ review: deepId, done: true, status: 'done', accepted_head: head('a') });
+  expect((await architect.call('sync_pr', { work_package_id: wp, url: prUrl(113) })).work_package.status).toBe('ready');
   await architect.call('set_blocker', { work_package_id: wp, target: unknownRequest('proof'), active: true, summary: 'Required regression proof remains' });
 
-  const replay = await architect.call('dispatch_work_package', args);
+  const replay = await architect.call('dispatch_work_package', deepArgs);
   expect(replay.replay).toBe(true);
   expect(replay.work_package.status).toBe('dispatched');
   expect([replay.worktree.path, replay.work_package.review_id, replay.launch_line])
-    .toEqual([first.worktree.path, reviewId, first.launch_line]);
+    .toEqual([first.worktree.path, deepId, deep.launch_line]);
   expect(await git(root, replay.worktree.path, 'branch', '--show-current')).toBe('feature/delivery-113');
   const assignment = await readFile(replay.assignment_file, 'utf8');
   expect(assignment).toContain('Required regression proof remains');
-  expect(assignment).toContain(reviewId);
+  expect(assignment).toContain(deepId);
   const resumed = await row(architect, request, wp);
   expect(resumed.status).toBe('dispatched');
   expect(resumed.merge_eligibility.eligible).toBe(false);

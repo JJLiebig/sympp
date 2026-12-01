@@ -515,7 +515,8 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.Server do
          {:ok, work_type} <- required_argument(arguments, "work_type"),
          {:ok, description} <- required_argument(arguments, "description"),
          {:ok, dispatch_shape} <- optional_string_argument(arguments, "desired_dispatch_shape", "architect_led_feature_branch"),
-         {:ok, constraints} <- optional_object_argument(arguments, "constraints") do
+         {:ok, constraints} <- optional_object_argument(arguments, "constraints"),
+         {:ok, default_review_mode} <- optional_string_argument(arguments, "default_review_mode", nil) do
       {:ok,
        %{
          "repo" => repo,
@@ -525,6 +526,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.Server do
          "human_description" => description,
          "desired_dispatch_shape" => dispatch_shape,
          "constraints" => constraints || %{},
+         "default_review_mode" => default_review_mode,
          "creator_kind" => "agent",
          "creator_name" => terminal.display_address,
          "creator_terminal" => terminal.key,
