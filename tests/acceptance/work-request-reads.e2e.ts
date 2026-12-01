@@ -74,7 +74,7 @@ test('Kraken-sized status reads fit their model budgets and expose actionable ev
   const pkg = await read(architect, request, 'package', { work_package_id: ids[48] });
   const measurements = { overview: overview.sizes, plan: plan.sizes, board: board.sizes, package: pkg.sizes };
   await writeFile('.e2e/work-request-read-sizes.json', JSON.stringify(measurements, null, 2));
-  for (const [result, limit] of [[overview, 5_250], [plan, 14_000], [board, 14_000], [pkg, 7_000]] as const) {
+  for (const [result, limit] of [[overview, 4_096], [plan, 14_000], [board, 14_000], [pkg, 7_000]] as const) {
     expect(result.sizes.json).toBeLessThanOrEqual(limit);
     expect(result.sizes.toon).toBeLessThanOrEqual(limit);
     expect(result.payload.next_cursor).toBeUndefined();

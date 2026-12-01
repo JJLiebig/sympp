@@ -18,7 +18,7 @@
     "concurrency": 1,
     "p95": 400,
     "queries": 39,
-    "bytes": 10240
+    "bytes": 9216
   },
   {
     "operation": "board",
@@ -53,7 +53,7 @@
     "concurrency": 10,
     "p95": 1440,
     "queries": 39,
-    "bytes": 10240
+    "bytes": 9216
   },
   {
     "operation": "board",
