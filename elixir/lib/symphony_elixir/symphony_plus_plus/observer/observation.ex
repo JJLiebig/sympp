@@ -31,6 +31,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Observer.Observation do
     field(:stale, StringList, default: [])
     field(:stacked_on, StringList, default: [])
     field(:observed_at, :utc_datetime_usec)
+    field(:woken_head, :string)
     timestamps(type: :utc_datetime_usec)
   end
 

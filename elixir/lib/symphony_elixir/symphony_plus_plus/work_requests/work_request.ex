@@ -74,6 +74,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.WorkRequest do
     field(:dispatched_by, :map)
     field(:operator_completed_at, :utc_datetime_usec)
     field(:vacated_owner_id, :string)
+    field(:unresolved_woken, :boolean, default: false)
     field(:report, :map)
     field(:archived_at, :utc_datetime_usec)
     field(:archive_reason, :string)
