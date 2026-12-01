@@ -138,6 +138,26 @@ test("a task sits under its owning chief's topic, even with no space for its rep
   assert.equal(mapped.home(jobs.at(-1)), 't-tools', 'then the configured repository topics');
 });
 
+test("a task whose unlabelled architect a chief started sits under that chief's topic; an ambiguous terminal id places nothing", () => {
+  const { topics, spaces } = deskFixture();
+  const desk = L.deskOf({ ...topics, groups: [...topics.groups, { id: 't-misc', name: 'Nextide-Misc', spaces: [] }] }, spaces);
+  // The factory names Herdr's jjdev machine nextide-ci-1; the architects carry no labels.
+  const owned = (id, terminal) => ({ id, repo: 'nextidemedia/live-triggers', worked_on: { address: `nextide-ci-1/${terminal}`, role: 'architect', liveness: 'live' } });
+  const jobs = boardJobs([owned('wr-registered', 't153t'), owned('wr-labelled', 't153u'), owned('wr-twice', 't153v')]);
+  const terminals = [
+    { address: 'jjdev/t81', state: 'live' },
+    { address: 'jjdev/t153t', state: 'live', parent: 'jjdev/t81' },
+    { address: 'jjdev/t90', state: 'live', labels: { 'sympp.role': 'chief', 'sympp.domain': 'Nextide-Misc' } },
+    // Another architect between it and its chief.
+    { address: 'jjdev/t91', state: 'live', parent: 'jjdev/t90' },
+    { address: 'jjdev/t153u', state: 'live', parent: 'jjdev/t91' },
+    { address: 'jjdev/t153v', state: 'live', parent: 'jjdev/t81' },
+    { address: 't153v', state: 'live', parent: 'jjdev/t81' },
+  ];
+  const place = L.placeJobs(jobs, desk, null, { terminals, chiefs: { 't-misc': [{ domain: 'Nextide-Misc', terminal: 'jjdev/t81' }] } });
+  assert.deepEqual(jobs.map((job) => place.home(job)), ['t-misc', 't-misc', L.NOWHERE]);
+});
+
 test("a tab's task binding holds only while the tab shows that task: never a chief's tab, an archived or missing task, or a tab without sympp", () => {
   const { topics, spaces } = deskFixture();
   const desk = L.deskOf(topics, spaces);

@@ -56,18 +56,37 @@ function topicsOfRepo(repo, desk, repoTopics, byRepo) {
 
 const leaf = (address) => String(address ?? "").split("/").pop();
 
+const domainOf = (value) => (typeof value === "string" && value.trim() ? value.trim() : null);
+
 // The chief domain owning a task: its owner's when a chief works on it; else the chief it was created
 // or dispatched under; else the domain Herdr's labels give the owner's terminal, as an architect a
-// chief started carries its chief's. The factory and Herdr may name that terminal's machine
-// differently, so it is found by its terminal id and its binding to this task.
-export function ownerDomain(job, terminalList) {
+// chief started carries its chief's; else that of the chief up its parent chain, labelled as one or
+// registered in shared("sympp.chiefs"). The factory and Herdr may name that terminal's machine
+// differently, so it is found by its terminal id and its binding to this task, else by a terminal id
+// only one terminal has and no other task's binding claims.
+export function ownerDomain(job, terminalList, chiefs) {
   if (job.owner?.role === "chief" && job.owner.domain) return job.owner.domain;
   if (job.dispatchedBy) return job.dispatchedBy;
   if (!job.owner?.address) return null;
-  const term = (terminalList ?? []).find((t) => leaf(t?.address) === leaf(job.owner.address) &&
-    (t.labels?.["sympp.work_request_id"] === job.id || t.labels?.["sympp.session_work_request_id"] === job.id));
-  const domain = term?.labels?.["sympp.domain"];
-  return typeof domain === "string" && domain.trim() ? domain.trim() : null;
+  const list = (terminalList ?? []).filter((t) => t?.address);
+  const bound = (t) => t.labels?.["sympp.work_request_id"] || t.labels?.["sympp.session_work_request_id"];
+  const same = list.filter((t) => leaf(t.address) === leaf(job.owner.address));
+  const term = same.find((t) => t.labels?.["sympp.work_request_id"] === job.id || t.labels?.["sympp.session_work_request_id"] === job.id)
+    ?? (same.length === 1 && !bound(same[0]) ? same[0] : null);
+  if (!term) return null;
+  const own = domainOf(term.labels?.["sympp.domain"]);
+  if (own) return own;
+  const registered = Object.values(chiefs && typeof chiefs === "object" ? chiefs : {}).flatMap((l) => (Array.isArray(l) ? l : []));
+  const seen = new Set([term.address]);
+  for (let at = term.parent; typeof at === "string" && at && !seen.has(at);) {
+    seen.add(at);
+    const listed = domainOf(registered.find((c) => c?.terminal === at)?.domain);
+    if (listed) return listed;
+    const up = list.find((t) => t.address === at);
+    if (up?.labels?.["sympp.role"] === "chief" && domainOf(up.labels["sympp.domain"])) return domainOf(up.labels["sympp.domain"]);
+    at = up?.parent;
+  }
+  return null;
 }
 
 // The topic a chief domain is registered for in shared("sympp.chiefs") ({ [topic id]: [{ domain }] }),
@@ -97,7 +116,7 @@ export function placeJobs(jobs, desk, repoTopics, owners = {}) {
   const byDomain = new Map();
   for (const job of jobs) {
     const within = new Map();
-    const domain = ownerDomain(job, owners.terminals);
+    const domain = ownerDomain(job, owners.terminals, owners.chiefs);
     if (domain && !byDomain.has(domain)) byDomain.set(domain, domainTopic(domain, desk, owners.chiefs));
     const chief = byDomain.get(domain);
     if (chief) within.set(chief, [...job.repos]);
