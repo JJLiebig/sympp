@@ -21,8 +21,9 @@ test('a failed hand-off leaves the package dispatched and the board gives a reco
     // A session on an older schema may still send a retired shape; it falls back to the default.
     description, work_type: 'feature', desired_dispatch_shape: 'architect_led_feature_branch',
   });
-  expect(created.work_request.desired_dispatch_shape).toBe('orchestrator_led_feature_branch');
   const request = created.work_request.id;
+  const stored = await orchestrator.call('read_work_request', { work_request_id: request, view: 'request' });
+  expect(stored.work_request.desired_dispatch_shape).toBe('orchestrator_led_feature_branch');
   orchestrator.workRequest = request;
   const ids = await orchestrator.addPackages(Array.from({ length: 25 }, (_, index) => contract(`Rollout package ${index + 1}`)));
   await orchestrator.reject('dispatch_work_package', { work_package_id: ids[0], review_mode: 'thorough' }, 'invalid_review_mode');
