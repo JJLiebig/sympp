@@ -334,7 +334,8 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Observer do
     apply_signals = fn ->
       changes = safely(fn -> BlockerObservations.publish(repo, blockers, results) end, [])
       dependencies = safely(fn -> BlockerObservations.publish_dependencies(repo) end, [])
-      notify_wakes(repo, notify, fn -> {:blockers, changes ++ dependencies} end)
+      owners = safely(fn -> Wakes.owner_notices(repo) end, [])
+      notify_wakes(repo, notify, fn -> {:owners, Wakes.blocker_notices(changes ++ dependencies) ++ owners} end)
       guarded(fn -> Cards.apply(repo, cards, results, opts) end, :ok)
     end
 

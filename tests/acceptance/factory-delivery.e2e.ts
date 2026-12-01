@@ -703,6 +703,80 @@ test('a package plan edge wakes the architect when its prerequisite delivers', a
   expect((await architect.call('dispatch_work_package', { work_package_id: dependent })).work_package.id).toBe(dependent);
 });
 
+test('the watcher wakes a busy owning architect once per merge-ready head, after the core is reachable', async ({ watched: { factory, provider, restart } }) => {
+  const architect = await factory.client();
+  provider.terminal({ address: architect.terminal!, state: 'live', status: 'working' });
+  const request = await architect.request('Merge wakes');
+  const [wp] = await architect.addPackages([contract('Ready change', { branch_pattern: 'feature/delivery-911' })]);
+  await architect.call('dispatch_work_package', { work_package_id: wp });
+  const merge = (sha: string) => ['--raw', architect.terminal, `<sympp> ${request} ${wp} example/service#911 ready at ${sha.slice(0, 7)}. Merge.</sympp>`];
+  provider.set(911, pr(911, head('a'), { statusCheckRollup: [{ name: 'required', status: 'IN_PROGRESS', conclusion: null }] }));
+  await factory.tick('sweep');
+  expect((await row(architect, request, wp)).status).toBe('dispatched');
+  expect(provider.sent).toEqual([]);
+
+  const core = provider.core;
+  provider.core = null;
+  provider.set(911, pr(911, head('a')));
+  await factory.tick('sweep');
+  expect((await row(architect, request, wp)).merge_eligibility.eligible).toBe(true);
+  expect(provider.sent).toEqual([]);
+  provider.core = core;
+  await factory.tick('sweep');
+  expect(provider.sent).toEqual([merge(head('a'))]);
+
+  const restarted = await restart();
+  const reader = await restarted.client(architect.terminal);
+  await restarted.tick('sweep');
+  await restarted.tick('sweep');
+  expect(provider.sent).toEqual([merge(head('a'))]);
+
+  provider.set(911, pr(911, head('b')));
+  await restarted.tick('sweep');
+  await restarted.tick('sweep');
+  expect((await row(reader, request, wp)).status).toBe('ready');
+  await restarted.tick('sweep');
+  expect(provider.sent).toEqual([merge(head('a')), merge(head('b'))]);
+});
+
+test('the watcher wakes the owning architect once per entry into unresolved, and only once someone owns it', async ({ watched: { factory, provider, restart } }) => {
+  const architect = await factory.client();
+  const request = await architect.request('Unresolved wakes');
+  const [first] = await architect.addPackages([contract('First attempt')]);
+  const unresolved = (terminal: string) => ['--raw', terminal, `<sympp> ${request} Unresolved. Complete or replan.</sympp>`];
+  await close(architect, first, 'abandoned', { rationale: 'The first approach did not work.' });
+  await factory.tick('sweep');
+  expect(provider.sent).toEqual([unresolved(architect.terminal!)]);
+
+  const restarted = await restart();
+  const reader = await restarted.client(architect.terminal);
+  await restarted.tick('sweep');
+  expect(provider.sent).toEqual([unresolved(architect.terminal!)]);
+
+  // Replanning leaves unresolved; ending the new package enters it again.
+  const [second] = await reader.addPackages([contract('Second attempt')], { work_request_id: request });
+  await restarted.tick('sweep');
+  await close(reader, second, 'abandoned', { rationale: 'The second approach did not work.' });
+  await restarted.tick('sweep');
+  await restarted.tick('sweep');
+  expect(provider.sent).toEqual([unresolved(architect.terminal!), unresolved(architect.terminal!)]);
+
+  // With no owner the request stays silent until an architect claims it.
+  const [third] = await reader.addPackages([contract('Third attempt')], { work_request_id: request });
+  await restarted.tick('sweep');
+  await close(reader, third, 'abandoned', { rationale: 'The third approach did not work.' });
+  provider.terminal({ address: architect.terminal!, state: 'finished' });
+  await restarted.tick('terminals');
+  await restarted.tick('sweep');
+  expect((await reader.call('read_work_request', { work_request_id: request })).work_request.owner_status).toBe('No owner');
+  expect(provider.sent).toHaveLength(2);
+  const successor = await restarted.client();
+  await successor.call('set_report', { work_request_id: request, brief: 'I own this closeout.' });
+  await restarted.tick('sweep');
+  await restarted.tick('sweep');
+  expect(provider.sent.slice(2)).toEqual([unresolved(successor.terminal!)]);
+});
+
 test('attached PRs cannot create blocker cycles, including a PR discovered after declaration', async ({ watched: { factory, provider } }) => {
   const architect = await factory.client();
   const request = await architect.request('PR blocker cycles');
