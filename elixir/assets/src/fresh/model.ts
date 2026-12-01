@@ -12,7 +12,7 @@ export type Review = { mode: ReviewMode | null; state: "running" | "findings" | 
 export type Ci = "pending" | "passing" | "failing";
 // "unknown" means the terminal's machine stopped answering without the agent saying it left.
 export type Liveness = "live" | "unknown" | "finished";
-export type Role = "chief" | "architect" | "worker" | "card";
+export type Role = "chief" | "orchestrator" | "worker" | "card";
 // The terminal working on something, by its Herdr address such as `jjdev/t1q1`. Askers and deciders are known
 // by address only, so their role and liveness are null.
 export type Terminal = { address: string; role: Role | null; liveness: Liveness | null; topic?: string | null; previewUrl?: string | null };
@@ -52,16 +52,16 @@ export type Pkg = {
   blockers?: Blocker[];
 };
 
-// Something the architect wrote, and when.
+// Something the orchestrator wrote, and when.
 export type Note = { text: string; at: number };
-// The architect's own words about a goal. `parked` is set only while the goal is set aside.
-export type ArchitectReport = { brief: Note | null; eta: Note | null; parked: Note | null };
+// The orchestrator's own words about a goal. `parked` is set only while the goal is set aside.
+export type OrchestratorReport = { brief: Note | null; eta: Note | null; parked: Note | null };
 // Where the result runs after the last merge: one step per environment whose deploy workflow is tagged.
 // "waiting" means nothing has been deployed or started yet.
 export type DeployStep = { env: "Dev" | "Prod"; state: "ok" | "failed" | "pending" | "waiting"; at: number | null };
 export type Phase = "intake" | "planned" | "active" | "done" | "unresolved" | "archived";
 // `phase` is the backend's reading of the goal when it was read. `completedAt` and `archivedAt` place it in time for a replay.
-export type Goal = { id: string; title: string; area: string[]; org: string | null; repo: string; baseBranch: string | null; defaultBranch: string | null; createdAt: number; phase: Phase; completedAt: number | null; archivedAt: number | null; pkgs: Pkg[]; owner: Terminal | null; ownerStatus?: string | null; report?: ArchitectReport; deploy?: DeployStep[]; blockers?: Blocker[] };
+export type Goal = { id: string; title: string; area: string[]; org: string | null; repo: string; baseBranch: string | null; defaultBranch: string | null; createdAt: number; phase: Phase; completedAt: number | null; archivedAt: number | null; pkgs: Pkg[]; owner: Terminal | null; ownerStatus?: string | null; report?: OrchestratorReport; deploy?: DeployStep[]; blockers?: Blocker[] };
 
 // A question for the operator. Its subject is a goal (optionally one of its packages) or a card.
 // With choices the answer is one of them; `redirect` names the extra choice of answering in free text instead.
@@ -72,7 +72,7 @@ export type Choice = { recommended?: boolean; id: string; label: string; answer:
 export type Ask = { id: string; question: string; details: string | null; from: number; until: number | null; by: Terminal | null; goalId: string | null; pkgId: string | null; cardId: string | null; choices: Choice[]; redirect: string | null; answer: string | null };
 // Why feedback did not reach the terminal that recorded the decision. "delivering" means it is still being typed.
 export type Undelivered = "delivering" | "delivery_interrupted" | "terminal_finished" | "terminal_unreachable" | "send_failed" | "no_recording_terminal";
-// A product call a chief or architect flagged for review.
+// A product call a chief or orchestrator flagged for review.
 export type Decision = { id: string; goalId: string; text: string; rationale: string | null; by: Terminal | null; at: number; state: "recorded" | "acknowledged" | "feedback"; feedback: string | null; undelivered: Undelivered | null };
 // Small work without a WorkRequest: a chief's child terminal with a branch or a PR. `since` is when it reached its state.
 export type CardState = "working" | "review_ci" | "merged" | "done" | "dismissed";
@@ -138,7 +138,7 @@ const PHASES: Phase[] = ["intake", "planned", "active", "done", "unresolved", "a
 const REVIEW_MODES: Record<string, ReviewMode> = { fast: "fast", base: "normal", normal: "normal", deep: "deep", none: "none" };
 // Review Suite's status for the PR's current head. "pending" means no round has started yet.
 const REVIEW_STATES: Record<string, Review["state"]> = { in_progress: "running", failed: "findings", inspection_needed: "findings", passed: "done" };
-const ROLES: Record<string, Role> = { chief: "chief", architect: "architect", worker: "worker", card: "card" };
+const ROLES: Record<string, Role> = { chief: "chief", orchestrator: "orchestrator", worker: "worker", card: "card" };
 const LIVENESS: Record<string, Liveness> = { live: "live", unknown: "unknown", finished: "finished" };
 const UNDELIVERED = new Set<string>(["delivering", "delivery_interrupted", "terminal_finished", "terminal_unreachable", "send_failed", "no_recording_terminal"]);
 const CARD_STATES = new Set<string>(["working", "review_ci", "merged", "done", "dismissed"]);
@@ -332,7 +332,7 @@ function stepOf(env: DeployStep["env"], seen: Observed): DeployStep {
   return { env, state: at === null ? "waiting" : "pending", at };
 }
 
-function reportOf(report: OperatorReport | null | undefined, now: number): ArchitectReport | undefined {
+function reportOf(report: OperatorReport | null | undefined, now: number): OrchestratorReport | undefined {
   if (!report) return undefined;
   const note = (text?: string | null, at?: string | null): Note | null => (text ? { text, at: ms(at) ?? now } : null);
   const parking = report.parking?.resumed_at ? null : report.parking;

@@ -186,11 +186,11 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCPCase.CommonHelpers do
 
   def work_request_decision_attrs(overrides) do
     defaults = %{
-      source_type: "architect",
+      source_type: "orchestrator",
       decision: "Keep this WorkRequest narrow.",
       rationale: "The next slice owns broader orchestration.",
       scope_impact: "No new runtime tools.",
-      created_by: "architect-1"
+      created_by: "orchestrator-1"
     }
 
     Enum.into(overrides, defaults)

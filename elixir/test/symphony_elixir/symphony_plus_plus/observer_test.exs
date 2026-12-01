@@ -284,7 +284,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.ObserverTest do
       assert Enum.map(1..4, &:counters.get(builds, &1)) == [1, 1, 2, 2]
     end
 
-    test "a closed PR goes to the architect and a merged PR ends its package", %{repo: repo} do
+    test "a closed PR goes to the orchestrator and a merged PR ends its package", %{repo: repo} do
       closing = package!(repo, "WP-OBS-CLOSED", status: "ready")
       merging = package!(repo, "WP-OBS-MERGED", status: "ready", work_request_id: closing.work_request_id)
       owner!(repo, closing.work_request_id, "core-1/t1")
@@ -320,7 +320,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.ObserverTest do
       assert {:ok, %{"structuredContent" => %{"delivery_board" => %{"work_packages" => [row], "blockers" => blockers}}}} =
                WorkRequestRead.call(repo, %{"work_request_id" => closing.work_request_id, "view" => "board"})
 
-      assert %{"id" => id, "state" => "pr_closed", "next_action" => "close_work_package", "next_actor" => "architect", "blocker_ids" => ["hold"]} = row
+      assert %{"id" => id, "state" => "pr_closed", "next_action" => "close_work_package", "next_actor" => "orchestrator", "blocker_ids" => ["hold"]} = row
       assert id == closing.id
 
       assert [
@@ -509,7 +509,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.ObserverTest do
       subject_id: work_request_id,
       terminal_key: terminal_key,
       display_address: terminal_key,
-      role: "architect",
+      role: "orchestrator",
       state: "live",
       started_at: started_at
     })

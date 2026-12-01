@@ -5,10 +5,10 @@ import { socketEndpoint } from "./herdr-client";
 import type { HerdrPane, HerdrSnapshot } from "./types";
 
 describe("Herdr sympp binding", () => {
-  it("accepts only exact architect or coordinator bindings", () => {
-    expect(bindingFromPane(pane("architect"))?.workRequestId).toBe("wr-1");
+  it("accepts only exact orchestrator or coordinator bindings", () => {
+    expect(bindingFromPane(pane("orchestrator"))?.workRequestId).toBe("wr-1");
     expect(bindingFromPane(pane("worker"))).toBeUndefined();
-    expect(bindingFromPane({ ...pane("architect"), agent_session: undefined })).toBeUndefined();
+    expect(bindingFromPane({ ...pane("orchestrator"), agent_session: undefined })).toBeUndefined();
   });
 
   it("focuses a worker only when its exact Codex session has one live pane", () => {

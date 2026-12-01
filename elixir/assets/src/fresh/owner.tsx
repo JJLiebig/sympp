@@ -3,7 +3,7 @@ import type { Liveness, Role, Terminal } from "./model";
 import { PreviewLink, WorkerTarget } from "./worker-links";
 import { Glyph } from "./parts";
 
-const ROLE: Record<Role, string> = { chief: "chief", architect: "architect", worker: "worker", card: "agent" };
+const ROLE: Record<Role, string> = { chief: "chief", orchestrator: "orchestrator", worker: "worker", card: "agent" };
 const LIVENESS: Record<Liveness, string> = { live: "live", unknown: "not answering", finished: "finished" };
 // Shape carries the state as well as colour: filled while live, a ring while unknown, a dash once finished.
 export const DOT: Record<Liveness, string> = { live: "size-1.5 rounded-full bg-merge", unknown: "size-2 rounded-full border border-checks", finished: "h-px w-2 bg-faint" };

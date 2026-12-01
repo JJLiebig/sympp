@@ -19,7 +19,7 @@ export type Draft = { writing: boolean; text: string };
 export const NO_FEEDBACK: Draft = { writing: false, text: "" };
 export const feedbackKey = (decisionId: string) => `feedback:${decisionId}`;
 
-// Product calls chiefs and architects flagged for review, and feedback that could not reach its terminal.
+// Product calls chiefs and orchestrators flagged for review, and feedback that could not reach its terminal.
 // They follow the questions' layout, in neutral tones: these calls are made already and only want a reaction.
 export function Decisions({ at, board, decisions, onGoal }: { at: number; board: Board; decisions: Decision[]; onGoal: (goalId: string) => void }) {
   const shown = decisions.filter(needsReview).sort((left, right) => right.at - left.at);

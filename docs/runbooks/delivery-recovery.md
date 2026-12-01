@@ -26,7 +26,7 @@ Close these with `close_work_package` from the terminal that owns the WorkReques
 - `superseded`: `successor_work_package_id` and `rationale`.
 - `abandoned`: `rationale` explaining why the package will not be delivered.
 - `skipped`: a planned package that won't be done.
-- `finished`: the PR waits on someone else; any chief or architect may finish.
+- `finished`: the PR waits on someone else; any chief or orchestrator may finish.
 
 Ending a package resolves its blockers and queues its worktree cleanup.
 

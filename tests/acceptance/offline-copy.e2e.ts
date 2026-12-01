@@ -10,11 +10,11 @@ import { test } from '../support/offline-copy.js';
 if (process.env.SYMPP_OFFLINE_ACCEPTANCE === '1') {
   test('an online candidate can be copied and refreshed only explicitly into an offline viewer', async ({ copy }) => {
     const source = copy.start('online-home');
-    const architect = await source.client();
-    const request = await architect.request('Synthetic online snapshot');
-    const [wp] = (await architect.addPackages([contract('Persisted snapshot package')]));
-    const before = await architect.readPackage(request, wp);
-    const sourceBoard = await architect.raw(null, {}, 'GET', '/api/v1/sympp/herdr/dashboard');
+    const orchestrator = await source.client();
+    const request = await orchestrator.request('Synthetic online snapshot');
+    const [wp] = (await orchestrator.addPackages([contract('Persisted snapshot package')]));
+    const before = await orchestrator.readPackage(request, wp);
+    const sourceBoard = await orchestrator.raw(null, {}, 'GET', '/api/v1/sympp/herdr/dashboard');
     expect(sourceBoard.status).toBe(200);
     expect(sourceBoard.body.runtime).toEqual({ offline: false, repos_root: null });
     const sourceBytes = await readFile(source.database);
@@ -57,10 +57,10 @@ if (process.env.SYMPP_OFFLINE_ACCEPTANCE === '1') {
     for (const route of ['/mcp', '/mcp/client-lease']) {
       expect((await viewer.raw({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }, {}, 'POST', route)).status).toBe(403);
     }
-    expect(await architect.readPackage(request, wp)).toEqual(before);
+    expect(await orchestrator.readPackage(request, wp)).toEqual(before);
     await offline.stop();
 
-    await architect.call('record_decision', { source_type: 'operator', work_request_id: request, decision: 'Only the explicit refresh sees this', rationale: 'Offline copy', scope_impact: 'None', created_by: 'acceptance' });
+    await orchestrator.call('record_decision', { work_request_id: request, decision: 'Only the explicit refresh sees this', rationale: 'Offline copy', scope_impact: 'None', created_by: 'acceptance' });
     expect((await copy.snapshot(source)).code).toBe(1);
     expect((await copy.snapshot(source, true)).code).toBe(0);
     const refreshed = new DatabaseSync(copy.database, { readOnly: true });

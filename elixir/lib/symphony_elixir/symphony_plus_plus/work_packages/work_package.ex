@@ -99,7 +99,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorkPackage do
     field(:review_mode, :string)
     field(:review_id, :string)
     field(:launch_machine, :string)
-    # An architect's `sync_pr` override that qualifies one head without known
+    # An orchestrator's `sync_pr` override that qualifies one head without known
     # CI: `reason`, `by` and `head`. Recording a new head clears it.
     field(:ci_override, :map)
 

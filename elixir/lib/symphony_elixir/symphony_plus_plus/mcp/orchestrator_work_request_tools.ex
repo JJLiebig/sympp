@@ -1,4 +1,4 @@
-defmodule SymphonyElixir.SymphonyPlusPlus.MCP.ArchitectWorkRequestTools do
+defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorWorkRequestTools do
   @moduledoc false
 
   import SymphonyElixir.SymphonyPlusPlus.MCP.ToolArguments,
@@ -62,7 +62,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.ArchitectWorkRequestTools do
       {:ok, ToolResult.read_tool_result(payload, WorkerContext.encode_tool_payload(payload))}
     else
       {:tool_error, reason} -> {:error, -32_602, "Invalid params", %{"tool" => "list_work_requests", "reason" => reason}}
-      {:error, reason} -> architect_error(reason, "list_work_requests")
+      {:error, reason} -> orchestrator_error(reason, "list_work_requests")
     end
   end
 
@@ -71,7 +71,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.ArchitectWorkRequestTools do
       {:ok, result} -> {:ok, result}
       {:tool_error, reason} -> {:error, -32_602, "Invalid params", %{"tool" => "read_work_request", "reason" => reason}}
       {:error, :not_found} -> not_found_error("read_work_request")
-      {:error, reason} -> architect_error(reason, "read_work_request")
+      {:error, reason} -> orchestrator_error(reason, "read_work_request")
     end
   end
 
@@ -130,7 +130,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.ArchitectWorkRequestTools do
          }}
 
       {:error, reason} ->
-        architect_error(reason, tool)
+        orchestrator_error(reason, tool)
     end
   end
 
@@ -191,7 +191,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.ArchitectWorkRequestTools do
       case error do
         {:tool_error, reason, details} -> {:error, -32_602, "Invalid params", Map.put(details, "reason", reason)}
         {:tool_error, reason} -> invalid_params_error("dispatch_work_package", reason)
-        {:error, reason} -> architect_error(reason, "dispatch_work_package")
+        {:error, reason} -> orchestrator_error(reason, "dispatch_work_package")
       end
 
     dispatch
@@ -261,7 +261,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.ArchitectWorkRequestTools do
      }}
   end
 
-  defp dispatch_work_package_error(reason), do: architect_error(reason, "dispatch_work_package")
+  defp dispatch_work_package_error(reason), do: orchestrator_error(reason, "dispatch_work_package")
 
   defp dispatch_next_action("ended"), do: "The package has ended; nothing to dispatch."
   defp dispatch_next_action(_status), do: "Read the WorkPackage before dispatching again."
@@ -357,22 +357,22 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.ArchitectWorkRequestTools do
   defp maybe_put_next_cursor(payload, nil), do: payload
   defp maybe_put_next_cursor(payload, next_cursor), do: Map.put(payload, "next_cursor", next_cursor)
 
-  defp architect_error(:database_busy, tool), do: service_error(:database_busy, tool)
-  defp architect_error({:storage_failed, _reason} = reason, tool), do: service_error(reason, tool)
-  defp architect_error({:migration_failed, _reason} = reason, tool), do: service_error(reason, tool)
+  defp orchestrator_error(:database_busy, tool), do: service_error(:database_busy, tool)
+  defp orchestrator_error({:storage_failed, _reason} = reason, tool), do: service_error(reason, tool)
+  defp orchestrator_error({:migration_failed, _reason} = reason, tool), do: service_error(reason, tool)
 
-  defp architect_error(:work_request_archived, tool),
+  defp orchestrator_error(:work_request_archived, tool),
     do: ErrorDetails.lifecycle_error(tool, :work_request_archived, %{"state" => "archived"})
 
-  defp architect_error(reason, tool) when reason in [:invalid_repo_root, :missing_repo_root] do
+  defp orchestrator_error(reason, tool) when reason in [:invalid_repo_root, :missing_repo_root] do
     invalid_params_error(tool, reason)
   end
 
-  defp architect_error(reason, tool) when reason in [:invalid_target_repo_root, :missing_target_repo_root] do
+  defp orchestrator_error(reason, tool) when reason in [:invalid_target_repo_root, :missing_target_repo_root] do
     invalid_params_error(tool, reason)
   end
 
-  defp architect_error({:git_failed, status, details}, tool) do
+  defp orchestrator_error({:git_failed, status, details}, tool) do
     {:error, -32_602, "Invalid params",
      %{
        "tool" => tool,
@@ -381,7 +381,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.ArchitectWorkRequestTools do
      }}
   end
 
-  defp architect_error({:stale_existing_branch, details}, tool) do
+  defp orchestrator_error({:stale_existing_branch, details}, tool) do
     {:error, -32_602, "Invalid params",
      %{
        "tool" => tool,
@@ -394,7 +394,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.ArchitectWorkRequestTools do
      }}
   end
 
-  defp architect_error(reason, tool), do: {:error, -32_602, "Invalid params", %{"tool" => tool, "reason" => reason_text(reason)}}
+  defp orchestrator_error(reason, tool), do: {:error, -32_602, "Invalid params", %{"tool" => tool, "reason" => reason_text(reason)}}
 
   defp invalid_params_error(tool, {:branch_pattern, value, reason}) do
     {:error, -32_602, "Invalid params",

@@ -18,10 +18,10 @@ branch. Once handed off, leave the branch alone unless your parent asks.
 
 Outside a WorkPackage, work from your parent's assignment. For a small fix,
 return one reviewed, merge-ready PR to the chief. If it needs another PR or a
-product decision, hand it back to the chief for an architect.
+product decision, hand it back to the chief for an orchestrator.
 
 You settle implementation and review fixes within the approved outcome, paths
-and constraints, including CI, lint, tests and merge conflicts. Architects
+and constraints, including CI, lint, tests and merge conflicts. Orchestrators
 settle in-scope technical disputes. Chiefs decide changes to product intent or
 authority. Scopes state constraints by outcome. An intentional narrow stop
 names the decision to escalate.

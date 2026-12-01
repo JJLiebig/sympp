@@ -6,7 +6,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.Server do
   - every trusted caller may read;
   - writes need the Herdr terminal identity the sympp bridge sends in
     `_meta.herdr` (`read_only_outside_herdr` otherwise);
-  - architect writes can take or require ownership of the target WorkRequest.
+  - orchestrator writes can take or require ownership of the target WorkRequest.
     Chiefs can write without taking ownership.
   """
 
@@ -21,9 +21,6 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.Server do
   alias SymphonyElixir.SymphonyPlusPlus.HerdrCore
 
   alias SymphonyElixir.SymphonyPlusPlus.MCP.{
-    ArchitectDeliveryTools,
-    ArchitectProductTreeTools,
-    ArchitectWorkRequestTools,
     AskTools,
     BlockerTools,
     Config,
@@ -32,6 +29,9 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.Server do
     HandleStateStore,
     Health,
     LocalTrustedTools,
+    OrchestratorDeliveryTools,
+    OrchestratorProductTreeTools,
+    OrchestratorWorkRequestTools,
     Repository,
     Response,
     ToolCatalog,
@@ -51,13 +51,13 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.Server do
 
   @protocol_version "2025-03-26"
   @health_tool ToolCatalog.health_tool()
-  @work_request_tools ArchitectWorkRequestTools.tools()
-  @product_tree_tools ArchitectProductTreeTools.tools()
-  @delivery_tools ArchitectDeliveryTools.tools()
+  @work_request_tools OrchestratorWorkRequestTools.tools()
+  @product_tree_tools OrchestratorProductTreeTools.tools()
+  @delivery_tools OrchestratorDeliveryTools.tools()
   @ask_tools AskTools.tools()
   @version_resource "sympp://health/version"
   @version_resource_spec %{"uri" => @version_resource, "name" => "sympp version", "mimeType" => "application/json"}
-  @chief_ownership_note "Architects own WorkRequests. This write ran without taking ownership."
+  @chief_ownership_note "Orchestrators own WorkRequests. This write ran without taking ownership."
 
   @enforce_keys [:config]
   defstruct [
@@ -416,13 +416,13 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.Server do
   defp ownership_result(result, _name), do: result
 
   defp run(name, arguments, terminal, %__MODULE__{config: config}) when name in @work_request_tools,
-    do: ArchitectWorkRequestTools.call(name, config, terminal, arguments)
+    do: OrchestratorWorkRequestTools.call(name, config, terminal, arguments)
 
   defp run(name, arguments, terminal, %__MODULE__{config: config}) when name in @product_tree_tools,
-    do: ArchitectProductTreeTools.call(name, config, terminal, arguments)
+    do: OrchestratorProductTreeTools.call(name, config, terminal, arguments)
 
   defp run(name, arguments, terminal, %__MODULE__{config: config}) when name in @delivery_tools,
-    do: ArchitectDeliveryTools.call(name, config, terminal, arguments)
+    do: OrchestratorDeliveryTools.call(name, config, terminal, arguments)
 
   defp run(name, arguments, terminal, %__MODULE__{config: config}) when name in @ask_tools,
     do: AskTools.call(name, config, terminal, arguments)
@@ -466,7 +466,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.Server do
         ToolResult.tool_result(%{
           "status" => "created",
           "work_request" => WorkRequestPayloads.work_request(work_request),
-          "next_action" => "an architect takes ownership of #{work_request.id} with its first owner-gated write"
+          "next_action" => "an orchestrator takes ownership of #{work_request.id} with its first owner-gated write"
         })
 
       chief_write_result({:ok, result}, terminal)
@@ -514,7 +514,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.Server do
          {:ok, title} <- required_argument(arguments, "title"),
          {:ok, work_type} <- required_argument(arguments, "work_type"),
          {:ok, description} <- required_argument(arguments, "description"),
-         {:ok, dispatch_shape} <- optional_string_argument(arguments, "desired_dispatch_shape", "architect_led_feature_branch"),
+         {:ok, dispatch_shape} <- optional_string_argument(arguments, "desired_dispatch_shape", nil),
          {:ok, constraints} <- optional_object_argument(arguments, "constraints"),
          {:ok, default_review_mode} <- optional_string_argument(arguments, "default_review_mode", nil) do
       {:ok,
@@ -524,7 +524,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.Server do
          "title" => title,
          "work_type" => work_type,
          "human_description" => description,
-         "desired_dispatch_shape" => dispatch_shape,
+         "desired_dispatch_shape" => WorkRequest.dispatch_shape(dispatch_shape),
          "constraints" => constraints || %{},
          "default_review_mode" => default_review_mode,
          "creator_kind" => "agent",
@@ -537,7 +537,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.Server do
   end
 
   defp completion_owner_error(tool),
-    do: {:error, -32_003, "Forbidden", %{"tool" => tool, "reason" => "work_request_owner_required", "next_action" => "Ask the owning architect or a chief to complete the WorkRequest."}}
+    do: {:error, -32_003, "Forbidden", %{"tool" => tool, "reason" => "work_request_owner_required", "next_action" => "Ask the owning orchestrator or a chief to complete the WorkRequest."}}
 
   defp create_work_request_error(%Ecto.Changeset{} = changeset),
     do: ErrorDetails.changeset_invalid_params_error("create_work_request", "invalid_work_request", changeset)

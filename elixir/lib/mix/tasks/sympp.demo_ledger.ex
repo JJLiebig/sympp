@@ -295,7 +295,7 @@ defmodule Mix.Tasks.Sympp.DemoLedger do
 
   defp create_scenario_work_request({id, title, repo}) do
     id
-    |> work_request_attrs(title, "feature", "architect_led_feature_branch")
+    |> work_request_attrs(title, "feature", "orchestrator_led_feature_branch")
     |> Map.put(:repo, repo)
     |> then(&WorkRequestRepository.create(Repo, &1))
   end
@@ -395,10 +395,10 @@ defmodule Mix.Tasks.Sympp.DemoLedger do
   defp seed_work_requests do
     [
       work_request_attrs("SYMPP-DEMO-WR-CLARIFY", "Clarify cockpit onboarding copy", "docs", "single_package"),
-      work_request_attrs("SYMPP-DEMO-WR-HUMAN", "Resolve package ownership question", "feature", "architect_led_feature_branch"),
+      work_request_attrs("SYMPP-DEMO-WR-HUMAN", "Resolve package ownership question", "feature", "orchestrator_led_feature_branch"),
       work_request_attrs("SYMPP-DEMO-WR-SLICING", "Plan dashboard visual QA sweep", "investigation", "investigation_first"),
-      work_request_attrs("SYMPP-DEMO-WR-SLICED", "Ship operator cockpit polish", "feature", "architect_led_feature_branch"),
-      work_request_attrs("SYMPP-DEMO-WR-LIFECYCLE", "Coordinate package-to-merge lifecycle", "feature", "architect_led_feature_branch")
+      work_request_attrs("SYMPP-DEMO-WR-SLICED", "Ship operator cockpit polish", "feature", "orchestrator_led_feature_branch"),
+      work_request_attrs("SYMPP-DEMO-WR-LIFECYCLE", "Coordinate package-to-merge lifecycle", "feature", "orchestrator_led_feature_branch")
     ]
     |> insert_all(&WorkRequestRepository.create(Repo, &1))
   end
@@ -600,7 +600,7 @@ defmodule Mix.Tasks.Sympp.DemoLedger do
        }},
       {"SYMPP-DEMO-WP-PLANNING",
        %{
-         plan: [{"Architect scoped smoke path", "done"}, {"Worker plan pending", "pending"}],
+         plan: [{"Orchestrator scoped smoke path", "done"}, {"Worker plan pending", "pending"}],
          progress: [
            {"Architecture planning started", "planning", %{"slice" => "api-bridge-smoke"}},
            {"Slice sequencing waits on handoff", "blocked",

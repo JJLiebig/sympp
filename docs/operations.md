@@ -23,7 +23,7 @@ stalled work, then goals on track. Parked, dormant, not-started and settled
 goals sit on shelves that open on demand, and recently merged work is listed
 under Landed.
 
-Each goal shows a verdict, the architect's brief and ETA, and its packages as
+Each goal shows a verdict, the orchestrator's brief and ETA, and its packages as
 Done, Now and Up next along Build, PR, Checks, Review and Merge. Outline,
 Briefing and Phases (keys `1` to `3`) show the same goals in different shapes;
 Show sets how much each goal opens. Choose an area to narrow the board.
@@ -68,7 +68,7 @@ limit then applies at once.
 
 The board does not create requests. Start one from a trusted local MCP session.
 
-An optional architect report gives the goal a brief, free-text ETA and request-wide
+An optional orchestrator report gives the goal a brief, free-text ETA and request-wide
 waits. `read_work_request` shows each blocker as waiting, cleared or impossible.
 On the board and in the Herdr panel, a package with an open blocker shows a red
 Blocked label in its status column. Hovering it lists what still blocks the
@@ -77,7 +77,7 @@ package, WorkRequest or ask on the board). Cleared blockers are not shown on the
 board. An impossible target calls for replanning. A chief can record a hold that
 stays in place until someone clears it. Legacy free-text holds ask for
 reclassification. Questions from a chief appear as Needs you. See the
-[architect procedure](../packages/sympp/skills/symphony-architect/SKILL.md#report)
+[orchestrator procedure](../packages/sympp/skills/symphony-orchestrator/SKILL.md#report)
 for optional milestone updates.
 
 MCP `read_work_request` defaults to a status overview with phase, next action
@@ -104,7 +104,7 @@ Install the optional Herdr plugin from the repository root:
 herdr plugin install JJLiebig/sympp --ref main --yes
 ```
 
-When a Herdr tab contains an sympp architect that has written to a WorkRequest it
+When a Herdr tab contains an sympp orchestrator that has written to a WorkRequest it
 owns, one execution inspector opens to its right. It follows that tab's focused
 agent and stays compact for a trivial WorkRequest. Larger or branching work
 shows its execution frontier.
@@ -131,7 +131,7 @@ runtime freshness. Unknown timing and observations remain explicit.
 | Need | Entry point |
 |---|---|
 | Implement one assigned package | [sympp worker](../skills/sympp/references/symphony-worker/procedure.md) |
-| Clarify and slice a WorkRequest | [sympp architect](../skills/sympp/references/symphony-architect/procedure.md) |
+| Clarify and slice a WorkRequest | [sympp orchestrator](../skills/sympp/references/symphony-orchestrator/procedure.md) |
 | Turn an idea into a WorkRequest and settle product calls | [sympp chief](../skills/sympp/references/symphony-chief/procedure.md) |
 | Inspect human progress | Work board and Herdr execution inspector |
 
@@ -146,11 +146,11 @@ output.
 ## WorkRequest Flow
 
 1. Create a WorkRequest from a Herdr terminal.
-2. Give an architect the WorkRequest id; its first plan write makes its terminal
+2. Give an orchestrator the WorkRequest id; its first plan write makes its terminal
    the owner.
 3. Answer the asks the board shows as Needs you, and acknowledge or give
    feedback on the decisions agents flag for review.
-4. Let the architect plan WorkPackages, optional group paths and dependencies.
+4. Let the orchestrator plan WorkPackages, optional group paths and dependencies.
 5. Dispatch dependency-ready WorkPackages to isolated workers.
 6. Merge reviewed pull requests.
 7. Reconcile or record terminal delivery evidence.

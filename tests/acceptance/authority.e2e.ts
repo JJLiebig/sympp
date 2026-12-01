@@ -129,7 +129,7 @@ test('HTTP initialization and local origin checks prevent ambient requests from 
   expect(omittedHealthArgs.result.structuredContent.caller.access).toBe('write');
   expect((await fresh.rpc('tools/call', { name: 'sympp.health', arguments: { unexpected: true } })).error.data.code).toBe('invalid_tool_arguments');
   for (const headers of [{ origin: 'https://example.invalid' }, { 'x-forwarded-for': '127.0.0.1' }]) {
-    const ambient = { work_request_id: id, source_type: 'operator', decision: 'Denied ambient decision', rationale: 'Ambient', scope_impact: 'None', created_by: 'attacker' };
+    const ambient = { work_request_id: id, decision: 'Denied ambient decision', rationale: 'Ambient', scope_impact: 'None', created_by: 'attacker' };
     expect((await fresh.raw(tool('record_decision', ambient), headers)).status).toBe(403);
   }
   expect((await fresh.call('read_work_request', { work_request_id: id })).decisions).toEqual([]);
@@ -157,44 +157,44 @@ test('HTTP initialization and local origin checks prevent ambient requests from 
 test('ownership lets every terminal read any request but refuses writes to another owner and its endpoints', async ({ processes }) => {
   const factory = processes.factory();
   const chief = await factory.client(undefined, { 'sympp.role': 'chief' });
-  const architect = await factory.client();
-  const own = await architect.request('Owned request', 'beta', 'example/service', [
+  const orchestrator = await factory.client();
+  const own = await orchestrator.request('Owned request', 'beta', 'example/service', [
     { repo: 'example/service', base_branch: 'integration' },
   ]);
-  const [ownWp] = await packages(architect, ['Owned package']);
+  const [ownWp] = await packages(orchestrator, ['Owned package']);
   const malformedAsk = await chief.reject('ask', { work_request_id: own, question: 'Continue implementation?',
     decision_prompt: { tl_dr: 'Private malformed prompt sentinel', details: 'Missing options' },
   }, 'invalid_decision_prompt');
   expect(malformedAsk.message).toBe('must contain 1 to 4 options');
   expect(JSON.stringify(malformedAsk)).not.toContain('Private malformed prompt sentinel');
-  expect((await architect.call('read_work_request', { work_request_id: own })).asks).toEqual([]);
+  expect((await orchestrator.call('read_work_request', { work_request_id: own })).asks).toEqual([]);
   const peer = await factory.client();
   const other = await peer.request('Other request');
   const [otherWp] = await peer.addPackages([contract('Hidden sibling')]);
   const question = (await chief.call('ask', { work_request_id: other, question: 'Which behavior is required?' })).ask;
   const decision = (await peer.call('record_decision', {
-    work_request_id: other, source_type: 'architect', decision: 'Keep scope.', rationale: 'Agreed.', scope_impact: 'None',
+    work_request_id: other, decision: 'Keep scope.', rationale: 'Agreed.', scope_impact: 'None',
   })).decision_log_entry.id;
-  expect((await architect.call('read_work_request', { work_request_id: other })).work_request.id).toBe(other);
+  expect((await orchestrator.call('read_work_request', { work_request_id: other })).work_request.id).toBe(other);
   for (const target of [
     { view: 'package', work_package_id: otherWp },
     { view: 'ask', ask_id: question.id },
     { view: 'decision', decision_id: decision },
-  ]) await architect.reject('read_work_request', { work_request_id: own, ...target }, 'not_found');
+  ]) await orchestrator.reject('read_work_request', { work_request_id: own, ...target }, 'not_found');
   for (const [name, args] of [
     ['edit_plan', { work_request_id: other, ops: [{ op: 'add_package', ...contract('Stolen') }] }],
     ['dispatch_work_package', { work_request_id: other, work_package_id: otherWp }],
     ['dispatch_work_package', { work_package_id: otherWp }],
     ['close_work_package', { work_package_id: otherWp, outcome: 'completed_no_pr', evidence: 'Refuse foreign closeout' }],
   ] as const) {
-    const refused = await architect.reject(name, args, 'owned_by_other_terminal');
+    const refused = await orchestrator.reject(name, args, 'owned_by_other_terminal');
     expect(refused.owner.address).toBe(peer.address);
     expect(refused.next_action).toBe(`ask ${peer.address}, or wait until it finishes`);
   }
-  await architect.reject('sync_pr', { work_request_id: own, work_package_id: otherWp }, 'not_found');
-  await architect.reject('dispatch_work_package', { work_request_id: own, work_package_id: 'missing-package' }, 'not_found');
+  await orchestrator.reject('sync_pr', { work_request_id: own, work_package_id: otherWp }, 'not_found');
+  await orchestrator.reject('dispatch_work_package', { work_request_id: own, work_package_id: 'missing-package' }, 'not_found');
   for (const fields of [{ to: 'answered', answer: 'Stolen' }, { to: 'withdrawn' }]) {
-    const denied = await architect.reject('resolve_ask', { ask_id: question.id, ...fields }, 'not_asker_or_owner');
+    const denied = await orchestrator.reject('resolve_ask', { ask_id: question.id, ...fields }, 'not_asker_or_owner');
     expect(JSON.stringify(denied)).not.toContain(other);
   }
   // A package of another WorkRequest is unknown to this plan, whichever op names it.
@@ -202,10 +202,10 @@ test('ownership lets every terminal read any request but refuses writes to anoth
     { op: 'update_package', work_package_id: otherWp, expected_revision: 1, patch: { title: 'Stolen' } },
     { op: 'set_dependency', from: ownWp, to: otherWp, reason: 'Foreign endpoint' },
   ]) {
-    const refused = await architect.reject('edit_plan', { work_request_id: own, ops: [op] }, 'unknown_work_package');
+    const refused = await orchestrator.reject('edit_plan', { work_request_id: own, ops: [op] }, 'unknown_work_package');
     expect(refused.work_package_ref).toBe(otherWp);
   }
-  const tree = await architect.call('read_work_request', { work_request_id: own, view: 'plan' });
+  const tree = await orchestrator.call('read_work_request', { work_request_id: own, view: 'plan' });
   expect(JSON.stringify(tree)).not.toContain(otherWp);
   const unchanged = await peer.call('read_work_request', { work_request_id: other });
   expect(unchanged.work_request.title).toBe('Other request');
@@ -216,13 +216,13 @@ test('ownership lets every terminal read any request but refuses writes to anoth
   const secondary = await factory.client();
   await secondary.request('Secondary repository reader', 'integration', 'example/client');
   expect((await secondary.call('read_work_request', { work_request_id: own })).work_request.id).toBe(own);
-  const [secondaryWp] = await architect.addPackages([contract('Secondary delivery', { repo: 'example/client', base_branch: 'integration' })]);
-  await architect.call('dispatch_work_package', { work_package_id: secondaryWp });
+  const [secondaryWp] = await orchestrator.addPackages([contract('Secondary delivery', { repo: 'example/client', base_branch: 'integration' })]);
+  await orchestrator.call('dispatch_work_package', { work_package_id: secondaryWp });
   // Reads see all live packages across repository and base scopes.
   const readerBoard = await secondary.board(own);
   expect(readerBoard.work_packages.map((entry: any) => entry.id)).toContain(ownWp);
   expect(readerBoard.work_packages.map((entry: any) => entry.id)).toContain(secondaryWp);
-  await architect.call('edit_plan', { ops: [
+  await orchestrator.call('edit_plan', { ops: [
     { op: 'update_package', work_package_id: ownWp, expected_revision: 1, patch: { group: 'Primary group' } },
     { op: 'update_package', work_package_id: secondaryWp, expected_revision: 1, patch: { group: 'Visible ancestor / Secondary group' } },
     { op: 'set_dependency', from: ownWp, to: secondaryWp, reason: 'Scoped dependency' },
@@ -230,18 +230,18 @@ test('ownership lets every terminal read any request but refuses writes to anoth
   const planArgs = { work_request_id: own, view: 'plan' };
   const readerPlan = await secondary.call('read_work_request', planArgs);
   expect(readerPlan.plan.work_packages.map((entry: any) => entry.group).sort()).toEqual(['Primary group', 'Visible ancestor / Secondary group']);
-  expect(readerPlan).toEqual(await architect.call('read_work_request', planArgs));
+  expect(readerPlan).toEqual(await orchestrator.call('read_work_request', planArgs));
   const beforeEdges = readerPlan.plan.dependencies;
-  await architect.reject('edit_plan', { ops: [{ op: 'set_dependency', from: ownWp, to: otherWp }] }, 'unknown_work_package');
-  expect((await architect.call('read_work_request', planArgs)).plan.dependencies).toEqual(beforeEdges);
-  await close(architect, ownWp);
+  await orchestrator.reject('edit_plan', { ops: [{ op: 'set_dependency', from: ownWp, to: otherWp }] }, 'unknown_work_package');
+  expect((await orchestrator.call('read_work_request', planArgs)).plan.dependencies).toEqual(beforeEdges);
+  await close(orchestrator, ownWp);
   const closedRow = await row(secondary, own, ownWp);
   expect(closedRow.id).toBe(ownWp);
   expect(closedRow.operational_state.key).toBe('completed_no_pr');
   const sameRepoReader = await factory.client();
   await sameRepoReader.request('Same repository different delivery base', 'integration');
-  const [alternateBase] = await architect.addPackages([contract('Alternate delivery base', { base_branch: 'integration' })]);
-  await architect.call('dispatch_work_package', { work_package_id: alternateBase });
+  const [alternateBase] = await orchestrator.addPackages([contract('Alternate delivery base', { base_branch: 'integration' })]);
+  await orchestrator.call('dispatch_work_package', { work_package_id: alternateBase });
   const baseBoard = await sameRepoReader.board(own);
   expect(baseBoard.work_packages.map((entry: any) => entry.id)).toContain(alternateBase);
   expect((await sameRepoReader.readPackage(own, ownWp)).status).toBe('ended');
@@ -250,52 +250,52 @@ test('ownership lets every terminal read any request but refuses writes to anoth
   for (const [repo, branch] of [['foreign/service', 'beta'], ['example/service', 'other-branch']]) {
     const outsider = await factory.client();
     const foreign = await outsider.request('Confidential outside scope', branch, repo);
-    expect((await architect.call('read_work_request', { work_request_id: foreign })).work_request.id).toBe(foreign);
-    const listed = await architect.call('list_work_requests', {});
+    expect((await orchestrator.call('read_work_request', { work_request_id: foreign })).work_request.id).toBe(foreign);
+    const listed = await orchestrator.call('list_work_requests', {});
     expect(listed.work_requests.map((entry: any) => entry.id)).toContain(foreign);
   }
 });
 
-test('an owning architect or any chief can complete a WorkRequest', async ({ processes }) => {
+test('an owning orchestrator or any chief can complete a WorkRequest', async ({ processes }) => {
   const factory = processes.factory();
   const chief = await factory.client(undefined, { 'sympp.role': 'chief' });
-  const architect = await factory.client();
-  const target = { work_request_id: await architect.request('Architect completion authority') };
-  await architect.reject('complete_work_request', target, 'work_request_owner_required');
-  expect((await architect.call('sympp.health')).caller.owns).toEqual([]);
+  const orchestrator = await factory.client();
+  const target = { work_request_id: await orchestrator.request('Orchestrator completion authority') };
+  await orchestrator.reject('complete_work_request', target, 'work_request_owner_required');
+  expect((await orchestrator.call('sympp.health')).caller.owns).toEqual([]);
 
-  const [abandoned] = await packages(architect, ['Abandoned package']);
-  await architect.call('close_work_package', { work_package_id: abandoned, outcome: 'abandoned', rationale: 'This scope is no longer required.' });
+  const [abandoned] = await packages(orchestrator, ['Abandoned package']);
+  await orchestrator.call('close_work_package', { work_package_id: abandoned, outcome: 'abandoned', rationale: 'This scope is no longer required.' });
   const peer = await factory.client();
   const refused = await peer.reject('complete_work_request', { ...target, work_package_id: 'unused' }, 'work_request_owner_required');
   expect(refused.state).toBe('unresolved');
-  expect((await architect.call('read_work_request', target)).work_request.phase).toBe('unresolved');
-  expect(await architect.call('complete_work_request', target)).toEqual({ ...target, phase: 'done' });
-  expect((await architect.call('read_work_request', target)).work_request.phase).toBe('done');
+  expect((await orchestrator.call('read_work_request', target)).work_request.phase).toBe('unresolved');
+  expect(await orchestrator.call('complete_work_request', target)).toEqual({ ...target, phase: 'done' });
+  expect((await orchestrator.call('read_work_request', target)).work_request.phase).toBe('done');
 
-  const chiefTarget = { work_request_id: await architect.request('Chief completion authority') };
-  const [, skipped] = await architect.addPackages([contract('Planned package'), contract('Skip this package')]);
+  const chiefTarget = { work_request_id: await orchestrator.request('Chief completion authority') };
+  const [, skipped] = await orchestrator.addPackages([contract('Planned package'), contract('Skip this package')]);
   expect(await chief.call('close_work_package', { work_package_id: skipped, outcome: 'skipped' })).toMatchObject({
     work_package_delivery: { outcome: 'skipped' }, note: expect.stringContaining('without taking ownership'),
   });
-  expect((await architect.call('sympp.health')).caller.owns.map((entry: any) => entry.work_request_id)).toContain(chiefTarget.work_request_id);
+  expect((await orchestrator.call('sympp.health')).caller.owns.map((entry: any) => entry.work_request_id)).toContain(chiefTarget.work_request_id);
   expect(await chief.call('complete_work_request', chiefTarget)).toEqual({ ...chiefTarget, phase: 'done' });
-  expect((await architect.call('read_work_request', chiefTarget)).work_request.phase).toBe('done');
+  expect((await orchestrator.call('read_work_request', chiefTarget)).work_request.phase).toBe('done');
 });
 
 test('read views give a terminal that owns another request the same live plan and ended counts as the owner', async ({ processes }) => {
   const factory = processes.factory();
-  const architect = await factory.client();
-  const request = await architect.request('Plan projection authority');
+  const orchestrator = await factory.client();
+  const request = await orchestrator.request('Plan projection authority');
   const reader = await factory.client();
   await reader.request('Secondary plan reader', 'integration', 'example/client');
   await reader.call('set_report', { brief: 'Owns another request.' });
   const views = ['overview', 'plan', 'board'];
   const read = async (client: Client, view: string) => client.call('read_work_request', { work_request_id: request, view });
-  for (const client of [architect, reader]) expect((await read(client, 'plan')).plan.work_packages).toEqual([]);
+  for (const client of [orchestrator, reader]) expect((await read(client, 'plan')).plan.work_packages).toEqual([]);
   const secondary = { repo: 'example/client', base_branch: 'integration' };
   const add = (title: string, key: string, patch: object = {}) => ({ op: 'add_package', key, ...contract(title, patch) });
-  const edited = await architect.call('edit_plan', { ops: [
+  const edited = await orchestrator.call('edit_plan', { ops: [
     add('Primary contract', 'primary', { group: 'Primary root / Primary package group' }),
     add('Primary ancestor membership', 'ancestor', { group: 'Secondary ancestor' }),
     add('Primary mixed membership', 'mixed', { group: 'Mixed membership', depends_on: ['primary'] }),
@@ -307,7 +307,7 @@ test('read views give a terminal that owns another request the same live plan an
   ] });
   const ids = Object.fromEntries(edited.applied.map((op: any) => [op.key, op.work_package_id]));
   const assertComplete = async (terminalStatus: string) => {
-    for (const view of views) expect(await read(reader, view)).toEqual(await read(architect, view));
+    for (const view of views) expect(await read(reader, view)).toEqual(await read(orchestrator, view));
     const { plan, ended } = await read(reader, 'plan');
     const terminal = [ids.terminal, ids.primaryTerminal];
     const live = Object.values(ids).filter((id) => terminalStatus === 'planned' || !terminal.includes(id));
@@ -319,38 +319,38 @@ test('read views give a terminal that owns another request the same live plan an
   };
   await assertComplete('planned');
   for (const wp of [ids.primaryTerminal, ids.terminal]) {
-    await architect.call('dispatch_work_package', { work_package_id: wp });
-    await close(architect, wp);
+    await orchestrator.call('dispatch_work_package', { work_package_id: wp });
+    await close(orchestrator, wp);
   }
   await assertComplete('ended');
 });
 
 test('package documents stay redacted and blocker history is attributed to the owning terminal', async ({ processes }) => {
   const factory = processes.factory();
-  const architect = await factory.client();
-  const request = await architect.request('Package planning and history');
+  const orchestrator = await factory.client();
+  const request = await orchestrator.request('Package planning and history');
   const reviewValues = ['synthetic-review-credential', 'synthetic-review-access', 'synthetic-review-verifier'];
-  const [wp, sibling] = await architect.addPackages([
+  const [wp, sibling] = await orchestrator.addPackages([
     contract('Plan owner', { review: { type: 'review-suite', args: {
       mode: 'fast', credential: reviewValues[0], access_key: reviewValues[1], grant_verifier: reviewValues[2],
     } } }), contract('Other plan'),
   ]);
-  for (const work_package_id of [wp, sibling]) await architect.call('dispatch_work_package', { work_package_id });
+  for (const work_package_id of [wp, sibling]) await orchestrator.call('dispatch_work_package', { work_package_id });
   const own = (args: object) => ({ work_package_id: wp, ...args });
-  const progressBefore = (await architect.inspect(`/api/v1/sympp/operator/work-packages/${wp}`)).progress;
+  const progressBefore = (await orchestrator.inspect(`/api/v1/sympp/operator/work-packages/${wp}`)).progress;
   for (const [args, reason] of [
     [{ target: unknownRequest('no-summary'), active: true }, 'missing_summary'],
     [{ target: unknownRequest('not-boolean'), active: 'yes', summary: 'Invalid state' }, 'invalid_active'],
     [{ target: unknownRequest('forged'), active: true, summary: 'Cannot forge audit identity', id: 'caller-progress-id', created_at: '2000-01-01T00:00:00Z', actor_id: 'forged-worker' }, 'unexpected_argument'],
-  ] as const) await architect.reject('set_blocker', own(args), reason);
-  expect((await architect.inspect(`/api/v1/sympp/operator/work-packages/${wp}`)).progress).toEqual(progressBefore);
-  const redacted = await architect.tool('set_blocker', own({ target: unknownRequest('redacted'), active: true, summary: 'Recorded blocker sk-synthetic-progress-token' }));
+  ] as const) await orchestrator.reject('set_blocker', own(args), reason);
+  expect((await orchestrator.inspect(`/api/v1/sympp/operator/work-packages/${wp}`)).progress).toEqual(progressBefore);
+  const redacted = await orchestrator.tool('set_blocker', own({ target: unknownRequest('redacted'), active: true, summary: 'Recorded blocker sk-synthetic-progress-token' }));
   expect(redacted.result.structuredContent.blocker.summary).toContain('[REDACTED]');
-  const history = (await architect.inspect(`/api/v1/sympp/operator/work-packages/${wp}`)).progress;
+  const history = (await orchestrator.inspect(`/api/v1/sympp/operator/work-packages/${wp}`)).progress;
   const audit = history.find((entry: any) => entry.summary === redacted.result.structuredContent.blocker.summary);
   expect(Date.parse(audit.created_at)).toBeGreaterThan(Date.parse('2026-01-01T00:00:00Z'));
   // Blocker history is attributed to the terminal that wrote it.
-  expect(audit.actor.id).toBe(architect.address);
+  expect(audit.actor.id).toBe(orchestrator.address);
   expect(history.some((entry: any) => entry.summary === 'Cannot forge audit identity')).toBe(false);
   // The package view is readable by every trusted caller and stays redacted.
   const reader = await factory.client(null);
@@ -364,13 +364,13 @@ test('package documents stay redacted and blocker history is attributed to the o
   await peer.reject('set_blocker', own({ target: unknownRequest('foreign'), active: true, summary: 'Refused' }), 'owned_by_other_terminal');
 });
 
-deliveryTest('architect CI observations reach the native dashboard with stable per-head change times', async ({ delivery: { factory, provider } }) => {
-  const architect = await factory.client();
-  const request = await architect.request('CI reporting');
-  const [wp] = await architect.addPackages([contract('CI reporting', { kind: 'mcp', branch_pattern: 'feature/authority' })]);
-  await architect.call('dispatch_work_package', { work_package_id: wp });
+deliveryTest('orchestrator CI observations reach the native dashboard with stable per-head change times', async ({ delivery: { factory, provider } }) => {
+  const orchestrator = await factory.client();
+  const request = await orchestrator.request('CI reporting');
+  const [wp] = await orchestrator.addPackages([contract('CI reporting', { kind: 'mcp', branch_pattern: 'feature/authority' })]);
+  await orchestrator.call('dispatch_work_package', { work_package_id: wp });
   const signal = async () => {
-    const dashboard = await architect.inspect('/api/v1/sympp/operator/dashboard/hydrated');
+    const dashboard = await orchestrator.inspect('/api/v1/sympp/operator/dashboard/hydrated');
     const detail = dashboard.work_request_details.find((item: any) => item.work_request.id === request);
     return detail.work_packages.find((item: any) => item.id === wp).pr_signal;
   };
@@ -380,7 +380,7 @@ deliveryTest('architect CI observations reach the native dashboard with stable p
       ? [{ status: 'IN_PROGRESS', conclusion: null }]
       : [{ status: 'COMPLETED', conclusion: status === 'passing' ? 'SUCCESS' : 'FAILURE' }];
     provider.set(303, pr(303, head('a'), { headRefName: 'feature/authority', statusCheckRollup: checks }));
-    await architect.call('sync_pr', { work_package_id: wp, url: prUrl(303) });
+    await orchestrator.call('sync_pr', { work_package_id: wp, url: prUrl(303) });
     const current = await signal();
     expect(current.checks.status).toBe(status);
     expect(Number.isFinite(Date.parse(current.checks.changed_at))).toBe(true);
@@ -388,13 +388,13 @@ deliveryTest('architect CI observations reach the native dashboard with stable p
       expect(current.checks.changed_at).not.toBe(previous.checks.changed_at);
       expect(current.head_changed_at).toBe(previous.head_changed_at);
     }
-    await architect.call('sync_pr', { work_package_id: wp, url: prUrl(303) });
+    await orchestrator.call('sync_pr', { work_package_id: wp, url: prUrl(303) });
     expect((await signal()).checks).toEqual(current.checks);
     previous = current;
   }
   // A review push starts a new CI run even when its status stays passing.
   provider.set(303, pr(303, head('b'), { headRefName: 'feature/authority' }));
-  await architect.call('sync_pr', { work_package_id: wp, url: prUrl(303) });
+  await orchestrator.call('sync_pr', { work_package_id: wp, url: prUrl(303) });
   const pushed = await signal();
   expect(pushed.head_sha).toBe(head('b'));
   expect(pushed.checks.status).toBe('passing');
@@ -405,64 +405,64 @@ deliveryTest('architect CI observations reach the native dashboard with stable p
 test('operator reports keep server times and partial edits and only the owner writes them', async ({ processes }) => {
   const factory = processes.factory();
   const chief = await factory.client(undefined, { 'sympp.role': 'chief' });
-  const architect = await factory.client();
-  const request = await architect.request('Truthful operator reports');
-  const [wp] = await packages(architect, ['Report boundary']);
+  const orchestrator = await factory.client();
+  const request = await orchestrator.request('Truthful operator reports');
+  const [wp] = await packages(orchestrator, ['Report boundary']);
   const question = (await chief.call('ask', { work_request_id: request, question: 'Which release should include this?' })).ask;
-  const read = async () => (await architect.call('read_work_request', { work_request_id: request })).work_request.operator_report;
+  const read = async () => (await orchestrator.call('read_work_request', { work_request_id: request })).work_request.operator_report;
   const peer = await factory.client();
   await peer.reject('set_report', { work_request_id: request, brief: 'Forged brief' }, 'owned_by_other_terminal');
   await (await factory.client(null)).reject('set_report', { work_request_id: request, brief: 'Forged brief' }, 'read_only_outside_herdr');
   expect(await read()).toBeFalsy();
-  const stored = async () => (await architect.inspect('/api/v1/sympp/operator/dashboard/hydrated'))
+  const stored = async () => (await orchestrator.inspect('/api/v1/sympp/operator/dashboard/hydrated'))
     .work_request_details.find((entry: any) => entry.work_request.id === request).work_request.operator_report;
-  const reportReceipt = (await architect.tool('set_report', { brief: 'x'.repeat(4000) })).result;
+  const reportReceipt = (await orchestrator.tool('set_report', { brief: 'x'.repeat(4000) })).result;
   expect(reportReceipt.structuredContent).toEqual({ work_request_id: request, applied: { brief: 'set' } });
   expect(reportReceipt.content[0].text).toContain('brief: set');
   expect((await read()).brief.text).toBe('x'.repeat(317) + '…');
   expect((await stored()).brief.text).toHaveLength(4000);
-  await architect.reject('set_report', { brief: 'x'.repeat(4001) }, 'invalid_operator_report_brief');
-  await architect.reject('set_report', { brief: 'Forged time', written_at: '2000-01-01T00:00:00Z' }, 'unexpected_argument');
+  await orchestrator.reject('set_report', { brief: 'x'.repeat(4001) }, 'invalid_operator_report_brief');
+  await orchestrator.reject('set_report', { brief: 'Forged time', written_at: '2000-01-01T00:00:00Z' }, 'unexpected_argument');
   expect((await stored()).brief.text).toHaveLength(4000);
   const started = Date.now();
   const target = { kind: 'ask', id: question.id };
   const parking = { targets: [target] };
-  await architect.call('set_report', { brief: 'Core work is ready.', eta: 'After review', parking });
+  await orchestrator.call('set_report', { brief: 'Core work is ready.', eta: 'After review', parking });
   const first = await read();
   expect(first.brief.text).toBe('Core work is ready.');
   expect(Date.parse(first.brief.written_at)).toBeGreaterThanOrEqual(started - 1000);
   expect(first.parking.parked_at).toBe(first.brief.written_at);
   expect(first.parking.resumed_at).toBeNull();
-  await architect.call('set_report', { eta: 'Friday' });
+  await orchestrator.call('set_report', { eta: 'Friday' });
   const edited = await read();
   expect(edited.brief).toEqual(first.brief);
   expect(edited.parking).toEqual(first.parking);
   expect(edited.eta.text).toBe('Friday');
-  const cleared = await architect.call('set_report', { eta: null, parking: null });
+  const cleared = await orchestrator.call('set_report', { eta: null, parking: null });
   expect(cleared).toEqual({ work_request_id: request, applied: { eta: 'cleared', parking: 'cleared' } });
   const resumed = await read();
   expect(resumed.eta).toBeUndefined();
   expect(resumed.brief).toEqual(first.brief);
   expect(Date.parse(resumed.parking.resumed_at)).toBeGreaterThanOrEqual(Date.parse(first.parking.parked_at));
-  await architect.call('set_report', { parking });
+  await orchestrator.call('set_report', { parking });
   const reparked = await read();
   expect(reparked.parking.resumed_at).toBeNull();
-  const dashboard = await architect.inspect('/api/v1/sympp/operator/dashboard/hydrated');
+  const dashboard = await orchestrator.inspect('/api/v1/sympp/operator/dashboard/hydrated');
   const detail = dashboard.work_request_details.find((entry: any) => entry.work_request.id === request);
   expect(detail.work_request.operator_report).toEqual({ ...reparked, parking: { ...reparked.parking, targets: [{ ...target, state: 'waiting' }] } });
-  expect(detail.work_request.worked_on.address).toBe(architect.address);
-  const unchanged = await architect.call('read_work_request', { work_request_id: request });
+  expect(detail.work_request.worked_on.address).toBe(orchestrator.address);
+  const unchanged = await orchestrator.call('read_work_request', { work_request_id: request });
   expect(unchanged.work_request.phase).toBe('active');
   expect(unchanged.asks.map((entry: any) => entry.id)).toContain(question.id);
-  expect((await row(architect, request, wp)).attention_reason_codes).not.toContain('active_blocker');
+  expect((await row(orchestrator, request, wp)).attention_reason_codes).not.toContain('active_blocker');
 });
 
 test('asks and decisions preserve provenance and redact their responses', async ({ processes }) => {
   const factory = processes.factory();
   const chief = await factory.client(undefined, { 'sympp.role': 'chief' });
-  const architect = await factory.client();
-  const request = await architect.request('Redacted ask authority');
-  await architect.call('set_report', { brief: 'Reviewing the questions.' });
+  const orchestrator = await factory.client();
+  const request = await orchestrator.request('Redacted ask authority');
+  await orchestrator.call('set_report', { brief: 'Reviewing the questions.' });
   const asked = await chief.call('ask', { work_request_id: request, question: 'Avoid Bearer raw_secret_synthetic',
     decision_prompt: { tl_dr: 'Choose scope', details: 'A bounded decision is required.',
       options: [{ id: 'continue', label: 'Continue', answer: 'Proceed with the bounded scope.' }],
@@ -471,45 +471,47 @@ test('asks and decisions preserve provenance and redact their responses', async 
   const first = asked.ask.id;
   expect(asked.ask.asked_by).toBe(chief.address);
   expect(JSON.stringify(asked)).not.toContain('raw_secret_synthetic');
-  await architect.reject('resolve_ask', { ask_id: first, to: 'closed' }, 'invalid_to');
-  await architect.reject('resolve_ask', { ask_id: first, to: 'answered' }, 'missing_answer');
-  const answered = await architect.call('resolve_ask', { ask_id: first, to: 'answered', answer: 'Use https://example.invalid/evidence?sig=raw_secret_synthetic' });
+  await orchestrator.reject('resolve_ask', { ask_id: first, to: 'closed' }, 'invalid_to');
+  await orchestrator.reject('resolve_ask', { ask_id: first, to: 'answered' }, 'missing_answer');
+  const answered = await orchestrator.call('resolve_ask', { ask_id: first, to: 'answered', answer: 'Use https://example.invalid/evidence?sig=raw_secret_synthetic' });
   expect(answered.ask.state).toBe('answered');
-  expect(answered.ask.answered_by).toBe(architect.address);
+  expect(answered.ask.answered_by).toBe(orchestrator.address);
   expect(JSON.stringify(answered)).not.toContain('raw_secret_synthetic');
   const closing = (await chief.call('ask', { work_request_id: request, question: 'Can the obsolete alternative be dropped?' })).ask.id;
-  expect((await architect.call('resolve_ask', { ask_id: closing, to: 'withdrawn' })).ask.state).toBe('withdrawn');
+  expect((await orchestrator.call('resolve_ask', { ask_id: closing, to: 'withdrawn' })).ask.state).toBe('withdrawn');
   const deciding = (await chief.call('ask', { work_request_id: request, question: 'Keep this scope bounded?' })).ask.id;
-  const combined = await architect.call('resolve_ask', { ask_id: deciding, to: 'answered', answer: 'Keep the bounded scope.',
-    decision: { source_type: 'architect', decision: 'Keep the bounded scope.', rationale: 'Adjacent work has another owner.', scope_impact: 'No scope expansion.' },
+  const combined = await orchestrator.call('resolve_ask', { ask_id: deciding, to: 'answered', answer: 'Keep the bounded scope.',
+    decision: { decision: 'Keep the bounded scope.', rationale: 'Adjacent work has another owner.', scope_impact: 'No scope expansion.' },
   });
   expect(combined.ask.state).toBe('answered');
   expect(combined.decision_log_entry.source_id).toBe(deciding);
   const ids: string[] = [combined.decision_log_entry.id];
-  const overrideAuthor = 'synthetic-architect-override';
+  const overrideAuthor = 'synthetic-orchestrator-override';
   for (const [source, by] of [['implicit', undefined], ['override', overrideAuthor]] as const) {
-    const result = await architect.call('record_decision', { work_request_id: request, source_type: 'architect', source_id: source,
+    // source_type comes from a session on an older schema: it is ignored, not refused.
+    const result = await orchestrator.call('record_decision', { work_request_id: request, source_id: source, source_type: 'architect',
       decision: 'Exclude raw_secret_synthetic from the decision', rationale: 'Keep the scope bounded.', scope_impact: 'No scope expansion.',
       ...(by ? { created_by: by } : {}),
     });
     expect(JSON.stringify(result)).not.toContain('raw_secret_synthetic');
     ids.push(result.decision_log_entry.id);
   }
-  const persisted = await architect.call('read_work_request', { work_request_id: request });
+  expect((await orchestrator.readDecision(request, ids[1])).source_type).toBe('orchestrator');
+  const persisted = await orchestrator.call('read_work_request', { work_request_id: request });
   expect(persisted.work_request.phase).toBe('intake');
-  const asks = await Promise.all([first, deciding, closing].map((id) => architect.readAsk(request, id)));
+  const asks = await Promise.all([first, deciding, closing].map((id) => orchestrator.readAsk(request, id)));
   expect(asks.map((entry) => entry.state)).toEqual(['answered', 'answered', 'withdrawn']);
   expect(persisted.decisions.map((entry: any) => entry.id).sort()).toEqual([...ids].sort());
-  const recorded = await Promise.all(ids.slice(1).map((id) => architect.readDecision(request, id)));
-  expect(recorded.map((entry) => entry.created_by)).toEqual([architect.address, overrideAuthor]);
+  const recorded = await Promise.all(ids.slice(1).map((id) => orchestrator.readDecision(request, id)));
+  expect(recorded.map((entry) => entry.created_by)).toEqual([orchestrator.address, overrideAuthor]);
   expect(JSON.stringify({ persisted, asks, recorded })).not.toContain('raw_secret_synthetic');
 });
 
 test('any Herdr terminal flags a decision, redacted, and the operator reviews it over HTTP', async ({ processes }) => {
   const factory = processes.factory();
-  const architect = await factory.client();
-  const request = await architect.request('Decision feedback');
-  const decisionArgs = { work_request_id: request, source_type: 'architect', decision: 'Use sk-synthetic-note-decision',
+  const orchestrator = await factory.client();
+  const request = await orchestrator.request('Decision feedback');
+  const decisionArgs = { work_request_id: request, decision: 'Use sk-synthetic-note-decision',
     rationale: 'Context sk-synthetic-note-rationale', scope_impact: 'Bounded sk-synthetic-note-scope' };
   // A terminal that does not own the WorkRequest may still flag a decision.
   const other = await factory.client();
@@ -526,14 +528,14 @@ test('any Herdr terminal flags a decision, redacted, and the operator reviews it
   await (await factory.client(null)).reject('record_decision', { ...decisionArgs, flag: true }, 'read_only_outside_herdr');
   // Decisions never take ownership.
   expect((await observer.call('sympp.health')).caller.owns).toEqual([]);
-  const stored = await architect.readDecision(request, flagged.decision_log_entry.id);
+  const stored = await orchestrator.readDecision(request, flagged.decision_log_entry.id);
   expect(stored).toMatchObject({ created_by: other.address, decision: 'Use [REDACTED]', rationale: 'Context [REDACTED]', scope_impact: 'Bounded [REDACTED]' });
   expect(JSON.stringify(stored)).not.toContain('sk-synthetic');
-  expect(await architect.readDecision(request, plain.decision_log_entry.id))
+  expect(await orchestrator.readDecision(request, plain.decision_log_entry.id))
     .toMatchObject({ source_id: '[REDACTED]', created_by: 'operator [REDACTED]' });
 
   // The board lists the flagged decision; plain decisions are not reviewed.
-  const toReview = async () => (await architect.inspect('/api/v1/sympp/operator/dashboard/hydrated'))
+  const toReview = async () => (await orchestrator.inspect('/api/v1/sympp/operator/dashboard/hydrated'))
     .work_request_details.find((detail: any) => detail.work_request.id === request).decisions_to_review;
   expect((await toReview()).map((entry: any) => entry.id)).toEqual([flagged.decision_log_entry.id]);
   const decisionPath = (id: string, action: string) => `/api/v1/sympp/operator/decisions/${id}/${action}`;
@@ -555,7 +557,7 @@ test('any Herdr terminal flags a decision, redacted, and the operator reviews it
   expect(events.status).toBe(200);
   expect(events.headers.get('x-accel-buffering')).toBe('no');
   const reader = events.body!.getReader();
-  expect((await architect.operator(decisionPath(ackable.decision_log_entry.id, 'ack'), {})).status).toBe(200);
+  expect((await orchestrator.operator(decisionPath(ackable.decision_log_entry.id, 'ack'), {})).status).toBe(200);
   let event = '';
   while (!event.includes('event: dashboard_changed')) event += new TextDecoder().decode((await reader.read()).value);
   const tick = JSON.parse(event.split('data: ')[1].split('\n')[0]);
@@ -571,11 +573,11 @@ test('any Herdr terminal flags a decision, redacted, and the operator reviews it
   expect(decisions.map((entry: any) => entry.id)).toEqual([flagged.decision_log_entry.id]);
   expect((await toReview()).map((entry: any) => entry.id)).toEqual([flagged.decision_log_entry.id]);
 
-  const refused = await architect.operator(decisionPath(plain.decision_log_entry.id, 'ack'), {});
+  const refused = await orchestrator.operator(decisionPath(plain.decision_log_entry.id, 'ack'), {});
   expect(refused.status).toBe(409);
   expect(refused.body.error).toMatchObject({ state: 'not_flagged' });
-  expect((await architect.operator(decisionPath(flagged.decision_log_entry.id, 'feedback'), { text: ' ' })).status).toBe(422);
-  const feedback = await architect.operator(decisionPath(flagged.decision_log_entry.id, 'feedback'), { text: 'Prefer sk-synthetic-feedback-0123456789abcdef the bounded option.' });
+  expect((await orchestrator.operator(decisionPath(flagged.decision_log_entry.id, 'feedback'), { text: ' ' })).status).toBe(422);
+  const feedback = await orchestrator.operator(decisionPath(flagged.decision_log_entry.id, 'feedback'), { text: 'Prefer sk-synthetic-feedback-0123456789abcdef the bounded option.' });
   expect(feedback.status).toBe(200);
   expect(feedback.body.review_state).toBe('feedback');
   // The synthetic recording terminal isn't on the factory's own herdr-core, so the feedback stays on the decision, marked undelivered.
@@ -583,103 +585,103 @@ test('any Herdr terminal flags a decision, redacted, and the operator reviews it
   await expect.poll(async () => (await toReview())[0]?.undelivered_reason).toBe('terminal_unreachable');
   const [undelivered] = await toReview();
   expect(undelivered).toMatchObject({ review_state: 'feedback', feedback: 'Prefer [REDACTED] the bounded option.', undelivered_reason: 'terminal_unreachable', next_action: 'dismiss' });
-  const again = await architect.operator(decisionPath(flagged.decision_log_entry.id, 'ack'), {});
+  const again = await orchestrator.operator(decisionPath(flagged.decision_log_entry.id, 'ack'), {});
   expect(again.status).toBe(409);
   expect(again.body.error).toMatchObject({ state: 'feedback', next_action: 'dismiss' });
-  expect((await architect.raw({}, {}, 'POST', decisionPath(flagged.decision_log_entry.id, 'dismiss').replace('/operator/', '/herdr/'))).status).toBe(200);
+  expect((await orchestrator.raw({}, {}, 'POST', decisionPath(flagged.decision_log_entry.id, 'dismiss').replace('/operator/', '/herdr/'))).status).toBe(200);
   expect(await toReview()).toEqual([]);
   expect(await other.readDecision(request, flagged.decision_log_entry.id))
     .toMatchObject({ review_state: 'feedback', feedback: 'Prefer [REDACTED] the bounded option.' });
 });
 
-test('architect descendant planning stays owned through terminal closeout and request archive', async ({ processes }) => {
+test('orchestrator descendant planning stays owned through terminal closeout and request archive', async ({ processes }) => {
   const factory = processes.factory();
-  const architect = await factory.client();
-  const request = await architect.request('Architect descendant evidence');
-  const [wp] = await architect.addPackages([contract('Secondary planning', { repo: 'example/client', base_branch: 'integration' })]);
-  const blocker = (await architect.call('set_blocker', { work_package_id: wp, target: unknownRequest('scoped'), active: true, summary: 'Scoped evidence' })).blocker;
-  const detail = await architect.inspect(`/api/v1/sympp/operator/work-packages/${wp}`);
+  const orchestrator = await factory.client();
+  const request = await orchestrator.request('Orchestrator descendant evidence');
+  const [wp] = await orchestrator.addPackages([contract('Secondary planning', { repo: 'example/client', base_branch: 'integration' })]);
+  const blocker = (await orchestrator.call('set_blocker', { work_package_id: wp, target: unknownRequest('scoped'), active: true, summary: 'Scoped evidence' })).blocker;
+  const detail = await orchestrator.inspect(`/api/v1/sympp/operator/work-packages/${wp}`);
   expect(detail.blockers[0].id).toBe(blocker.id);
   expect(detail.progress[0].summary).toBe('Scoped evidence');
   const foreign = await factory.client();
   const foreignRequest = await foreign.request('Other planning owner');
   const [otherWp] = await packages(foreign, ['Private foreign plan']);
   // Reads by explicit id are free for trusted callers; writes need the owner.
-  expect((await architect.readPackage(foreignRequest, otherWp)).title).toBe('Private foreign plan');
-  await architect.reject('set_blocker', { work_package_id: otherWp, target: unknownRequest('foreign'), active: true, summary: 'Foreign' }, 'owned_by_other_terminal');
-  await close(architect, wp);
+  expect((await orchestrator.readPackage(foreignRequest, otherWp)).title).toBe('Private foreign plan');
+  await orchestrator.reject('set_blocker', { work_package_id: otherWp, target: unknownRequest('foreign'), active: true, summary: 'Foreign' }, 'owned_by_other_terminal');
+  await close(orchestrator, wp);
   // Ending the package cleared its blocker; an ended package takes no new one.
-  await architect.reject('set_blocker', { work_package_id: wp, target: unknownRequest('late'), active: true, summary: 'Must not persist' }, 'work_package_ended');
-  expect((await architect.inspect(`/api/v1/sympp/operator/work-packages/${wp}`)).blockers.map((entry: any) => [entry.id, entry.active])).toEqual([[blocker.id, false]]);
-  expect((await architect.operator(`/api/v1/sympp/operator/work-requests/${request}/archive`, {})).status).toBe(200);
+  await orchestrator.reject('set_blocker', { work_package_id: wp, target: unknownRequest('late'), active: true, summary: 'Must not persist' }, 'work_package_ended');
+  expect((await orchestrator.inspect(`/api/v1/sympp/operator/work-packages/${wp}`)).blockers.map((entry: any) => [entry.id, entry.active])).toEqual([[blocker.id, false]]);
+  expect((await orchestrator.operator(`/api/v1/sympp/operator/work-requests/${request}/archive`, {})).status).toBe(200);
   // Archiving ends ownership; the archived request's evidence stays readable by id and refuses writes.
-  expect((await architect.call('sympp.health')).caller.owns).toEqual([]);
-  expect((await architect.call('read_work_request', { work_request_id: request, view: 'package', work_package_id: wp })).work_package.id).toBe(wp);
-  await architect.reject('edit_plan', { work_request_id: request, ops: [{ op: 'add_package', ...contract('Archived scope') }] }, 'work_request_archived');
-  expect((await architect.reject('set_blocker', { work_package_id: wp, target: unknownRequest('scoped'), active: false }, 'work_request_archived')).next_action).toBe('restore');
+  expect((await orchestrator.call('sympp.health')).caller.owns).toEqual([]);
+  expect((await orchestrator.call('read_work_request', { work_request_id: request, view: 'package', work_package_id: wp })).work_package.id).toBe(wp);
+  await orchestrator.reject('edit_plan', { work_request_id: request, ops: [{ op: 'add_package', ...contract('Archived scope') }] }, 'work_request_archived');
+  expect((await orchestrator.reject('set_blocker', { work_package_id: wp, target: unknownRequest('scoped'), active: false }, 'work_request_archived')).next_action).toBe('restore');
 });
 
 
 test('the native board\'s operator actions finish, release, complete, archive, restore and delete, each refused when it does not apply and audited', async ({ processes }) => {
   const factory = processes.factory();
   const chief = await factory.client(undefined, { 'sympp.role': 'chief' });
-  const architect = await factory.client();
+  const orchestrator = await factory.client();
   const native = new Client(await factory.endpoint, factory.receipt);
   const act = async (path: string) => native.raw({}, {}, 'POST', `/api/v1/sympp/herdr/${path}`);
   const nativeBoard = () => native.raw(null, {}, 'GET', '/api/v1/sympp/herdr/dashboard');
-  const request = await architect.request('Native operator actions');
-  const [dispatched] = await packages(architect, ['Native finish']);
-  const [planned] = await architect.addPackages([contract('Native planned')]);
-  await architect.reject('close_work_package', { work_package_id: dispatched, outcome: 'finished' }, 'invalid_outcome');
-  expect((await architect.readPackage(request, dispatched)).status).toBe('dispatched');
+  const request = await orchestrator.request('Native operator actions');
+  const [dispatched] = await packages(orchestrator, ['Native finish']);
+  const [planned] = await orchestrator.addPackages([contract('Native planned')]);
+  await orchestrator.reject('close_work_package', { work_package_id: dispatched, outcome: 'finished' }, 'invalid_outcome');
+  expect((await orchestrator.readPackage(request, dispatched)).status).toBe('dispatched');
   const finished = await act(`work-packages/${dispatched}/finish`);
   expect(finished.body).toMatchObject({ ok: true, work_package_id: dispatched, status: 'ended' });
   expect((await act(`work-packages/${dispatched}/finish`)).status).toBe(200);
-  expect((await architect.readPackage(request, dispatched)).status).toBe('ended');
-  expect((await row(architect, request, dispatched)).delivery.outcome).toBe('finished');
+  expect((await orchestrator.readPackage(request, dispatched)).status).toBe('ended');
+  expect((await row(orchestrator, request, dispatched)).delivery.outcome).toBe('finished');
   const plannedRefusal = await act(`work-packages/${planned}/finish`);
   expect([plannedRefusal.status, plannedRefusal.body.error.code]).toEqual([422, 'ending_not_allowed']);
   // Operators archive only delivered packages that no request still owns.
-  const [active] = await packages(architect, ['Native active']);
-  const packageArchive = (wp: string) => architect.operator(`/api/v1/sympp/operator/work-packages/${wp}/archive`, {});
+  const [active] = await packages(orchestrator, ['Native active']);
+  const packageArchive = (wp: string) => orchestrator.operator(`/api/v1/sympp/operator/work-packages/${wp}/archive`, {});
   expect((await packageArchive(active)).body.error.code).toBe('not_delivered');
   expect((await packageArchive(dispatched)).body.error.code).toBe('work_request_package');
-  const [noPr] = await packages(architect, ['Native no PR']);
+  const [noPr] = await packages(orchestrator, ['Native no PR']);
   const closeArgs = { work_package_id: noPr, outcome: 'completed_no_pr', evidence: 'Closed without a PR.' };
-  await architect.call('close_work_package', closeArgs);
-  const ended = await architect.operator(`/api/v1/sympp/operator/work-packages/${noPr}/finish`, {});
+  await orchestrator.call('close_work_package', closeArgs);
+  const ended = await orchestrator.operator(`/api/v1/sympp/operator/work-packages/${noPr}/finish`, {});
   expect([ended.status, ended.body.error.code]).toEqual([409, 'already_ended']);
   // Clearing a blocker leaves delivery state alone and works again after it is raised again.
   for (const _ of [1, 2]) {
-    const { blocker } = await architect.call('set_blocker', { work_package_id: active, target: unknownRequest('review-scope'), active: true, summary: 'Reviewer asked for an out-of-scope change.' });
-    expect((await architect.operator(`/api/v1/sympp/operator/work-packages/${active}/blockers/${encodeURIComponent(blocker.id)}/clear`, {})).status).toBe(200);
-    expect(await blockerActive(architect, active)).toBe(false);
+    const { blocker } = await orchestrator.call('set_blocker', { work_package_id: active, target: unknownRequest('review-scope'), active: true, summary: 'Reviewer asked for an out-of-scope change.' });
+    expect((await orchestrator.operator(`/api/v1/sympp/operator/work-packages/${active}/blockers/${encodeURIComponent(blocker.id)}/clear`, {})).status).toBe(200);
+    expect(await blockerActive(orchestrator, active)).toBe(false);
   }
-  expect((await row(architect, request, active)).status).toBe('dispatched');
+  expect((await row(orchestrator, request, active)).status).toBe('dispatched');
 
   const released = await act(`work-requests/${request}/release`);
-  expect(released.body).toMatchObject({ work_request_id: request, released: { address: architect.address } });
-  expect((await architect.call('sympp.health')).caller.owns).toEqual([]);
+  expect(released.body).toMatchObject({ work_request_id: request, released: { address: orchestrator.address } });
+  expect((await orchestrator.call('sympp.health')).caller.owns).toEqual([]);
   expect((await act(`work-requests/${request}/release`)).body.error.code).toBe('not_owned');
 
-  const intake = await architect.request('Native intake stays');
+  const intake = await orchestrator.request('Native intake stays');
   expect((await act(`work-requests/${intake}/archive`)).body.error.code).toBe('not_completed');
   const ask = (await chief.call('ask', { work_request_id: request, question: 'Still open at completion?' })).ask.id;
   const completed = await act(`work-requests/${request}/complete`);
   expect(completed.body.work_request.phase).toBe('done');
   expect(completed.body.refresh).toEqual({ dashboard: false, work_request_id: request });
-  const done = await architect.call('read_work_request', { work_request_id: request });
-  expect((await architect.readAsk(request, ask)).state).toBe('withdrawn');
+  const done = await orchestrator.call('read_work_request', { work_request_id: request });
+  expect((await orchestrator.readAsk(request, ask)).state).toBe('withdrawn');
   expect(done.work_packages.find((wp: any) => wp.id === planned).status).toBe('planned');
   expect((await act(`work-requests/${request}/archive`)).body.work_request.phase).toBe('archived');
   expect((await chief.reject('close_work_package', closeArgs, 'work_request_archived')).next_action).toBe('restore');
-  const archived = await architect.call('read_work_request', { work_request_id: request, view: 'board' });
+  const archived = await orchestrator.call('read_work_request', { work_request_id: request, view: 'board' });
   expect(archived.work_request).toMatchObject({ phase: 'archived', next_action: 'restore' });
   expect(archived.delivery_board.work_packages.find((entry: any) => entry.id === planned)).toMatchObject({
     status: 'planned', next_action: 'restore', next_actor: 'operator', merge_eligibility: { eligible: false },
   });
   // The browser board drops an archived request and the packages only it links.
-  const browser = await architect.inspect('/api/v1/sympp/operator/dashboard/hydrated');
+  const browser = await orchestrator.inspect('/api/v1/sympp/operator/dashboard/hydrated');
   expect(browser.work_request_details.map((detail: any) => detail.work_request.id)).not.toContain(request);
   for (const wp of [dispatched, planned, active, noPr]) expect(browser.linked_work_package_ids ?? []).not.toContain(wp);
   const shelf = await nativeBoard();
@@ -706,10 +708,10 @@ test('the native board\'s operator actions finish, release, complete, archive, r
   const restoredBoard = await nativeBoard();
   expect(restoredBoard.body.work_request_details.filter((detail: any) => detail.work_request.id === request)
     .map((detail: any) => detail.work_request.phase)).toEqual(['done']);
-  expect((await architect.inspect(`/api/v1/sympp/operator/work-requests/${request}`)).work_request.phase).toBe('done');
+  expect((await orchestrator.inspect(`/api/v1/sympp/operator/work-requests/${request}`)).work_request.phase).toBe('done');
   expect((await act('work-requests/missing-request/restore')).status).toBe(404);
   expect((await act(`work-requests/${request}/delete`)).body).toMatchObject({ ok: true, work_request: { id: request } });
-  expect((await architect.tool('read_work_request', { work_request_id: request })).error.data.code).toBe('not_found');
+  expect((await orchestrator.tool('read_work_request', { work_request_id: request })).error.data.code).toBe('not_found');
   expect((await act('work-requests/missing-request/delete')).status).toBe(404);
 
   const db = new DatabaseSync(factory.database, { readOnly: true });
@@ -730,23 +732,23 @@ test('the native board\'s operator actions finish, release, complete, archive, r
 test('reads list every request, redact what they return, put open asks first and never write', async ({ processes }) => {
   const factory = processes.factory();
   const chief = await factory.client(undefined, { 'sympp.role': 'chief' });
-  const architect = await factory.client();
-  const created = await architect.call('create_work_request', { repo: 'example/service', base_branch: 'beta', title: 'Read WorkRequests',
+  const orchestrator = await factory.client();
+  const created = await orchestrator.call('create_work_request', { repo: 'example/service', base_branch: 'beta', title: 'Read WorkRequests',
     description: 'Use Bearer raw-secret-value for validation', work_type: 'feature' });
   const id = created.work_request.id;
-  architect.workRequest = id;
+  orchestrator.workRequest = id;
   await (await factory.client()).request('Another request', 'beta', 'example/other');
-  const [plannedWp, otherPlannedWp, skippedWp] = await architect.addPackages(['Planned', 'Also planned', 'Skipped'].map((title) => contract(title)));
-  await architect.call('close_work_package', { work_package_id: skippedWp, outcome: 'skipped' });
+  const [plannedWp, otherPlannedWp, skippedWp] = await orchestrator.addPackages(['Planned', 'Also planned', 'Skipped'].map((title) => contract(title)));
+  await orchestrator.call('close_work_package', { work_package_id: skippedWp, outcome: 'skipped' });
   const ask = async (question: string) => (await chief.call('ask', { work_request_id: id, question })).ask.id;
   const open = await ask('Still open?');
   const withdrawn = await ask('Withdrawn?');
-  await architect.call('resolve_ask', { ask_id: withdrawn, to: 'withdrawn' });
+  await orchestrator.call('resolve_ask', { ask_id: withdrawn, to: 'withdrawn' });
   const answered = await ask('Answered?');
-  await architect.call('resolve_ask', { ask_id: answered, to: 'answered', answer: 'Bearer raw-secret-value' });
-  const decision = (await architect.call('record_decision', { work_request_id: id, source_type: 'architect', decision: 'Use https://example.test/path?sig=raw-secret-value', rationale: 'Why', scope_impact: 'None' })).decision_log_entry.id;
+  await orchestrator.call('resolve_ask', { ask_id: answered, to: 'answered', answer: 'Bearer raw-secret-value' });
+  const decision = (await orchestrator.call('record_decision', { work_request_id: id, decision: 'Use https://example.test/path?sig=raw-secret-value', rationale: 'Why', scope_impact: 'None' })).decision_log_entry.id;
   const reader = await factory.client(null);
-  const before = (await architect.inspect(`/api/v1/sympp/operator/work-packages/${plannedWp}`)).progress;
+  const before = (await orchestrator.inspect(`/api/v1/sympp/operator/work-packages/${plannedWp}`)).progress;
   const listed = await reader.call('list_work_requests', { phase: 'planned' });
   expect(listed.filters).toEqual({ phase: 'planned' });
   expect(listed.total_count).toBe(1);
@@ -770,5 +772,5 @@ test('reads list every request, redact what they return, put open asks first and
   expect((await reader.tool('read_work_request', { work_request_id: 'missing-request' })).error.data.code).toBe('not_found');
   expect((await reader.reject('list_work_requests', { base_branch: 'other' }, 'unexpected_argument')).arguments).toEqual(['base_branch']);
   await reader.reject('list_work_requests', { phase: 'merged' }, 'invalid_phase');
-  expect((await architect.inspect(`/api/v1/sympp/operator/work-packages/${plannedWp}`)).progress).toEqual(before);
+  expect((await orchestrator.inspect(`/api/v1/sympp/operator/work-packages/${plannedWp}`)).progress).toEqual(before);
 });

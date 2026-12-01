@@ -149,7 +149,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequestWorkPackageDeliveriesTest d
       work_type: "feature",
       human_description: "Record work-package delivery truth.",
       constraints: %{"allowed_paths" => ["elixir/lib"], "forbidden_paths" => [], "requires_secret" => false},
-      desired_dispatch_shape: "architect_led_feature_branch"
+      desired_dispatch_shape: "orchestrator_led_feature_branch"
     }
 
     Enum.into(overrides, defaults)

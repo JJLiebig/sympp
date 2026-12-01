@@ -212,8 +212,8 @@ test("hand-started MCP bridges report native identity and require an authenticat
     assert.equal(chief.body.work_package_id, null);
     for (const [key, value] of Object.entries(original)) assert.equal(chiefLabels[key], value);
 
-    const architectBinding = { role: "architect", work_request_id: "wr-manual" };
-    await reporter.report(architectBinding, probe);
+    const orchestratorBinding = { role: "orchestrator", work_request_id: "wr-manual" };
+    await reporter.report(orchestratorBinding, probe);
     const labels = state().terminal.labels;
     for (const [key, value] of Object.entries(original)) assert.equal(labels[key], value);
     const file = labels["sympp.session_receipt"];
@@ -222,15 +222,15 @@ test("hand-started MCP bridges report native identity and require an authenticat
     const calls = labelCalls();
     const mark = new Date("2000-01-01T00:00:00Z");
     fs.utimesSync(file, mark, mark);
-    await reporter.report(architectBinding, probe);
+    await reporter.report(orchestratorBinding, probe);
     assert.equal(fs.statSync(file).mtimeMs, mark.getTime(), "an unchanged receipt stays in place");
     assert.equal(labelCalls(), calls, "an absent optional scope label already matches");
 
     fs.unlinkSync(file);
-    await reporter.report(architectBinding, probe);
+    await reporter.report(orchestratorBinding, probe);
     assert.ok(fs.readFileSync(file, "utf8") === published, "a missing receipt is restored");
     fs.writeFileSync(file, "{}");
-    await reporter.report(architectBinding, probe);
+    await reporter.report(orchestratorBinding, probe);
     assert.ok(fs.readFileSync(file, "utf8") === published, "a changed receipt is restored");
     assert.equal(labelCalls(), calls, "receipt repair needs no label call");
 
@@ -238,10 +238,10 @@ test("hand-started MCP bridges report native identity and require an authenticat
     delete damaged.terminal.labels["sympp.session_work_request_id"];
     save({ ...damaged, lose_label_reply: true });
     fs.utimesSync(file, mark, mark);
-    await reporter.report(architectBinding, probe);
+    await reporter.report(orchestratorBinding, probe);
     assert.equal(state().terminal.labels["sympp.session_work_request_id"], undefined);
     save({ ...state(), lose_label_reply: false });
-    await reporter.report(architectBinding, probe);
+    await reporter.report(orchestratorBinding, probe);
     assert.equal(state().terminal.labels["sympp.session_work_request_id"], "wr-manual");
     assert.equal(labelCalls(), calls + 2, "the missing label is retried when transport recovers");
     assert.equal(fs.statSync(file).mtimeMs, mark.getTime(), "label repair leaves the matching receipt in place");
@@ -251,7 +251,7 @@ test("hand-started MCP bridges report native identity and require an authenticat
     assert.equal(alive.code, 0);
     assert.equal(alive.body.state, "live");
     assert.equal(alive.body.work_request_id, "wr-manual");
-    assert.equal(alive.body.role, "architect");
+    assert.equal(alive.body.role, "orchestrator");
     assert.doesNotMatch(JSON.stringify(alive.body), /process_liveness|private-core-selector/);
     assert.ok(!JSON.stringify(alive.body).includes(token));
     assert.equal((await run(["check", "--receipt", launched.body.receipt])).body.state, "live");
@@ -262,19 +262,19 @@ test("hand-started MCP bridges report native identity and require an authenticat
     assert.equal(worker.body.state, "live");
     assert.equal(worker.body.work_request_id, null, "worker grants need not include a WorkRequest scope");
     assert.equal(worker.body.work_package_id, "wp-manual");
-    await reporter.report({ role:"architect", work_request_id:"wr-manual" }, probe);
+    await reporter.report({ role:"orchestrator", work_request_id:"wr-manual" }, probe);
 
     for (const denied of ["wrong", "stalled"]) {
       mode = denied;
-      await reporter.report({ role: "architect", work_request_id: "wr-manual" }, { pipe, token });
+      await reporter.report({ role: "orchestrator", work_request_id: "wr-manual" }, { pipe, token });
       assert.equal((await run(args)).body.state, "stale", "a timeout is not authenticated liveness");
       for (const socket of sockets) socket.destroy();
     }
     mode = "valid";
-    await reporter.report({ role: "architect", work_request_id: "wr-manual" }, probe);
+    await reporter.report({ role: "orchestrator", work_request_id: "wr-manual" }, probe);
     save({ ...state(), terminal: { ...state().terminal, pid: 901 } });
     assert.equal((await run(args)).body.reason, "process_changed");
-    await reporter.report({ role: "architect", work_request_id: "replacement" }, { pipe, token });
+    await reporter.report({ role: "orchestrator", work_request_id: "replacement" }, { pipe, token });
     assert.equal(state().terminal.labels["sympp.session_work_request_id"], "wr-manual", "an old bridge cannot bind a recovered terminal");
     assert.deepEqual(reporter.terminal(), { core_id: "core-one", terminal_id: "t9" }, "a pid change keeps the terminal identity");
     const afterRestart = JSON.parse(await reporter.attach(JSON.stringify({ method: "tools/call", params: { name: "read_work_request" } })));
@@ -282,7 +282,7 @@ test("hand-started MCP bridges report native identity and require an authenticat
     save({ ...state(), terminal: { ...state().terminal, pid: 900 } });
     reporter.close();
     assert.equal(fs.existsSync(labels["sympp.session_receipt"]), false, "revoke before asynchronous runtime cleanup");
-    await reporter.report({ role: "architect", work_request_id: "resurrected" }, { pipe, token });
+    await reporter.report({ role: "orchestrator", work_request_id: "resurrected" }, { pipe, token });
     assert.equal(fs.existsSync(labels["sympp.session_receipt"]), false);
     assert.equal((await run(args)).body.error, "input_unreadable");
   } finally {

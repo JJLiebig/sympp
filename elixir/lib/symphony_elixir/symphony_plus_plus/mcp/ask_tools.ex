@@ -63,7 +63,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.AskTools do
         tool,
         "no_open_card",
         "no_card",
-        "This terminal has no open card: it gets one once it works on a branch or PR as the child of a chief or architect, or with the label sympp.card=1. Otherwise ask on a WorkRequest with work_request_id."
+        "This terminal has no open card: it gets one once it works on a branch or PR as the child of a chief or orchestrator, or with the label sympp.card=1. Otherwise ask on a WorkRequest with work_request_id."
       )
 
   defp error(tool, :missing_work_request_id),

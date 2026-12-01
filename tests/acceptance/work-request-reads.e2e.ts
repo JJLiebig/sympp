@@ -21,17 +21,17 @@ async function read(client: Client, work_request_id: string, view: string, args:
 }
 
 test('Kraken-sized status reads fit their model budgets and expose actionable evidence', async ({ delivery: { factory, provider } }) => {
-  const architect = await factory.client();
+  const orchestrator = await factory.client();
   const chief = await factory.client(undefined, { 'sympp.role': 'chief' });
-  const created = await architect.call('create_work_request', {
+  const created = await orchestrator.call('create_work_request', {
     repo: 'example/service', base_branch: 'beta', work_type: 'feature', title: 'Import services in dependency order',
     description: 'Bring the existing services into the monorepo with a reversible move and verify the rollout. '.repeat(36),
     constraints: { regions: ['west', 'east'], commitMarkerBytes: [65, 66] },
   });
   const request = created.work_request.id;
-  architect.workRequest = request;
+  orchestrator.workRequest = request;
   const goal = 'Preserve service behavior and verify the deployment handoff before switching traffic. '.repeat(9).trim();
-  const ids = await architect.addPackages(Array.from({ length: 68 }, (_, i) => contract(`Move service slice ${i + 1}`, {
+  const ids = await orchestrator.addPackages(Array.from({ length: 68 }, (_, i) => contract(`Move service slice ${i + 1}`, {
     key: `slice-${i}`,
     group: `Rollout / ${['Data', 'Operator', 'API', 'Release'][i % 4]}`,
     goal,
@@ -39,39 +39,39 @@ test('Kraken-sized status reads fit their model budgets and expose actionable ev
   })));
 
   for (const work_package_id of ids.slice(0, 48)) {
-    await architect.call('close_work_package', { work_package_id, outcome: 'skipped' });
+    await orchestrator.call('close_work_package', { work_package_id, outcome: 'skipped' });
   }
   for (const [index, id] of ids.slice(56).entries()) {
     const number = 760 + index;
     const sha = head(index.toString(16));
-    await architect.call('dispatch_work_package', { work_package_id: id });
+    await orchestrator.call('dispatch_work_package', { work_package_id: id });
     provider.set(number, pr(number, sha, index < 6 ? {
       statusCheckRollup: [{ name: 'required', status: 'IN_PROGRESS', conclusion: null }],
     } : {}));
-    await sync(architect, id, number, sha);
+    await sync(orchestrator, id, number, sha);
   }
 
   for (const question of ['Can we keep the previous release online during the move?', 'Which services should switch together?']) {
     await chief.call('ask', { work_request_id: request, question });
   }
-  await architect.call('set_report', { brief: 'The remaining services are in review. The first group can switch after their required checks pass.', eta: 'After the trial rollout' });
+  await orchestrator.call('set_report', { brief: 'The remaining services are in review. The first group can switch after their required checks pass.', eta: 'After the trial rollout' });
   const flagged = [];
   for (let i = 0; i < 31; i++) {
-    const receipt = await architect.call('record_decision', {
-      work_request_id: request, source_type: 'architect', flag: i < 15,
+    const receipt = await orchestrator.call('record_decision', {
+      work_request_id: request, flag: i < 15,
       decision: `Use the verified source for rollout group ${i + 1}.`,
       rationale: 'It keeps the transition reversible without dropping current service state.',
-      scope_impact: 'Delivery', created_by: architect.address,
+      scope_impact: 'Delivery', created_by: orchestrator.address,
     });
     if (i < 15) flagged.push(receipt.decision_log_entry.id);
   }
   const acknowledged = flagged[0];
-  expect((await architect.operator(`/api/v1/sympp/operator/decisions/${acknowledged}/ack`, {})).status).toBe(200);
+  expect((await orchestrator.operator(`/api/v1/sympp/operator/decisions/${acknowledged}/ack`, {})).status).toBe(200);
 
-  const overview = await read(architect, request, 'overview');
-  const plan = await read(architect, request, 'plan');
-  const board = await read(architect, request, 'board');
-  const pkg = await read(architect, request, 'package', { work_package_id: ids[48] });
+  const overview = await read(orchestrator, request, 'overview');
+  const plan = await read(orchestrator, request, 'plan');
+  const board = await read(orchestrator, request, 'board');
+  const pkg = await read(orchestrator, request, 'package', { work_package_id: ids[48] });
   const measurements = { overview: overview.sizes, plan: plan.sizes, board: board.sizes, package: pkg.sizes };
   await writeFile('.e2e/work-request-read-sizes.json', JSON.stringify(measurements, null, 2));
   for (const [result, limit] of [[overview, 4_096], [plan, 14_000], [board, 14_000], [pkg, 7_000]] as const) {
@@ -79,7 +79,7 @@ test('Kraken-sized status reads fit their model budgets and expose actionable ev
     expect(result.sizes.toon).toBeLessThanOrEqual(limit);
     expect(result.payload.next_cursor).toBeUndefined();
   }
-  const repeat = await read(architect, request, 'overview', { detail: 'full' });
+  const repeat = await read(orchestrator, request, 'overview', { detail: 'full' });
   expect(repeat.payload).toEqual(overview.payload);
   expect(repeat.text).toBe(overview.text);
   expect(overview.payload.work_request).toMatchObject({
@@ -103,7 +103,7 @@ test('Kraken-sized status reads fit their model budgets and expose actionable ev
   const rows = board.payload.delivery_board.work_packages;
   expect(rows).toHaveLength(20);
   expect(rows.find((row: any) => row.id === ids[48])).toMatchObject({
-    next_actor: 'architect', next_action: 'replan', merge_eligibility: { eligible: false },
+    next_actor: 'orchestrator', next_action: 'replan', merge_eligibility: { eligible: false },
   });
   expect(rows.find((row: any) => row.id === ids[56])).toMatchObject({
     pr_url: prUrl(760), head_sha: head('0'), ci: { status: 'pending' }, merge_eligibility: { eligible: false },
@@ -112,7 +112,7 @@ test('Kraken-sized status reads fit their model budgets and expose actionable ev
     pr_url: prUrl(766), head_sha: head('6'), ci: { status: 'passing' }, merge_eligibility: { eligible: true },
   });
   expect(pkg.payload.work_package).toMatchObject({ id: ids[48], goal, revision: 1, depends_on: expect.arrayContaining([ids[1], ids[47]]) });
-  const brief = await read(architect, request, 'request');
+  const brief = await read(orchestrator, request, 'request');
   expect(brief.payload.work_request.constraints).toEqual({ regions: ['west', 'east'], commitMarkerBytes: [65, 66] });
   expect(brief.text).toContain('commitMarkerBytes[2]: 65,66');
 
@@ -125,19 +125,19 @@ test('Kraken-sized status reads fit their model budgets and expose actionable ev
 });
 
 test('oversize package contracts and live lists continue within the budget', async ({ delivery: { factory } }) => {
-  const architect = await factory.client();
-  const request = await architect.request('Bounded continuations');
+  const orchestrator = await factory.client();
+  const request = await orchestrator.request('Bounded continuations');
   const goal = 'Ship the scoped change. Trace \u00e9vidence, verify inputs, and keep the worker’s handoff intact.\n'.repeat(350).trim();
-  const ids = await architect.addPackages(Array.from({ length: 115 }, (_, i) => contract(`Verify service ${i + 1}`, {
+  const ids = await orchestrator.addPackages(Array.from({ length: 115 }, (_, i) => contract(`Verify service ${i + 1}`, {
     key: `service-${i}`, ...(i === 0 ? { goal } : { depends_on: [`service-${i - 1}`] }),
   })));
   const args = { work_package_id: ids[0] };
-  let page = await read(architect, request, 'package', args);
+  let page = await read(orchestrator, request, 'package', args);
   expect(page.payload.next_cursor).toBeTruthy();
   const chunks = [page.payload.chunk];
-  await architect.reject('read_work_request', { work_request_id: request, view: 'package', work_package_id: ids[1], cursor: page.payload.next_cursor }, 'invalid_cursor');
+  await orchestrator.reject('read_work_request', { work_request_id: request, view: 'package', work_package_id: ids[1], cursor: page.payload.next_cursor }, 'invalid_cursor');
   for (let i = 0; i < 5 && page.payload.next_cursor; i++) {
-    page = await read(architect, request, 'package', { ...args, cursor: page.payload.next_cursor });
+    page = await read(orchestrator, request, 'package', { ...args, cursor: page.payload.next_cursor });
     chunks.push(page.payload.chunk);
   }
   expect(page.payload.next_cursor).toBeUndefined();
@@ -148,7 +148,7 @@ test('oversize package contracts and live lists continue within the budget', asy
     const links = [];
     let cursor: string | undefined;
     for (let i = 0; i < 10; i++) {
-      const { payload } = await read(architect, request, view, { cursor });
+      const { payload } = await read(orchestrator, request, view, { cursor });
       const rows = (payload.plan ?? payload.delivery_board ?? payload).work_packages;
       all.push(...rows.map((row: any) => row.id));
       links.push(...(payload.plan?.dependencies ?? []));

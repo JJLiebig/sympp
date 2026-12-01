@@ -10,8 +10,8 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Cards do
 
   **Eligible terminals** are live, are not dispatched workers
   (`sympp.role=worker`), and either carry the label `sympp.card=1` or are
-  children of a chief or architect terminal: one labelled `sympp.role=chief`,
-  or one that has worked on a WorkRequest as chief or architect.
+  children of a chief or orchestrator terminal: one labelled `sympp.role=chief`,
+  or one that has worked on a WorkRequest as chief or orchestrator.
 
   | From | Observed | To |
   |---|---|---|
@@ -139,7 +139,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Cards do
   # another one. The roster identifies chiefs by label. WorkRequest history
   # also identifies parents that have owned a request.
   defp parent_predicate(repo, core_id, terminals) do
-    owners = repo.all(from(row in WorkedOn, where: row.role in ["chief", "architect"], distinct: true, select: {row.terminal_key, row.display_address}))
+    owners = repo.all(from(row in WorkedOn, where: row.role in ["chief", "orchestrator"], distinct: true, select: {row.terminal_key, row.display_address}))
     keys = MapSet.new(owners, &elem(&1, 0))
     addresses = MapSet.new(owners, &elem(&1, 1))
 

@@ -3,7 +3,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.HerdrBinding do
   The `sympp-herdr-binding` response header: which WorkRequest the calling
   terminal works on, so the bridge can label its Herdr pane.
 
-  A successful owner-gated write by an architect sets the binding.
+  A successful owner-gated write by an orchestrator sets the binding.
   """
 
   alias SymphonyElixir.SymphonyPlusPlus.MCP.ToolCatalog
@@ -24,7 +24,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.HerdrBinding do
     arguments = if is_map(params["arguments"]), do: params["arguments"], else: %{}
 
     with false <- Map.get(result, "isError", false),
-         %Terminal{role: "architect"} = terminal <- Terminal.from_params(params),
+         %Terminal{role: "orchestrator"} = terminal <- Terminal.from_params(params),
          true <- ToolCatalog.owner_gated_call?(name, arguments, terminal),
          work_request_id when is_binary(work_request_id) <- work_request_id(arguments, response, repo) do
       %{"role" => terminal.role, "work_request_id" => work_request_id, "show_inspector" => true}

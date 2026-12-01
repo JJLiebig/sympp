@@ -18,7 +18,7 @@ test('competing terminals end with one owner, Release hands over and ownership s
   expect(created.worked_on).toBeUndefined();
   expect(created.next_action).toContain(request);
   expect((await chief.inspect(`/api/v1/sympp/operator/work-requests/${request}`)).work_request.dispatched_by).toEqual({ kind: 'chief', domain: 'Acceptance' });
-  const chiefWrite = await chief.raw({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: chief.toolParams('set_report', { work_request_id: request, brief: 'Ready for an architect' }) });
+  const chiefWrite = await chief.raw({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: chief.toolParams('set_report', { work_request_id: request, brief: 'Ready for an orchestrator' }) });
   const receipt = chiefWrite.body.result;
   expect(receipt.structuredContent).toMatchObject({ work_request_id: request, applied: { brief: 'set' }, note: expect.stringContaining('without taking ownership') });
   expect(receipt.content[0].text).toContain(receipt.structuredContent.note);
@@ -40,7 +40,7 @@ test('competing terminals end with one owner, Release hands over and ownership s
   expect((await winner.call('read_work_request', { work_request_id: request })).work_request.operator_report.brief.text).toBe(`Contender ${won}`);
   // The pane label follows the owner-gated write, never a read.
   const write = await winner.raw({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: winner.toolParams('set_report', { work_request_id: request, eta: 'Soon' }) });
-  expect(decodeBinding(write.binding)).toEqual({ role: 'architect', work_request_id: request, show_inspector: true });
+  expect(decodeBinding(write.binding)).toEqual({ role: 'orchestrator', work_request_id: request, show_inspector: true });
   const read = await loser.raw({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: loser.toolParams('read_work_request', { work_request_id: request }) });
   expect(read.binding).toBeNull();
   const tools = Object.fromEntries((await loser.rpc('tools/list')).result.tools.map((entry: any) => [entry.name, entry.annotations]));
@@ -88,9 +88,9 @@ test('competing terminals end with one owner, Release hands over and ownership s
 
 test('a supported disposable offline snapshot denies MCP and dispatch without changing the source ledger', async ({ processes }) => {
   const source = processes.factory();
-  const architect = await source.client();
-  const request = await architect.request('Offline denial');
-  const [wp] = await packages(architect, ['Snapshot work']);
+  const orchestrator = await source.client();
+  const request = await orchestrator.request('Offline denial');
+  const [wp] = await packages(orchestrator, ['Snapshot work']);
   await source.stop();
   const database = await snapshot(source);
   const offline = processes.factory('offline', { database, offline: true });
@@ -98,31 +98,31 @@ test('a supported disposable offline snapshot denies MCP and dispatch without ch
   for (const payload of [
     { jsonrpc: '2.0', id: 1, method: 'initialize', params: initialize },
     { ...tool('set_report', { work_request_id: request, brief: 'Must not write' }), params: { name: 'set_report', arguments: { work_request_id: request, brief: 'Must not write' }, _meta: { herdr: herdr('t-offline') } } },
-    tool('record_decision', { work_request_id: request, source_type: 'operator', decision: 'Must not write', rationale: 'Offline', scope_impact: 'None', created_by: 'offline' }),
+    tool('record_decision', { work_request_id: request, decision: 'Must not write', rationale: 'Offline', scope_impact: 'None', created_by: 'offline' }),
   ]) {
     const refused = await client.raw(payload);
     expect(refused.status).toBe(403);
     expect(refused.body.error.data.reason).toBe('offline_sandbox');
   }
   const restarted = processes.factory();
-  const original = await restarted.client(architect.terminal);
+  const original = await restarted.client(orchestrator.terminal);
   expect((await original.call('read_work_request', { work_request_id: request })).work_packages[0].status).toBe('dispatched');
   expect((await original.call('read_work_request', { work_request_id: request })).decisions).toEqual([]);
 });
 
 test('backend restart keeps the ledger and its owner but a different ledger refuses the old session', async ({ processes }) => {
   const original = processes.factory();
-  const architect = await original.client();
-  const request = await architect.request('Durable identity');
-  const [wp] = await packages(architect, ['Survives restart']);
-  const health = await architect.call('sympp.health');
+  const orchestrator = await original.client();
+  const request = await orchestrator.request('Durable identity');
+  const [wp] = await packages(orchestrator, ['Survives restart']);
+  const health = await orchestrator.call('sympp.health');
   const ledgerPath = await realpath(original.database);
   const mutation = { work_package_id: wp, target: unknownRequest('restart-once'), active: true, summary: 'Survives a real backend stop' };
-  const declaration = await architect.call('set_blocker', mutation);
+  const declaration = await orchestrator.call('set_blocker', mutation);
   expect(declaration.changed).toBe(true);
   await original.stop();
   const restarted = processes.factory('factory');
-  const recovered = await restarted.client(architect.terminal);
+  const recovered = await restarted.client(orchestrator.terminal);
   expect((await recovered.call('sympp.health')).ledger.identity).toEqual(health.ledger.identity);
   expect(await realpath(restarted.database)).toBe(ledgerPath);
   expect((await recovered.call('set_blocker', mutation)).changed).toBe(false);
@@ -162,9 +162,9 @@ test('failed calls are counted durably by tool and reason, never with their argu
 
 test('STDIO initialization serves trusted local reads, refuses writes outside Herdr and respects ownership', async ({ processes }) => {
   const factory = processes.factory();
-  const architect = await factory.client();
-  const request = await architect.request('STDIO authority');
-  const [wp] = await packages(architect, ['Local transport']);
+  const orchestrator = await factory.client();
+  const request = await orchestrator.request('STDIO authority');
+  const [wp] = await packages(orchestrator, ['Local transport']);
   const reader = processes.stdio('stdio-reader', { database: factory.database });
   const before = await reader.rawRequest('tools/call', { name: 'read_work_request', arguments: { work_request_id: request } });
   expect(before.error.data.reason).toBe('server_not_initialized');
@@ -196,18 +196,18 @@ test('STDIO initialization serves trusted local reads, refuses writes outside He
   expect((await peer.rawRequest('tools/call', { name: 'set_blocker', arguments: blocker, _meta: meta })).error.data.code).toBe('owned_by_other_terminal');
   expect((await peer.rawRequest('tools/call', { name: 'set_blocker', arguments: blocker })).error.data.code).toBe('read_only_outside_herdr');
   const note = await peer.rawRequest('tools/call', { name: 'record_decision', arguments: {
-    work_request_id: request, source_type: 'operator', decision: 'Untrusted operator', rationale: 'STDIO', scope_impact: 'None', created_by: 'stdio-worker',
+    work_request_id: request, decision: 'Untrusted operator', rationale: 'STDIO', scope_impact: 'None', created_by: 'stdio-worker',
   } });
   expect(note.error.data.code).toBe('read_only_outside_herdr');
-  expect((await architect.call('read_work_request', { work_request_id: request })).decisions).toEqual([]);
-  expect((await architect.inspect(`/api/v1/sympp/operator/work-packages/${wp}`)).progress.map((entry: any) => entry.summary)).not.toContain('Not the owner');
+  expect((await orchestrator.call('read_work_request', { work_request_id: request })).decisions).toEqual([]);
+  expect((await orchestrator.inspect(`/api/v1/sympp/operator/work-packages/${wp}`)).progress.map((entry: any) => entry.summary)).not.toContain('Not the owner');
 });
 
 test('STDIO protocol errors and batches cannot smuggle identity across requests', async ({ processes }) => {
   const factory = processes.factory();
-  const architect = await factory.client();
-  const request = await architect.request('Batch authority');
-  const [first] = await packages(architect, ['First batch package']);
+  const orchestrator = await factory.client();
+  const request = await orchestrator.request('Batch authority');
+  const [first] = await packages(orchestrator, ['First batch package']);
   const candidate = processes.stdio('protocol', { database: factory.database });
   expect((await candidate.rawRequest('initialize')).error.data.reason).toBe('missing_protocol_version');
   expect((await candidate.rawRequest('initialize', { protocolVersion: '2025-03-26' })).error.data.reason).toBe('invalid_initialize_params');
@@ -244,7 +244,7 @@ test('STDIO protocol errors and batches cannot smuggle identity across requests'
   expect(JSON.parse(mixed[0].result.contents[0].text).source.revision).toBe(process.env.ACCEPTANCE_CHECKOUT_SHA);
   expect(JSON.parse(mixed[0].result.contents[0].text).mode).toBe('stdio');
   const batchTool = (id: number, name: string, args: object = {}, meta?: object) => ({ jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: args, ...(meta ? { _meta: meta } : {}) } });
-  const owner = { herdr: herdr(architect.terminal!) };
+  const owner = { herdr: herdr(orchestrator.terminal!) };
   const blocker = (key: string) => ({ work_package_id: first, target: unknownRequest(key), active: true, summary: key });
   // Each request carries its own identity: a batch cannot lend one request's terminal to another.
   const denied = await candidate.rawPayload([
@@ -261,7 +261,7 @@ test('STDIO protocol errors and batches cannot smuggle identity across requests'
   expect(denied[3].result.structuredContent.blocker.summary).toBe('batch-owner');
   expect(denied[4].error.data.code).toBe('read_only_outside_herdr');
   expect(denied[5].error.data.code).toBe('not_found');
-  const summaries = (await architect.inspect(`/api/v1/sympp/operator/work-packages/${first}`)).progress.map((entry: any) => entry.summary);
+  const summaries = (await orchestrator.inspect(`/api/v1/sympp/operator/work-packages/${first}`)).progress.map((entry: any) => entry.summary);
   expect(summaries).toContain('batch-owner');
   for (const key of ['batch-before', 'batch-other', 'batch-after']) expect(summaries).not.toContain(key);
   expect(await candidate.request('tools/list')).toEqual(catalog);
@@ -344,7 +344,7 @@ coreTest('ownership follows the factory core: a live owner keeps its request and
   const handed = (await owner.call('create_work_request', {
     repo: 'example/service', base_branch: 'beta', title: 'Handed off', description, work_type: 'feature',
   }));
-  expect(handed.next_action).toContain('architect');
+  expect(handed.next_action).toContain('orchestrator');
   const taker = await core.client();
   await taker.reject('set_report', { work_request_id: handed.work_request.id, parking: { reason: '  ' } }, 'invalid_operator_report_parking');
   expect((await successor.reject('set_report', { work_request_id: handed.work_request.id, brief: 'Mine?' }, 'owned_by_other_terminal')).owner.address).toBe(taker.address);
@@ -364,7 +364,7 @@ coreTest('ownership follows the factory core: a live owner keeps its request and
     board.work_requests.work_requests.find((entry: any) => entry.id === request).worked_on,
     nativeBoard.work_request_details.find((entry: any) => entry.work_request.id === request).work_request.worked_on,
   ]) {
-    expect(owner).toMatchObject({ address: successor.address, role: 'architect', liveness: 'live' });
+    expect(owner).toMatchObject({ address: successor.address, role: 'orchestrator', liveness: 'live' });
     expect(Number.isFinite(Date.parse(owner.since))).toBe(true);
   }
   const unowned = await resumed.call('create_work_request', { repo: 'example/service', base_branch: 'beta', title: 'Nobody yet', description, work_type: 'feature' });

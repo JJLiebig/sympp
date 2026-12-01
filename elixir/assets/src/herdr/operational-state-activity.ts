@@ -5,10 +5,10 @@ import type { WorkPackageActivitySignal, WorkPackageMergeEligibility, WorkPackag
 
 export type WorkActivityField = { key: "owner" | "actor" | "stage" | "waiting" | "next"; label: string; value: string; unknown?: boolean };
 
-const ACTOR_LABELS: Record<string, string> = { architect: "Architect", prerequisite_owner: "Prerequisite owner", worker: "Worker" };
+const ACTOR_LABELS: Record<string, string> = { orchestrator: "Orchestrator", prerequisite_owner: "Prerequisite owner", worker: "Worker" };
 const WAITING_LABELS: Record<string, string> = {
   active_blocker: "Active blocker",
-  awaiting_integration: "Architect integration",
+  awaiting_integration: "Orchestrator integration",
   delivery_order_violation: "Delivery order resolution",
   dependency_cycle: "Dependency cycle resolution",
   stacked_on_unmerged_work: "Removal of another package's unmerged commits",

@@ -59,7 +59,7 @@ const leaf = (address) => String(address ?? "").split("/").pop();
 const domainOf = (value) => (typeof value === "string" && value.trim() ? value.trim() : null);
 
 // The chief domain owning a task: its owner's when a chief works on it; else the chief it was created
-// or dispatched under; else the domain Herdr's labels give the owner's terminal, as an architect a
+// or dispatched under; else the domain Herdr's labels give the owner's terminal, as an orchestrator a
 // chief started carries its chief's; else that of the chief up its parent chain, labelled as one or
 // registered in shared("sympp.chiefs"). The factory and Herdr may name that terminal's machine
 // differently, so it is found by its terminal id and its binding to this task, else by a terminal id

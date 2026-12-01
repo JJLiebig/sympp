@@ -13,6 +13,6 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Repo.Migrations.ReleaseSymppChiefOwner
   end
 
   def down do
-    raise Ecto.MigrationError, message: "released chief ownership may already have been taken by an architect"
+    raise Ecto.MigrationError, message: "released chief ownership may already have been taken by an orchestrator"
   end
 end

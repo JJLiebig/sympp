@@ -9,7 +9,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Ownership.WorkedOn do
   @primary_key {:id, :string, autogenerate: false}
 
   @subject_kinds ["work_request", "work_package", "card"]
-  @roles ["chief", "architect", "worker", "card"]
+  @roles ["chief", "orchestrator", "worker", "card"]
   @finish_reasons ["terminal_finished", "subject_ended", "taken_over", "released_by_operator", "chief_ownership_released"]
 
   @type t :: %__MODULE__{}

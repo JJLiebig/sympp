@@ -5,7 +5,7 @@ const base = `http://127.0.0.1:${process.env.PERF_PORT}`;
 const raw = [];
 let id = 0;
 let dispatch = 0;
-// Every client is the same architect terminal, so its writes share ownership of
+// Every client is the same orchestrator terminal, so its writes share ownership of
 // the fixture WorkRequest. The fake core is one the factory cannot see.
 const herdr = { core_id: "factory-perf-core", core_name: "factory-perf", terminal_id: "t-perf", labels: {} };
 function measurement(response, text, start) {

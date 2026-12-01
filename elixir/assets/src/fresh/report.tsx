@@ -10,10 +10,10 @@ import { BlockedLabel, CiCell, Lifecycle, NARROW_HIDDEN, slotOf, NARROW_STATUS, 
 import { Reveal } from "./reveal";
 import { sampleReport } from "./samples";
 
-// What a goal says when asked "is this coming along?". The architect owns the words and the ETA;
+// What a goal says when asked "is this coming along?". The orchestrator owns the words and the ETA;
 // the ledger only supplies the verdict's facts. The verdict orders the board; the badge shows the phase.
 export type Verdict = "needs_you" | "parked" | GoalPhase;
-// `briefAt` is when the architect wrote the brief; null where the wording is not the architect's.
+// `briefAt` is when the orchestrator wrote the brief; null where the wording is not the orchestrator's.
 export type Report = { verdict: Verdict; brief: string; briefAt: number | null; eta: string | null; sample: boolean };
 // A phase is the first part of the packages' group paths. `pkgs` covers everything beneath it; `subs` are the deeper paths, in order.
 export type Phase = { id: string; title: string; pkgs: Pkg[]; subs: Array<{ id: string; title: string; pkgs: Pkg[] }> };
@@ -118,15 +118,15 @@ export function Brief({ at, children, className = "", report }: { at: number; ch
   );
 }
 
-// The architect may already end the ETA with a full stop.
+// The orchestrator may already end the ETA with a full stop.
 export function etaText(eta: string) {
   return `ETA: ${eta}${/[.!?…]$/.test(eta.trim()) ? "" : "."}`;
 }
 
-// How old the architect's brief is, so a stale one is not read as news.
+// How old the orchestrator's brief is, so a stale one is not read as news.
 export function BriefAge({ at, report }: { at: number; report: Report }) {
   if (report.briefAt === null) return null;
-  return <span className="ml-2 whitespace-nowrap font-mono text-[11px] text-faint" title="When the architect wrote this">{span(at - report.briefAt)} ago</span>;
+  return <span className="ml-2 whitespace-nowrap font-mono text-[11px] text-faint" title="When the orchestrator wrote this">{span(at - report.briefAt)} ago</span>;
 }
 
 function verdictFor(view: GoalView): Verdict {
@@ -135,7 +135,7 @@ function verdictFor(view: GoalView): Verdict {
   return view.phase;
 }
 
-// Fallback wording where no architect brief exists. An open goal says nothing its package count does not already say.
+// Fallback wording where no orchestrator brief exists. An open goal says nothing its package count does not already say.
 function draftBrief(view: GoalView) {
   if (view.goal.report?.parked) return `Parked: ${view.goal.report.parked.text}`;
   const total = view.live.length + view.queued.length + view.done.length;
@@ -147,7 +147,7 @@ function draftBrief(view: GoalView) {
 
 const SPLIT = /\s*\/\s*/;
 
-// Phases exist only where the architect grouped the work: "Backend / Billing" nests Billing under Backend.
+// Phases exist only where the orchestrator grouped the work: "Backend / Billing" nests Billing under Backend.
 export function phasesOf(goal: Goal): Phase[] {
   if (!goal.pkgs.some((pkg) => pkg.group)) return [];
   const tops = new Map<string, Pkg[]>();
@@ -190,7 +190,7 @@ export function looseStates(view: GoalView): PhaseState[] {
   ];
 }
 
-// One dot per package in its planned order, with a gap between the architect's groups.
+// One dot per package in its planned order, with a gap between the orchestrator's groups.
 export function DotStrip({ view }: { view: GoalView }) {
   const phases = phaseStates(view);
   const whole: PhaseState = { phase: { id: "all", title: "", pkgs: [], subs: [] }, live: view.live, queued: view.queued, done: view.done, status: "active" };
@@ -371,7 +371,7 @@ export function GoalTitle({ goal }: { goal: Goal }) {
   );
 }
 
-// The goal's phase, or Parked while the architect has set it aside. It crossfades when it changes.
+// The goal's phase, or Parked while the orchestrator has set it aside. It crossfades when it changes.
 export function PhaseBadge({ small, view }: { small?: boolean; view: GoalView }) {
   const key = reportFor(view).verdict === "parked" ? "parked" : view.phase;
   const { ref, shown: meta } = useSwap(PHASE[key], key);

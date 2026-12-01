@@ -49,7 +49,7 @@ const WEB = "nextidemedia/nextide-web";
 
 const iso = (now: number, minutesAgo: number) => new Date(now - minutesAgo * MIN).toISOString();
 const url = (repo: string, number: number) => `https://github.com/${repo}/pull/${number}`;
-const architect = (address: string, liveness: Liveness = "live"): Owned => ({ address, role: "architect", liveness });
+const orchestrator = (address: string, liveness: Liveness = "live"): Owned => ({ address, role: "orchestrator", liveness });
 const chief = (address: string, domain: string): Owned => ({ address, role: "chief", domain, liveness: "live" });
 
 function workerTerminal([address, liveness = "live"]: Worker) {
@@ -125,7 +125,7 @@ const NEXTIDE_KRAKEN = chief("jjdesktop/t0kr", "Nextide-Kraken");
 
 const GOALS: GoalPlan[] = [
   {
-    id: "wr-owner", title: "sympp v2: worked-on-by ownership", repo: SYMPP, phase: "active", owner: architect("jjdev/t1q1"),
+    id: "wr-owner", title: "sympp v2: worked-on-by ownership", repo: SYMPP, phase: "active", owner: orchestrator("jjdev/t1q1"),
     brief: ["Ledger acquisition is merged and takeover is green. The bridge heartbeat is on its second normal review round; labels are being wired now.", 22, "Backend done tonight; board slice tomorrow"],
     plans: [
       { title: "sympp_worked_on table and atomic acquisition", group: "Backend / Ledger", outcome: "pr_merged", started: 600, ended: 310, pr: [SYMPP, 848], ci: "passing" },
@@ -137,7 +137,7 @@ const GOALS: GoalPlan[] = [
     ],
   },
   {
-    id: "wr-alerts", title: "Kraken: alert routing for missed sponsor segments", repo: KRAKEN, phase: "active", owner: architect("jjdesktop/t2dq"),
+    id: "wr-alerts", title: "Kraken: alert routing for missed sponsor segments", repo: KRAKEN, phase: "active", owner: orchestrator("jjdesktop/t2dq"),
     brief: ["Detection is done. Slack delivery is stuck on its third deep review round with a failing check, and the digest worker's laptop stopped answering.", 35],
     plans: [
       { title: "Missed-segment detector", group: "Backend / Detection", outcome: "pr_merged", started: 2000, ended: 1400, pr: [KRAKEN, 311], ci: "passing" },
@@ -157,7 +157,7 @@ const GOALS: GoalPlan[] = [
     ],
   },
   {
-    id: "wr-focus", title: "herdr-core: focus a terminal from panel actions", repo: HERDR_CORE, phase: "active", owner: architect("jjlaptop/t2m4", "unknown"),
+    id: "wr-focus", title: "herdr-core: focus a terminal from panel actions", repo: HERDR_CORE, phase: "active", owner: orchestrator("jjlaptop/t2m4", "unknown"),
     plans: [
       { title: "hc send --no-submit", outcome: "pr_merged", started: 1100, ended: 700, pr: [HERDR_CORE, 204], ci: "passing" },
       { title: "Panel focus API", progress: "ready", started: 900, since: 240, pr: ["herdrdev/herdr-app", 212], ci: "passing", worker: ["jjdev/t6ab", "finished"] },
@@ -172,7 +172,7 @@ const GOALS: GoalPlan[] = [
     ],
   },
   {
-    id: "wr-ci-audit", title: "CI: workflow audit across repositories", repo: SYMPP, phase: "active", owner: architect("jjdev/t1q7"),
+    id: "wr-ci-audit", title: "CI: workflow audit across repositories", repo: SYMPP, phase: "active", owner: orchestrator("jjdev/t1q7"),
     brief: ["Opus inventoried25repos/115workflowfiles/221jobdefinitions and grouped them by runner, cache and secret use; 14 jobs still pin actions by tag. Report /tmp/ci-audit/2026-11-09/report.txt lists each job with its repo, file and line so the pinning slice can start from it.", 64, "Audit delivered."],
     plans: [
       { title: "Inventory workflows and jobs", outcome: "pr_merged", started: 900, ended: 300, pr: [SYMPP, 861], ci: "passing" },
@@ -189,7 +189,7 @@ const GOALS: GoalPlan[] = [
     ],
   },
   { id: "wr-language", title: "Kraken: creator language detection v2", repo: KRAKEN, phase: "intake", owner: NEXTIDE_KRAKEN, age: 50, plans: [] },
-  { id: "wr-failed-calls", title: "sympp: durable failed-call counts", repo: SYMPP, phase: "planned", owner: architect("jjdev/t1q1"), age: 2 * DAY, plans: [{ title: "sympp_failed_calls table" }, { title: "Summarize failed calls from the table" }] },
+  { id: "wr-failed-calls", title: "sympp: durable failed-call counts", repo: SYMPP, phase: "planned", owner: orchestrator("jjdev/t1q1"), age: 2 * DAY, plans: [{ title: "sympp_failed_calls table" }, { title: "Summarize failed calls from the table" }] },
   {
     id: "wr-restore", title: "herdr-core: restore sessions after a reboot", repo: HERDR_CORE, phase: "done", completed: 185,
     brief: ["Sessions come back after a reboot. The session-file fix waits upstream; it was finished here.", 180],
@@ -250,7 +250,7 @@ function card(plan: CardPlan, now: number): CardEntry {
 
 const RELEASE_PROMPT: Prompt = {
   details: "Its workers may still be running on that machine; the factory just can't see them.",
-  custom_redirect_label: "Neither: tell the architect what to do instead",
+  custom_redirect_label: "Neither: tell the orchestrator what to do instead",
   options: [
     { id: "owner-only", label: "Release only the owner", answer: "Release only the owner.", pros: ["Nothing that is still running is touched", "Matches how Release reads on the board"], cons: ["Workers keep a dead owner until each is released"] },
     { id: "owner-and-workers", label: "Release the owner and its workers", answer: "Release the owner and its workers.", pros: ["One click cleans up a crashed machine"], cons: ["Can take packages away from workers that are fine but unseen"] },

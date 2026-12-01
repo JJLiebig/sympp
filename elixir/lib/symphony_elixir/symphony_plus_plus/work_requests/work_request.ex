@@ -25,10 +25,12 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.WorkRequest do
 
   @dispatch_shapes [
     "single_package",
-    "architect_led_feature_branch",
+    "orchestrator_led_feature_branch",
     "direct_main_fix",
     "investigation_first"
   ]
+
+  @default_dispatch_shape "orchestrator_led_feature_branch"
 
   @creator_kinds ["human", "agent", "operator", "system"]
 
@@ -88,6 +90,11 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.WorkRequest do
 
   @spec dispatch_shapes() :: [String.t()]
   def dispatch_shapes, do: @dispatch_shapes
+
+  @doc "The requested dispatch shape, or the default when it is missing or no longer known."
+  @spec dispatch_shape(term()) :: String.t()
+  def dispatch_shape(shape) when shape in @dispatch_shapes, do: shape
+  def dispatch_shape(_shape), do: @default_dispatch_shape
 
   @spec creator_kinds() :: [String.t()]
   def creator_kinds, do: @creator_kinds

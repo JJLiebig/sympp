@@ -3,7 +3,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.ToolCatalog.InputSchemas do
 
   alias SymphonyElixir.SymphonyPlusPlus.MCP.{ToolCatalog, WorkPackageLaunch}
   alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.{WorkPackage, WorkPackageDelivery}
-  alias SymphonyElixir.SymphonyPlusPlus.WorkRequests.{DecisionLogEntry, Phase, WorkRequest}
+  alias SymphonyElixir.SymphonyPlusPlus.WorkRequests.{Phase, WorkRequest}
 
   @type tool_name :: String.t()
   @type input_schema :: map()
@@ -38,7 +38,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.ToolCatalog.InputSchemas do
         "desired_dispatch_shape" =>
           WorkRequest.dispatch_shapes()
           |> string_enum_schema()
-          |> Map.put("default", "architect_led_feature_branch"),
+          |> Map.put("default", "orchestrator_led_feature_branch"),
         "constraints" => object_schema(),
         "default_review_mode" =>
           WorkPackage.review_modes()
@@ -197,12 +197,11 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.ToolCatalog.InputSchemas do
           "additionalProperties" => false,
           "description" => "Optional decision recorded in the same step, citing this ask.",
           "properties" => %{
-            "source_type" => string_enum_schema(DecisionLogEntry.source_types()),
             "decision" => string_schema(),
             "rationale" => markdown_string_schema("Human-facing decision rationale in Markdown."),
             "scope_impact" => markdown_string_schema("Human-facing scope impact note in Markdown.")
           },
-          "required" => ["source_type", "decision", "rationale", "scope_impact"]
+          "required" => ["decision", "rationale", "scope_impact"]
         }
       },
       ["ask_id", "to"]
@@ -213,7 +212,6 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.ToolCatalog.InputSchemas do
     schema(
       %{
         "work_request_id" => string_schema(),
-        "source_type" => string_enum_schema(DecisionLogEntry.source_types()),
         "decision" => string_schema(),
         "rationale" => string_schema(),
         "scope_impact" => string_schema(),
@@ -221,7 +219,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.ToolCatalog.InputSchemas do
         "source_id" => string_schema(),
         "flag" => boolean_schema()
       },
-      ["work_request_id", "source_type", "decision", "rationale", "scope_impact"]
+      ["work_request_id", "decision", "rationale", "scope_impact"]
     )
   end
 

@@ -1,4 +1,4 @@
-defmodule SymphonyElixir.SymphonyPlusPlus.MCP.ArchitectProductTreeTools do
+defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorProductTreeTools do
   @moduledoc false
 
   import SymphonyElixir.SymphonyPlusPlus.MCP.ToolArguments,
@@ -36,7 +36,6 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.ArchitectProductTreeTools do
   @spec call(String.t(), Config.t(), Terminal.t(), map()) :: {:ok, map()} | {:error, integer(), String.t(), map()}
   def call("record_decision", %Config{} = config, terminal, arguments) do
     with {:ok, work_request_id} <- required_argument(arguments, "work_request_id"),
-         {:ok, source_type} <- required_argument(arguments, "source_type"),
          {:ok, decision} <- required_argument(arguments, "decision"),
          {:ok, rationale} <- required_argument(arguments, "rationale"),
          {:ok, scope_impact} <- required_argument(arguments, "scope_impact"),
@@ -50,7 +49,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.ArchitectProductTreeTools do
              config.repo,
              work_request_id,
              %{
-               "source_type" => source_type,
+               "source_type" => terminal.role,
                "decision" => decision,
                "rationale" => rationale,
                "scope_impact" => scope_impact,
@@ -69,7 +68,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.ArchitectProductTreeTools do
     else
       {:tool_error, reason} -> invalid_params_error("record_decision", reason)
       {:error, :not_found} -> not_found_error("record_decision")
-      {:error, reason} -> architect_error(reason, "record_decision")
+      {:error, reason} -> orchestrator_error(reason, "record_decision")
     end
   end
 
@@ -90,8 +89,8 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.ArchitectProductTreeTools do
       {:tool_error, reason} -> invalid_params_error(tool, reason)
       {:error, :not_found} -> not_found_error(tool)
       {:error, {:op_failed, index, op, reason}} -> edit_plan_op_error(index, op, reason)
-      {:error, {:work_request_terminal, phase}} -> architect_error({:work_request_terminal, phase, nil}, tool)
-      {:error, reason} -> architect_error(reason, tool)
+      {:error, {:work_request_terminal, phase}} -> orchestrator_error({:work_request_terminal, phase, nil}, tool)
+      {:error, reason} -> orchestrator_error(reason, tool)
     end
   end
 
@@ -169,7 +168,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.ArchitectProductTreeTools do
   defp op_error_details(_reason), do: {%{}, "Fix the operation and resend the whole edit."}
 
   defp mutate_product_tree(repo, work_request_id, tool, created_by, mutation_fun) do
-    run_architect_transaction(repo, fn ->
+    run_orchestrator_transaction(repo, fn ->
       with :ok <- require_unarchived_in_transaction(repo, work_request_id),
            {:ok, result} <- mutation_fun.(),
            {:ok, _revision} <- record_current_product_tree_revision(repo, work_request_id, tool, created_by) do
@@ -239,31 +238,31 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.ArchitectProductTreeTools do
 
   defp product_tree_revision_reason("edit_plan"), do: "Plan edited through MCP."
 
-  defp run_architect_transaction(repo, fun) do
-    case repo.transaction(fn -> rollback_architect_transaction_result(repo, fun.()) end) do
+  defp run_orchestrator_transaction(repo, fun) do
+    case repo.transaction(fn -> rollback_orchestrator_transaction_result(repo, fun.()) end) do
       {:ok, result} -> {:ok, result}
       {:error, {:error, reason}} -> {:error, reason}
       {:error, reason} -> {:error, reason}
     end
   end
 
-  defp rollback_architect_transaction_result(_repo, {:ok, result}), do: result
-  defp rollback_architect_transaction_result(repo, {:error, reason}), do: repo.rollback({:error, reason})
+  defp rollback_orchestrator_transaction_result(_repo, {:ok, result}), do: result
+  defp rollback_orchestrator_transaction_result(repo, {:error, reason}), do: repo.rollback({:error, reason})
 
   defp optional_put(attrs, _key, nil), do: attrs
   defp optional_put(attrs, key, value), do: Map.put(attrs, key, value)
 
   defp terminal_name(%Terminal{display_address: address}), do: address
 
-  defp architect_error({:work_request_archived, revision}, tool) do
+  defp orchestrator_error({:work_request_archived, revision}, tool) do
     ErrorDetails.lifecycle_error(tool, :work_request_archived, optional_put(%{"state" => "archived"}, "current_contract_revision", revision))
   end
 
-  defp architect_error({:work_request_terminal, phase, revision}, tool) do
+  defp orchestrator_error({:work_request_terminal, phase, revision}, tool) do
     ErrorDetails.lifecycle_error(tool, :work_request_terminal, optional_put(%{"state" => phase}, "current_contract_revision", revision))
   end
 
-  defp architect_error({:contract_frozen, status, revision}, tool) do
+  defp orchestrator_error({:contract_frozen, status, revision}, tool) do
     ErrorDetails.lifecycle_error(tool, :contract_frozen, %{
       "state" => reason_text(status),
       "allowed_authoring_states" => @work_package_authoring_states,
@@ -271,7 +270,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.ArchitectProductTreeTools do
     })
   end
 
-  defp architect_error({reason, status, revision}, tool)
+  defp orchestrator_error({reason, status, revision}, tool)
        when reason in [:contract_revision_conflict, :work_package_terminal] do
     ErrorDetails.lifecycle_error(tool, reason, %{
       "state" => reason_text(status),
@@ -280,14 +279,14 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.ArchitectProductTreeTools do
     })
   end
 
-  defp architect_error(:database_busy, tool), do: service_error(:database_busy, tool)
-  defp architect_error({:storage_failed, _reason} = reason, tool), do: service_error(reason, tool)
-  defp architect_error({:migration_failed, _reason} = reason, tool), do: service_error(reason, tool)
+  defp orchestrator_error(:database_busy, tool), do: service_error(:database_busy, tool)
+  defp orchestrator_error({:storage_failed, _reason} = reason, tool), do: service_error(reason, tool)
+  defp orchestrator_error({:migration_failed, _reason} = reason, tool), do: service_error(reason, tool)
 
-  defp architect_error(:work_request_archived, tool),
+  defp orchestrator_error(:work_request_archived, tool),
     do: ErrorDetails.lifecycle_error(tool, :work_request_archived, %{"state" => "archived"})
 
-  defp architect_error(reason, tool), do: {:error, -32_602, "Invalid params", %{"tool" => tool, "reason" => reason_text(reason)}}
+  defp orchestrator_error(reason, tool), do: {:error, -32_602, "Invalid params", %{"tool" => tool, "reason" => reason_text(reason)}}
 
   defp invalid_params_error(tool, "flagged_decision_too_long") do
     {:error, -32_602, "Invalid params",

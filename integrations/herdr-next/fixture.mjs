@@ -54,7 +54,7 @@ export function chiefTerminals() {
   ];
 }
 
-const ARCHITECT = term('box/t4', 'architect', 'live', 20);
+const ORCHESTRATOR = term('box/t4', 'orchestrator', 'live', 20);
 const CHIEF = term('box/t0hd', 'chief', 'live', 300);
 
 export function boardPayload() {
@@ -65,14 +65,14 @@ export function boardPayload() {
       {
         work_request: {
           id: 'wr-pr', title: 'Native job tab', repo: 'owner/web', phase: 'active', base_branch: 'main',
-          inserted_at: at(3000), worked_on: ARCHITECT, dispatched_by: { kind: 'chief', domain: 'herdr' },
+          inserted_at: at(3000), worked_on: ORCHESTRATOR, dispatched_by: { kind: 'chief', domain: 'herdr' },
         },
         product_tree: { execution_graph: { effective_edges: [
           { prerequisite_work_package_id: 'wp-done', dependent_work_package_id: 'wp-build' },
           { prerequisite_work_package_id: 'wp-build', dependent_work_package_id: 'wp-queued' },
           { prerequisite_work_package_id: 'wp-review', dependent_work_package_id: 'wp-queued' },
         ] } },
-        asks: [ask('q1', 'Which order should the levels land in?', ARCHITECT.address, 50)],
+        asks: [ask('q1', 'Which order should the levels land in?', ORCHESTRATOR.address, 50)],
         work_packages: [
           pkg('wp-queued', 'Factory level', 4, 'planned', { dependency_signal: { unmet_work_package_ids: ['wp-build'] } }),
           pkg('wp-build', 'Stage board', 2, 'dispatched', going('implementing', 90, {
@@ -97,7 +97,7 @@ export function boardPayload() {
         ],
       },
       {
-        work_request: { id: 'wr-nopr', title: 'Research spike', repo: 'owner/notes', phase: 'active', inserted_at: at(400), worked_on: term('box/t6', 'architect', 'live', 400) },
+        work_request: { id: 'wr-nopr', title: 'Research spike', repo: 'owner/notes', phase: 'active', inserted_at: at(400), worked_on: term('box/t6', 'orchestrator', 'live', 400) },
         work_packages: [
           pkg('np-1', 'Survey', 1, 'ended', ended('completed_no_pr', 200, { repo: 'owner/notes', dispatched_at: at(300) })),
           pkg('np-2', 'Write-up', 2, 'dispatched', going('implementing', 70, { repo: 'owner/notes', review_signal: review('none') })),
@@ -106,7 +106,7 @@ export function boardPayload() {
       { work_request: { id: 'wr-shaping', title: 'New idea', repo: 'owner/web', phase: 'intake', inserted_at: at(30), worked_on: CHIEF } },
       {
         work_request: {
-          id: 'wr-cross', title: 'Shared tokens', repo: 'owner/api', phase: 'active', inserted_at: at(1000), worked_on: term('vps/t2', 'architect', 'live', 900),
+          id: 'wr-cross', title: 'Shared tokens', repo: 'owner/api', phase: 'active', inserted_at: at(1000), worked_on: term('vps/t2', 'orchestrator', 'live', 900),
           operator_report: { brief: { text: 'Token API is building; the UI waits on it and on your call.', written_at: at(60) } },
         },
         product_tree: { execution_graph: { effective_edges: [{ prerequisite_work_package_id: 'x-api', dependent_work_package_id: 'x-web' }] } },
@@ -141,7 +141,7 @@ export function variantPayload(variant) {
   const quiet = variant === 'quiet';
   board.work_request_details.push(
     {
-      work_request: { id: 'wr-restore', title: 'Restore sessions after a reboot', repo: 'owner/web', phase: 'active', inserted_at: at(2400), worked_on: term('box/t1q1', 'architect', 'live', 2300) },
+      work_request: { id: 'wr-restore', title: 'Restore sessions after a reboot', repo: 'owner/web', phase: 'active', inserted_at: at(2400), worked_on: term('box/t1q1', 'orchestrator', 'live', 2300) },
       work_packages: [
         pkg('r-1', 'Session ledger', 1, 'ended', ended('pr_merged', 1500, { group: 'Core', repo: 'owner/api', pr_signal: pr('owner/api', 9, null, 'merged') })),
         pkg('r-2', 'Holder adoption', 2, 'ended', ended('pr_merged', 1200, { group: 'Core', repo: 'owner/api', pr_signal: pr('owner/api', 11, null, 'merged') })),
@@ -165,11 +165,11 @@ export function variantPayload(variant) {
         'A reboot can land while nobody is looking; a timed toast would be missed.', CHIEF.address, 55)],
     },
     {
-      work_request: { id: 'wr-theme', title: 'Follow the system theme', repo: 'owner/web', phase: 'active', inserted_at: at(80), worked_on: term('box/t1q2', 'architect') },
+      work_request: { id: 'wr-theme', title: 'Follow the system theme', repo: 'owner/web', phase: 'active', inserted_at: at(80), worked_on: term('box/t1q2', 'orchestrator') },
       work_packages: [pkg('t-1', 'Theme listener', 1, 'dispatched', going('implementing', 40, { worker_terminal: worker('lap/t1x9', quiet ? 'live' : 'unknown') }))],
     },
     {
-      work_request: { id: 'wr-status', title: 'Quieter status bar', repo: 'owner/web', phase: 'active', inserted_at: at(150), worked_on: term('box/t1q3', 'architect') },
+      work_request: { id: 'wr-status', title: 'Quieter status bar', repo: 'owner/web', phase: 'active', inserted_at: at(150), worked_on: term('box/t1q3', 'orchestrator') },
       work_packages: [
         pkg('s-1', 'Status colours', 1, 'dispatched', going('review_ci', 30, { worker_terminal: worker('box/t5a'), pr_signal: pr('owner/web', 835, 'passing'),
           review_signal: review('fast', 'running', 2, { steps: reviewSteps(null), next_action: 'github_review' }) })),
@@ -181,11 +181,11 @@ export function variantPayload(variant) {
       ],
     },
     {
-      work_request: { id: 'wr-notes', title: 'Release notes template', repo: 'owner/notes', phase: 'active', inserted_at: at(100), worked_on: term('box/t1q4', 'architect') },
+      work_request: { id: 'wr-notes', title: 'Release notes template', repo: 'owner/notes', phase: 'active', inserted_at: at(100), worked_on: term('box/t1q4', 'orchestrator') },
       work_packages: [pkg('n-1', 'Template', 1, 'dispatched', going('review_ci', 15, { repo: 'owner/notes', worker_terminal: worker('box/t5c'), pr_signal: pr('owner/notes', 21), review_signal: review('none') }))],
     },
     {
-      work_request: { id: 'wr-upstream', title: 'Upstream: poll backoff', repo: 'owner/web', phase: 'active', inserted_at: at(3000), worked_on: term('lap/t2m4', 'architect', quiet ? 'live' : 'unknown') },
+      work_request: { id: 'wr-upstream', title: 'Upstream: poll backoff', repo: 'owner/web', phase: 'active', inserted_at: at(3000), worked_on: term('lap/t2m4', 'orchestrator', quiet ? 'live' : 'unknown') },
       work_packages: [
         pkg('u-1', 'Port backoff here', 1, 'ended', ended('pr_merged', 2000, { pr_signal: pr('owner/web', 802, null, 'merged') })),
         // Its PR is into another repository: nobody here can merge it, so Finish closes it.
@@ -193,13 +193,13 @@ export function variantPayload(variant) {
       ],
     },
     {
-      work_request: { id: 'wr-docs', title: 'Operator guide refresh', repo: 'owner/web', phase: quiet ? 'active' : 'planned', inserted_at: at(3000), worked_on: term('box/t1q5', 'architect', 'finished') },
+      work_request: { id: 'wr-docs', title: 'Operator guide refresh', repo: 'owner/web', phase: quiet ? 'active' : 'planned', inserted_at: at(3000), worked_on: term('box/t1q5', 'orchestrator', 'finished') },
       work_packages: quiet
         ? [pkg('d-1', 'Outline', 1, 'ended', ended('pr_merged', 900)), pkg('d-2', 'Screens', 2, 'ended', ended('pr_merged', 600)), pkg('d-3', 'Install chapter', 3, 'dispatched', going('implementing', 20)), pkg('d-4', 'Troubleshooting', 4, 'planned')]
         : [pkg('d-1', 'Outline', 1, 'ended', ended('pr_merged', 900)), pkg('d-2', 'Screens', 2, 'ended', ended('pr_merged', 400)), pkg('d-3', 'Install chapter', 3, 'planned'), pkg('d-4', 'Troubleshooting', 4, 'planned')],
     },
     {
-      work_request: { id: 'wr-recap', title: 'Recap export', repo: 'owner/web', phase: 'unresolved', inserted_at: at(2000), worked_on: term('box/t8rc', 'architect', 'finished') },
+      work_request: { id: 'wr-recap', title: 'Recap export', repo: 'owner/web', phase: 'unresolved', inserted_at: at(2000), worked_on: term('box/t8rc', 'orchestrator', 'finished') },
       work_packages: [
         pkg('c-1', 'Recap PDF layout', 1, 'ended', ended('pr_merged', 600, { pr_signal: pr('owner/web', 1290, null, 'merged') })),
         pkg('c-2', 'XLSX export', 2, 'ended', ended('abandoned', 420)),
@@ -209,11 +209,11 @@ export function variantPayload(variant) {
         { review_state: 'feedback', feedback: 'Keep share links on the list for Q1; two agencies asked.', undelivered_reason: 'terminal_finished' })],
     },
     {
-      work_request: { id: 'wr-badges', title: 'Agent badges in the sidebar', repo: 'owner/web', phase: 'done', inserted_at: at(1400), worked_on: term('box/t9b', 'architect', 'finished') },
+      work_request: { id: 'wr-badges', title: 'Agent badges in the sidebar', repo: 'owner/web', phase: 'done', inserted_at: at(1400), worked_on: term('box/t9b', 'orchestrator', 'finished') },
       work_packages: [pkg('b-1', 'Badge art', 1, 'ended', ended('pr_merged', 500)), pkg('b-2', 'Badge slot', 2, 'ended', ended('finished', 300, { pr_signal: pr('upstream/core', 88, 'passing') }))],
     },
     {
-      work_request: { id: 'wr-keys', title: 'Keyboard map for every level', repo: 'owner/web', phase: 'planned', inserted_at: at(200), worked_on: term('box/t1q6', 'architect') },
+      work_request: { id: 'wr-keys', title: 'Keyboard map for every level', repo: 'owner/web', phase: 'planned', inserted_at: at(200), worked_on: term('box/t1q6', 'orchestrator') },
       work_packages: [pkg('k-1', 'Key table', 1, 'planned'), pkg('k-2', 'Help overlay', 2, 'planned')],
     },
     {
@@ -237,7 +237,7 @@ export function variantPayload(variant) {
       custom_redirect_label: 'Another order',
     };
     pr0.decisions_to_review = [decision('dec-order', 'wr-pr', 'Landed packages fold under the strip instead of listing.',
-      'Long tasks pushed the work at hand below the fold.', ARCHITECT.address, 140)];
+      'Long tasks pushed the work at hand below the fold.', ORCHESTRATOR.address, 140)];
   }
   for (const detail of board.work_request_details) {
     for (const p of detail.work_packages ?? []) p.repo_signal = { has_ci: CI[p.repo] };

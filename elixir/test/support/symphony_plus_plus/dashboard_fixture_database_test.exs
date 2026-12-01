@@ -361,7 +361,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.DashboardFixtureDatabase do
         work_type: "feature",
         human_description: "Synthetic dashboard graph fixture.",
         constraints: %{"fixture" => true},
-        desired_dispatch_shape: "architect_led_feature_branch"
+        desired_dispatch_shape: "orchestrator_led_feature_branch"
       })
 
     work_request

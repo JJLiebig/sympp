@@ -577,7 +577,7 @@ defmodule SymphonyElixirWeb.SymppDashboardAPI.LocalOperatorDashboard do
       "base_branch" => text_param(params, "base_branch"),
       "work_type" => text_param(params, "work_type", "feature"),
       "human_description" => text_param(params, "human_description"),
-      "desired_dispatch_shape" => text_param(params, "desired_dispatch_shape", "architect_led_feature_branch"),
+      "desired_dispatch_shape" => WorkRequest.dispatch_shape(text_param(params, "desired_dispatch_shape")),
       "creator_kind" => text_param(params, "creator_kind", "human"),
       "creator_name" => text_param(params, "creator_name", @local_operator_actor),
       "created_via" => text_param(params, "created_via", "cockpit"),

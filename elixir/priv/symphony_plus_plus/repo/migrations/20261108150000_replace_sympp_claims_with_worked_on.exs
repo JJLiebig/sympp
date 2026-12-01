@@ -6,8 +6,8 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Repo.Migrations.ReplaceSymppClaimsWith
   # grants, session bindings, chief registrations and session locations are
   # dropped; no authority is carried over.
   #
-  # The architect operator report moves from progress events on the hidden
-  # architect anchor package to sympp_work_requests.report. It is folded first,
+  # The orchestrator operator report moves from progress events on the hidden
+  # orchestrator anchor package to sympp_work_requests.report. It is folded first,
   # then the anchors and their phases are deleted.
 
   @anchor_prefix "SYMPP-WR-ARCH-"
@@ -47,7 +47,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Repo.Migrations.ReplaceSymppClaimsWith
 
     fold_operator_reports()
 
-    # Every `delegation` package is an architect anchor; the kind is removed.
+    # Every `delegation` package is an orchestrator anchor; the kind is removed.
     execute("DELETE FROM sympp_work_packages WHERE kind = 'delegation'")
     execute("DELETE FROM sympp_phases WHERE id LIKE '#{@phase_prefix}%'")
 
@@ -69,10 +69,10 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Repo.Migrations.ReplaceSymppClaimsWith
   end
 
   def down do
-    raise Ecto.MigrationError, message: "claims, grants, bindings, chief registrations and architect anchors were removed and cannot be restored"
+    raise Ecto.MigrationError, message: "claims, grants, bindings, chief registrations and orchestrator anchors were removed and cannot be restored"
   end
 
-  # The report is the fold of every valid architect_operator_report patch on the
+  # The report is the fold of every valid legacy operator report patch on the
   # WorkRequest's anchor, in sequence order. An open human escalation is kept as
   # report.pending_ask until asks exist; a resolved one is dropped.
   defp fold_operator_reports do

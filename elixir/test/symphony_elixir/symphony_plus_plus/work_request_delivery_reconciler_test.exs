@@ -146,8 +146,8 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequestDeliveryReconcilerTest do
 
     assert {:ok, _decision} =
              WorkRequestRepository.record_decision(repo, work_request.id, %{
-               source_type: "architect",
-               created_by: "architect-1",
+               source_type: "orchestrator",
+               created_by: "orchestrator-1",
                decision: "Slice completed without PR.",
                rationale: "Operator prose only.",
                scope_impact: "Advisory note."
@@ -457,7 +457,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequestDeliveryReconcilerTest do
       work_type: "feature",
       human_description: "Record closeout truth for delivered slices.",
       constraints: %{"allowed_paths" => ["elixir/lib"], "forbidden_paths" => [], "requires_secret" => false},
-      desired_dispatch_shape: "architect_led_feature_branch"
+      desired_dispatch_shape: "orchestrator_led_feature_branch"
     }
 
     Enum.into(overrides, defaults)

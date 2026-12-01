@@ -44,7 +44,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackageStatusMigrationTest do
                ["WP-ABANDONED", "legacy", "abandoned", "lifecycle_migration:WP-ABANDONED", "lifecycle_migration"],
                ["WP-CLOSED", "legacy", "closed", "lifecycle_migration:WP-CLOSED", "lifecycle_migration"],
                ["WP-MERGED", "legacy", "merged", "lifecycle_migration:WP-MERGED", "lifecycle_migration"],
-               ["WP-MERGED-ROW", "pr_merged", nil, "recorded-merge", "architect"],
+               ["WP-MERGED-ROW", "pr_merged", nil, "recorded-merge", "orchestrator"],
                ["WP-SKIPPED", "skipped", nil, "skip_work_package:WP-SKIPPED", nil]
              ]
 
@@ -100,7 +100,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackageStatusMigrationTest do
         work_package_id: "WP-MERGED-ROW",
         outcome: "pr_merged",
         idempotency_key: "recorded-merge",
-        recorded_by: "architect",
+        recorded_by: "orchestrator",
         recorded_at: now,
         pr_url: "https://github.com/nextide/example/pull/1",
         pr_merged_at: now,

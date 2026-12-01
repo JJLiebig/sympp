@@ -413,7 +413,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.Stacking do
   end
 
   @doc """
-  Re-reads views through the architect's GitHub client (`gh pr view`), as
+  Re-reads views through the orchestrator's GitHub client (`gh pr view`), as
   `sync_pr` reads its own PR. A PR that can't be read stays unknown.
   """
   @spec refresh_with_client([view()]) :: [view()]

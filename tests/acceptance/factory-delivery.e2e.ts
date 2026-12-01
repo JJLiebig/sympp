@@ -8,9 +8,9 @@ import { git, repository, githubCheckout } from '../support/worktree-git.js';
 
 test('deployment observations cover every delivered revision and preserve completion through rollback and unavailable history', async ({ delivery: { factory, provider } }) => {
   const chief = await factory.client(undefined, { 'sympp.role': 'chief' });
-  const architect = await factory.client();
-  const request = await architect.request('Deployment truth');
-  const ids = (await architect.addPackages([contract('First revision'), contract('Second revision')]));
+  const orchestrator = await factory.client();
+  const request = await orchestrator.request('Deployment truth');
+  const ids = (await orchestrator.addPackages([contract('First revision'), contract('Second revision')]));
   const configRoot = join(factory.home, '.agents', 'splusplus');
   await mkdir(configRoot, { recursive: true });
   const configure = (workflow: string) => writeFile(join(configRoot, 'operator-board.json'), JSON.stringify({
@@ -19,7 +19,7 @@ test('deployment observations cover every delivered revision and preserve comple
   const api = (path: string, value: object, exitCode = 0) => provider.apiReplies.set(path, { stdout: JSON.stringify(value), exitCode });
   api('repos/example/service', { default_branch: 'trunk' });
   const hydrated = async () => {
-    const response = await architect.inspect('/api/v1/sympp/operator/dashboard/hydrated');
+    const response = await orchestrator.inspect('/api/v1/sympp/operator/dashboard/hydrated');
     return response.work_request_details.find((detail: any) => detail.work_request.id === request).work_request;
   };
   await configure('unfinished.yml');
@@ -27,16 +27,16 @@ test('deployment observations cover every delivered revision and preserve comple
   // An open ask does not hold back delivered work.
   const ask = (await chief.call('ask', { work_request_id: request, question: 'Has the delivered scope answered the remaining operator choice?' })).ask.id;
   for (const [index, wp] of ids.entries()) {
-    await architect.call('dispatch_work_package', { work_package_id: wp });
+    await orchestrator.call('dispatch_work_package', { work_package_id: wp });
     const number = 710 + index;
     const sha = head(index === 0 ? 'a' : 'b');
     provider.set(number, pr(number, sha, { state: 'MERGED', mergedAt: new Date().toISOString(), mergeCommit: { oid: sha } }));
-    await sync(architect, wp, number, sha);
+    await sync(orchestrator, wp, number, sha);
   }
   const completed = (await hydrated()).completed_at;
   expect(completed).toBeTruthy();
-  expect((await architect.inspect(`/api/v1/sympp/operator/work-requests/${request}`)).work_request.phase).toBe('done');
-  await architect.call('resolve_ask', { ask_id: ask, to: 'withdrawn' });
+  expect((await orchestrator.inspect(`/api/v1/sympp/operator/work-requests/${request}`)).work_request.phase).toBe('done');
+  await orchestrator.call('resolve_ask', { ask_id: ask, to: 'withdrawn' });
   expect((await hydrated()).completed_at).toBe(completed);
   const run = (id: number, sha: string, conclusion: string | null, hour = 11, patch: object = {}) => ({
     id, head_sha: sha, conclusion, status: 'completed', event: 'push',
@@ -95,18 +95,18 @@ test('deployment observations cover every delivered revision and preserve comple
 });
 
 test('separate repository deployments preserve live attempt time and no-PR work has no invented revision', async ({ delivery: { factory, provider } }) => {
-  const architect = await factory.client();
-  const request = await architect.request('Independent deployments');
-  const [service, client, noPr] = (await architect.addPackages([
+  const orchestrator = await factory.client();
+  const request = await orchestrator.request('Independent deployments');
+  const [service, client, noPr] = (await orchestrator.addPackages([
     contract('Service deployment'), contract('Client deployment', { repo: 'example/client', base_branch: 'integration' }),
     contract('Accepted investigation', { kind: 'investigation' }),
   ]));
-  for (const wp of [service, client, noPr]) await architect.call('dispatch_work_package', { work_package_id: wp });
-  await close(architect, noPr);
+  for (const wp of [service, client, noPr]) await orchestrator.call('dispatch_work_package', { work_package_id: wp });
+  await close(orchestrator, noPr);
   for (const [wp, number, repo, base] of [[service, 720, 'example/service', 'beta'], [client, 721, 'example/client', 'integration']] as const) {
     provider.set(number, pr(number, head('a'), { url: `https://github.com/${repo}/pull/${number}`, baseRefName: base,
       state: 'MERGED', mergedAt: new Date().toISOString(), mergeCommit: { oid: head('a') } }));
-    await architect.call('sync_pr', { work_package_id: wp, url: `https://github.com/${repo}/pull/${number}`, head_sha: head('a') });
+    await orchestrator.call('sync_pr', { work_package_id: wp, url: `https://github.com/${repo}/pull/${number}`, head_sha: head('a') });
   }
   const configRoot = join(factory.home, '.agents', 'splusplus');
   await mkdir(configRoot, { recursive: true });
@@ -122,7 +122,7 @@ test('separate repository deployments preserve live attempt time and no-PR work 
   }
   let current: any;
   await expect.poll(async () => {
-    const response = await architect.inspect('/api/v1/sympp/operator/dashboard/hydrated');
+    const response = await orchestrator.inspect('/api/v1/sympp/operator/dashboard/hydrated');
     current = response.work_request_details.find((detail: any) => detail.work_request.id === request).work_request;
     return current.deployments;
   }).toMatchObject({
@@ -134,59 +134,59 @@ test('separate repository deployments preserve live attempt time and no-PR work 
   expect(current.deployments['example/client'].prod.status).toBe('pending');
   expect(current.deployments['example/client'].prod.at).toBe('2026-10-10T10:30:00Z');
   expect(current.deployments['example/client'].dev).toBeUndefined();
-  const onlyNoPr = await architect.request('No deployed revision');
-  const [investigation] = (await architect.addPackages([contract('No code delivery', { kind: 'investigation' })]));
-  await architect.call('dispatch_work_package', { work_package_id: investigation });
-  await close(architect, investigation);
-  const final = await architect.inspect('/api/v1/sympp/operator/dashboard/hydrated');
+  const onlyNoPr = await orchestrator.request('No deployed revision');
+  const [investigation] = (await orchestrator.addPackages([contract('No code delivery', { kind: 'investigation' })]));
+  await orchestrator.call('dispatch_work_package', { work_package_id: investigation });
+  await close(orchestrator, investigation);
+  const final = await orchestrator.inspect('/api/v1/sympp/operator/dashboard/hydrated');
   expect(final.work_request_details.find((detail: any) => detail.work_request.id === onlyNoPr).work_request.deployments).toBeUndefined();
 });
 
 test('installed Review Suite state for the review id gates qualification', async ({ delivery: { factory, provider } }) => {
-  const architect = await factory.client();
-  const request = await architect.request('Reviewed delivery');
-  const [wp] = (await architect.addPackages([contract('Reviewed change')]));
-  const reviewId = (await architect.call('dispatch_work_package', { work_package_id: wp, review_mode: 'fast' })).work_package.review_id;
+  const orchestrator = await factory.client();
+  const request = await orchestrator.request('Reviewed delivery');
+  const [wp] = (await orchestrator.addPackages([contract('Reviewed change')]));
+  const reviewId = (await orchestrator.call('dispatch_work_package', { work_package_id: wp, review_mode: 'fast' })).work_package.review_id;
   expect(reviewId).toMatch(/^rvw_[0-9a-f]{16}$/);
   provider.set(110, pr(110, head('a')));
 
   // No provider installed: the review state is unknown and names where to look.
-  const unknown = await architect.call('sync_pr', { work_package_id: wp, url: prUrl(110) });
+  const unknown = await orchestrator.call('sync_pr', { work_package_id: wp, url: prUrl(110) });
   expect(unknown.pr_sync.readiness_reasons).toContain('review_unknown');
   expect(unknown.pr_sync.next_action).toMatch(/^review state unknown: check /);
 
   const review = await installReviewSuite(factory.home);
   await review.answer({ error: `unknown review cycle id: ${reviewId}`, status: 'usage_error' }, 2);
-  const notStarted = await architect.call('sync_pr', { work_package_id: wp, url: prUrl(110) });
+  const notStarted = await orchestrator.call('sync_pr', { work_package_id: wp, url: prUrl(110) });
   expect(notStarted.pr_sync.readiness_reasons).toContain('review_not_done');
-  expect((await row(architect, request, wp)).status).toBe('dispatched');
+  expect((await row(orchestrator, request, wp)).status).toBe('dispatched');
 
   await review.answer({ review: reviewId, done: true, status: 'done', reviewed_head: head('b'), accepted_head: head('b'), progress: '1/1' });
-  const otherHead = await architect.call('sync_pr', { work_package_id: wp, url: prUrl(110) });
+  const otherHead = await orchestrator.call('sync_pr', { work_package_id: wp, url: prUrl(110) });
   expect(otherHead.pr_sync.readiness_reasons).toContain('review_not_done');
 
   // Review Suite carries the review to the PR's head when its patch is unchanged.
   await review.answer({ review: reviewId, done: true, status: 'done', reviewed_head: head('b'), accepted_head: head('a'), progress: '1/1' });
-  const done = await architect.call('sync_pr', { work_package_id: wp, url: prUrl(110) });
+  const done = await orchestrator.call('sync_pr', { work_package_id: wp, url: prUrl(110) });
   expect(done.work_package.status).toBe('ready');
   for (const argv of await review.calls()) expect(argv).toEqual(['--id', reviewId, '--show-status', '--json']);
 });
 
 test('large pull requests qualify with only the first page of changed files', async ({ watched: { factory, provider } }) => {
-  const architect = await factory.client();
-  const request = await architect.request('Qualify repository imports');
+  const orchestrator = await factory.client();
+  const request = await orchestrator.request('Qualify repository imports');
   const imports = [
     { number: 120, sha: head('a'), count: 250 },
     { number: 121, sha: head('b'), count: 2162 },
     { number: 122, sha: head('c'), count: 3001 },
   ];
-  const packages = await architect.addPackages(imports.map(({ number }) =>
+  const packages = await orchestrator.addPackages(imports.map(({ number }) =>
     contract(`Import ${number}`, { branch_pattern: `feature/delivery-${number}` })));
   const reviews: Record<string, object> = {};
   const files = Array.from({ length: 100 }, (_, i) => ({ path: `src/import-${i}.ts`, changeType: 'ADDED' }));
   for (const [i, { number, sha, count }] of imports.entries()) {
     const branch = `feature/delivery-${number}`;
-    const { work_package: { review_id: id } } = await architect.call('dispatch_work_package', { work_package_id: packages[i], review_mode: 'fast' });
+    const { work_package: { review_id: id } } = await orchestrator.call('dispatch_work_package', { work_package_id: packages[i], review_mode: 'fast' });
     reviews[id] = { review: id, branch, done: true, status: 'done', accepted_head: sha, reviewed_head: sha };
     provider.set(number, pr(number, sha, { changedFiles: count, files }));
   }
@@ -203,15 +203,15 @@ test('large pull requests qualify with only the first page of changed files', as
   await review.cycles(reviews);
   const results = [];
   for (const [i, { number, sha }] of imports.entries()) {
-    const response = await architect.rpc('tools/call', { name: 'sync_pr', arguments: {
+    const response = await orchestrator.rpc('tools/call', { name: 'sync_pr', arguments: {
       work_request_id: request, work_package_id: packages[i], url: prUrl(number), head_sha: sha,
     } });
     results.push(response.error?.data?.code ?? response.result.structuredContent.pr_sync.status);
   }
   expect(results).toEqual(imports.map(() => 'ready'));
-  expect((await row(architect, request, packages[1])).review_signal.observation_state).toBe('current');
+  expect((await row(orchestrator, request, packages[1])).review_signal.observation_state).toBe('current');
   for (const [i, { count }] of imports.entries()) {
-    const detail = await architect.inspect(`/api/v1/sympp/operator/work-packages/${packages[i]}`);
+    const detail = await orchestrator.inspect(`/api/v1/sympp/operator/work-packages/${packages[i]}`);
     expect(detail.metadata.pr).toMatchObject({ changed_files_count: count, changed_files_available: false, changed_files_count_available: true });
     expect(detail.metadata.pr.changed_files).toHaveLength(100);
   }
@@ -219,34 +219,34 @@ test('large pull requests qualify with only the first page of changed files', as
 
 test('a ready package replays in its existing worktree, switches review mode under a fresh review id and must requalify before merge', async ({ delivery: { factory, provider, root } }) => {
   const local = await repository(root, 'ready-replay');
-  const architect = await factory.client();
-  const request = await architect.request('Continue ready work', 'beta', local.checkout);
-  const [wp] = await architect.addPackages([contract('Finish proof', { branch_pattern: 'feature/delivery-113' })]);
+  const orchestrator = await factory.client();
+  const request = await orchestrator.request('Continue ready work', 'beta', local.checkout);
+  const [wp] = await orchestrator.addPackages([contract('Finish proof', { branch_pattern: 'feature/delivery-113' })]);
   const args = { work_package_id: wp, review_mode: 'fast', target_repo_root: local.checkout };
-  const first = await architect.call('dispatch_work_package', args);
+  const first = await orchestrator.call('dispatch_work_package', args);
   // Initial preparation fetches locally; replay reuses the prepared worktree.
   await git(root, local.checkout, 'remote', 'set-url', 'origin', 'https://github.com/example/service.git');
   const reviewId = first.work_package.review_id;
   const review = await installReviewSuite(factory.home);
   await review.answer({ review: reviewId, done: true, status: 'done', accepted_head: head('a') });
   provider.set(113, pr(113, head('a')));
-  const qualified = await architect.call('sync_pr', { work_package_id: wp, url: prUrl(113) });
+  const qualified = await orchestrator.call('sync_pr', { work_package_id: wp, url: prUrl(113) });
   expect(qualified.work_package.status).toBe('ready');
-  expect((await row(architect, request, wp)).merge_eligibility.eligible).toBe(true);
+  expect((await row(orchestrator, request, wp)).merge_eligibility.eligible).toBe(true);
   // Another mode needs its own review: the old review's pass no longer qualifies the package.
   const deepArgs = { ...args, review_mode: 'deep' };
-  const deep = await architect.call('dispatch_work_package', deepArgs);
+  const deep = await orchestrator.call('dispatch_work_package', deepArgs);
   expect([deep.replay, deep.work_package.status, deep.work_package.review_mode, deep.worktree.path]).toEqual([true, 'dispatched', 'deep', first.worktree.path]);
   const deepId = deep.work_package.review_id;
   expect(deepId).toMatch(/^rvw_[0-9a-f]{16}$/);
   expect(deepId).not.toBe(reviewId);
   expect(await readFile(deep.assignment_file, 'utf8')).toContain(`--id ${deepId} --mode deep`);
-  expect((await architect.call('sync_pr', { work_package_id: wp, url: prUrl(113) })).work_package.status).toBe('dispatched');
+  expect((await orchestrator.call('sync_pr', { work_package_id: wp, url: prUrl(113) })).work_package.status).toBe('dispatched');
   await review.answer({ review: deepId, done: true, status: 'done', accepted_head: head('a') });
-  expect((await architect.call('sync_pr', { work_package_id: wp, url: prUrl(113) })).work_package.status).toBe('ready');
-  await architect.call('set_blocker', { work_package_id: wp, target: unknownRequest('proof'), active: true, summary: 'Required regression proof remains' });
+  expect((await orchestrator.call('sync_pr', { work_package_id: wp, url: prUrl(113) })).work_package.status).toBe('ready');
+  await orchestrator.call('set_blocker', { work_package_id: wp, target: unknownRequest('proof'), active: true, summary: 'Required regression proof remains' });
 
-  const replay = await architect.call('dispatch_work_package', deepArgs);
+  const replay = await orchestrator.call('dispatch_work_package', deepArgs);
   expect(replay.replay).toBe(true);
   expect(replay.work_package.status).toBe('dispatched');
   expect([replay.worktree.path, replay.work_package.review_id, replay.launch_line])
@@ -255,24 +255,24 @@ test('a ready package replays in its existing worktree, switches review mode und
   const assignment = await readFile(replay.assignment_file, 'utf8');
   expect(assignment).toContain('Required regression proof remains');
   expect(assignment).toContain(deepId);
-  const resumed = await row(architect, request, wp);
+  const resumed = await row(orchestrator, request, wp);
   expect(resumed.status).toBe('dispatched');
   expect(resumed.merge_eligibility.eligible).toBe(false);
   expect(resumed.pr_signal.url).toBe(prUrl(113));
   expect(resumed.merge_eligibility.reason_codes).toContain('active_blocker');
   // Clearing the blocker alone cannot restore the old ready status.
-  await architect.call('set_blocker', { work_package_id: wp, target: unknownRequest('proof'), active: false, summary: 'Regression proof accepted' });
-  expect((await row(architect, request, wp)).merge_eligibility.eligible).toBe(false);
-  await architect.call('sync_pr', { work_package_id: wp, url: prUrl(113) });
-  expect((await row(architect, request, wp)).merge_eligibility.eligible).toBe(true);
+  await orchestrator.call('set_blocker', { work_package_id: wp, target: unknownRequest('proof'), active: false, summary: 'Regression proof accepted' });
+  expect((await row(orchestrator, request, wp)).merge_eligibility.eligible).toBe(false);
+  await orchestrator.call('sync_pr', { work_package_id: wp, url: prUrl(113) });
+  expect((await row(orchestrator, request, wp)).merge_eligibility.eligible).toBe(true);
 });
 
 test('linked review successors gate sync and the board without rewriting dispatch or predecessor evidence', async ({ watched: { factory, provider } }) => {
-  const architect = await factory.client();
-  const request = await architect.request('Linked reviews');
+  const orchestrator = await factory.client();
+  const request = await orchestrator.request('Linked reviews');
   const branch = 'feature/delivery-112';
-  const [wp] = await architect.addPackages([contract('Replanned change', { branch_pattern: branch })]);
-  const reviewId = (await architect.call('dispatch_work_package', { work_package_id: wp, review_mode: 'fast' })).work_package.review_id;
+  const [wp] = await orchestrator.addPackages([contract('Replanned change', { branch_pattern: branch })]);
+  const reviewId = (await orchestrator.call('dispatch_work_package', { work_package_id: wp, review_mode: 'fast' })).work_package.review_id;
   const review = await installReviewSuite(factory.home);
   const successor = 'rvw_successor0001';
   const latest = 'rvw_successor0002';
@@ -287,13 +287,13 @@ test('linked review successors gate sync and the board without rewriting dispatc
   // An intermediate done cycle cannot hide an unfinished or stale latest cycle.
   for (const patch of [{ done: false, status: 'created' }, { accepted_head: head('b') }, {}]) {
     await review.cycles({ [reviewId]: predecessor, [successor]: intermediate, [latest]: { ...completed, ...patch } });
-    const result = await architect.call('sync_pr', { work_package_id: wp, url: prUrl(112) });
+    const result = await orchestrator.call('sync_pr', { work_package_id: wp, url: prUrl(112) });
     const ready = Object.keys(patch).length === 0;
     expect(result.pr_sync.readiness_reasons).toEqual(ready ? [] : ['review_not_done']);
     // Three valid commands can exceed the old eight-second observer deadline.
     if (ready) await review.cycles({ [reviewId]: predecessor, [successor]: intermediate, [latest]: completed }, 2_800);
     await factory.tick('sweep');
-    const current = await row(architect, request, wp);
+    const current = await row(orchestrator, request, wp);
     expect(current.status).toBe(ready ? 'ready' : 'dispatched');
     expect(current.merge_eligibility.eligible).toBe(ready);
     expect(current.review_signal).toMatchObject({ evidence_id: latest, mode: 'deep',
@@ -303,23 +303,23 @@ test('linked review successors gate sync and the board without rewriting dispatc
   // Bad links cannot authorize a merge or fall back to an accepted predecessor.
   for (const patch of [{ branch: 'feature/another' }, { superseded_by: { review: reviewId } }]) {
     await review.cycles({ [reviewId]: predecessor, [successor]: intermediate, [latest]: { ...completed, ...patch } });
-    const result = await architect.call('sync_pr', { work_package_id: wp, url: prUrl(112) });
+    const result = await orchestrator.call('sync_pr', { work_package_id: wp, url: prUrl(112) });
     expect(result.pr_sync.readiness_reasons).toContain('review_unknown');
     await factory.tick('sweep');
-    expect((await row(architect, request, wp)).merge_eligibility.eligible).toBe(false);
+    expect((await row(orchestrator, request, wp)).merge_eligibility.eligible).toBe(false);
   }
   // Every sync and watcher read still starts at the immutable dispatch id.
   expect((await review.calls()).filter((argv: string[]) => argv[1] === reviewId).length).toBe(10);
 });
 
 test('ordinary PR handoff observes pending qualification then reconciles an exact external merge once', async ({ delivery: { factory, provider } }) => {
-  const architect = await factory.client();
-  const request = await architect.request('Qualified delivery');
-  const [wp] = (await architect.addPackages([contract('Service change')]));
-  const dispatch = await architect.call('dispatch_work_package', { work_package_id: wp, future_field: 'ignored' });
+  const orchestrator = await factory.client();
+  const request = await orchestrator.request('Qualified delivery');
+  const [wp] = (await orchestrator.addPackages([contract('Service change')]));
+  const dispatch = await orchestrator.call('dispatch_work_package', { work_package_id: wp, future_field: 'ignored' });
   expect(dispatch.work_package.status).toBe('dispatched');
-  const detail = () => architect.inspect(`/api/v1/sympp/operator/work-packages/${wp}`);
-  const completion = async () => (await architect.inspect(`/api/v1/sympp/operator/work-requests/${request}`)).work_request.completed_at;
+  const detail = () => orchestrator.inspect(`/api/v1/sympp/operator/work-packages/${wp}`);
+  const completion = async () => (await orchestrator.inspect(`/api/v1/sympp/operator/work-requests/${request}`)).work_request.completed_at;
   expect(await completion()).toBeNull();
 
   // GitHub CLI includes the new path of each rename.
@@ -331,23 +331,23 @@ test('ordinary PR handoff observes pending qualification then reconciles an exac
     ...fileListing,
     statusCheckRollup: [{ status: 'IN_PROGRESS', conclusion: null }], reviewDecision: 'REVIEW_REQUIRED', mergeStateStatus: 'BLOCKED',
   }));
-  const tools = await architect.rpc('tools/list', {});
+  const tools = await orchestrator.rpc('tools/list', {});
   const syncSchema = tools.result.tools.find((tool: any) => tool.name === 'sync_pr').inputSchema;
   expect(syncSchema.properties.head_sha.type).toBe('string');
   expect(syncSchema.required).not.toContain('head_sha');
-  await architect.call('sync_pr', { work_package_id: wp, url: prUrl(101) });
+  await orchestrator.call('sync_pr', { work_package_id: wp, url: prUrl(101) });
   const waiting = await detail();
   expect(waiting.metadata.pr.check_summary.status).toBe('pending');
   expect(waiting.metadata.pr.review_state.status).toBe('review_required');
-  expect(((await row(architect, request, wp)).delivery?.outcome ?? null)).toBeNull();
+  expect(((await row(orchestrator, request, wp)).delivery?.outcome ?? null)).toBeNull();
   expect(await completion()).toBeNull();
   // Pending CI keeps the package dispatched until its checks pass.
-  const pending = await row(architect, request, wp);
+  const pending = await row(orchestrator, request, wp);
   expect(pending.status).toBe('dispatched');
   expect(pending.merge_eligibility.next_action).toBe('wait');
 
   provider.set(101, pr(101, head('a'), fileListing));
-  await architect.call('sync_pr', { work_package_id: wp, number: 101, repository: 'example/service' });
+  await orchestrator.call('sync_pr', { work_package_id: wp, number: 101, repository: 'example/service' });
   const qualified = await detail();
   expect(qualified.metadata.pr).toMatchObject({ changed_files_count: 70, changed_files_available: true });
   expect(qualified.metadata.pr.changed_files).toHaveLength(70);
@@ -357,30 +357,30 @@ test('ordinary PR handoff observes pending qualification then reconciles an exac
   expect(qualified.metadata.pr.head_sha).toBe(head('a'));
   expect(qualified.metadata.pr.head_changed_at).toBe(waiting.metadata.pr.head_changed_at);
   expect(qualified.metadata.pr.checks_changed_at).not.toBe(waiting.metadata.pr.checks_changed_at);
-  await sync(architect, wp, 101, head('a'));
+  await sync(orchestrator, wp, 101, head('a'));
   const repeated = await detail();
   expect(repeated.metadata.pr.head_changed_at).toBe(qualified.metadata.pr.head_changed_at);
   expect(repeated.metadata.pr.checks_changed_at).toBe(qualified.metadata.pr.checks_changed_at);
-  const ready = await row(architect, request, wp);
+  const ready = await row(orchestrator, request, wp);
   expect(ready.status).toBe('ready');
   expect(ready.merge_eligibility.eligible).toBe(true);
   expect(await completion()).toBeNull();
 
   const mergeTime = new Date().toISOString();
   provider.set(101, pr(101, head('a'), { ...fileListing, state: 'MERGED', mergedAt: mergeTime, mergeCommit: { oid: head('f') } }));
-  await architect.call('sync_pr', { work_package_id: wp, url: prUrl(101) });
-  const delivered = await row(architect, request, wp);
+  await orchestrator.call('sync_pr', { work_package_id: wp, url: prUrl(101) });
+  const delivered = await row(orchestrator, request, wp);
   expect(delivered.status).toBe('ended');
   expect(delivered.delivery.outcome).toBe('pr_merged');
   expect(delivered.delivery.pr_number).toBe(101);
   expect(delivered.delivery.merge_commit_sha).toBe(head('f'));
   expect(Date.parse(delivered.delivery.pr_merged_at)).toBe(Date.parse(mergeTime));
   expect(await completion()).toBeTruthy();
-  const recorded = await progress(architect, wp);
-  const replay = await architect.call('sync_pr', { work_package_id: wp });
+  const recorded = await progress(orchestrator, wp);
+  const replay = await orchestrator.call('sync_pr', { work_package_id: wp });
   expect(replay.pr_sync.status).toBe('already_merged');
-  expect((await row(architect, request, wp)).delivery).toEqual(delivered.delivery);
-  expect(await progress(architect, wp)).toEqual(recorded);
+  expect((await row(orchestrator, request, wp)).delivery).toEqual(delivered.delivery);
+  expect(await progress(orchestrator, wp)).toEqual(recorded);
   const calls = provider.calls.filter(({ argv }) => argv[0] === 'pr');
   expect(calls.length).toBeGreaterThan(0);
   for (const { argv } of calls) {
@@ -390,37 +390,37 @@ test('ordinary PR handoff observes pending qualification then reconciles an exac
 });
 
 test('provider errors and incomplete or wrong-head evidence cannot complete a dispatched package', async ({ delivery: { factory, provider } }) => {
-  const architect = await factory.client();
-  const request = await architect.request('Untrusted delivery evidence');
-  const [wp] = (await architect.addPackages([contract('Evidence refusal')]));
-  await architect.call('dispatch_work_package', { work_package_id: wp });
+  const orchestrator = await factory.client();
+  const request = await orchestrator.request('Untrusted delivery evidence');
+  const [wp] = (await orchestrator.addPackages([contract('Evidence refusal')]));
+  await orchestrator.call('dispatch_work_package', { work_package_id: wp });
   const handoff = { work_package_id: wp, url: prUrl(102), head_sha: head('a') };
-  await architect.reject('sync_pr', { ...handoff, url: 'https://example.invalid/not-a-pr' }, 'invalid_pr_url');
+  await orchestrator.reject('sync_pr', { ...handoff, url: 'https://example.invalid/not-a-pr' }, 'invalid_pr_url');
   for (const [stdout, exitCode, reason] of [
     ['HTTP 401 private synthetic diagnostics', 1, 'gh_unauthorized'], ['HTTP 404 private synthetic diagnostics', 1, 'gh_not_found'],
     ['no such file private synthetic diagnostics', 1, 'gh_unavailable'], ['unexpected private synthetic diagnostics', 2, 'request_failed'],
     ['not JSON', 0, 'invalid_github_response'], ['[]', 0, 'invalid_github_response'],
   ] as const) {
     provider.replies.set(102, { stdout, exitCode });
-    const response = await architect.rpc('tools/call', { name: 'sync_pr', arguments: handoff });
+    const response = await orchestrator.rpc('tools/call', { name: 'sync_pr', arguments: handoff });
     expect(response.error?.data?.code).toBe(reason);
     expect(provider.calls.at(-1)?.reply.exitCode).toBe(exitCode);
     expect(JSON.stringify(response)).not.toContain('private synthetic diagnostics');
-    expect(((await row(architect, request, wp)).delivery?.outcome ?? null)).toBeNull();
+    expect(((await row(orchestrator, request, wp)).delivery?.outcome ?? null)).toBeNull();
   }
   for (const patch of [
     { headRefOid: null }, { headRefOid: head('b') }, { baseRefName: 'other' },
     { statusCheckRollup: {} }, { url: prUrl(999), number: 999 },
   ]) {
     provider.set(102, pr(102, head('a'), patch));
-    const rejected = await architect.rpc('tools/call', { name: 'sync_pr', arguments: handoff });
+    const rejected = await orchestrator.rpc('tools/call', { name: 'sync_pr', arguments: handoff });
     expect(rejected.error).toBeTruthy();
-    expect((await row(architect, request, wp)).status).toBe('dispatched');
-    expect(((await row(architect, request, wp)).delivery?.outcome ?? null)).toBeNull();
+    expect((await row(orchestrator, request, wp)).status).toBe('dispatched');
+    expect(((await row(orchestrator, request, wp)).delivery?.outcome ?? null)).toBeNull();
   }
   provider.set(102, pr(102, head('a'), { changedFiles: undefined, files: [{ path: 'src/new.ts', changeType: 'RENAMED', previous_filename: 'src/old.ts' }], additional_field: true }));
-  await sync(architect, wp, 102, head('a'));
-  const initial = await architect.inspect(`/api/v1/sympp/operator/work-packages/${wp}`);
+  await sync(orchestrator, wp, 102, head('a'));
+  const initial = await orchestrator.inspect(`/api/v1/sympp/operator/work-packages/${wp}`);
   expect(initial.metadata.pr.changed_files[0].previous_path).toBe('src/old.ts');
   expect(initial.metadata.pr.changed_files_count).toBe(1);
   provider.set(102, pr(102, head('a'), {
@@ -428,38 +428,38 @@ test('provider errors and incomplete or wrong-head evidence cannot complete a di
     files: [{ path: '', changeType: 'MODIFIED' }],
     statusCheckRollup: [{ status: 'COMPLETED', conclusion: 'STARTUP_FAILURE' }],
   }));
-  await sync(architect, wp, 102, head('a'));
-  const failed = await architect.inspect(`/api/v1/sympp/operator/work-packages/${wp}`);
+  await sync(orchestrator, wp, 102, head('a'));
+  const failed = await orchestrator.inspect(`/api/v1/sympp/operator/work-packages/${wp}`);
   expect(failed.metadata.pr.check_summary.status).toBe('failing');
   expect(failed.metadata.pr.merge_state).toEqual({ merged: false, status: 'closed' });
   expect(failed.metadata.pr).toMatchObject({ changed_files: [], changed_files_count: 1, changed_files_available: false });
-  expect(((await row(architect, request, wp)).delivery?.outcome ?? null)).toBeNull();
+  expect(((await row(orchestrator, request, wp)).delivery?.outcome ?? null)).toBeNull();
   for (const missing of [{ mergedAt: new Date().toISOString(), mergeCommit: null }, { mergedAt: null, mergeCommit: { oid: head('f') } }]) {
     provider.set(102, pr(102, head('a'), { state: 'MERGED', ...missing }));
-    await architect.reject('sync_pr', { work_package_id: wp }, 'missing_strong_pr_evidence');
-    expect(((await row(architect, request, wp)).delivery?.outcome ?? null)).toBeNull();
+    await orchestrator.reject('sync_pr', { work_package_id: wp }, 'missing_strong_pr_evidence');
+    expect(((await row(orchestrator, request, wp)).delivery?.outcome ?? null)).toBeNull();
   }
-  expect((await architect.inspect(`/api/v1/sympp/operator/work-requests/${request}`)).work_request.completed_at).toBeNull();
+  expect((await orchestrator.inspect(`/api/v1/sympp/operator/work-requests/${request}`)).work_request.completed_at).toBeNull();
   // An explicitly supplied head still refuses a mismatch, including after merge.
   provider.set(102, pr(102, head('b'), { state: 'MERGED', mergedAt: new Date().toISOString(), mergeCommit: { oid: head('f') } }));
-  await architect.reject('sync_pr', handoff, 'provider_head_mismatch');
-  await architect.reject('sync_pr', { work_package_id: wp, head_sha: head('a') }, 'provider_head_mismatch');
-  expect(((await row(architect, request, wp)).delivery?.outcome ?? null)).toBeNull();
+  await orchestrator.reject('sync_pr', handoff, 'provider_head_mismatch');
+  await orchestrator.reject('sync_pr', { work_package_id: wp, head_sha: head('a') }, 'provider_head_mismatch');
+  expect(((await row(orchestrator, request, wp)).delivery?.outcome ?? null)).toBeNull();
   // GitHub's merge evidence closes the attached PR even when the handoff head is old.
-  expect((await architect.call('sync_pr', { work_package_id: wp })).pr_sync.status).toBe('merged');
-  expect((await row(architect, request, wp)).status).toBe('ended');
-  expect(((await row(architect, request, wp)).delivery?.outcome ?? null)).toBe('pr_merged');
-  expect((await architect.call('sync_pr', { work_package_id: wp })).pr_sync.status).toBe('already_merged');
+  expect((await orchestrator.call('sync_pr', { work_package_id: wp })).pr_sync.status).toBe('merged');
+  expect((await row(orchestrator, request, wp)).status).toBe('ended');
+  expect(((await row(orchestrator, request, wp)).delivery?.outcome ?? null)).toBe('pr_merged');
+  expect((await orchestrator.call('sync_pr', { work_package_id: wp })).pr_sync.status).toBe('already_merged');
 });
 
 test('typed no-PR closeout resolves blockers once and terminal packages cannot reactivate', async ({ delivery: { factory } }) => {
-  const architect = await factory.client();
-  const request = await architect.request('No code needed');
-  const [wp, abandoned, remaining] = (await architect.addPackages([contract('Findings', { repo: 'example/client', base_branch: 'integration' }), contract('Unstarted attempt'), contract('Remaining work')]));
+  const orchestrator = await factory.client();
+  const request = await orchestrator.request('No code needed');
+  const [wp, abandoned, remaining] = (await orchestrator.addPackages([contract('Findings', { repo: 'example/client', base_branch: 'integration' }), contract('Unstarted attempt'), contract('Remaining work')]));
   for (const id of [wp, abandoned]) {
-    await architect.call('dispatch_work_package', { work_package_id: id });
-    await architect.call('set_blocker', { work_package_id: id, target: unknownRequest('prerequisite'), active: true, summary: 'An explicit prerequisite is missing.' });
-    expect(await blockerActive(architect, id)).toBe(true);
+    await orchestrator.call('dispatch_work_package', { work_package_id: id });
+    await orchestrator.call('set_blocker', { work_package_id: id, target: unknownRequest('prerequisite'), active: true, summary: 'An explicit prerequisite is missing.' });
+    expect(await blockerActive(orchestrator, id)).toBe(true);
   }
   // Merges are recorded from GitHub; close_work_package ends a package without one.
   for (const [args, reason] of [
@@ -472,76 +472,76 @@ test('typed no-PR closeout resolves blockers once and terminal packages cannot r
     [{ outcome: 'completed_no_pr', evidence: 'Done.', rationale: 'Not used.' }, 'argument_not_used'],
     [{ outcome: 'completed_no_pr', evidence: 'Done.', pr_url: prUrl(105) }, 'unexpected_argument'],
   ] as const) {
-    const refused = await architect.reject('close_work_package', { work_package_id: wp, ...args }, reason);
+    const refused = await orchestrator.reject('close_work_package', { work_package_id: wp, ...args }, reason);
     expect(refused).toMatchObject({ state: 'dispatched', next_action: 'fix_arguments' });
     expect(typeof refused.message).toBe('string');
-    expect(((await row(architect, request, wp)).delivery?.outcome ?? null)).toBeNull();
-    expect(await blockerActive(architect, wp)).toBe(true);
+    expect(((await row(orchestrator, request, wp)).delivery?.outcome ?? null)).toBeNull();
+    expect(await blockerActive(orchestrator, wp)).toBe(true);
   }
-  await architect.call('dispatch_work_package', { work_package_id: remaining });
-  expect(((await row(architect, request, remaining)).delivery?.outcome ?? null)).toBeNull();
-  const result = await close(architect, wp);
-  const scoped = await row(architect, request, wp);
+  await orchestrator.call('dispatch_work_package', { work_package_id: remaining });
+  expect(((await row(orchestrator, request, remaining)).delivery?.outcome ?? null)).toBeNull();
+  const result = await close(orchestrator, wp);
+  const scoped = await row(orchestrator, request, wp);
   expect(scoped.repo).toBe('example/client');
   expect(scoped.base_branch).toBe('integration');
-  expect((await architect.call('read_work_request', { work_request_id: request, view: 'request' })).work_request.base_branch).toBe('beta');
-  const recorded = await progress(architect, wp);
-  expect((await close(architect, wp)).work_package_delivery.id).toBe(result.work_package_delivery.id);
-  expect(await progress(architect, wp)).toEqual(recorded);
-  const conflict = await architect.reject('close_work_package', { work_package_id: wp, outcome: 'completed_no_pr', evidence: 'Replace original evidence' }, 'delivery_outcome_conflict');
+  expect((await orchestrator.call('read_work_request', { work_request_id: request, view: 'request' })).work_request.base_branch).toBe('beta');
+  const recorded = await progress(orchestrator, wp);
+  expect((await close(orchestrator, wp)).work_package_delivery.id).toBe(result.work_package_delivery.id);
+  expect(await progress(orchestrator, wp)).toEqual(recorded);
+  const conflict = await orchestrator.reject('close_work_package', { work_package_id: wp, outcome: 'completed_no_pr', evidence: 'Replace original evidence' }, 'delivery_outcome_conflict');
   expect(conflict).toMatchObject({ outcome: 'completed_no_pr', state: 'ended', next_action: 'none' });
-  expect((await row(architect, request, wp)).delivery).toEqual(scoped.delivery);
-  await close(architect, abandoned, 'abandoned', { rationale: 'No implementation was started.' });
+  expect((await row(orchestrator, request, wp)).delivery).toEqual(scoped.delivery);
+  await close(orchestrator, abandoned, 'abandoned', { rationale: 'No implementation was started.' });
   for (const [id, status] of [[wp, 'ended'], [abandoned, 'ended']]) {
-    const before = await row(architect, request, id);
+    const before = await row(orchestrator, request, id);
     expect(before.status).toBe(status);
-    expect(await blockerActive(architect, id)).toBe(false);
-    await architect.reject('set_blocker', { work_package_id: id, target: unknownRequest('prerequisite'), active: false, summary: 'Already resolved.' }, 'work_package_ended');
-    expect((await row(architect, request, id)).status).toBe(status);
-    await architect.reject('edit_plan', { ops: [{ op: 'update_package', work_package_id: id, expected_revision: 1, patch: { title: 'Reactivate' } }] }, 'work_package_ended');
-    await architect.reject('close_work_package', { work_package_id: id, outcome: 'skipped' }, 'delivery_outcome_conflict');
-    expect((await row(architect, request, id)).delivery).toEqual(before.delivery);
+    expect(await blockerActive(orchestrator, id)).toBe(false);
+    await orchestrator.reject('set_blocker', { work_package_id: id, target: unknownRequest('prerequisite'), active: false, summary: 'Already resolved.' }, 'work_package_ended');
+    expect((await row(orchestrator, request, id)).status).toBe(status);
+    await orchestrator.reject('edit_plan', { ops: [{ op: 'update_package', work_package_id: id, expected_revision: 1, patch: { title: 'Reactivate' } }] }, 'work_package_ended');
+    await orchestrator.reject('close_work_package', { work_package_id: id, outcome: 'skipped' }, 'delivery_outcome_conflict');
+    expect((await row(orchestrator, request, id)).delivery).toEqual(before.delivery);
   }
-  await close(architect, remaining);
+  await close(orchestrator, remaining);
   // An abandoned required scope is still unresolved, even though all statuses are terminal.
-  expect((await architect.inspect(`/api/v1/sympp/operator/work-requests/${request}`)).work_request.completed_at).toBeNull();
+  expect((await orchestrator.inspect(`/api/v1/sympp/operator/work-requests/${request}`)).work_request.completed_at).toBeNull();
 });
 
 test('blocked handoff accepts new PR and head observations without reviving an older candidate', async ({ delivery: { factory, provider } }) => {
-  const architect = await factory.client();
-  const request = await architect.request('Replacement PR observation');
-  const [wp] = (await architect.addPackages([contract('Changing candidate')]));
-  await architect.call('dispatch_work_package', { work_package_id: wp });
-  await architect.call('set_blocker', { work_package_id: wp, target: unknownRequest('scope'), active: true, summary: 'Resolve scope before accepting handoff.' });
+  const orchestrator = await factory.client();
+  const request = await orchestrator.request('Replacement PR observation');
+  const [wp] = (await orchestrator.addPackages([contract('Changing candidate')]));
+  await orchestrator.call('dispatch_work_package', { work_package_id: wp });
+  await orchestrator.call('set_blocker', { work_package_id: wp, target: unknownRequest('scope'), active: true, summary: 'Resolve scope before accepting handoff.' });
   let priorHeadChanged: string | undefined;
   for (const [number, sha] of [[103, head('a')], [103, head('b')], [104, head('c')], [104, head('a')]] as const) {
     provider.set(number, pr(number, sha));
-    const waiting = await sync(architect, wp, number, sha);
+    const waiting = await sync(orchestrator, wp, number, sha);
     expect(waiting.pr_sync.readiness_reasons).toContain('no_active_blockers');
-    const detail = await architect.inspect(`/api/v1/sympp/operator/work-packages/${wp}`);
+    const detail = await orchestrator.inspect(`/api/v1/sympp/operator/work-packages/${wp}`);
     expect(detail.metadata.pr.head_sha).toBe(sha);
     expect(detail.metadata.pr.number).toBe(number);
     expect(detail.metadata.pr.head_changed_at).not.toBe(priorHeadChanged);
     priorHeadChanged = detail.metadata.pr.head_changed_at;
-    expect(((await row(architect, request, wp)).delivery?.outcome ?? null)).toBeNull();
+    expect(((await row(orchestrator, request, wp)).delivery?.outcome ?? null)).toBeNull();
   }
-  await architect.call('set_blocker', { work_package_id: wp, target: unknownRequest('scope'), active: false, summary: 'Scope accepted; continue handoff.' });
-  expect((await sync(architect, wp, 104, head('a'))).pr_sync.readiness_reasons).toEqual([]);
-  expect((await row(architect, request, wp)).merge_eligibility.eligible).toBe(true);
+  await orchestrator.call('set_blocker', { work_package_id: wp, target: unknownRequest('scope'), active: false, summary: 'Scope accepted; continue handoff.' });
+  expect((await sync(orchestrator, wp, 104, head('a'))).pr_sync.readiness_reasons).toEqual([]);
+  expect((await row(orchestrator, request, wp)).merge_eligibility.eligible).toBe(true);
   provider.set(103, pr(103, head('b'), { state: 'MERGED', mergedAt: new Date().toISOString(), mergeCommit: { oid: head('e') } }));
-  await architect.reject('sync_pr', { work_package_id: wp, url: prUrl(103) }, 'pr_reference_mismatch');
-  await architect.reject('sync_pr', { work_package_id: wp }, 'pr_not_merged');
+  await orchestrator.reject('sync_pr', { work_package_id: wp, url: prUrl(103) }, 'pr_reference_mismatch');
+  await orchestrator.reject('sync_pr', { work_package_id: wp }, 'pr_not_merged');
   expect(provider.calls.at(-1)?.argv[2]).toBe('104');
-  expect(((await row(architect, request, wp)).delivery?.outcome ?? null)).toBeNull();
+  expect(((await row(orchestrator, request, wp)).delivery?.outcome ?? null)).toBeNull();
   provider.set(104, pr(104, head('a'), { state: 'MERGED', mergedAt: new Date().toISOString(), mergeCommit: { oid: head('f') } }));
-  await architect.call('sync_pr', { work_package_id: wp });
-  expect((await row(architect, request, wp)).delivery.pr_number).toBe(104);
-  await architect.reject('set_blocker', { work_package_id: wp, target: unknownRequest('scope'), active: false, summary: 'Late resolution.' }, 'work_package_ended');
-  expect((await row(architect, request, wp)).status).toBe('ended');
-  expect((await architect.inspect(`/api/v1/sympp/operator/work-requests/${request}`)).work_request.completed_at).toBeTruthy();
+  await orchestrator.call('sync_pr', { work_package_id: wp });
+  expect((await row(orchestrator, request, wp)).delivery.pr_number).toBe(104);
+  await orchestrator.reject('set_blocker', { work_package_id: wp, target: unknownRequest('scope'), active: false, summary: 'Late resolution.' }, 'work_package_ended');
+  expect((await row(orchestrator, request, wp)).status).toBe('ended');
+  expect((await orchestrator.inspect(`/api/v1/sympp/operator/work-requests/${request}`)).work_request.completed_at).toBeTruthy();
   await factory.stop();
   let disconnected: unknown;
-  try { await architect.rpc('tools/list'); } catch (error) { disconnected = error; }
+  try { await orchestrator.rpc('tools/list'); } catch (error) { disconnected = error; }
   expect(disconnected).toBeTruthy();
   const receipts = (await readFile(factory.receipt, 'utf8')).trim().split('\n').map((line) => JSON.parse(line));
   expect(receipts.at(-2).phase).toBe('request');
@@ -551,57 +551,57 @@ test('blocked handoff accepts new PR and head observations without reviving an o
 });
 
 
-test('architect integration holds gate a ready PR without reopening work or changing reviewed evidence', async ({ delivery: { factory, provider } }) => {
-  const architect = await factory.client();
-  const request = await architect.request('Final integration authority');
-  const [wp, sibling] = (await architect.addPackages([contract('Held delivery'), contract('Independent delivery')]));
+test('orchestrator integration holds gate a ready PR without reopening work or changing reviewed evidence', async ({ delivery: { factory, provider } }) => {
+  const orchestrator = await factory.client();
+  const request = await orchestrator.request('Final integration authority');
+  const [wp, sibling] = (await orchestrator.addPackages([contract('Held delivery'), contract('Independent delivery')]));
   for (const [id, number, sha] of [[wp, 801, head('a')], [sibling, 802, head('b')]] as const) {
-    await architect.call('dispatch_work_package', { work_package_id: id });
+    await orchestrator.call('dispatch_work_package', { work_package_id: id });
     provider.set(number, pr(number, sha));
-    await sync(architect, id, number, sha);
+    await sync(orchestrator, id, number, sha);
   }
-  const before = await row(architect, request, wp);
+  const before = await row(orchestrator, request, wp);
   expect(before.status).toBe('ready');
   expect(before.merge_eligibility.eligible).toBe(true);
-  const metadata = (await architect.inspect(`/api/v1/sympp/operator/work-packages/${wp}`)).metadata;
+  const metadata = (await orchestrator.inspect(`/api/v1/sympp/operator/work-packages/${wp}`)).metadata;
   const hold = { work_package_id: wp, target: unknownRequest('integration-authority'), active: true, summary: 'Integration requires a final human decision.' };
-  await architect.reject('set_blocker', { ...hold, target: { kind: 'pr', id: 'Example/Service#801' } }, 'blocker_cycle');
+  await orchestrator.reject('set_blocker', { ...hold, target: { kind: 'pr', id: 'Example/Service#801' } }, 'blocker_cycle');
   const outsider = await factory.client();
   await outsider.request('Unrelated authority');
   expect((await outsider.rpc('tools/call', { name: 'set_blocker', arguments: hold })).error).toBeTruthy();
-  expect((await row(architect, request, wp)).merge_eligibility.eligible).toBe(true);
+  expect((await row(orchestrator, request, wp)).merge_eligibility.eligible).toBe(true);
   for (const target of [{ kind: 'work_request', id: ' ' }, { kind: 'free_text', id: 'unknown' }, { kind: 'pr', id: 'example/service#0' }]) {
-    await architect.reject('set_blocker', { ...hold, target }, 'invalid_blocker_target');
+    await orchestrator.reject('set_blocker', { ...hold, target }, 'invalid_blocker_target');
   }
-  expect((await architect.call('set_blocker', hold)).changed).toBe(true);
-  expect((await architect.call('set_blocker', hold)).changed).toBe(false);
-  const held = (await architect.board(request)).work_packages.find((entry: any) => entry.id === wp);
+  expect((await orchestrator.call('set_blocker', hold)).changed).toBe(true);
+  expect((await orchestrator.call('set_blocker', hold)).changed).toBe(false);
+  const held = (await orchestrator.board(request)).work_packages.find((entry: any) => entry.id === wp);
   expect(held.status).toBe('ready');
   expect(held.merge_eligibility.eligible).toBe(false);
   expect(held.merge_eligibility.reason_codes).toContain('active_blocker');
   expect(held.merge_eligibility.next_action).toBe('wait');
   expect(held.blocker_ids).toEqual(['work_request:' + hold.target.id]);
-  expect((await row(architect, request, sibling)).merge_eligibility.eligible).toBe(true);
-  expect((await architect.inspect(`/api/v1/sympp/operator/work-packages/${wp}`)).metadata).toEqual(metadata);
+  expect((await row(orchestrator, request, sibling)).merge_eligibility.eligible).toBe(true);
+  expect((await orchestrator.inspect(`/api/v1/sympp/operator/work-packages/${wp}`)).metadata).toEqual(metadata);
   const resolution = { work_package_id: wp, target: hold.target, active: false, summary: 'Integration authorized.' };
-  expect((await row(architect, request, wp)).merge_eligibility.eligible).toBe(false);
-  expect((await architect.call('set_blocker', resolution)).changed).toBe(true);
-  expect((await architect.call('set_blocker', resolution)).changed).toBe(false);
-  expect((await row(architect, request, wp)).merge_eligibility.eligible).toBe(true);
-  expect((await row(architect, request, wp)).status).toBe('ready');
-  expect((await architect.inspect(`/api/v1/sympp/operator/work-packages/${wp}`)).metadata).toEqual(metadata);
+  expect((await row(orchestrator, request, wp)).merge_eligibility.eligible).toBe(false);
+  expect((await orchestrator.call('set_blocker', resolution)).changed).toBe(true);
+  expect((await orchestrator.call('set_blocker', resolution)).changed).toBe(false);
+  expect((await row(orchestrator, request, wp)).merge_eligibility.eligible).toBe(true);
+  expect((await row(orchestrator, request, wp)).status).toBe('ready');
+  expect((await orchestrator.inspect(`/api/v1/sympp/operator/work-packages/${wp}`)).metadata).toEqual(metadata);
   provider.set(801, pr(801, head('a'), { state: 'MERGED', mergedAt: new Date().toISOString(), mergeCommit: { oid: head('f') } }));
-  await architect.call('sync_pr', { work_package_id: wp });
-  expect((await row(architect, request, wp)).status).toBe('ended');
-  await architect.reject('set_blocker', hold, 'work_package_ended');
-  expect(await blockerActive(architect, wp)).toBe(false);
+  await orchestrator.call('sync_pr', { work_package_id: wp });
+  expect((await row(orchestrator, request, wp)).status).toBe('ended');
+  await orchestrator.reject('set_blocker', hold, 'work_package_ended');
+  expect(await blockerActive(orchestrator, wp)).toBe(false);
 });
 
-test('the watcher wakes a busy architect once for merged and closed PR blockers', async ({ watched: { factory, provider, restart } }) => {
-  const architect = await factory.client();
-  provider.terminal({ address: architect.terminal!, state: 'live', status: 'working' });
-  const request = await architect.request('External prerequisites');
-  const [wp, replanning] = await architect.addPackages([contract('Dependent work'), contract('Needs replanning')]);
+test('the watcher wakes a busy orchestrator once for merged and closed PR blockers', async ({ watched: { factory, provider, restart } }) => {
+  const orchestrator = await factory.client();
+  provider.terminal({ address: orchestrator.terminal!, state: 'live', status: 'working' });
+  const request = await orchestrator.request('External prerequisites');
+  const [wp, replanning] = await orchestrator.addPackages([contract('Dependent work'), contract('Needs replanning')]);
   const target = (number: number) => ({ kind: 'pr', id: `example/client#${number}` });
   const observe = (number: number, state: 'OPEN' | 'CLOSED' | 'MERGED') => provider.set(number, pr(number, head('a'), {
     url: `https://github.com/example/client/pull/${number}`, state,
@@ -612,11 +612,11 @@ test('the watcher wakes a busy architect once for merged and closed PR blockers'
   observe(974, 'OPEN');
 
   const declaration = { work_package_id: wp, target: { kind: 'pr', id: 'Example/Client#971' }, active: true, summary: 'Wait for the shared change.' };
-  expect((await architect.call('set_blocker', declaration)).blocker).toMatchObject({ id: 'pr:example/client#971', target: target(971), state: 'waiting', unknown: false });
+  expect((await orchestrator.call('set_blocker', declaration)).blocker).toMatchObject({ id: 'pr:example/client#971', target: target(971), state: 'waiting', unknown: false });
   const impossible = { ...declaration, work_package_id: replanning, target: target(974) };
-  await architect.call('set_blocker', impossible);
-  await architect.call('set_report', { parking: { targets: [target(972), target(973)] } });
-  const initial = await architect.board(request);
+  await orchestrator.call('set_blocker', impossible);
+  await orchestrator.call('set_report', { parking: { targets: [target(972), target(973)] } });
+  const initial = await orchestrator.board(request);
   expect(initial.blockers).toMatchObject([
     { target: target(972), state: 'waiting' }, { target: target(973), state: 'cleared', next_action: 'dispatch' },
     { target: target(971), work_package_id: wp, state: 'waiting' },
@@ -626,8 +626,8 @@ test('the watcher wakes a busy architect once for merged and closed PR blockers'
   provider.unreadable.add(971);
   await factory.tick('sweep');
   expect(provider.sent).toEqual([]);
-  expect(await blockerActive(architect, wp)).toBe(true);
-  expect((await architect.board(request)).blockers.find((blocker: any) => blocker.work_package_id === wp))
+  expect(await blockerActive(orchestrator, wp)).toBe(true);
+  expect((await orchestrator.board(request)).blockers.find((blocker: any) => blocker.work_package_id === wp))
     .toMatchObject({ state: 'waiting', unknown: true, next_action: 'wait' });
 
   provider.unreadable.delete(971);
@@ -635,10 +635,10 @@ test('the watcher wakes a busy architect once for merged and closed PR blockers'
   observe(972, 'CLOSED');
   observe(974, 'CLOSED');
   const restored = await restart();
-  const reader = await restored.client(architect.terminal);
+  const reader = await restored.client(orchestrator.terminal);
   await restored.tick('sweep');
   const wake = [
-    '--raw', architect.terminal,
+    '--raw', orchestrator.terminal,
     `<sympp> ${request} example/client#971 cleared. Dispatch. | ${request} example/client#972 impossible. Replan. | ${request} example/client#974 impossible. Replan.</sympp>`,
   ];
   expect(provider.sent).toEqual([wake]);
@@ -672,7 +672,7 @@ test('the watcher wakes a busy architect once for merged and closed PR blockers'
 
   // Reopening gives the PR a new transition. A nonzero send result may still
   // have submitted text, so it does not get a second attempt.
-  const replan = ['--raw', architect.terminal, `<sympp> ${request} example/client#972 impossible. Replan.</sympp>`];
+  const replan = ['--raw', orchestrator.terminal, `<sympp> ${request} example/client#972 impossible. Replan.</sympp>`];
   observe(972, 'OPEN');
   await restarted.tick('sweep');
   observe(972, 'CLOSED');
@@ -696,46 +696,46 @@ test('the watcher wakes a busy architect once for merged and closed PR blockers'
   expect(provider.sent).toEqual([wake, replan]);
 });
 
-test('a package plan edge wakes the architect when its prerequisite delivers', async ({ watched: { factory, provider } }) => {
-  const architect = await factory.client();
-  const request = await architect.request('Package prerequisite');
-  const [prerequisite, dependent] = await architect.addPackages([contract('Prerequisite'), contract('Dependent work')]);
-  const blocker = await architect.call('set_blocker', {
+test('a package plan edge wakes the orchestrator when its prerequisite delivers', async ({ watched: { factory, provider } }) => {
+  const orchestrator = await factory.client();
+  const request = await orchestrator.request('Package prerequisite');
+  const [prerequisite, dependent] = await orchestrator.addPackages([contract('Prerequisite'), contract('Dependent work')]);
+  const blocker = await orchestrator.call('set_blocker', {
     work_package_id: dependent, target: { kind: 'work_package', id: prerequisite }, active: true, summary: 'Wait for delivery.',
   });
   expect(blocker.blocker.state).toBe('waiting');
-  await close(architect, prerequisite);
+  await close(orchestrator, prerequisite);
   await factory.tick('sweep');
   expect(provider.sent).toEqual([
-    ['--raw', architect.terminal, `<sympp> ${request} ${prerequisite} cleared. Dispatch.</sympp>`],
+    ['--raw', orchestrator.terminal, `<sympp> ${request} ${prerequisite} cleared. Dispatch.</sympp>`],
   ]);
-  expect((await architect.call('dispatch_work_package', { work_package_id: dependent })).work_package.id).toBe(dependent);
+  expect((await orchestrator.call('dispatch_work_package', { work_package_id: dependent })).work_package.id).toBe(dependent);
 });
 
-test('the watcher wakes a busy owning architect once per merge-ready head, after the core is reachable', async ({ watched: { factory, provider, restart } }) => {
-  const architect = await factory.client();
-  provider.terminal({ address: architect.terminal!, state: 'live', status: 'working' });
-  const request = await architect.request('Merge wakes');
-  const [wp] = await architect.addPackages([contract('Ready change', { branch_pattern: 'feature/delivery-911' })]);
-  await architect.call('dispatch_work_package', { work_package_id: wp });
-  const merge = (sha: string) => ['--raw', architect.terminal, `<sympp> ${request} ${wp} example/service#911 ready at ${sha.slice(0, 7)}. Merge.</sympp>`];
+test('the watcher wakes a busy owning orchestrator once per merge-ready head, after the core is reachable', async ({ watched: { factory, provider, restart } }) => {
+  const orchestrator = await factory.client();
+  provider.terminal({ address: orchestrator.terminal!, state: 'live', status: 'working' });
+  const request = await orchestrator.request('Merge wakes');
+  const [wp] = await orchestrator.addPackages([contract('Ready change', { branch_pattern: 'feature/delivery-911' })]);
+  await orchestrator.call('dispatch_work_package', { work_package_id: wp });
+  const merge = (sha: string) => ['--raw', orchestrator.terminal, `<sympp> ${request} ${wp} example/service#911 ready at ${sha.slice(0, 7)}. Merge.</sympp>`];
   provider.set(911, pr(911, head('a'), { statusCheckRollup: [{ name: 'required', status: 'IN_PROGRESS', conclusion: null }] }));
   await factory.tick('sweep');
-  expect((await row(architect, request, wp)).status).toBe('dispatched');
+  expect((await row(orchestrator, request, wp)).status).toBe('dispatched');
   expect(provider.sent).toEqual([]);
 
   const core = provider.core;
   provider.core = null;
   provider.set(911, pr(911, head('a')));
   await factory.tick('sweep');
-  expect((await row(architect, request, wp)).merge_eligibility.eligible).toBe(true);
+  expect((await row(orchestrator, request, wp)).merge_eligibility.eligible).toBe(true);
   expect(provider.sent).toEqual([]);
   provider.core = core;
   await factory.tick('sweep');
   expect(provider.sent).toEqual([merge(head('a'))]);
 
   const restarted = await restart();
-  const reader = await restarted.client(architect.terminal);
+  const reader = await restarted.client(orchestrator.terminal);
   await restarted.tick('sweep');
   await restarted.tick('sweep');
   expect(provider.sent).toEqual([merge(head('a'))]);
@@ -748,19 +748,19 @@ test('the watcher wakes a busy owning architect once per merge-ready head, after
   expect(provider.sent).toEqual([merge(head('a')), merge(head('b'))]);
 });
 
-test('the watcher wakes the owning architect once per entry into unresolved, and only once someone owns it', async ({ watched: { factory, provider, restart } }) => {
-  const architect = await factory.client();
-  const request = await architect.request('Unresolved wakes');
-  const [first] = await architect.addPackages([contract('First attempt')]);
+test('the watcher wakes the owning orchestrator once per entry into unresolved, and only once someone owns it', async ({ watched: { factory, provider, restart } }) => {
+  const orchestrator = await factory.client();
+  const request = await orchestrator.request('Unresolved wakes');
+  const [first] = await orchestrator.addPackages([contract('First attempt')]);
   const unresolved = (terminal: string) => ['--raw', terminal, `<sympp> ${request} Unresolved. Complete or replan.</sympp>`];
-  await close(architect, first, 'abandoned', { rationale: 'The first approach did not work.' });
+  await close(orchestrator, first, 'abandoned', { rationale: 'The first approach did not work.' });
   await factory.tick('sweep');
-  expect(provider.sent).toEqual([unresolved(architect.terminal!)]);
+  expect(provider.sent).toEqual([unresolved(orchestrator.terminal!)]);
 
   const restarted = await restart();
-  const reader = await restarted.client(architect.terminal);
+  const reader = await restarted.client(orchestrator.terminal);
   await restarted.tick('sweep');
-  expect(provider.sent).toEqual([unresolved(architect.terminal!)]);
+  expect(provider.sent).toEqual([unresolved(orchestrator.terminal!)]);
 
   // Replanning leaves unresolved; ending the new package enters it again.
   const [second] = await reader.addPackages([contract('Second attempt')], { work_request_id: request });
@@ -768,13 +768,13 @@ test('the watcher wakes the owning architect once per entry into unresolved, and
   await close(reader, second, 'abandoned', { rationale: 'The second approach did not work.' });
   await restarted.tick('sweep');
   await restarted.tick('sweep');
-  expect(provider.sent).toEqual([unresolved(architect.terminal!), unresolved(architect.terminal!)]);
+  expect(provider.sent).toEqual([unresolved(orchestrator.terminal!), unresolved(orchestrator.terminal!)]);
 
-  // With no owner the request stays silent until an architect claims it.
+  // With no owner the request stays silent until an orchestrator claims it.
   const [third] = await reader.addPackages([contract('Third attempt')], { work_request_id: request });
   await restarted.tick('sweep');
   await close(reader, third, 'abandoned', { rationale: 'The third approach did not work.' });
-  provider.terminal({ address: architect.terminal!, state: 'finished' });
+  provider.terminal({ address: orchestrator.terminal!, state: 'finished' });
   await restarted.tick('terminals');
   await restarted.tick('sweep');
   expect((await reader.call('read_work_request', { work_request_id: request })).work_request.owner_status).toBe('No owner');
@@ -787,47 +787,47 @@ test('the watcher wakes the owning architect once per entry into unresolved, and
 });
 
 test('attached PRs cannot create blocker cycles, including a PR discovered after declaration', async ({ watched: { factory, provider } }) => {
-  const architect = await factory.client();
-  const request = await architect.request('PR blocker cycles');
-  const [first, second, late] = await architect.addPackages([974, 975, 976]
+  const orchestrator = await factory.client();
+  const request = await orchestrator.request('PR blocker cycles');
+  const [first, second, late] = await orchestrator.addPackages([974, 975, 976]
     .map((number) => contract(`Package ${number}`, { branch_pattern: `feature/delivery-${number}` })));
   const declare = (work_package_id: string, number: number) => ({
     work_package_id, target: { kind: 'pr', id: `example/service#${number}` }, active: true, summary: 'The prerequisite PR must merge.',
   });
   for (const [id, number, sha] of [[first, 974, head('a')], [second, 975, head('b')], [late, 976, head('c')]] as const) {
-    await architect.call('dispatch_work_package', { work_package_id: id });
+    await orchestrator.call('dispatch_work_package', { work_package_id: id });
     provider.set(number, pr(number, sha));
-    if (id !== late) await sync(architect, id, number, sha);
+    if (id !== late) await sync(orchestrator, id, number, sha);
   }
 
   provider.set(975, pr(975, head('b'), { state: 'CLOSED' }));
-  expect((await architect.call('set_blocker', declare(first, 975))).blocker.state).toBe('impossible');
+  expect((await orchestrator.call('set_blocker', declare(first, 975))).blocker.state).toBe('impossible');
   provider.set(975, pr(975, head('b')));
-  await architect.reject('set_blocker', declare(second, 974), 'blocker_cycle');
-  await architect.reject('edit_plan', { ops: [{ op: 'set_dependency', from: second, to: first }] }, 'blocker_cycle');
-  expect((await architect.call('set_blocker', declare(late, 976))).blocker.state).toBe('waiting');
-  await sync(architect, late, 976, head('c'));
+  await orchestrator.reject('set_blocker', declare(second, 974), 'blocker_cycle');
+  await orchestrator.reject('edit_plan', { ops: [{ op: 'set_dependency', from: second, to: first }] }, 'blocker_cycle');
+  expect((await orchestrator.call('set_blocker', declare(late, 976))).blocker.state).toBe('waiting');
+  await sync(orchestrator, late, 976, head('c'));
   provider.unreadable.add(976);
   await factory.tick('sweep');
-  expect((await row(architect, request, late)).blockers).toMatchObject([{ state: 'waiting', unknown: true }]);
+  expect((await row(orchestrator, request, late)).blockers).toMatchObject([{ state: 'waiting', unknown: true }]);
   provider.unreadable.delete(976);
   for (const _sweep of [1, 2]) {
     await factory.tick('sweep');
-    expect((await row(architect, request, late)).blockers).toMatchObject([{ state: 'impossible', next_action: 'replan' }]);
+    expect((await row(orchestrator, request, late)).blockers).toMatchObject([{ state: 'impossible', next_action: 'replan' }]);
   }
 });
 
-test('the watcher carries a dispatched package through ready to a recorded merge with no architect call, and a restart replays nothing', async ({ watched: { factory, provider, restart } }) => {
-  let architect = await factory.client();
-  const request = await architect.request('Watched delivery');
-  const [wp] = await architect.addPackages([contract('Watched change', { branch_pattern: 'feature/delivery-901' })]);
-  await architect.call('dispatch_work_package', { work_package_id: wp });
+test('the watcher carries a dispatched package through ready to a recorded merge with no orchestrator call, and a restart replays nothing', async ({ watched: { factory, provider, restart } }) => {
+  let orchestrator = await factory.client();
+  const request = await orchestrator.request('Watched delivery');
+  const [wp] = await orchestrator.addPackages([contract('Watched change', { branch_pattern: 'feature/delivery-901' })]);
+  await orchestrator.call('dispatch_work_package', { work_package_id: wp });
   provider.terminal({
     address: 't7', name: wp, state: 'live', status: 'done',
     labels: { 'sympp.role': 'worker', 'sympp.work_package_id': wp },
   });
   await factory.tick('terminals');
-  const detail = () => architect.inspect(`/api/v1/sympp/operator/work-packages/${wp}`);
+  const detail = () => orchestrator.inspect(`/api/v1/sympp/operator/work-packages/${wp}`);
   // A PR from the package branch into another base isn't this package's delivery.
   provider.set(900, pr(900, head('9'), { headRefName: 'feature/delivery-901', baseRefName: 'other' }));
   await factory.tick('sweep');
@@ -837,25 +837,25 @@ test('the watcher carries a dispatched package through ready to a recorded merge
   const waiting = await detail();
   expect(waiting.metadata.pr.number).toBe(901);
   expect(waiting.metadata.pr.check_summary.status).toBe('pending');
-  expect((await row(architect, request, wp)).status).toBe('dispatched');
+  expect((await row(orchestrator, request, wp)).status).toBe('dispatched');
   // A head turning failing is recorded, and reads which checks failed, once.
-  const pending = (await progress(architect, wp)).length;
+  const pending = (await progress(orchestrator, wp)).length;
   provider.set(901, pr(901, head('a'), { statusCheckRollup: [{ name: 'required', status: 'COMPLETED', conclusion: 'FAILURE' }] }));
   await factory.tick('sweep');
-  expect((await progress(architect, wp)).length).toBeGreaterThan(pending);
-  expect((await row(architect, request, wp)).pr_signal.checks).toMatchObject({ status: 'failing', failing: ['required'] });
+  expect((await progress(orchestrator, wp)).length).toBeGreaterThan(pending);
+  expect((await row(orchestrator, request, wp)).pr_signal.checks).toMatchObject({ status: 'failing', failing: ['required'] });
   // A new watcher process starts with no memory: the stored snapshot keeps it
   // from recording the same state, or reading the check details, again.
   const reads = provider.rest.length;
-  const recorded = await progress(architect, wp);
+  const recorded = await progress(orchestrator, wp);
   factory = await restart();
-  architect = await factory.client(architect.terminal);
+  orchestrator = await factory.client(orchestrator.terminal);
   await factory.tick('sweep');
   expect(provider.rest).toHaveLength(reads);
-  expect(await progress(architect, wp)).toEqual(recorded);
+  expect(await progress(orchestrator, wp)).toEqual(recorded);
   provider.set(901, pr(901, head('a')));
   await factory.tick('sweep');
-  const ready = await row(architect, request, wp);
+  const ready = await row(orchestrator, request, wp);
   expect(ready.status).toBe('ready');
   expect(ready.merge_eligibility.eligible).toBe(true);
   const qualified = await detail();
@@ -867,12 +867,12 @@ test('the watcher carries a dispatched package through ready to a recorded merge
   const mergeTime = new Date().toISOString();
   provider.set(901, pr(901, head('a'), { state: 'MERGED', mergedAt: mergeTime, mergeCommit: { oid: head('f') } }));
   await factory.tick('sweep');
-  const delivered = await row(architect, request, wp);
+  const delivered = await row(orchestrator, request, wp);
   expect(delivered.status).toBe('ended');
   expect(delivered.delivery.outcome).toBe('pr_merged');
   expect(delivered.delivery.merge_commit_sha).toBe(head('f'));
   expect(Date.parse(delivered.delivery.pr_merged_at)).toBe(Date.parse(mergeTime));
-  expect((await architect.inspect(`/api/v1/sympp/operator/work-requests/${request}`)).work_request.completed_at).toBeTruthy();
+  expect((await orchestrator.inspect(`/api/v1/sympp/operator/work-requests/${request}`)).work_request.completed_at).toBeTruthy();
   await factory.tick('terminals');
   expect(provider.terminals.get('t7')?.state).toBe('finished');
   // A merged PR is no longer watched.
@@ -883,25 +883,25 @@ test('the watcher carries a dispatched package through ready to a recorded merge
 });
 
 test('an explicit end closes the worker at its forwarded address when Herdr is reachable', async ({ watched: { factory, provider } }) => {
-  const architect = await factory.client();
-  const request = await architect.request('Worker closeout');
-  const [wp, skipped, active] = await architect.addPackages([contract('Remote worker'), contract('Unused package'), contract('Active worker')]);
-  await architect.call('dispatch_work_package', { work_package_id: wp, machine: 'workers' });
-  await architect.call('dispatch_work_package', { work_package_id: active, machine: 'stalled' });
+  const orchestrator = await factory.client();
+  const request = await orchestrator.request('Worker closeout');
+  const [wp, skipped, active] = await orchestrator.addPackages([contract('Remote worker'), contract('Unused package'), contract('Active worker')]);
+  await orchestrator.call('dispatch_work_package', { work_package_id: wp, machine: 'workers' });
+  await orchestrator.call('dispatch_work_package', { work_package_id: active, machine: 'stalled' });
   const stalled = 'stalled/t7';
   provider.terminal({
     address: stalled, name: active, state: 'live', labels: { 'sympp.role': 'worker', 'sympp.work_package_id': active },
   });
   await factory.tick('terminals');
 
-  await architect.call('close_work_package', { work_package_id: wp, outcome: 'abandoned', rationale: 'The work is no longer needed.' });
-  await architect.call('close_work_package', { work_package_id: skipped, outcome: 'skipped' });
+  await orchestrator.call('close_work_package', { work_package_id: wp, outcome: 'abandoned', rationale: 'The work is no longer needed.' });
+  await orchestrator.call('close_work_package', { work_package_id: skipped, outcome: 'skipped' });
 
   const labels = { 'sympp.role': 'worker', 'sympp.work_package_id': wp };
   // The worker can be first observed after close. Only the forwarded address owns this binding.
   provider.terminal({ address: 'workers/t7', name: wp, state: 'live', labels });
   provider.terminal({ address: 't7', name: wp, state: 'live', labels: { ...labels, 'sympp.role': 'chief' } });
-  provider.terminal({ address: 'other/t7', name: wp, state: 'live', labels: { ...labels, 'sympp.role': 'architect' } });
+  provider.terminal({ address: 'other/t7', name: wp, state: 'live', labels: { ...labels, 'sympp.role': 'orchestrator' } });
   provider.terminal({ address: 'workers/t8', name: 'unrelated', state: 'live', labels });
   provider.terminal({ address: 't9', name: skipped, state: 'live', labels: { ...labels, 'sympp.work_package_id': skipped } });
 
@@ -917,71 +917,71 @@ test('an explicit end closes the worker at its forwarded address when Herdr is r
   for (const address of ['t7', 'other/t7', 'workers/t8', 't9']) {
     expect(provider.terminals.get(address)?.state).toBe('live');
   }
-  const detail = await architect.raw(undefined, {}, 'GET', `/api/v1/sympp/herdr/work-requests/${request}`);
+  const detail = await orchestrator.raw(undefined, {}, 'GET', `/api/v1/sympp/herdr/work-requests/${request}`);
   expect(detail.body.work_packages.find((item: any) => item.id === active).worker_terminal.state).toBe('live');
 });
 
 test('the watcher unqualifies a retargeted, closed or elsewhere-merged PR and watches a closed one again only once it is synced', async ({ watched: { factory, provider, root } }) => {
-  const architect = await factory.client();
-  const request = await architect.request('Watched retargets');
+  const orchestrator = await factory.client();
+  const request = await orchestrator.request('Watched retargets');
   await mkdir(join(root, 'checkouts'));
   // A package scoped to a local checkout is delivered by its origin's PRs.
   const local = (await githubCheckout(root, 'local', 'beta')).dir;
-  const [wp, closing, scoped] = await architect.addPackages([
+  const [wp, closing, scoped] = await orchestrator.addPackages([
     contract('Retargeted change', { branch_pattern: 'feature/delivery-920' }), contract('Closed change', { branch_pattern: 'feature/delivery-921' }),
     contract('Local checkout change', { repo: local, base_branch: 'beta', branch_pattern: 'feature/delivery-922' }),
   ]);
-  for (const id of [wp, closing, scoped]) await architect.call('dispatch_work_package', { work_package_id: id });
+  for (const id of [wp, closing, scoped]) await orchestrator.call('dispatch_work_package', { work_package_id: id });
   provider.set(922, pr(922, head('c'), { state: 'MERGED', mergedAt: new Date().toISOString(), mergeCommit: { oid: head('d') } }));
   provider.set(920, pr(920, head('a')));
   provider.set(921, pr(921, head('b')));
   await factory.tick('sweep');
-  for (const id of [wp, closing]) expect((await row(architect, request, id)).status).toBe('ready');
-  expect(((await row(architect, request, scoped)).delivery?.outcome ?? null)).toBe('pr_merged');
+  for (const id of [wp, closing]) expect((await row(orchestrator, request, id)).status).toBe('ready');
+  expect(((await row(orchestrator, request, scoped)).delivery?.outcome ?? null)).toBe('pr_merged');
   // A PR retargeted to another base no longer delivers its package.
   provider.set(920, pr(920, head('a'), { baseRefName: 'other' }));
   await factory.tick('sweep');
-  expect((await row(architect, request, wp)).status).toBe('dispatched');
-  await architect.reject('sync_pr', { work_package_id: wp, url: prUrl(920) }, 'base_branch_mismatch');
+  expect((await row(orchestrator, request, wp)).status).toBe('dispatched');
+  await orchestrator.reject('sync_pr', { work_package_id: wp, url: prUrl(920) }, 'base_branch_mismatch');
   provider.set(920, pr(920, head('a')));
   await factory.tick('sweep');
-  expect((await row(architect, request, wp)).status).toBe('ready');
+  expect((await row(orchestrator, request, wp)).status).toBe('ready');
   // Merged into another base, it unqualifies instead of ending.
   provider.set(920, pr(920, head('a'), { baseRefName: 'other', state: 'MERGED', mergedAt: new Date().toISOString(), mergeCommit: { oid: head('e') } }));
   await factory.tick('sweep');
-  const elsewhere = await row(architect, request, wp);
+  const elsewhere = await row(orchestrator, request, wp);
   expect(elsewhere.status).toBe('dispatched');
   expect(elsewhere.delivery).toBeNull();
   // A closed PR unqualifies its package and is no longer read.
   provider.set(921, pr(921, head('b'), { state: 'CLOSED' }));
   await factory.tick('sweep');
-  expect((await row(architect, request, closing)).status).toBe('dispatched');
+  expect((await row(orchestrator, request, closing)).status).toBe('dispatched');
   const closedReads = () => provider.graphql.filter(({ variables }) => Object.values(variables).includes(921)).length;
   const before = closedReads();
   await factory.tick('sweep');
   expect(closedReads()).toBe(before);
-  // Reopened and synced by the architect, it is watched again.
+  // Reopened and synced by the orchestrator, it is watched again.
   provider.set(921, pr(921, head('b')));
-  expect((await architect.call('sync_pr', { work_package_id: closing, url: prUrl(921) })).work_package.status).toBe('ready');
+  expect((await orchestrator.call('sync_pr', { work_package_id: closing, url: prUrl(921) })).work_package.status).toBe('ready');
   provider.set(921, pr(921, head('b'), { state: 'MERGED', mergedAt: new Date().toISOString(), mergeCommit: { oid: head('f') } }));
   await factory.tick('sweep');
-  expect(((await row(architect, request, closing)).delivery?.outcome ?? null)).toBe('pr_merged');
+  expect(((await row(orchestrator, request, closing)).delivery?.outcome ?? null)).toBe('pr_merged');
 });
 
 test('the watcher holds work on unknown GitHub or Review Suite input and follows the accepted head across base and head changes', async ({ watched: { factory, provider } }) => {
-  const architect = await factory.client();
-  const request = await architect.request('Watched reviews');
-  const [wp, other] = await architect.addPackages([
+  const orchestrator = await factory.client();
+  const request = await orchestrator.request('Watched reviews');
+  const [wp, other] = await orchestrator.addPackages([
     contract('Reviewed change', { branch_pattern: 'feature/delivery-910' }), contract('Unreviewed change', { branch_pattern: 'feature/delivery-911' }),
   ]);
-  const reviewId = (await architect.call('dispatch_work_package', { work_package_id: wp, review_mode: 'fast' })).work_package.review_id;
-  await architect.call('dispatch_work_package', { work_package_id: other });
+  const reviewId = (await orchestrator.call('dispatch_work_package', { work_package_id: wp, review_mode: 'fast' })).work_package.review_id;
+  await orchestrator.call('dispatch_work_package', { work_package_id: other });
   const review = await installReviewSuite(factory.home);
   const done = (reviewed: string, accepted: string, extra: object = {}) =>
     review.answer({ review: reviewId, done: true, status: 'done', reviewed_head: head(reviewed), accepted_head: head(accepted), progress: '1/1', ...extra });
   const interaction = (check: boolean) => ({ required_checks: 'current_head_required',
     base_interaction: { check, reason: check ? 'shared_paths' : 'inspect_dependencies', paths: check ? ['src/service.ts'] : [], line_overlap_paths: [] } });
-  const status = async (id: string) => (await row(architect, request, id)).status;
+  const status = async (id: string) => (await row(orchestrator, request, id)).status;
   // A review accepted for another head doesn't count.
   await done('9', '9');
   provider.set(910, pr(910, head('a')));
@@ -997,27 +997,27 @@ test('the watcher holds work on unknown GitHub or Review Suite input and follows
   provider.set(911, pr(911, head('b'), { state: 'MERGED', mergedAt: new Date().toISOString(), mergeCommit: { oid: head('f') } }));
   await factory.tick('sweep');
   for (const id of [wp, other]) {
-    const stale = await row(architect, request, id);
+    const stale = await row(orchestrator, request, id);
     expect(stale.status).toBe('ready');
     expect(stale.observation_stale).toEqual(['github']);
     expect(stale.merge_eligibility.eligible).toBe(false);
     expect(stale.merge_eligibility.reason_codes).toContain('observation_stale');
   }
-  expect((await architect.board(request)).work_packages.find((row: any) => row.id === wp)).toMatchObject({
+  expect((await orchestrator.board(request)).work_packages.find((row: any) => row.id === wp)).toMatchObject({
     next_action: 'wait', observation_stale: ['github'],
     merge_eligibility: { eligible: false, reason_codes: expect.arrayContaining(['observation_stale']) },
   });
   provider.github = 'up';
   await factory.tick('sweep');
-  expect(((await row(architect, request, other)).delivery?.outcome ?? null)).toBe('pr_merged');
-  expect((await row(architect, request, wp)).observation_stale).toEqual([]);
+  expect(((await row(orchestrator, request, other)).delivery?.outcome ?? null)).toBe('pr_merged');
+  expect((await row(orchestrator, request, wp)).observation_stale).toEqual([]);
   // The base merged in with the PR's patch unchanged: the review carries to the new head.
   await done('a', 'c', interaction(false));
   provider.set(910, pr(910, head('c')));
   await factory.tick('sweep');
   expect(await status(wp)).toBe('ready');
-  expect((await row(architect, request, wp)).review_signal).toMatchObject({ accepted_head: head('c'), reviewed_head: head('a'), status: 'passed' });
-  expect((await architect.board(request)).work_packages.find((row: any) => row.id === wp)).toMatchObject({
+  expect((await row(orchestrator, request, wp)).review_signal).toMatchObject({ accepted_head: head('c'), reviewed_head: head('a'), status: 'passed' });
+  expect((await orchestrator.board(request)).work_packages.find((row: any) => row.id === wp)).toMatchObject({
     head_sha: head('c'), review: { accepted_head: head('c'), reviewed_head: head('a'), status: 'passed' },
     merge_eligibility: { eligible: true },
   });
@@ -1026,12 +1026,12 @@ test('the watcher holds work on unknown GitHub or Review Suite input and follows
   provider.set(910, pr(910, head('d')));
   await factory.tick('sweep');
   expect(await status(wp)).toBe('dispatched');
-  expect((await row(architect, request, wp)).review_signal).toMatchObject({ accepted_head: head('d'), status: 'inspection_needed' });
+  expect((await row(orchestrator, request, wp)).review_signal).toMatchObject({ accepted_head: head('d'), status: 'inspection_needed' });
   // An unusable Review Suite answer is unknown: it blocks qualifying only.
   await review.answer({ traceback: 'Traceback (most recent call last)' } as object, 1);
   await factory.tick('sweep');
   expect(await status(wp)).toBe('dispatched');
-  expect((await architect.board(request)).work_packages.find((entry: any) => entry.id === wp).observation_stale).toEqual(['review']);
+  expect((await orchestrator.board(request)).work_packages.find((entry: any) => entry.id === wp).observation_stale).toEqual(['review']);
   await done('d', 'd');
   await factory.tick('sweep');
   expect(await status(wp)).toBe('ready');
@@ -1043,9 +1043,9 @@ test('the watcher holds work on unknown GitHub or Review Suite input and follows
   provider.set(910, pr(910, head('e')));
   await factory.tick('sweep');
   expect(await status(wp)).toBe('dispatched');
-  const recorded = await progress(architect, wp);
+  const recorded = await progress(orchestrator, wp);
   await factory.tick('sweep');
-  expect(await progress(architect, wp)).toEqual(recorded);
+  expect(await progress(orchestrator, wp)).toEqual(recorded);
   // The repository reports checks, so a new head whose checks aren't reported yet stays unproven.
   await done('e', 'g');
   provider.set(910, pr(910, head('g'), { statusCheckRollup: [] }));
@@ -1053,15 +1053,15 @@ test('the watcher holds work on unknown GitHub or Review Suite input and follows
   expect(await status(wp)).toBe('dispatched');
   provider.set(910, pr(910, head('g'), { statusCheckRollup: [{ name: 'required', status: 'COMPLETED', conclusion: 'FAILURE' }] }));
   await factory.tick('sweep');
-  expect((await architect.inspect(`/api/v1/sympp/operator/work-packages/${wp}`)).metadata.pr.check_summary.status).toBe('failing');
+  expect((await orchestrator.inspect(`/api/v1/sympp/operator/work-packages/${wp}`)).metadata.pr.check_summary.status).toBe('failing');
   provider.set(910, pr(910, head('g')));
   await factory.tick('sweep');
   expect(await status(wp)).toBe('ready');
 });
 
 test('the watcher and manual sync read reviews locally for workers on the factory core', async ({ watched: { factory, provider } }) => {
-  const architect = await factory.client();
-  const request = await architect.request('Review routes');
+  const orchestrator = await factory.client();
+  const request = await orchestrator.request('Review routes');
   const factoryCore = provider.core!;
   const desktopRoute = 'operator-desktop-route';
   const localBranch = 'feature/delivery-913';
@@ -1069,11 +1069,11 @@ test('the watcher and manual sync read reviews locally for workers on the factor
   const noCiPr = pr(915, head('c'), {
     url: 'https://github.com/example/client/pull/915', baseRefName: 'integration', statusCheckRollup: [],
   });
-  const [local, remote, manual] = await architect.addPackages([
+  const [local, remote, manual] = await orchestrator.addPackages([
     contract('Local worker', { branch_pattern: localBranch }), contract('Remote worker', { branch_pattern: remoteBranch }),
     contract('Local worker without CI', { repo: 'example/client', base_branch: 'integration', branch_pattern: noCiPr.headRefName }),
   ]);
-  const dispatch = (id: string) => architect.call('dispatch_work_package', { work_package_id: id, review_mode: 'fast', machine: desktopRoute });
+  const dispatch = (id: string) => orchestrator.call('dispatch_work_package', { work_package_id: id, review_mode: 'fast', machine: desktopRoute });
   const localReview = (await dispatch(local)).work_package.review_id;
   const remoteReview = (await dispatch(remote)).work_package.review_id;
   const manualReview = (await dispatch(manual)).work_package.review_id;
@@ -1098,8 +1098,8 @@ test('the watcher and manual sync read reviews locally for workers on the factor
   expect(await review.calls()).toEqual([]);
   expect(provider.execRoutes).toEqual([]);
 
-  await architect.board(request);
-  const before = (await board(architect, request)).work_packages;
+  await orchestrator.board(request);
+  const before = (await board(orchestrator, request)).work_packages;
   expect(before.find((item: any) => item.id === local)).toMatchObject({
     status: 'dispatched',
     review_signal: { evidence_id: localReview, current: 1, total: 2, status: 'in_progress' },
@@ -1117,7 +1117,7 @@ test('the watcher and manual sync read reviews locally for workers on the factor
   provider.github = 'down';
   await review.cycles({ [localReview]: { ...localProgress, progress: '2/2' }, [manualReview]: {} });
   await factory.tick('sweep');
-  expect(await row(architect, request, local)).toMatchObject({
+  expect(await row(orchestrator, request, local)).toMatchObject({
     status: 'dispatched',
     observation_stale: ['github'], review_signal: { current: 2 },
   });
@@ -1138,7 +1138,7 @@ test('the watcher and manual sync read reviews locally for workers on the factor
   provider.set(914, pr(914, head('b')));
 
   await factory.tick('sweep');
-  const manualBeforeSync = await row(architect, request, manual);
+  const manualBeforeSync = await row(orchestrator, request, manual);
   expect(manualBeforeSync).toMatchObject({
     status: 'dispatched',
     observation_stale: ['review'],
@@ -1147,63 +1147,63 @@ test('the watcher and manual sync read reviews locally for workers on the factor
     [manualReview]: { review: manualReview, branch: noCiPr.headRefName, done: true, status: 'done', accepted_head: noCiPr.headRefOid },
   });
   provider.set(915, noCiPr);
-  const synced = await architect.call('sync_pr', { work_package_id: manual, url: noCiPr.url });
+  const synced = await orchestrator.call('sync_pr', { work_package_id: manual, url: noCiPr.url });
 
   expect(new Set([factoryCore.name, hostname(), desktopRoute]).size).toBe(3);
-  expect(await row(architect, request, local)).toMatchObject({
+  expect(await row(orchestrator, request, local)).toMatchObject({
     status: 'ready',
     observation_stale: [], review_signal: { evidence_id: successor, accepted_head: head('a'), status: 'passed' },
   });
-  expect(await row(architect, request, remote)).toMatchObject({
+  expect(await row(orchestrator, request, remote)).toMatchObject({
     status: 'dispatched',
     observation_stale: ['review'], review_signal: { observation_state: 'unknown' },
     merge_eligibility: { eligible: false, reason_codes: expect.arrayContaining(['observation_stale']) },
   });
   expect(synced.work_package.status).toBe('ready');
-  expect(await row(architect, request, manual)).toMatchObject({
+  expect(await row(orchestrator, request, manual)).toMatchObject({
     status: 'ready',
     observation_stale: [], review_signal: { accepted_head: noCiPr.headRefOid, status: 'passed' },
   });
   expect(provider.execRoutes).toEqual([desktopRoute, desktopRoute, desktopRoute]);
 });
 
-test('a manual sync needs known CI once the repository has CI, unless the architect records an override for that head', async ({ watched: { factory, provider } }) => {
-  const architect = await factory.client();
-  const request = await architect.request('Known CI');
-  const [seed, wp, noCi] = await architect.addPackages([
+test('a manual sync needs known CI once the repository has CI, unless the orchestrator records an override for that head', async ({ watched: { factory, provider } }) => {
+  const orchestrator = await factory.client();
+  const request = await orchestrator.request('Known CI');
+  const [seed, wp, noCi] = await orchestrator.addPackages([
     contract('Checked change'), contract('Unchecked change'), contract('Repository without CI', { repo: 'example/client', base_branch: 'integration' }),
   ]);
-  for (const id of [seed, wp, noCi]) await architect.call('dispatch_work_package', { work_package_id: id });
+  for (const id of [seed, wp, noCi]) await orchestrator.call('dispatch_work_package', { work_package_id: id });
   // One reported check is enough to know the repository has CI.
   provider.set(930, pr(930, head('1')));
-  expect((await sync(architect, seed, 930, head('1'))).work_package.status).toBe('ready');
+  expect((await sync(orchestrator, seed, 930, head('1'))).work_package.status).toBe('ready');
   const quiet = { statusCheckRollup: [] };
   provider.set(931, pr(931, head('a'), quiet));
-  const held = await architect.call('sync_pr', { work_package_id: wp, url: prUrl(931) });
+  const held = await orchestrator.call('sync_pr', { work_package_id: wp, url: prUrl(931) });
   expect(held.work_package.status).toBe('dispatched');
   expect(held.pr_sync.readiness_reasons).toContain('ci_unknown');
   expect(held.pr_sync.next_action).toBe('wait for CI, or sync_pr with ci_override: "<why CI can be skipped for this head>"');
-  await architect.reject('sync_pr', { work_package_id: wp, url: prUrl(931), ci_override: '  ' }, 'blank_ci_override');
+  await orchestrator.reject('sync_pr', { work_package_id: wp, url: prUrl(931), ci_override: '  ' }, 'blank_ci_override');
   // Without a URL the override names the attached PR's current head.
   const reason = 'Docs-only change; this repository\'s CI does not run on docs.';
-  expect((await architect.call('sync_pr', { work_package_id: wp, ci_override: reason })).work_package.status).toBe('ready');
-  expect((await row(architect, request, wp)).ci_override).toEqual({ reason, by: architect.address, head: head('a') });
+  expect((await orchestrator.call('sync_pr', { work_package_id: wp, ci_override: reason })).work_package.status).toBe('ready');
+  expect((await row(orchestrator, request, wp)).ci_override).toEqual({ reason, by: orchestrator.address, head: head('a') });
   // The watcher honours the override through pending CI on that head.
   provider.set(931, pr(931, head('a'), { statusCheckRollup: [{ name: 'required', status: 'IN_PROGRESS', conclusion: null }] }));
   await factory.tick('sweep');
-  expect((await row(architect, request, wp)).status).toBe('ready');
+  expect((await row(orchestrator, request, wp)).status).toBe('ready');
   // A new head clears it.
   provider.set(931, pr(931, head('b'), { statusCheckRollup: [{ name: 'required', status: 'IN_PROGRESS', conclusion: null }] }));
   await factory.tick('sweep');
-  const moved = await row(architect, request, wp);
+  const moved = await row(orchestrator, request, wp);
   expect(moved.status).toBe('dispatched');
   expect(moved.ci_override).toBeUndefined();
   // Failing CI is never overridden: the failure is still recorded, and the error says why.
   provider.set(931, pr(931, head('b'), { statusCheckRollup: [{ name: 'required', status: 'COMPLETED', conclusion: 'FAILURE' }] }));
-  const failing = await architect.reject('sync_pr', { work_package_id: wp, url: prUrl(931), ci_override: reason }, 'ci_failing');
+  const failing = await orchestrator.reject('sync_pr', { work_package_id: wp, url: prUrl(931), ci_override: reason }, 'ci_failing');
   expect(failing).toMatchObject({ state: 'dispatched', next_action: 'fix the failing checks, then sync_pr' });
   expect(failing.message).toContain('never skips failing checks');
-  expect((await row(architect, request, wp)).ci_override).toBeUndefined();
+  expect((await row(orchestrator, request, wp)).ci_override).toBeUndefined();
   // Each qualification fact that stops holding unqualifies a ready package; a green sync qualifies it again.
   for (const [patch, unmet] of [
     [{ isDraft: true }, 'pr_draft'],
@@ -1211,24 +1211,24 @@ test('a manual sync needs known CI once the repository has CI, unless the archit
     [{ state: 'CLOSED' }, 'pr_not_open'],
   ] as const) {
     provider.set(931, pr(931, head('b')));
-    expect((await sync(architect, wp, 931, head('b'))).work_package.status).toBe('ready');
+    expect((await sync(orchestrator, wp, 931, head('b'))).work_package.status).toBe('ready');
     provider.set(931, pr(931, head('b'), patch));
-    const unqualified = await sync(architect, wp, 931, head('b'));
+    const unqualified = await sync(orchestrator, wp, 931, head('b'));
     expect(unqualified.work_package.status).toBe('dispatched');
     expect(unqualified.pr_sync.readiness_reasons).toContain(unmet);
   }
   // A repository that has never reported checks qualifies a head without CI.
   provider.set(932, pr(932, head('c'), { ...quiet, url: 'https://github.com/example/client/pull/932', baseRefName: 'integration' }));
-  const clientSync = await architect.call('sync_pr', { work_package_id: noCi, url: 'https://github.com/example/client/pull/932' });
+  const clientSync = await orchestrator.call('sync_pr', { work_package_id: noCi, url: 'https://github.com/example/client/pull/932' });
   expect(clientSync.work_package.status).toBe('ready');
 });
 
 test('the watcher follows worker terminals from launch to exit and never treats an unreachable core as finished', async ({ watched: { factory, provider } }) => {
-  const architect = await factory.client();
-  const request = await architect.request('Watched workers');
-  const [wp, quick] = await architect.addPackages([contract('Worker change'), contract('Quick worker')]);
-  for (const id of [wp, quick]) await architect.call('dispatch_work_package', { work_package_id: id });
-  const next = async (id: string) => (await row(architect, request, id)).activity_signal.next_action;
+  const orchestrator = await factory.client();
+  const request = await orchestrator.request('Watched workers');
+  const [wp, quick] = await orchestrator.addPackages([contract('Worker change'), contract('Quick worker')]);
+  for (const id of [wp, quick]) await orchestrator.call('dispatch_work_package', { work_package_id: id });
+  const next = async (id: string) => (await row(orchestrator, request, id)).activity_signal.next_action;
   expect(await next(wp)).toBe('run_launch_line');
   const worker = (address: string, id: string, state: 'live' | 'finished') =>
     provider.terminal({ address, state, labels: { 'sympp.role': 'worker', 'sympp.work_package_id': id } });
@@ -1243,15 +1243,15 @@ test('the watcher follows worker terminals from launch to exit and never treats 
   await factory.tick('terminals');
   expect(await next(wp)).toBe('inspect_worker');
   // Ending a package ends its worker's work on it.
-  const [replaced] = await architect.addPackages([contract('Replaced attempt')]);
-  await architect.call('dispatch_work_package', { work_package_id: replaced });
+  const [replaced] = await orchestrator.addPackages([contract('Replaced attempt')]);
+  await orchestrator.call('dispatch_work_package', { work_package_id: replaced });
   worker('w3', replaced, 'live');
   await factory.tick('terminals');
   // Herdr's request detail shows each package's worker terminal.
-  const workerTerminal = async (id: string) => (await architect.raw(undefined, {}, 'GET', `/api/v1/sympp/herdr/work-requests/${request}`))
+  const workerTerminal = async (id: string) => (await orchestrator.raw(undefined, {}, 'GET', `/api/v1/sympp/herdr/work-requests/${request}`))
     .body.work_packages.find((item: any) => item.id === id).worker_terminal;
   expect(await workerTerminal(replaced)).toMatchObject({ address: 'acceptance/w3', state: 'live', status: 'live' });
-  await close(architect, replaced, 'superseded', { successor_work_package_id: quick, rationale: 'The quick worker owns this scope.' });
+  await close(orchestrator, replaced, 'superseded', { successor_work_package_id: quick, rationale: 'The quick worker owns this scope.' });
   expect((await workerTerminal(replaced)).state).toBe('finished');
   // A worker that started and exited between two reads still counts as exited.
   worker('w2', quick, 'finished');
@@ -1264,32 +1264,32 @@ test('only a confirmed vacancy marks No owner and wakes one live chief per vacan
   const chief = (address: string, domain: string, state: 'live' | 'finished' = 'live') =>
     provider.terminal({ address, state, labels: { 'sympp.role': 'chief', 'sympp.domain': domain } });
   const creator = await factory.client('t10', { 'sympp.role': 'chief', 'sympp.domain': 'delivery' });
-  const request = await creator.request('Needs an architect');
+  const request = await creator.request('Needs an orchestrator');
   chief('t01', 'other');
   chief('t02', 'other');
   chief('t10', 'different');
   chief('t20', 'delivery');
-  const architect = await factory.client('t30');
-  const claim = (client: typeof architect) => client.call('set_report', { work_request_id: request, brief: 'I own this delivery.' });
+  const orchestrator = await factory.client('t30');
+  const claim = (client: typeof orchestrator) => client.call('set_report', { work_request_id: request, brief: 'I own this delivery.' });
   const read = async (client = creator) => (await client.call('read_work_request', { work_request_id: request })).work_request;
   const dashboard = async () => (await creator.inspect('/api/v1/sympp/operator/dashboard/hydrated'))
     .work_request_details.find((entry: any) => entry.work_request.id === request).work_request;
-  const notice = (target: string) => ['--raw', target, `<sympp> ${request} No owner. Assign an architect.</sympp>`];
+  const notice = (target: string) => ['--raw', target, `<sympp> ${request} No owner. Assign an orchestrator.</sympp>`];
 
-  await claim(architect);
+  await claim(orchestrator);
   await factory.tick('terminals');
-  expect((await dashboard()).worked_on.address).toBe(architect.address);
-  provider.terminals.delete(architect.terminal!);
+  expect((await dashboard()).worked_on.address).toBe(orchestrator.address);
+  provider.terminals.delete(orchestrator.terminal!);
   const core = provider.core;
   provider.core = null;
   await factory.tick('terminals');
   await factory.tick('sweep');
   expect((await read()).owner_status).toBeUndefined();
-  expect((await dashboard()).worked_on.address).toBe(architect.address);
+  expect((await dashboard()).worked_on.address).toBe(orchestrator.address);
   expect(provider.sent).toEqual([]);
 
   // The longer worker closeout lookup can see a partial roster. It cannot
-  // confirm the architect's absence when the normal read fails.
+  // confirm the orchestrator's absence when the normal read fails.
   provider.core = core;
   provider.terminalListReplies.push(null, [...provider.terminals.values()]);
   await factory.tick('terminals');

@@ -32,7 +32,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Ownership.Terminal do
     with {:ok, core_id} <- text(core_id),
          {:ok, address} <- text(address) do
       labels = labels(herdr["labels"])
-      role = if labels["sympp.role"] == "chief", do: "chief", else: "architect"
+      role = if labels["sympp.role"] == "chief", do: "chief", else: "orchestrator"
 
       %__MODULE__{
         key: key(core_id, address),

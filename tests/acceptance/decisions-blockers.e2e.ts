@@ -3,15 +3,15 @@ import { blockerActive, close, row, test as deliveryTest } from '../support/deli
 import { contract, herdr, nextTerminal, test, type Client } from '../support/factory.js';
 import { age, test as coreTest } from '../support/herdr-core.js';
 
-async function packageState(architect: Client, request: string, wp: string) {
-  return row(architect, request, wp);
+async function packageState(orchestrator: Client, request: string, wp: string) {
+  return row(orchestrator, request, wp);
 }
 
 test('a conversational answer records its decision atomically and a resolved ask stays resolved', async ({ factory }) => {
   const chief = await factory.client(undefined, { 'sympp.role': 'chief' });
-  const architect = await factory.client();
-  const id = await architect.request('Human decision');
-  await architect.call('set_report', { brief: 'Reviewing the scope.' });
+  const orchestrator = await factory.client();
+  const id = await orchestrator.request('Human decision');
+  await orchestrator.call('set_report', { brief: 'Reviewing the scope.' });
   const ask = (await chief.call('ask', {
     work_request_id: id, question: 'Ship the bounded option?',
     decision_prompt: { tl_dr: 'Choose scope', details: 'Keep this delivery bounded.',
@@ -21,11 +21,11 @@ test('a conversational answer records its decision atomically and a resolved ask
   expect(ask.asked_by).toBe(chief.address);
   const args = {
     ask_id: ask.id, to: 'answered', answer: 'Ship the bounded option.',
-    decision: { source_type: 'human', decision: 'Ship the bounded option.', rationale: 'It meets the agreed need.', scope_impact: 'Defer adjacent behavior.' },
+    decision: { decision: 'Ship the bounded option.', rationale: 'It meets the agreed need.', scope_impact: 'Defer adjacent behavior.' },
   };
-  const answer = await architect.call('resolve_ask', args);
+  const answer = await orchestrator.call('resolve_ask', args);
   expect(answer.ask.state).toBe('answered');
-  const repeated = await architect.call('resolve_ask', { ...args, answer: 'Change the answer.' });
+  const repeated = await orchestrator.call('resolve_ask', { ...args, answer: 'Change the answer.' });
   expect(repeated.ask).toEqual(answer.ask);
   expect(repeated.decision_log_entry).toBeUndefined();
   const observer = await factory.client();
@@ -33,93 +33,93 @@ test('a conversational answer records its decision atomically and a resolved ask
   expect(read.decisions).toHaveLength(1);
   const decision = await observer.readDecision(id, answer.decision_log_entry.id);
   expect(decision.id).toBe(answer.decision_log_entry.id);
-  expect(decision.source_type).toBe('human');
+  expect(decision.source_type).toBe('orchestrator');
   expect(decision.source_id).toBe(ask.id);
-  expect(decision.created_by).toBe(architect.address);
+  expect(decision.created_by).toBe(orchestrator.address);
   expect(decision.decision).toBe(args.decision.decision);
   expect(decision.rationale).toBe(args.decision.rationale);
   expect(decision.scope_impact).toBe(args.decision.scope_impact);
   expect((await observer.readAsk(id, ask.id)).answer).toBe(args.answer);
   expect(read.work_request.phase).toBe('intake');
-  expect((await architect.addPackages([contract('Approved outcome', { goal: `Implement decision ${decision.id}` })]))).toHaveLength(1);
+  expect((await orchestrator.addPackages([contract('Approved outcome', { goal: `Implement decision ${decision.id}` })]))).toHaveLength(1);
 });
 
 deliveryTest('answering or withdrawing an ask changes only the blockers that name it', async ({ watched: { factory, provider } }) => {
   const chief = await factory.client(undefined, { 'sympp.role': 'chief' });
-  const architect = await factory.client();
-  const id = await architect.request('Decision versus blocker');
-  const [affected, sibling] = await architect.addPackages([contract('Affected work'), contract('Sibling work')]);
-  await architect.call('dispatch_work_package', { work_package_id: affected });
-  await architect.call('dispatch_work_package', { work_package_id: sibling });
-  const siblingBefore = await packageState(architect, id, sibling);
-  expect(await blockerActive(architect, affected)).toBe(false);
+  const orchestrator = await factory.client();
+  const id = await orchestrator.request('Decision versus blocker');
+  const [affected, sibling] = await orchestrator.addPackages([contract('Affected work'), contract('Sibling work')]);
+  await orchestrator.call('dispatch_work_package', { work_package_id: affected });
+  await orchestrator.call('dispatch_work_package', { work_package_id: sibling });
+  const siblingBefore = await packageState(orchestrator, id, sibling);
+  expect(await blockerActive(orchestrator, affected)).toBe(false);
   const ask = (await chief.call('ask', {
     work_request_id: id, work_package_id: affected, question: 'Should we change the optional detail?',
   })).ask.id;
   const withdrawn = (await chief.call('ask', { work_request_id: id, question: 'Is the old approval still needed?' })).ask.id;
   const target = { kind: 'ask', id: ask };
-  await architect.call('set_report', { brief: 'Waiting for a human scope choice.', parking: { targets: [target, { kind: 'ask', id: withdrawn }] } });
-  expect((await architect.board(id)).blockers).toMatchObject([{ target, state: 'waiting' }, { target: { id: withdrawn }, state: 'waiting' }]);
-  expect(await blockerActive(architect, affected)).toBe(false);
+  await orchestrator.call('set_report', { brief: 'Waiting for a human scope choice.', parking: { targets: [target, { kind: 'ask', id: withdrawn }] } });
+  expect((await orchestrator.board(id)).blockers).toMatchObject([{ target, state: 'waiting' }, { target: { id: withdrawn }, state: 'waiting' }]);
+  expect(await blockerActive(orchestrator, affected)).toBe(false);
 
   const declaration = { work_package_id: affected, target, active: true, summary: 'Confirm the optional detail.' };
-  expect((await architect.call('set_blocker', declaration)).blocker).toMatchObject({ id: `ask:${ask}`, state: 'waiting' });
-  expect(await blockerActive(architect, affected)).toBe(true);
-  await architect.call('resolve_ask', {
+  expect((await orchestrator.call('set_blocker', declaration)).blocker).toMatchObject({ id: `ask:${ask}`, state: 'waiting' });
+  expect(await blockerActive(orchestrator, affected)).toBe(true);
+  await orchestrator.call('resolve_ask', {
     ask_id: ask, to: 'answered', answer: 'Keep the optional detail deferred.',
-    decision: { source_type: 'human', decision: 'Defer the optional detail.', rationale: 'The current scope is sufficient.', scope_impact: 'No package changes.' },
+    decision: { decision: 'Defer the optional detail.', rationale: 'The current scope is sufficient.', scope_impact: 'No package changes.' },
   });
-  await architect.call('resolve_ask', { ask_id: withdrawn, to: 'withdrawn' });
+  await orchestrator.call('resolve_ask', { ask_id: withdrawn, to: 'withdrawn' });
   await factory.tick('sweep');
-  expect(await blockerActive(architect, affected)).toBe(false);
-  const read = await architect.call('read_work_request', { work_request_id: id });
-  expect((await architect.board(id)).blockers).toMatchObject([
+  expect(await blockerActive(orchestrator, affected)).toBe(false);
+  const read = await orchestrator.call('read_work_request', { work_request_id: id });
+  expect((await orchestrator.board(id)).blockers).toMatchObject([
     { target, state: 'cleared', next_action: 'dispatch' },
     { target: { id: withdrawn }, state: 'impossible', next_action: 'replan' },
     { target, work_package_id: affected, summary: declaration.summary, state: 'cleared', next_action: 'dispatch' },
   ]);
   expect(read.work_request.next_action).toBe('replan');
   expect(read.work_request.operator_report.brief.text).toBe('Waiting for a human scope choice.');
-  expect((await packageState(architect, id, sibling)).merge_eligibility).toEqual(siblingBefore.merge_eligibility);
+  expect((await packageState(orchestrator, id, sibling)).merge_eligibility).toEqual(siblingBefore.merge_eligibility);
 
   const parking = { hold: 'The operator paused this goal.' };
   const sentBeforeHold = provider.sent.slice();
-  await architect.reject('set_report', { parking }, 'hold_requires_chief');
+  await orchestrator.reject('set_report', { parking }, 'hold_requires_chief');
   await chief.call('set_report', { work_request_id: id, parking });
   await factory.tick('sweep');
-  expect((await architect.board(id)).blockers[0]).toMatchObject({ hold: 'operator', summary: parking.hold, state: 'waiting' });
-  await architect.call('set_report', { parking: null });
+  expect((await orchestrator.board(id)).blockers[0]).toMatchObject({ hold: 'operator', summary: parking.hold, state: 'waiting' });
+  await orchestrator.call('set_report', { parking: null });
   await factory.tick('sweep');
   expect(provider.sent).toEqual(sentBeforeHold);
-  expect((await architect.call('read_work_request', { work_request_id: id })).work_request.operator_report.parking.resumed_at).toBeTruthy();
+  expect((await orchestrator.call('read_work_request', { work_request_id: id })).work_request.operator_report.parking.resumed_at).toBeTruthy();
 });
 
 deliveryTest('typed dependencies reuse plan edges and reject cycles across packages and requests', async ({ watched: { factory } }) => {
-  const architect = await factory.client();
+  const orchestrator = await factory.client();
   const other = await factory.client();
-  const request = await architect.request('Product delivery');
+  const request = await orchestrator.request('Product delivery');
   const otherId = await other.request('Prerequisite delivery');
-  const [first, second, replacement] = await architect.addPackages([contract('Prerequisite'), contract('Dependent'), contract('Replacement prerequisite')]);
+  const [first, second, replacement] = await orchestrator.addPackages([contract('Prerequisite'), contract('Dependent'), contract('Replacement prerequisite')]);
   const [foreign] = await other.addPackages([contract('Shared prerequisite')]);
   const packageTarget = (id: string) => ({ kind: 'work_package', id });
   const requestTarget = (id: string) => ({ kind: 'work_request', id });
   const declare = (work_package_id: string, target: object) => ({ work_package_id, target, active: true, summary: 'Required before this can ship.' });
 
-  await architect.reject('set_blocker', declare(first, packageTarget(first)), 'blocker_cycle');
-  expect((await architect.call('set_blocker', declare(second, packageTarget(first)))).blocker.state).toBe('waiting');
-  await architect.reject('set_blocker', declare(first, packageTarget(second)), 'blocker_cycle');
-  const plan = (await architect.call('read_work_request', { work_request_id: request, view: 'plan' })).plan;
+  await orchestrator.reject('set_blocker', declare(first, packageTarget(first)), 'blocker_cycle');
+  expect((await orchestrator.call('set_blocker', declare(second, packageTarget(first)))).blocker.state).toBe('waiting');
+  await orchestrator.reject('set_blocker', declare(first, packageTarget(second)), 'blocker_cycle');
+  const plan = (await orchestrator.call('read_work_request', { work_request_id: request, view: 'plan' })).plan;
   expect(plan.dependencies).toMatchObject([{ from: second, to: first, reason: 'Required before this can ship.' }]);
-  await architect.reject('dispatch_work_package', { work_package_id: second }, 'unmet_work_package_dependencies');
+  await orchestrator.reject('dispatch_work_package', { work_package_id: second }, 'unmet_work_package_dependencies');
 
-  await architect.reject('set_report', { parking: { targets: [requestTarget(request)] } }, 'blocker_cycle');
-  await architect.call('set_report', { parking: { targets: [requestTarget(otherId), packageTarget(first)] } });
-  expect((await architect.call('read_work_request', { work_request_id: request })).work_request.next_action).toBe('dispatch_work_package');
+  await orchestrator.reject('set_report', { parking: { targets: [requestTarget(request)] } }, 'blocker_cycle');
+  await orchestrator.call('set_report', { parking: { targets: [requestTarget(otherId), packageTarget(first)] } });
+  expect((await orchestrator.call('read_work_request', { work_request_id: request })).work_request.next_action).toBe('dispatch_work_package');
   await other.reject('set_blocker', declare(foreign, requestTarget(request)), 'blocker_cycle');
   await other.reject('set_report', { parking: { targets: [requestTarget(request)] } }, 'blocker_cycle');
-  await close(architect, first, 'superseded', { successor_work_package_id: replacement, rationale: 'The replacement covers the same acceptance.' });
-  await architect.reject('set_blocker', declare(replacement, packageTarget(first)), 'blocker_cycle');
-  expect((await architect.call('read_work_request', { work_request_id: request })).work_request.next_action).toBe('dispatch_work_package');
+  await close(orchestrator, first, 'superseded', { successor_work_package_id: replacement, rationale: 'The replacement covers the same acceptance.' });
+  await orchestrator.reject('set_blocker', declare(replacement, packageTarget(first)), 'blocker_cycle');
+  expect((await orchestrator.call('read_work_request', { work_request_id: request })).work_request.next_action).toBe('dispatch_work_package');
 
   const completed = await factory.client();
   const completedId = await completed.request('Delivered with old wait');
@@ -127,60 +127,60 @@ deliveryTest('typed dependencies reuse plan edges and reject cycles across packa
   await completed.call('complete_work_request', { work_request_id: completedId });
   expect((await other.call('set_blocker', declare(foreign, requestTarget(completedId)))).blocker.state).toBe('cleared');
 
-  await close(architect, replacement);
+  await close(orchestrator, replacement);
   await close(other, foreign);
   await factory.tick('sweep');
-  expect((await architect.board(request)).blockers).toMatchObject([
+  expect((await orchestrator.board(request)).blockers).toMatchObject([
     { target: requestTarget(otherId), state: 'cleared' },
     { target: packageTarget(first), state: 'cleared' },
     { target: packageTarget(first), work_package_id: second, state: 'cleared' },
   ]);
-  expect((await architect.call('dispatch_work_package', { work_package_id: second })).work_package.id).toBe(second);
+  expect((await orchestrator.call('dispatch_work_package', { work_package_id: second })).work_package.id).toBe(second);
 
-  const [cancelled, retired] = await architect.addPackages([contract('Cancelled prerequisite'), contract('Retired dependent')]);
-  await architect.call('edit_plan', { ops: [{ op: 'set_dependency', from: cancelled, to: retired }] });
-  await architect.call('close_work_package', { work_package_id: cancelled, outcome: 'skipped' });
-  await architect.reject('set_blocker', declare(retired, packageTarget(cancelled)), 'blocker_cycle');
-  const afterRejection = await architect.call('read_work_request', { work_request_id: request, view: 'plan' });
+  const [cancelled, retired] = await orchestrator.addPackages([contract('Cancelled prerequisite'), contract('Retired dependent')]);
+  await orchestrator.call('edit_plan', { ops: [{ op: 'set_dependency', from: cancelled, to: retired }] });
+  await orchestrator.call('close_work_package', { work_package_id: cancelled, outcome: 'skipped' });
+  await orchestrator.reject('set_blocker', declare(retired, packageTarget(cancelled)), 'blocker_cycle');
+  const afterRejection = await orchestrator.call('read_work_request', { work_request_id: request, view: 'plan' });
   expect(afterRejection.plan.dependencies.some((edge: any) => edge.from === retired && edge.to === cancelled)).toBe(false);
-  await architect.call('edit_plan', { ops: [{ op: 'remove_dependency', from: cancelled, to: retired }] });
-  expect((await architect.call('set_blocker', declare(retired, packageTarget(cancelled)))).blocker.state).toBe('impossible');
-  await architect.call('close_work_package', { work_package_id: retired, outcome: 'skipped' });
-  const native = await architect.inspect(`/api/v1/sympp/herdr/work-requests/${request}`);
+  await orchestrator.call('edit_plan', { ops: [{ op: 'remove_dependency', from: cancelled, to: retired }] });
+  expect((await orchestrator.call('set_blocker', declare(retired, packageTarget(cancelled)))).blocker.state).toBe('impossible');
+  await orchestrator.call('close_work_package', { work_package_id: retired, outcome: 'skipped' });
+  const native = await orchestrator.inspect(`/api/v1/sympp/herdr/work-requests/${request}`);
   expect(native.work_packages.find((row: any) => row.id === retired).blockers).toEqual([]);
 
   const replanning = await factory.client();
   const replanningId = await replanning.request('Undelivered prerequisite');
   const [oldAttempt] = await replanning.addPackages([contract('Old attempt')]);
   await replanning.call('close_work_package', { work_package_id: oldAttempt, outcome: 'skipped' });
-  await architect.call('set_report', { parking: { targets: [requestTarget(replanningId)] } });
-  expect((await architect.board(request)).blockers[0]).toMatchObject({ target: requestTarget(replanningId), state: 'impossible' });
+  await orchestrator.call('set_report', { parking: { targets: [requestTarget(replanningId)] } });
+  expect((await orchestrator.board(request)).blockers[0]).toMatchObject({ target: requestTarget(replanningId), state: 'impossible' });
   await replanning.reject('set_report', { parking: { targets: [requestTarget(request)] } }, 'blocker_cycle');
   const [newAttempt] = await replanning.addPackages([contract('Replanned attempt')]);
   await replanning.reject('set_report', { parking: { targets: [requestTarget(request)] } }, 'blocker_cycle');
 
-  await architect.call('set_report', { parking: null });
+  await orchestrator.call('set_report', { parking: null });
   await replanning.call('set_report', { parking: { targets: [requestTarget(request)] } });
   await replanning.call('close_work_package', { work_package_id: newAttempt, outcome: 'skipped' });
-  expect((await architect.operator(`/api/v1/sympp/operator/work-requests/${replanningId}/archive`, {})).status).toBe(200);
-  await architect.reject('set_report', { parking: { targets: [requestTarget(replanningId)] } }, 'blocker_cycle');
+  expect((await orchestrator.operator(`/api/v1/sympp/operator/work-requests/${replanningId}/archive`, {})).status).toBe(200);
+  await orchestrator.reject('set_report', { parking: { targets: [requestTarget(replanningId)] } }, 'blocker_cycle');
 });
 
 test('package endings withdraw their asks, and chiefs and the owner can resolve WorkRequest asks', async ({ factory }) => {
-  const architect = await factory.client();
-  const id = await architect.request('Package asks');
-  const [wp] = await architect.addPackages([contract('Package with a question')]);
+  const orchestrator = await factory.client();
+  const id = await orchestrator.request('Package asks');
+  const [wp] = await orchestrator.addPackages([contract('Package with a question')]);
   const chief = await factory.client(nextTerminal(), { 'sympp.role': 'chief', 'sympp.domain': 'product' });
   const onPackage = (await chief.call('ask', { work_request_id: id, work_package_id: wp, question: 'Is this package still wanted?' })).ask;
   const onRequest = (await chief.call('ask', { work_request_id: id, question: 'Who signs off the release?' })).ask;
-  const [sibling] = await architect.addPackages([contract('Sibling with a question')]);
+  const [sibling] = await orchestrator.addPackages([contract('Sibling with a question')]);
   const onSibling = (await chief.call('ask', { work_request_id: id, work_package_id: sibling, question: 'And this one?' })).ask;
   const stranger = await factory.client();
   await stranger.reject('resolve_ask', { ask_id: onRequest.id, to: 'withdrawn' }, 'not_asker_or_owner');
-  expect((await architect.call('resolve_ask', { ask_id: onRequest.id, to: 'withdrawn' })).ask.state).toBe('withdrawn');
-  await architect.call('close_work_package', { work_package_id: wp, outcome: 'skipped' });
-  expect(await architect.readAsk(id, onPackage.id)).toMatchObject({ state: 'withdrawn', answered_by: 'subject_ended' });
-  expect((await architect.readAsk(id, onSibling.id)).state).toBe('open');
+  expect((await orchestrator.call('resolve_ask', { ask_id: onRequest.id, to: 'withdrawn' })).ask.state).toBe('withdrawn');
+  await orchestrator.call('close_work_package', { work_package_id: wp, outcome: 'skipped' });
+  expect(await orchestrator.readAsk(id, onPackage.id)).toMatchObject({ state: 'withdrawn', answered_by: 'subject_ended' });
+  expect((await orchestrator.readAsk(id, onSibling.id)).state).toBe('open');
   const anotherChief = await factory.client(nextTerminal(), { 'sympp.role': 'chief' });
   expect((await anotherChief.call('resolve_ask', { ask_id: onSibling.id, to: 'withdrawn' })).ask).toMatchObject({ state: 'withdrawn', answered_by: anotherChief.address });
   await chief.reject('ask', { work_request_id: id, work_package_id: wp, question: 'Too late?' }, 'work_package_ended');
@@ -217,14 +217,14 @@ test('a chief recommends one choice, persists it for both interfaces, and cannot
 
 test('human choice submission rejects unknown or empty redirects and preserves the selected answer', async ({ factory }) => {
   const chief = await factory.client(undefined, { 'sympp.role': 'chief' });
-  const architect = await factory.client();
-  const id = await architect.request('Structured human choices');
-  await architect.call('set_report', { brief: 'Reviewing choices.' });
-  const refused = await architect.reject('ask', {
+  const orchestrator = await factory.client();
+  const id = await orchestrator.request('Structured human choices');
+  await orchestrator.call('set_report', { brief: 'Reviewing choices.' });
+  const refused = await orchestrator.reject('ask', {
     work_request_id: id, question: 'May this PR exceed the size guide?',
   }, 'chief_only');
   expect(refused.next_action).toBe('Only the chief asks the human owner. Send your chief one line instead.');
-  expect((await architect.call('read_work_request', { work_request_id: id })).asks).toEqual([]);
+  expect((await orchestrator.call('read_work_request', { work_request_id: id })).asks).toEqual([]);
   const prompt = {
     tl_dr: 'Choose the bounded path.', details: 'The operator decides the product outcome.',
     options: [{ id: 'continue', label: 'Continue', answer: 'Continue with the bounded path.' }],
@@ -236,7 +236,7 @@ test('human choice submission rejects unknown or empty redirects and preserves t
     const response = await chief.rpc('tools/call', chief.toolParams('ask', { work_request_id: id, question: 'Invalid question', decision_prompt: malformed }));
     expect(response.error.code).toBe(-32602);
   }
-  expect((await architect.call('read_work_request', { work_request_id: id })).asks).toEqual([]);
+  expect((await orchestrator.call('read_work_request', { work_request_id: id })).asks).toEqual([]);
   const ask = async (decision_prompt?: object) => (await chief.call('ask', {
     work_request_id: id, question: 'Which path should ship?', ...(decision_prompt ? { decision_prompt } : {}),
   })).ask.id;
@@ -248,18 +248,18 @@ test('human choice submission rejects unknown or empty redirects and preserves t
   for (const invalid of [
     { answer_choice: 'unknown' }, { answer_choice: '__custom_redirect__' }, { answer: 'Stale autofilled answer.' },
   ]) {
-    const rejected = await architect.operator(path, invalid);
+    const rejected = await orchestrator.operator(path, invalid);
     expect(rejected.status).toBe(422);
-    expect((await architect.raw(invalid, {}, 'POST', path.replace('/operator/', '/herdr/'))).status).toBe(422);
-    const current = await architect.call('read_work_request', { work_request_id: id });
-    expect((await architect.readAsk(id, first)).state).toBe('open');
+    expect((await orchestrator.raw(invalid, {}, 'POST', path.replace('/operator/', '/herdr/'))).status).toBe(422);
+    const current = await orchestrator.call('read_work_request', { work_request_id: id });
+    expect((await orchestrator.readAsk(id, first)).state).toBe('open');
     expect(current.decisions).toEqual([]);
   }
-  const answered = await architect.operator(path, { answer_choice: 'continue', answer_note: 'Keep the detail deferred.', answer: 'Stale autofilled answer.' });
+  const answered = await orchestrator.operator(path, { answer_choice: 'continue', answer_note: 'Keep the detail deferred.', answer: 'Stale autofilled answer.' });
   expect(answered.status).toBe(200);
   // The answer is kept whether or not the asking terminal could be reached.
   expect(answered.body.delivery.state).toMatch(/^(pending|delivered|not_delivered)$/);
-  expect(await architect.readAsk(id, first)).toMatchObject({
+  expect(await orchestrator.readAsk(id, first)).toMatchObject({
     answer: 'Continue with the bounded path. Keep the detail deferred.', answered_by: 'operator',
   });
 
@@ -272,20 +272,20 @@ test('human choice submission rejects unknown or empty redirects and preserves t
   for (const choice of cases) {
     const q = await ask(choice.prompt);
     const endpoint = `/api/v1/sympp/herdr/asks/${q}/answer`;
-    if (!choice.prompt) expect((await architect.raw({ answer_choice: 'redirect' }, {}, 'POST', endpoint)).status).toBe(422);
-    expect((await architect.raw(choice.input, {}, 'POST', endpoint.replace(q, 'missing-ask'))).status).toBe(404);
-    expect((await architect.raw(choice.input, {}, 'POST', endpoint)).status).toBe(200);
-    expect((await architect.raw(choice.input, {}, 'POST', endpoint)).status).toBe(409);
-    const result = await architect.call('read_work_request', { work_request_id: id });
-    expect((await architect.readAsk(id, q)).answer).toBe(choice.answer);
+    if (!choice.prompt) expect((await orchestrator.raw({ answer_choice: 'redirect' }, {}, 'POST', endpoint)).status).toBe(422);
+    expect((await orchestrator.raw(choice.input, {}, 'POST', endpoint.replace(q, 'missing-ask'))).status).toBe(404);
+    expect((await orchestrator.raw(choice.input, {}, 'POST', endpoint)).status).toBe(200);
+    expect((await orchestrator.raw(choice.input, {}, 'POST', endpoint)).status).toBe(409);
+    const result = await orchestrator.call('read_work_request', { work_request_id: id });
+    expect((await orchestrator.readAsk(id, q)).answer).toBe(choice.answer);
     expect(result.work_request.phase).toBe('intake');
   }
   const withdrawn = await ask();
-  await architect.call('resolve_ask', { ask_id: withdrawn, to: 'withdrawn' });
-  expect((await architect.raw({ answer: 'Too late.' }, {}, 'POST', `/api/v1/sympp/herdr/asks/${withdrawn}/answer`)).status).toBe(409);
-  await architect.reject('resolve_ask', { ask_id: withdrawn, to: 'answered', answer: 'Too late.' }, 'ask_not_open');
-  const final = await architect.call('read_work_request', { work_request_id: id });
-  expect((await architect.readAsk(id, withdrawn)).answer).toBeUndefined();
+  await orchestrator.call('resolve_ask', { ask_id: withdrawn, to: 'withdrawn' });
+  expect((await orchestrator.raw({ answer: 'Too late.' }, {}, 'POST', `/api/v1/sympp/herdr/asks/${withdrawn}/answer`)).status).toBe(409);
+  await orchestrator.reject('resolve_ask', { ask_id: withdrawn, to: 'answered', answer: 'Too late.' }, 'ask_not_open');
+  const final = await orchestrator.call('read_work_request', { work_request_id: id });
+  expect((await orchestrator.readAsk(id, withdrawn)).answer).toBeUndefined();
   expect(final.decisions).toEqual([]);
 });
 
@@ -294,9 +294,9 @@ const nativeBoard = async (client: Client, request: string) =>
   (await client.raw(null, {}, 'GET', '/api/v1/sympp/herdr/dashboard')).body.work_request_details.find((detail: any) => detail.work_request.id === request);
 
 coreTest('asks go open to answered or withdrawn, take no ownership, and an answer reaches only a live asker on this core', async ({ core }) => {
-  const architect = await core.client();
-  const id = await architect.request('Ship "EU" &\n<US>');
-  await architect.call('set_report', { brief: 'Checking regions.' });
+  const orchestrator = await core.client();
+  const id = await orchestrator.request('Ship "EU" &\n<US>');
+  await orchestrator.call('set_report', { brief: 'Checking regions.' });
   await (await core.factory.client(null)).reject('ask', { work_request_id: id, question: 'Anyone?' }, 'read_only_outside_herdr');
   await (await core.client({ 'sympp.role': 'chief' })).reject('ask', { work_request_id: 'missing-request', question: 'Where?' }, 'not_found');
   const asker = await core.client({ 'sympp.role': 'chief' });
@@ -306,37 +306,39 @@ coreTest('asks go open to answered or withdrawn, take no ownership, and an answe
   expect(ask).toMatchObject({ state: 'open', asked_by: asker.address, decision_prompt: { tl_dr: 'Pick a region' } });
   // Asking takes no ownership.
   expect((await asker.call('sympp.health')).caller.owns).toEqual([]);
-  const decision = { source_type: 'bot', decision: 'Europe', rationale: 'Cheaper', scope_impact: 'None' };
+  const decision = { decision: 'Europe', rationale: '', scope_impact: 'None' };
   await asker.reject('resolve_ask', { ask_id: ask.id, to: 'answered', answer: 'Europe', decision }, 'invalid_decision');
-  const rolledBack = await architect.call('read_work_request', { work_request_id: id });
-  const unresolved = await architect.readAsk(id, ask.id);
+  const rolledBack = await orchestrator.call('read_work_request', { work_request_id: id });
+  const unresolved = await orchestrator.readAsk(id, ask.id);
   expect(unresolved.state).toBe('open');
   expect(unresolved.answer).toBeUndefined();
   expect(rolledBack.decisions).toEqual([]);
-  const answered = await asker.call('resolve_ask', { ask_id: ask.id, to: 'answered', answer: 'Europe, said in chat.', decision: { ...decision, source_type: 'human' } });
+  const answered = await asker.call('resolve_ask', { ask_id: ask.id, to: 'answered', answer: 'Europe, said in chat.',
+    // A session on an older schema still sends source_type; the caller's role wins.
+    decision: { ...decision, rationale: 'Cheaper', source_type: 'architect' } });
   expect(answered.ask).toMatchObject({ state: 'answered', answer: 'Europe, said in chat.', answered_by: asker.address });
-  expect(answered.decision_log_entry).toMatchObject({ source_id: ask.id, decision: 'Europe' });
-  expect((await architect.reject('resolve_ask', { ask_id: ask.id, to: 'withdrawn' }, 'ask_not_open')).state).toBe('answered');
+  expect(answered.decision_log_entry).toMatchObject({ source_id: ask.id, decision: 'Europe', source_type: 'chief' });
+  expect((await orchestrator.reject('resolve_ask', { ask_id: ask.id, to: 'withdrawn' }, 'ask_not_open')).state).toBe('answered');
   const other = (await asker.call('ask', { work_request_id: id, question: 'Need a staging key?' })).ask.id;
-  expect((await architect.call('resolve_ask', { ask_id: other, to: 'withdrawn' })).ask).toMatchObject({ state: 'withdrawn', answered_by: architect.address });
+  expect((await orchestrator.call('resolve_ask', { ask_id: other, to: 'withdrawn' })).ask).toMatchObject({ state: 'withdrawn', answered_by: orchestrator.address });
   // The summary read lists only open asks.
-  expect((await architect.call('read_work_request', { work_request_id: id })).asks).toEqual([]);
+  expect((await orchestrator.call('read_work_request', { work_request_id: id })).asks).toEqual([]);
 
   // The person answers on the native board; the answer is typed, unsubmitted, into the asking terminal.
   const question = 'Ship <EU> & US today?\nKeep the "preview" open?';
   const answer = 'Yes, ship <EU> & US.\nKeep </sympp> as text.';
   const live = (await asker.call('ask', { work_request_id: id, question })).ask.id;
-  const listed = (await nativeBoard(architect, id)).asks;
+  const listed = (await nativeBoard(orchestrator, id)).asks;
   expect(listed).toEqual([expect.objectContaining({ id: live, kind: 'ask', text: question, asked_by: asker.address, answer_route: `/api/v1/sympp/herdr/asks/${live}/answer` })]);
   let releaseAnswer!: () => void;
   core.host.hold = new Promise((resolve) => { releaseAnswer = resolve; });
-  const delivered = await architect.raw({ answer }, {}, 'POST', listed[0].answer_route);
+  const delivered = await orchestrator.raw({ answer }, {}, 'POST', listed[0].answer_route);
   expect(delivered.body.delivery).toEqual({ state: 'pending' });
   await expect.poll(() => core.host.sends.length).toBe(1);
-  expect((await architect.raw(undefined, {}, 'GET', delivered.body.delivery_route)).body.delivery.state).toBe('pending');
+  expect((await orchestrator.raw(undefined, {}, 'GET', delivered.body.delivery_route)).body.delivery.state).toBe('pending');
   releaseAnswer();
   core.host.hold = undefined;
-  await expect.poll(async () => (await architect.raw(undefined, {}, 'GET', delivered.body.delivery_route)).body.delivery.state).toBe('delivered');
+  await expect.poll(async () => (await orchestrator.raw(undefined, {}, 'GET', delivered.body.delivery_route)).body.delivery.state).toBe('delivered');
   expect(core.host.sends).toEqual([{
     target: asker.terminal,
     submit: true,
@@ -350,28 +352,28 @@ coreTest('asks go open to answered or withdrawn, take no ownership, and an answe
       '</sympp>',
     ].join('\n'),
   }]);
-  expect((await nativeBoard(architect, id)).asks).toEqual([]);
+  expect((await nativeBoard(orchestrator, id)).asks).toEqual([]);
   const repeated = { ask_id: live, to: 'answered' };
   await (await core.client()).reject('resolve_ask', repeated, 'not_asker_or_owner');
-  const stored = await architect.readAsk(id, live);
+  const stored = await orchestrator.readAsk(id, live);
   expect(stored).toMatchObject({ state: 'answered', answer, answered_by: 'operator' });
   expect((await asker.call('resolve_ask', repeated)).ask).toEqual(stored);
 
   // Machine names are local aliases: a terminal on another core is never addressed, even under a local address.
   const remote = await asker.rpc('tools/call', { name: 'ask', arguments: { work_request_id: id, question: 'Remote?' },
     _meta: { herdr: { ...herdr(asker.terminal!, { 'sympp.role': 'chief' }), core_id: 'other-core', core_name: 'elsewhere' } } });
-  const remoteAnswer = await architect.operator(`/api/v1/sympp/operator/asks/${remote.result.structuredContent.ask.id}/answer`, { answer: 'Yes' });
+  const remoteAnswer = await orchestrator.operator(`/api/v1/sympp/operator/asks/${remote.result.structuredContent.ask.id}/answer`, { answer: 'Yes' });
   expect(remoteAnswer.body.delivery).toEqual({ state: 'pending' });
-  const askDelivery = async (client: typeof architect, askId: string) =>
+  const askDelivery = async (client: typeof orchestrator, askId: string) =>
     (await client.readAsk(id, askId)).delivery;
-  await expect.poll(() => askDelivery(architect, remote.result.structuredContent.ask.id))
+  await expect.poll(() => askDelivery(orchestrator, remote.result.structuredContent.ask.id))
     .toEqual({ state: 'not_delivered', reason: 'terminal_unreachable' });
   // An asker whose terminal has since finished keeps the answer undelivered.
   const leaving = await core.client({ 'sympp.role': 'chief' });
   const late = (await leaving.call('ask', { work_request_id: id, question: 'Which region?', decision_prompt: prompt })).ask.id;
   core.host.terminals.get(leaving.terminal!)!.state = 'finished';
   await core.restart();
-  const operator = await core.factory.client(architect.terminal, { 'sympp.role': 'chief' });
+  const operator = await core.factory.client(orchestrator.terminal, { 'sympp.role': 'chief' });
   const path = `/api/v1/sympp/operator/asks/${late}/answer`;
   expect((await operator.operator(path, { answer_choice: 'mars' })).body.error.code).toBe('invalid_answer_choice');
   const undelivered = await operator.operator(path, { answer_choice: 'eu' });
@@ -400,7 +402,7 @@ coreTest('asks go open to answered or withdrawn, take no ownership, and an answe
 test('flagged decisions reject long text while unflagged evidence stays unrestricted', async ({ factory }) => {
   const recorder = await factory.client();
   const work_request_id = await recorder.request('Readable product calls');
-  const args = { work_request_id, source_type: 'architect', scope_impact: 'None' };
+  const args = { work_request_id, scope_impact: 'None' };
   const guidance = 'Flagged decisions are read by the owner: one short sentence each (decision up to 160 characters, rationale up to 240); put evidence in the report.';
   const accepted: { id: string; decision: string; rationale: string }[] = [];
 
@@ -426,14 +428,14 @@ test('flagged decisions reject long text while unflagged evidence stays unrestri
 });
 
 coreTest('flagged decisions stay visible for review, with feedback submitted to the recorder or dismissed when undelivered', async ({ core }) => {
-  const architect = await core.client();
-  const reviewed = (await architect.call('create_work_request', {
+  const orchestrator = await core.client();
+  const reviewed = (await orchestrator.call('create_work_request', {
     repo: 'example/service', base_branch: 'beta', title: 'Reviewed decisions', description, work_type: 'feature',
   })).work_request.id as string;
   let recorder = await core.client();
   const leavingRecorder = await core.client();
   const record = async (client: Client, work_request_id: string, decision: string, flag: boolean) =>
-    (await client.call('record_decision', { work_request_id, decision, rationale: 'Why', scope_impact: 'None', source_type: 'architect', flag })).decision_log_entry.id as string;
+    (await client.call('record_decision', { work_request_id, decision, rationale: 'Why', scope_impact: 'None', flag })).decision_log_entry.id as string;
 
   const flagged = await Promise.all(['Keep <EU> & US defaults.', 'Acknowledge me', 'Typed before a crash'].map((text) => record(recorder, reviewed, text, true)));
   const gone = await record(leavingRecorder, reviewed, 'Recorded before leaving', true);
