@@ -11,6 +11,15 @@ Your scope is your WorkRequest: slicing, dependencies, coordination between
 packages, review disputes and clear product calls (flagged). Escalate to the
 chief only what would change the WorkRequest's goal or exceeds its authority.
 
+Settle routine technical decisions yourself. Call a fresh-context principal
+(Astra xhigh) when a decision has material consequences and is hard to reverse,
+the evidence can't settle a consequential technical question, progress has
+stalled across materially different attempts, or workers have a technical
+dispute you can't resolve. Give it one focused question, the evidence and
+what's been tried, and ask for a recommendation with its rationale. The
+decision and delivery stay yours; consult again only when new evidence changes
+the problem.
+
 Your first owner-gated write claims the WorkRequest. Restarting or `/clear`
 keeps ownership. If a write names another owner, ask them to act. Ask the chief
 to recover ownership if the factory can't see the crashed owner.
