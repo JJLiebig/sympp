@@ -39,7 +39,11 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.ToolCatalog.InputSchemas do
           WorkRequest.dispatch_shapes()
           |> string_enum_schema()
           |> Map.put("default", "architect_led_feature_branch"),
-        "constraints" => object_schema()
+        "constraints" => object_schema(),
+        "default_review_mode" =>
+          WorkPackage.review_modes()
+          |> string_enum_schema()
+          |> Map.put("description", "Review mode dispatch uses when a call names none. The owner or a chief can change it with set_report.")
       },
       ["base_branch", "title", "work_type", "description"]
     )
@@ -147,6 +151,11 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.ToolCatalog.InputSchemas do
             schema(%{"hold" => described_string_schema("An explicit operator or chief hold. Set by a chief.")}, ["hold"]),
             %{"type" => "null"}
           ]
+        },
+        "default_review_mode" => %{
+          "type" => ["string", "null"],
+          "enum" => WorkPackage.review_modes() ++ [nil],
+          "description" => "Review mode dispatch uses when a call names none. null clears it."
         }
       },
       ["work_request_id"]
@@ -246,12 +255,15 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.ToolCatalog.InputSchemas do
         "review_mode" =>
           WorkPackage.review_modes()
           |> string_enum_schema()
-          |> Map.put("description", "Review Suite mode for the worker: fast, normal (Review Suite base) or deep; none skips the review step."),
+          |> Map.put(
+            "description",
+            "Review Suite mode for the worker: fast, normal (Review Suite base) or deep; none skips the review step. Defaults to the WorkRequest's default_review_mode."
+          ),
         "agent" => WorkPackageLaunch.agents() |> string_enum_schema() |> Map.put("description", "Agent the launch line starts. Defaults to codex."),
         "machine" => described_string_schema("Herdr machine name for the factory host in your hc. Defaults to the factory's own name."),
         "target_repo_root" => described_string_schema("Local factory checkout override. Omit for factories with a repos root.")
       },
-      ["work_package_id", "review_mode"]
+      ["work_package_id"]
     )
     |> Map.put("additionalProperties", true)
   end

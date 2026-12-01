@@ -143,6 +143,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkRequestRead do
       })
       |> put_present("next_actor", request_actor(repo, request.id, actor))
       |> put_present("operator_report", report)
+      |> put_present("default_review_mode", request.default_review_mode)
 
     payload =
       Map.merge(payload, %{
@@ -220,7 +221,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkRequestRead do
   end
 
   defp document(_repo, request, "request", _arguments) do
-    payload = request |> WorkRequestPayloads.work_request() |> Map.take(~w(id title repo base_branch work_type human_description constraints desired_dispatch_shape))
+    payload = request |> WorkRequestPayloads.work_request() |> Map.take(~w(id title repo base_branch work_type human_description constraints desired_dispatch_shape default_review_mode))
     {:ok, %{"work_request" => payload}, nil}
   end
 

@@ -65,6 +65,10 @@ targets with `set_report`. The dashboard and `read_work_request` expose the
 report with server-written times. A chief can record an explicit hold.
 Use `parking: null` to clear the wait or hold and record when it ended.
 
+A WorkRequest can carry an optional `default_review_mode`, set at creation with
+`create_work_request` and updated later by the owning architect or any chief
+with `set_report` (`default_review_mode: null` clears it).
+
 Asks are the only "Needs you". Only a chief opens one with `ask` on a
 WorkRequest, optionally naming a package and a decision prompt. An ask is
 `open` until it is `answered` or `withdrawn`. Both boards show open asks as
@@ -188,13 +192,21 @@ and native checks/review. External merges are recorded truthfully even when out
 of order; the board flags `delivery_order_violation` for remediation, including
 after the prerequisite eventually delivers.
 
-Dispatch takes a review mode (`fast`, `normal`, `deep` or `none`), prepares the
+`dispatch_work_package` takes a `review_mode` (`fast`, `normal`, `deep` or
+`none`) or falls back to the WorkRequest's `default_review_mode`; an explicit
+`review_mode` wins, and the call fails if neither is set. Dispatch prepares the
 package's factory worktree, writes the worker's assignment file under that
 worktree's git dir, mints a Review Suite id (none for mode `none`) and returns a
-ready `hc run` launch line labelled `sympp.role=worker`. Dispatching a dispatched
-package again reuses its worktree and review id. If the worktree can't be
-prepared, the package stays dispatched and the response carries the error and
-next action. In a worker terminal the sympp bridge serves no tools. See the
+ready `hc run` launch line labelled `sympp.role=worker`. The assignment file
+shows the effective review mode and the WorkRequest's newest recorded decisions,
+each shortened. Dispatching a `dispatched` or `ready` package again reuses its
+worktree, and a `ready` package returns to `dispatched` and must requalify. With
+the same review mode it keeps the review id. With a different mode it stores the
+new mode and mints a fresh review id (none for mode `none`), because Review
+Suite fixes a review's mode once it starts; qualification then follows the new
+review. If the worktree can't be prepared, the package stays dispatched and the
+response carries the error and next action. In a worker terminal the sympp
+bridge serves no tools. See the
 [architect procedure](../packages/sympp/skills/symphony-architect/SKILL.md#dispatch).
 Every `read_work_request` view has the same fields in JSON and TOON. The
 `board` view shows the current PR head, checks, review, and merge eligibility

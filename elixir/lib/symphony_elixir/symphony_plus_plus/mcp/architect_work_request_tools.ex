@@ -142,11 +142,12 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.ArchitectWorkRequestTools do
   defp call_tool("dispatch_work_package", config, terminal, arguments, _opts) do
     with {:ok, work_request_id} <- required_argument(arguments, "work_request_id"),
          {:ok, work_package_id} <- required_argument(arguments, "work_package_id"),
-         {:ok, review_mode} <- required_enum_argument(arguments, "review_mode", WorkPackage.review_modes()),
+         {:ok, review_mode} <- optional_enum_argument(arguments, "review_mode", WorkPackage.review_modes(), nil),
          {:ok, agent} <- optional_enum_argument(arguments, "agent", WorkPackageLaunch.agents(), "codex"),
          {:ok, machine} <- optional_string_argument(arguments, "machine"),
          {:ok, target_repo_root} <- optional_string_argument(arguments, "target_repo_root"),
-         {:ok, _work_request, _work_package} <- WorkRequestScope.work_package_scope(config.repo, work_request_id, work_package_id),
+         {:ok, work_request, _work_package} <- WorkRequestScope.work_package_scope(config.repo, work_request_id, work_package_id),
+         {:ok, review_mode} <- effective_review_mode(review_mode, work_request),
          {:ok, dispatch} <-
            WorkPackageDispatch.dispatch(config.repo, work_request_id, work_package_id,
              review_mode: review_mode,
@@ -226,17 +227,6 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.ArchitectWorkRequestTools do
      %{"tool" => "dispatch_work_package", "reason" => "invalid_work_package_status", "state" => status, "next_action" => dispatch_next_action(status)}}
   end
 
-  defp dispatch_work_package_error({:review_mode_conflict, stored} = reason) do
-    {:error, -32_009, WorkPackageDispatch.error_message(reason),
-     %{
-       "tool" => "dispatch_work_package",
-       "reason" => "review_mode_conflict",
-       "state" => "dispatched",
-       "review_mode" => stored,
-       "next_action" => "Call dispatch_work_package with review_mode #{stored}."
-     }}
-  end
-
   defp dispatch_work_package_error({:execution_graph_cycle, cycles}) do
     {:error, -32_602, "Invalid params",
      %{
@@ -276,16 +266,14 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.ArchitectWorkRequestTools do
   defp dispatch_next_action("ended"), do: "The package has ended; nothing to dispatch."
   defp dispatch_next_action(_status), do: "Read the WorkPackage before dispatching again."
 
-  defp required_enum_argument(arguments, key, allowed) do
-    case Map.fetch(arguments, key) do
-      {:ok, value} when is_binary(value) -> enum_value(String.trim(value), key, allowed)
-      _missing -> {:tool_error, {:invalid_enum, key, allowed}}
-    end
-  end
+  # An explicit mode wins; otherwise the WorkRequest's default applies.
+  defp effective_review_mode(nil, %WorkRequest{default_review_mode: nil}), do: {:tool_error, "missing_review_mode"}
+  defp effective_review_mode(nil, %WorkRequest{default_review_mode: mode}), do: {:ok, mode}
+  defp effective_review_mode(mode, %WorkRequest{}), do: {:ok, mode}
 
   defp optional_enum_argument(arguments, key, allowed, default) do
     case Map.fetch(arguments, key) do
-      :error -> {:ok, default}
+      missing when missing in [:error, {:ok, nil}] -> {:ok, default}
       {:ok, value} when is_binary(value) -> enum_value(String.trim(value), key, allowed)
       {:ok, _value} -> {:tool_error, {:invalid_enum, key, allowed}}
     end

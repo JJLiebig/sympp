@@ -8,6 +8,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.WorkRequest do
   alias SymphonyElixir.SymphonyPlusPlus.{BaseBranch, Id}
 
   alias SymphonyElixir.SymphonyPlusPlus.Title
+  alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorkPackage
 
   @primary_key {:id, :string, autogenerate: false}
   @foreign_key_type :string
@@ -40,6 +41,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.WorkRequest do
           human_description: String.t() | nil,
           constraints: map() | nil,
           desired_dispatch_shape: String.t() | nil,
+          default_review_mode: String.t() | nil,
           creator_kind: String.t() | nil,
           creator_name: String.t() | nil,
           creator_terminal: String.t() | nil,
@@ -62,6 +64,8 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.WorkRequest do
     field(:human_description, :string)
     field(:constraints, :map, default: %{})
     field(:desired_dispatch_shape, :string)
+    # The review mode dispatch uses when a call names none.
+    field(:default_review_mode, :string)
     field(:creator_kind, :string)
     field(:creator_name, :string)
     # The creating Herdr terminal's key (core id plus address), when an agent created it.
@@ -134,6 +138,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.WorkRequest do
       :human_description,
       :constraints,
       :desired_dispatch_shape,
+      :default_review_mode,
       :creator_kind,
       :creator_name,
       :creator_terminal,
@@ -156,6 +161,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.WorkRequest do
     |> validate_inclusion(:work_type, @work_types)
     |> validate_inclusion(:desired_dispatch_shape, @dispatch_shapes)
     |> validate_optional_inclusion(:creator_kind, @creator_kinds)
+    |> validate_optional_inclusion(:default_review_mode, WorkPackage.review_modes())
     |> validate_json_safe_constraints()
   end
 

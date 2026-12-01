@@ -333,10 +333,6 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCPHTTPEndpointTest do
     assert replay["result"]["structuredContent"]["replay"]
     assert replay["result"]["structuredContent"]["work_package"]["review_id"] == hd(review_ids)
 
-    other_mode = terminal_call(client, "t1", "dispatch_work_package", %{"work_request_id" => request_id, "work_package_id" => package_id, "review_mode" => "deep"})
-    assert other_mode["error"]["data"]["code"] == "review_mode_conflict"
-    assert other_mode["error"]["data"]["review_mode"] == "fast"
-
     other_terminal = terminal_call(client, "t2", "dispatch_work_package", %{"work_request_id" => request_id, "work_package_id" => blocked_id, "review_mode" => "fast"})
     assert other_terminal["error"]["data"]["code"] == "owned_by_other_terminal"
 

@@ -114,7 +114,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.ToolCatalog do
       "Read WorkRequest status (overview), dependencies (plan), or delivery actions (board). Use request for the brief and constraints, package for one contract, ask or decision for one entry, and flagged_decisions for the review index."
 
   defp description("create_work_request"),
-    do: "Create an unowned WorkRequest. An architect takes ownership on its first owner-gated write."
+    do: "Create an unowned WorkRequest. An architect takes ownership on its first owner-gated write. default_review_mode sets the review mode dispatch uses when a call names none."
 
   defp description("complete_work_request"), do: "Mark a WorkRequest done. Any chief or its owning architect can complete it."
 
@@ -127,7 +127,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.ToolCatalog do
 
   defp description("dispatch_work_package"),
     do:
-      "Dispatch a planned WorkPackage with a review mode: prepares its factory worktree, writes the worker's assignment file and returns launch_line, the hc run command that starts the worker. Calling it again for a dispatched package reuses the same worktree and review id."
+      "Dispatch a planned WorkPackage with a review mode (default: the WorkRequest's default_review_mode): prepares its factory worktree, writes the worker's assignment file and returns launch_line, the hc run command that starts the worker. Calling it again for a dispatched or ready package reuses the worktree; the same review mode keeps the review id, and another mode, including the default when review_mode is omitted, switches the package to that mode with a new review id."
 
   defp description("sync_pr"),
     do: "The factory watches dispatched packages' PRs, CI, reviews and merges on its own. Use sync_pr to attach a PR it can't find (fork or upstream), or to refresh and qualify now."
@@ -151,7 +151,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.ToolCatalog do
     do: "Declare or clear a WorkPackage blocker by target. Package targets are plan dependencies. Other targets clear on observed delivery."
 
   defp description("set_report"),
-    do: "Patch the WorkRequest's brief, eta and request-wide blockers. Chiefs can record an explicit hold. null clears a field."
+    do: "Patch the WorkRequest's brief, eta, request-wide blockers and default_review_mode. Chiefs can record an explicit hold. null clears a field."
 
   defp description("summarize_failed_mcp_calls"),
     do: "Count failed sympp tool calls per day, tool, reason and layer, including unknown tools and denied calls. Kept across restarts; arguments are never stored."

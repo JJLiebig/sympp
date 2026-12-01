@@ -8,7 +8,7 @@ import { requestPath } from '../support/retention-history.js';
 
 const exists = async (path: string) => access(path).then(() => true, () => false);
 
-test('dispatch hands off a real worktree, assignment and launch line, and a replay reuses the worktree and review id', async ({ processes }) => {
+test('dispatch hands off a real worktree, assignment and launch line, a replay reuses the worktree and review id, and the request default sets the review mode', async ({ processes }) => {
   const { root } = processes;
   const repo = await repository(root, 'source');
   const foreign = await repository(root, 'foreign');
@@ -56,7 +56,29 @@ test('dispatch hands off a real worktree, assignment and launch line, and a repl
   expect((await client.tool('dispatch_work_package', args)).result.content[0].text).toContain(JSON.stringify(dispatched.launch_line));
   const replay = await client.call('dispatch_work_package', args);
   expect([replay.worktree.path, replay.work_package.review_id, replay.launch_line]).toEqual([path, reviewId, dispatched.launch_line]);
-  await client.reject('dispatch_work_package', { ...args, review_mode: 'deep' }, 'review_mode_conflict');
+
+  // Omitting review_mode uses the WorkRequest default, which switches the package under a fresh review id.
+  await client.reject('dispatch_work_package', { ...args, review_mode: undefined }, 'missing_review_mode');
+  const request = client.workRequest;
+  expect((await client.call('set_report', { work_request_id: request, default_review_mode: 'deep' })).applied).toEqual({ default_review_mode: 'set' });
+  expect((await client.call('read_work_request', { work_request_id: request, view: 'request' })).work_request.default_review_mode).toBe('deep');
+  const decided: string[] = [];
+  for (const text of ['Oldest decision stays out of the assignment.', `Review every package with deep mode. ${'Long rationale. '.repeat(20)}Tail beyond the cut.`, 'Decision 3.', 'Decision 4.', 'Decision 5.', 'Decision 6.']) {
+    decided.push((await client.call('record_decision', { work_request_id: request, source_type: 'human', decision: text, rationale: 'Agreed with the operator.', scope_impact: 'Delivery only.' })).decision_log_entry.id);
+  }
+  const defaulted = await client.call('dispatch_work_package', { ...args, review_mode: undefined });
+  expect([defaulted.replay, defaulted.worktree.path, defaulted.work_package.review_mode]).toEqual([true, path, 'deep']);
+  const deepId = defaulted.work_package.review_id;
+  expect(deepId).toMatch(/^rvw_[0-9a-f]{16}$/);
+  expect(deepId).not.toBe(reviewId);
+  const delivery = await readFile(defaulted.assignment_file, 'utf8');
+  for (const text of [`--id ${deepId} --mode deep`, 'Review mode: `deep`.', `\`${decided[5]}\`: Decision 6.`, `\`${decided[1]}\`: Review every package with deep mode.`, '1 older decision is not shown.', '`read_work_request` (`view: "decision"`']) expect(delivery).toContain(text);
+  for (const text of ['Tail beyond the cut.', decided[0]]) expect(delivery).not.toContain(text);
+  // An explicit mode still wins over the default.
+  const explicit = await client.call('dispatch_work_package', args);
+  expect(explicit.work_package.review_mode).toBe('fast');
+  expect([reviewId, deepId]).not.toContain(explicit.work_package.review_id);
+  expect(await readFile(explicit.assignment_file, 'utf8')).toContain('Review mode: `fast`.');
   expect(await readFile(join(foreign.checkout, 'README.md'), 'utf8')).toBe('Initial fixture content\n');
 
   const divergentWp = await workPackage(client, repo.origin, 'feature/divergent');
