@@ -680,9 +680,9 @@ export default class Lens extends View {
     if (!board || this.studio || this.pinned) return false;
     const desk = L.deskOf(this.deskTopics(), this.spaceList().map(({ id, name, folder, machine }) => ({ id, name, folder, machine })));
     const chiefs = shared(CHIEFS);
-    const owners = terminals().filter((t) => t.labels?.["sympp.work_request_id"] || t.labels?.["sympp.session_work_request_id"]);
-    const key = JSON.stringify([desk, chiefs, owners.map(({ address, labels }) => [
-      address, labels["sympp.work_request_id"], labels["sympp.session_work_request_id"], labels["sympp.domain"],
+    const owners = terminals();
+    const key = JSON.stringify([desk, chiefs, owners.map(({ address, parent, labels }) => [
+      address, parent, labels?.["sympp.work_request_id"], labels?.["sympp.session_work_request_id"], labels?.["sympp.domain"], labels?.["sympp.role"],
     ])]);
     if (this.placement?.board === board && this.placement.key === key) return false;
     this.place = L.placeJobs([...board.jobs, ...board.cards], desk, this.repoTopics, { terminals: owners, chiefs });
