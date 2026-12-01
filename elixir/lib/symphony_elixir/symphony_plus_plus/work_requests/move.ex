@@ -290,7 +290,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.Move do
 
   defp record_decision(repo, %WorkRequest{} = old, %WorkRequest{} = new, rationale, terminal) do
     Repository.record_decision(repo, old.id, %{
-      "source_type" => "architect",
+      "source_type" => "orchestrator",
       "source_id" => "move_work_request",
       "decision" => "Moved the WorkRequest from #{old.repo} (#{old.base_branch}) to #{new.repo} (#{new.base_branch}).",
       "rationale" => rationale,

@@ -136,7 +136,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequestDeliveryCloseoutTest do
       work_type: "feature",
       human_description: "Record closeout truth for delivered slices.",
       constraints: %{"allowed_paths" => ["elixir/lib"], "forbidden_paths" => [], "requires_secret" => false},
-      desired_dispatch_shape: "architect_led_feature_branch"
+      desired_dispatch_shape: "orchestrator_led_feature_branch"
     }
 
     Enum.into(overrides, defaults)

@@ -123,7 +123,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.AuditEventTest do
                idempotency_key: "progress:direct-provenance",
                summary: "Direct provenance",
                actor_id: "forged-worker",
-               actor_type: "architect",
+               actor_type: "orchestrator",
                idempotency_scope: "terminal:forged",
                agent_run_id: "forged-run"
              })
@@ -145,7 +145,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.AuditEventTest do
     assert repo.aggregate(ProgressEvent, :count) == 1
   end
 
-  defp actor(address, type \\ "architect") do
+  defp actor(address, type \\ "orchestrator") do
     [_core_name, terminal] = String.split(address, "/")
     %Actor{id: address, type: type, idempotency_scope: "terminal:core/" <> terminal}
   end

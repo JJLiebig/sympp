@@ -1,6 +1,6 @@
 defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.OperatorReport do
   @moduledoc """
-  The architect's operator report, stored on `sympp_work_requests.report`.
+  The orchestrator's operator report, stored on `sympp_work_requests.report`.
 
   `set_report` patches `brief`, `eta` and `parking`; `null` clears a field.
   Parking keeps its interval and records either observable targets or a chief hold.

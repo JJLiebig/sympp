@@ -402,7 +402,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Observer do
 
   defp attached_pr({:ok, attachment}) do
     # The sequence distinguishes another sync of the same PR, and the actor
-    # distinguishes an architect's sync from the observer's last snapshot.
+    # distinguishes an orchestrator's sync from the observer's last snapshot.
     Map.merge(attachment.ref, %{sequence: attachment.sequence, by_observer?: attachment.actor_id == Actor.observer().id})
   end
 
@@ -423,7 +423,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Observer do
     end
   end
 
-  # A closed PR is no longer watched, until the architect syncs it again (it
+  # A closed PR is no longer watched, until the orchestrator syncs it again (it
   # may have been reopened) or `sync_pr` attaches another one.
   defp closed?(%Observation{pr: %{"state" => "closed", "number" => number, "repository" => repository}}, %{by_observer?: true} = ref),
     do: number == ref.number and String.downcase(repository) == String.downcase(ref.repository)
@@ -762,7 +762,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Observer do
   end
 
   # The PR is recorded only if the package's PR record is still the one the
-  # sweep read: an architect may have synced that PR or attached another one.
+  # sweep read: an orchestrator may have synced that PR or attached another one.
   defp record(repo, package, attached, payload) do
     with :ok <- check_attachment(repo, package.id, attached),
          do: Qualification.record_pr(repo, Actor.observer(), package, payload)

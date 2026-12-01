@@ -127,7 +127,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.Lifecycle do
   current PR head. A package qualifies only when every predicate holds:
 
     1. the PR is open and not a draft;
-    2. CI is green for the current head. An architect's `ci_override` for this
+    2. CI is green for the current head. An orchestrator's `ci_override` for this
        head also accepts pending CI or CI that reports no state; a manual
        `sync_pr` in a repository that has never reported checks accepts CI
        that reports no state. Failing CI never qualifies;
@@ -191,28 +191,28 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.Lifecycle do
     end
   end
 
-  defp planned_next_action(%{dependencies_met?: false}), do: %{action: "deliver_prerequisites", actor: "architect"}
-  defp planned_next_action(_facts), do: %{action: "dispatch_work_package", actor: "architect"}
+  defp planned_next_action(%{dependencies_met?: false}), do: %{action: "deliver_prerequisites", actor: "orchestrator"}
+  defp planned_next_action(_facts), do: %{action: "dispatch_work_package", actor: "orchestrator"}
 
-  defp dispatched_next_action(%{stacked_on: [_ | _] = ids}), do: %{action: Stacking.next_action(ids), actor: "architect"}
+  defp dispatched_next_action(%{stacked_on: [_ | _] = ids}), do: %{action: Stacking.next_action(ids), actor: "orchestrator"}
 
   defp dispatched_next_action(facts) do
     case Map.get(facts, :progress) do
-      "launching" -> %{action: "run_launch_line", actor: "architect"}
-      "worker_exited" -> %{action: "inspect_worker", actor: "architect"}
+      "launching" -> %{action: "run_launch_line", actor: "orchestrator"}
+      "worker_exited" -> %{action: "inspect_worker", actor: "orchestrator"}
       "review_ci" -> review_ci_next_action(facts)
       _implementing -> %{action: "wait", actor: "worker"}
     end
   end
 
-  defp review_ci_next_action(%{attention?: true, worker_idle?: true}), do: %{action: "inspect_worker", actor: "architect"}
+  defp review_ci_next_action(%{attention?: true, worker_idle?: true}), do: %{action: "inspect_worker", actor: "orchestrator"}
   defp review_ci_next_action(_facts), do: %{action: "wait", actor: "worker"}
 
   # A ready package whose CI failed or whose review no longer covers its head is
   # re-synced, which unqualifies it.
-  defp ready_next_action(%{attention?: true}), do: %{action: "sync_pr", actor: "architect"}
+  defp ready_next_action(%{attention?: true}), do: %{action: "sync_pr", actor: "orchestrator"}
   defp ready_next_action(%{merge_rights?: false}), do: %{action: "finish", actor: "operator"}
-  defp ready_next_action(_facts), do: %{action: "merge_pr", actor: "architect"}
+  defp ready_next_action(_facts), do: %{action: "merge_pr", actor: "orchestrator"}
 
   defp fetch_transition(event) do
     case Map.fetch(@transitions, event) do

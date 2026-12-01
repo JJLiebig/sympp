@@ -12,10 +12,10 @@ const depend = (client: Client, from: string, to: string, extra: object = {}) =>
 const add = (title: string, key: string, patch: object = {}) => ({ op: 'add_package', key, ...contract(title, patch) });
 
 test('all dependency endpoint combinations dispatch only after canonical delivery, including successor chains', async ({ delivery: { factory } }) => {
-  const architect = await factory.client();
-  const request = await architect.request('Dependency delivery');
+  const orchestrator = await factory.client();
+  const request = await orchestrator.request('Dependency delivery');
   // Dependencies may name packages added earlier in the same edit by key.
-  const edited = await architect.call('edit_plan', { ops: [
+  const edited = await orchestrator.call('edit_plan', { ops: [
     add('Direct prerequisite', 'direct'), add('Direct dependent', 'next', { depends_on: ['direct'] }),
     add('Source one', 'a', { group: 'Sources' }), add('Source two', 'b', { group: 'Sources' }),
     add('Middle one', 'c', { group: 'Middle', depends_on: ['next'] }), add('Middle two', 'd', { group: 'Middle', depends_on: ['next'] }),
@@ -25,137 +25,137 @@ test('all dependency endpoint combinations dispatch only after canonical deliver
   ] });
   const [direct, next, a, b, c, d, e, consumer, successor, final, cancelled, parked, later] = edited.applied.map((op: any) => op.work_package_id);
   const delivered = 'wait for delivered closure (merged PR or completed without a PR) of';
-  expect((await plan(architect, request)).dependencies.map((edge: any) => [edge.to, edge.from]).sort())
+  expect((await plan(orchestrator, request)).dependencies.map((edge: any) => [edge.to, edge.from]).sort())
     .toEqual([[direct, next], [a, consumer], [b, consumer], [next, c], [next, d], [c, e], [d, e], [parked, later]].sort());
-  expect((await architect.reject('dispatch_work_package', { work_package_id: next }, 'unmet_work_package_dependencies')).next_action)
+  expect((await orchestrator.reject('dispatch_work_package', { work_package_id: next }, 'unmet_work_package_dependencies')).next_action)
     .toBe(`${delivered} ${direct}, then dispatch`);
-  await depend(architect, next, cancelled, { reason: 'Initially required scope.' });
+  await depend(orchestrator, next, cancelled, { reason: 'Initially required scope.' });
   // Unstarted scope is skipped, never abandoned; a successor belongs to the same request.
-  expect((await architect.reject('close_work_package', { work_package_id: cancelled, outcome: 'abandoned', rationale: 'Dropped.' }, 'ending_not_allowed')).state).toBe('planned');
+  expect((await orchestrator.reject('close_work_package', { work_package_id: cancelled, outcome: 'abandoned', rationale: 'Dropped.' }, 'ending_not_allowed')).state).toBe('planned');
   const elsewhere = await factory.client();
   await elsewhere.request('Another request');
   const [foreign] = await elsewhere.addPackages([contract('Foreign successor')]);
-  await architect.reject('close_work_package', { work_package_id: cancelled, outcome: 'superseded', successor_work_package_id: foreign, rationale: 'Elsewhere.' }, 'successor_work_package_out_of_scope');
-  await architect.call('close_work_package', { work_package_id: cancelled, outcome: 'skipped' });
-  const refusal = await architect.reject('dispatch_work_package', { work_package_id: next }, 'unmet_work_package_dependencies');
+  await orchestrator.reject('close_work_package', { work_package_id: cancelled, outcome: 'superseded', successor_work_package_id: foreign, rationale: 'Elsewhere.' }, 'successor_work_package_out_of_scope');
+  await orchestrator.call('close_work_package', { work_package_id: cancelled, outcome: 'skipped' });
+  const refusal = await orchestrator.reject('dispatch_work_package', { work_package_id: next }, 'unmet_work_package_dependencies');
   expect(refusal.state).toBe('planned');
   expect(refusal.prerequisite_work_package_ids.sort()).toEqual([direct, cancelled].sort());
   expect(refusal.next_action).toContain(`${cancelled} ended skipped and never delivers: add a successor that delivers it or remove the dependency`);
-  expect((await architect.board(request)).blockers.find((blocker: any) => blocker.work_package_id === next && blocker.target?.id === cancelled))
+  expect((await orchestrator.board(request)).blockers.find((blocker: any) => blocker.work_package_id === next && blocker.target?.id === cancelled))
     .toMatchObject({ target: { kind: 'work_package', id: cancelled }, state: 'impossible', next_action: 'replan' });
   // Operator Finish still records a readable ending that never satisfies a dependent.
-  await architect.call('dispatch_work_package', { work_package_id: parked });
-  expect((await architect.operator(`/api/v1/sympp/operator/work-packages/${parked}/finish`, {})).status).toBe(200);
-  expect((await architect.reject('dispatch_work_package', { work_package_id: later }, 'unmet_work_package_dependencies')).next_action)
+  await orchestrator.call('dispatch_work_package', { work_package_id: parked });
+  expect((await orchestrator.operator(`/api/v1/sympp/operator/work-packages/${parked}/finish`, {})).status).toBe(200);
+  expect((await orchestrator.reject('dispatch_work_package', { work_package_id: later }, 'unmet_work_package_dependencies')).next_action)
     .toBe(`${parked} ended finished and never delivers: remove the dependency or depend on a package that delivers it`);
-  expect((await plan(architect, request)).dependencies.find((edge: any) => edge.from === later))
+  expect((await plan(orchestrator, request)).dependencies.find((edge: any) => edge.from === later))
     .toMatchObject({ to: parked, outcome: 'finished', delivered: false });
-  await architect.call('edit_plan', { ops: [{ op: 'remove_dependency', from: later, to: parked }] });
-  expect((await row(architect, request, cancelled)).status).toBe('ended');
-  expect((await row(architect, request, cancelled)).delivery?.outcome).toBe('skipped');
-  await architect.call('edit_plan', { ops: [{ op: 'remove_dependency', from: next, to: cancelled }] });
+  await orchestrator.call('edit_plan', { ops: [{ op: 'remove_dependency', from: later, to: parked }] });
+  expect((await row(orchestrator, request, cancelled)).status).toBe('ended');
+  expect((await row(orchestrator, request, cancelled)).delivery?.outcome).toBe('skipped');
+  await orchestrator.call('edit_plan', { ops: [{ op: 'remove_dependency', from: next, to: cancelled }] });
   // Retiring scope is not completion; only the delivered end of the chain satisfies it.
-  await architect.call('set_blocker', { work_package_id: direct, target: unknownRequest('old-attempt'), active: true, summary: 'This attempt is blocked.' });
-  await close(architect, direct, 'superseded', { successor_work_package_id: successor, rationale: 'A replacement owns the same scope.' });
-  expect(await blockerActive(architect, direct)).toBe(false);
-  await close(architect, successor, 'superseded', { successor_work_package_id: final, rationale: 'The final attempt owns the same scope.' });
-  expect((await architect.reject('dispatch_work_package', { work_package_id: next }, 'unmet_work_package_dependencies')).next_action)
+  await orchestrator.call('set_blocker', { work_package_id: direct, target: unknownRequest('old-attempt'), active: true, summary: 'This attempt is blocked.' });
+  await close(orchestrator, direct, 'superseded', { successor_work_package_id: successor, rationale: 'A replacement owns the same scope.' });
+  expect(await blockerActive(orchestrator, direct)).toBe(false);
+  await close(orchestrator, successor, 'superseded', { successor_work_package_id: final, rationale: 'The final attempt owns the same scope.' });
+  expect((await orchestrator.reject('dispatch_work_package', { work_package_id: next }, 'unmet_work_package_dependencies')).next_action)
     .toBe(`${delivered} ${final} (successor of ${successor}), then dispatch`);
-  expect((await row(architect, request, direct)).successor.work_package_id).toBe(successor);
-  expect((await row(architect, request, successor)).successor.work_package_id).toBe(final);
-  expect((await plan(architect, request)).dependencies.find((edge: any) => edge.from === next))
+  expect((await row(orchestrator, request, direct)).successor.work_package_id).toBe(successor);
+  expect((await row(orchestrator, request, successor)).successor.work_package_id).toBe(final);
+  expect((await plan(orchestrator, request)).dependencies.find((edge: any) => edge.from === next))
     .toMatchObject({ to: direct, outcome: 'superseded', waiting_for: [final], delivered: false });
-  await close(architect, final);
-  expect((await plan(architect, request)).dependencies.find((edge: any) => edge.from === next))
+  await close(orchestrator, final);
+  expect((await plan(orchestrator, request)).dependencies.find((edge: any) => edge.from === next))
     .toMatchObject({ to: direct, outcome: 'superseded', delivered: true });
-  expect((await architect.call('dispatch_work_package', { work_package_id: next })).work_package.id).toBe(next);
+  expect((await orchestrator.call('dispatch_work_package', { work_package_id: next })).work_package.id).toBe(next);
   for (const wp of [a, b, next, c, d, consumer, e, later]) {
-    if (wp !== next) await architect.call('dispatch_work_package', { work_package_id: wp });
-    await close(architect, wp);
+    if (wp !== next) await orchestrator.call('dispatch_work_package', { work_package_id: wp });
+    await close(orchestrator, wp);
   }
-  expect((await graph(architect, request)).unmet_dependencies).toEqual([]);
-  expect((await architect.inspect(`/api/v1/sympp/operator/work-requests/${request}`)).work_request.completed_at).toBeTruthy();
-  expect((await row(architect, request, direct)).delivery?.outcome).toBe('superseded');
-  expect((await row(architect, request, successor)).delivery?.outcome).toBe('superseded');
-  const archived = await architect.operator(`/api/v1/sympp/operator/work-requests/${request}/archive`, {});
+  expect((await graph(orchestrator, request)).unmet_dependencies).toEqual([]);
+  expect((await orchestrator.inspect(`/api/v1/sympp/operator/work-requests/${request}`)).work_request.completed_at).toBeTruthy();
+  expect((await row(orchestrator, request, direct)).delivery?.outcome).toBe('superseded');
+  expect((await row(orchestrator, request, successor)).delivery?.outcome).toBe('superseded');
+  const archived = await orchestrator.operator(`/api/v1/sympp/operator/work-requests/${request}/archive`, {});
   expect(archived.status).toBe(200);
-  expect((await architect.inspect(`/api/v1/sympp/operator/work-requests/${request}`)).work_request.archived_at).toBeTruthy();
+  expect((await orchestrator.inspect(`/api/v1/sympp/operator/work-requests/${request}`)).work_request.archived_at).toBeTruthy();
 });
 
 test('a PR carrying another package\'s unmerged commits does not qualify until that PR merges', async ({ delivery: { factory, provider } }) => {
-  const architect = await factory.client();
-  const request = await architect.request('Stacked commits');
-  const [fix, feature] = await architect.addPackages([contract('CI fix'), contract('Feature')]);
-  for (const wp of [fix, feature]) await architect.call('dispatch_work_package', { work_package_id: wp });
+  const orchestrator = await factory.client();
+  const request = await orchestrator.request('Stacked commits');
+  const [fix, feature] = await orchestrator.addPackages([contract('CI fix'), contract('Feature')]);
+  for (const wp of [fix, feature]) await orchestrator.call('dispatch_work_package', { work_package_id: wp });
   // The feature branch merged the unmerged CI fix to get green checks.
   provider.set(301, pr(301, head('a'), { commits: [{ oid: head('a') }] }));
   provider.set(302, pr(302, head('b'), { commits: [{ oid: head('a') }, { oid: head('b') }] }));
-  expect((await sync(architect, fix, 301, head('a'))).pr_sync.status).toBe('ready');
-  const held = (await sync(architect, feature, 302, head('b'))).pr_sync;
+  expect((await sync(orchestrator, fix, 301, head('a'))).pr_sync.status).toBe('ready');
+  const held = (await sync(orchestrator, feature, 302, head('b'))).pr_sync;
   expect(held.status).toBe('dispatched');
   expect(held.readiness_reasons).toEqual(['stacked_on_unmerged_work']);
   expect(held.next_action).toBe(`remove ${fix}'s unmerged commits, or wait for its PR to merge`);
   // Once the fix is squash-merged, its commits no longer belong to an open PR.
   provider.set(301, pr(301, head('a'), { state: 'MERGED', mergedAt: new Date().toISOString(), mergeCommit: { oid: head('e') }, commits: [{ oid: head('a') }] }));
-  await architect.call('sync_pr', { work_package_id: fix });
-  expect((await row(architect, request, fix)).delivery?.outcome).toBe('pr_merged');
-  const qualified = (await sync(architect, feature, 302, head('b'))).pr_sync;
+  await orchestrator.call('sync_pr', { work_package_id: fix });
+  expect((await row(orchestrator, request, fix)).delivery?.outcome).toBe('pr_merged');
+  const qualified = (await sync(orchestrator, feature, 302, head('b'))).pr_sync;
   expect(qualified.readiness_reasons).toEqual([]);
   expect(qualified.status).toBe('ready');
 });
 
 test('out-of-order automatic and manual closeout retain order violations through reconciliation', async ({ delivery: { factory, provider } }) => {
-  const architect = await factory.client();
-  const request = await architect.request('External merge order');
-  const [backend, ui, replay] = await architect.addPackages([contract('Prerequisite'), contract('Dependent'), contract('Manual action replay')]);
-  // Dispatch happened before the architect discovered the dependency.
+  const orchestrator = await factory.client();
+  const request = await orchestrator.request('External merge order');
+  const [backend, ui, replay] = await orchestrator.addPackages([contract('Prerequisite'), contract('Dependent'), contract('Manual action replay')]);
+  // Dispatch happened before the orchestrator discovered the dependency.
   const mergeTime = new Date().toISOString();
   for (const [wp, number] of [[ui, 204], [replay, 205]] as const) {
-    await architect.call('dispatch_work_package', { work_package_id: wp });
-    await depend(architect, wp, backend, { reason: 'Prerequisite must deliver first.' });
-    await architect.call('set_blocker', { work_package_id: wp, target: unknownRequest('merge-order'), active: true, summary: 'External merge bypassed this blocker.' });
+    await orchestrator.call('dispatch_work_package', { work_package_id: wp });
+    await depend(orchestrator, wp, backend, { reason: 'Prerequisite must deliver first.' });
+    await orchestrator.call('set_blocker', { work_package_id: wp, target: unknownRequest('merge-order'), active: true, summary: 'External merge bypassed this blocker.' });
     provider.set(number, pr(number, head('d')));
-    expect((await sync(architect, wp, number, head('d'))).pr_sync.readiness_reasons).toContain('dependency_not_delivered');
-    expect((await row(architect, request, wp)).merge_eligibility.eligible).toBe(false);
+    expect((await sync(orchestrator, wp, number, head('d'))).pr_sync.readiness_reasons).toContain('dependency_not_delivered');
+    expect((await row(orchestrator, request, wp)).merge_eligibility.eligible).toBe(false);
     provider.set(number, pr(number, head('d'), { state: 'MERGED', mergedAt: mergeTime, mergeCommit: { oid: head('f') } }));
-    await architect.call('sync_pr', { work_package_id: wp, url: prUrl(number) });
+    await orchestrator.call('sync_pr', { work_package_id: wp, url: prUrl(number) });
     if (wp === replay) {
       // Syncing a merged PR again records nothing new.
-      const recorded = (await row(architect, request, wp)).delivery;
+      const recorded = (await row(orchestrator, request, wp)).delivery;
       expect(recorded.outcome).toBe('pr_merged');
-      await architect.call('sync_pr', { work_package_id: wp, url: prUrl(number) });
-      expect((await row(architect, request, wp)).delivery).toEqual(recorded);
+      await orchestrator.call('sync_pr', { work_package_id: wp, url: prUrl(number) });
+      expect((await row(orchestrator, request, wp)).delivery).toEqual(recorded);
     }
   }
-  expect((await row(architect, request, ui)).delivery?.outcome).toBe('pr_merged');
-  expect(await blockerActive(architect, replay)).toBe(false);
-  const merged = await row(architect, request, ui);
+  expect((await row(orchestrator, request, ui)).delivery?.outcome).toBe('pr_merged');
+  expect(await blockerActive(orchestrator, replay)).toBe(false);
+  const merged = await row(orchestrator, request, ui);
   expect(merged.status).toBe('ended');
   expect(merged.delivery?.outcome).toBe('pr_merged');
-  expect(await blockerActive(architect, ui)).toBe(false);
+  expect(await blockerActive(orchestrator, ui)).toBe(false);
   expect(merged.attention_reason_codes).toContain('delivery_order_violation');
   expect(Date.parse(merged.delivery.pr_merged_at)).toBe(Date.parse(mergeTime));
-  expect((await architect.inspect(`/api/v1/sympp/operator/work-requests/${request}`)).work_request.completed_at).toBeNull();
-  await close(architect, backend);
-  const after = await row(architect, request, ui);
+  expect((await orchestrator.inspect(`/api/v1/sympp/operator/work-requests/${request}`)).work_request.completed_at).toBeNull();
+  await close(orchestrator, backend);
+  const after = await row(orchestrator, request, ui);
   expect(after.delivery).toEqual(merged.delivery);
   expect(after.merge_eligibility.reason_codes).toContain('delivery_order_violation');
-  await architect.call('sync_pr', { work_package_id: ui });
-  expect((await row(architect, request, ui)).delivery).toEqual(merged.delivery);
+  await orchestrator.call('sync_pr', { work_package_id: ui });
+  expect((await row(orchestrator, request, ui)).delivery).toEqual(merged.delivery);
 });
 
 test('the watcher holds a PR stacked on another package\'s unmerged work until that PR merges, and never unqualifies on an unreadable sibling', async ({ watched: { factory, provider } }) => {
-  const architect = await factory.client();
-  const request = await architect.request('Watched stacking');
-  const [fix, feature, later, retired] = await architect.addPackages(['CI fix', 'Feature', 'Later sibling', 'Retired attempt']
+  const orchestrator = await factory.client();
+  const request = await orchestrator.request('Watched stacking');
+  const [fix, feature, later, retired] = await orchestrator.addPackages(['CI fix', 'Feature', 'Later sibling', 'Retired attempt']
     .map((title, index) => contract(title, { branch_pattern: `feature/delivery-${311 + index}` })));
-  for (const wp of [fix, feature, later, retired]) await architect.call('dispatch_work_package', { work_package_id: wp });
-  const status = async (wp: string) => (await row(architect, request, wp)).status;
+  for (const wp of [fix, feature, later, retired]) await orchestrator.call('dispatch_work_package', { work_package_id: wp });
+  const status = async (wp: string) => (await row(orchestrator, request, wp)).status;
   const commitReads = () => provider.graphql.filter(({ query }) => query.includes('commits(first: 100)')).length;
   const open = (number: number, sha: string, commits: string[], patch: object = {}) =>
     provider.set(number, pr(number, sha, { commits: commits.map((oid) => ({ oid })), ...patch }));
   // A retired package's PR may stay open with commits its successor reuses: it never counts.
-  await close(architect, retired, 'superseded', { successor_work_package_id: later, rationale: 'The later sibling owns this scope.' });
+  await close(orchestrator, retired, 'superseded', { successor_work_package_id: later, rationale: 'The later sibling owns this scope.' });
   open(314, head('9'), [head('9')]);
   open(311, head('a'), [head('a')]);
   open(312, head('b'), [head('9'), head('b')]);
@@ -170,63 +170,63 @@ test('the watcher holds a PR stacked on another package\'s unmerged work until t
   provider.unreadable.add(311);
   await factory.tick('sweep');
   expect(await status(feature)).toBe('ready');
-  expect((await row(architect, request, feature)).observation_stale).toEqual(['stacking']);
+  expect((await row(orchestrator, request, feature)).observation_stale).toEqual(['stacking']);
   provider.unreadable.delete(311);
   // The feature branch merged the unmerged CI fix: its ready PR unqualifies.
   open(312, head('c'), [head('9'), head('b'), head('a'), head('c')]);
   await factory.tick('sweep');
-  const stacked = await row(architect, request, feature);
+  const stacked = await row(orchestrator, request, feature);
   expect(stacked.status).toBe('dispatched');
-  expect(await stacking(architect, request, feature)).toEqual([fix]);
+  expect(await stacking(orchestrator, request, feature)).toEqual([fix]);
   const correctiveAction = `remove ${fix}'s unmerged commits, or wait for its PR to merge`;
   expect(stacked.activity_signal.next_action).toBe(correctiveAction);
   const blocker = { work_package_id: feature, target: unknownRequest('stacked-integration'), summary: 'Wait for the integration contract.' };
-  await architect.call('set_blocker', { ...blocker, active: true });
-  expect((await row(architect, request, feature)).activity_signal.next_action).toBe(correctiveAction);
-  await architect.call('set_blocker', { ...blocker, active: false });
+  await orchestrator.call('set_blocker', { ...blocker, active: true });
+  expect((await row(orchestrator, request, feature)).activity_signal.next_action).toBe(correctiveAction);
+  await orchestrator.call('set_blocker', { ...blocker, active: false });
   expect(await status(fix)).toBe('ready');
   // Of two PRs sharing unmerged work that neither fully contains, the later one holds.
   open(313, head('d'), [head('a'), head('d')]);
   await factory.tick('sweep');
-  expect((await stacking(architect, request, later)).sort()).toEqual([fix, feature].sort());
+  expect((await stacking(orchestrator, request, later)).sort()).toEqual([fix, feature].sort());
   // Squash-merged: the fix's commits no longer belong to an open PR.
   open(311, head('a'), [head('a')], { state: 'MERGED', mergedAt: new Date().toISOString(), mergeCommit: { oid: head('e') } });
   await factory.tick('sweep');
-  expect((await row(architect, request, fix)).delivery?.outcome).toBe('pr_merged');
+  expect((await row(orchestrator, request, fix)).delivery?.outcome).toBe('pr_merged');
   expect(await status(feature)).toBe('ready');
-  expect((await stacking(architect, request, feature))).toEqual([]);
-  expect((await stacking(architect, request, later))).toEqual([feature]);
+  expect((await stacking(orchestrator, request, feature))).toEqual([]);
+  expect((await stacking(orchestrator, request, later))).toEqual([feature]);
   // A package's own earlier PR never counts against its replacement.
-  const [own, hidden] = await architect.addPackages([
+  const [own, hidden] = await orchestrator.addPackages([
     contract('Own replacement', { branch_pattern: 'feature/delivery-317' }), contract('Hidden PR', { branch_pattern: 'feature/delivery-319' }),
   ]);
-  for (const wp of [own, hidden]) await architect.call('dispatch_work_package', { work_package_id: wp });
+  for (const wp of [own, hidden]) await orchestrator.call('dispatch_work_package', { work_package_id: wp });
   open(317, head('7'), [head('7')]);
-  await architect.call('sync_pr', { work_package_id: own, url: prUrl(317) });
+  await orchestrator.call('sync_pr', { work_package_id: own, url: prUrl(317) });
   open(318, head('8'), [head('7'), head('8')], { headRefName: 'feature/delivery-317',
     statusCheckRollup: [{ name: 'required', status: 'IN_PROGRESS', conclusion: null }] });
-  expect((await architect.call('sync_pr', { work_package_id: own, url: prUrl(318) })).work_package.status).toBe('dispatched');
+  expect((await orchestrator.call('sync_pr', { work_package_id: own, url: prUrl(318) })).work_package.status).toBe('dispatched');
   // A package whose branch lookup fails may hide an open PR: work in its repository waits.
   open(318, head('8'), [head('7'), head('8')], { headRefName: 'feature/delivery-317' });
   provider.unreadableBranches.add('feature/delivery-319');
   await factory.tick('sweep');
   expect(await status(own)).toBe('dispatched');
-  expect((await row(architect, request, own)).observation_stale).toEqual(['stacking']);
+  expect((await row(orchestrator, request, own)).observation_stale).toEqual(['stacking']);
   provider.unreadableBranches.delete('feature/delivery-319');
   await factory.tick('sweep');
-  const replaced = await row(architect, request, own);
+  const replaced = await row(orchestrator, request, own);
   expect(replaced.status).toBe('ready');
-  expect(await stacking(architect, request, own)).toEqual([]);
+  expect(await stacking(orchestrator, request, own)).toEqual([]);
 });
 
 test('independent PRs qualify alongside history imports whose commit lists are truncated', async ({ watched: { factory, provider } }) => {
-  const architect = await factory.client();
-  const request = await architect.request('History imports');
+  const orchestrator = await factory.client();
+  const request = await orchestrator.request('History imports');
   const sizes = [4, 403, 1737, ...Array(16).fill(1)];
   const numbers = sizes.map((_, index) => 501 + index);
-  const packages = await architect.addPackages(numbers.map((number) =>
+  const packages = await orchestrator.addPackages(numbers.map((number) =>
     contract(`PR ${number}`, { branch_pattern: `feature/delivery-${number}` })));
-  for (const wp of packages) await architect.call('dispatch_work_package', { work_package_id: wp });
+  for (const wp of packages) await orchestrator.call('dispatch_work_package', { work_package_id: wp });
 
   const oid = (number: number, index: number) => (number * 10000 + index).toString(16).padStart(40, '0');
   const base = head('0');
@@ -244,10 +244,10 @@ test('independent PRs qualify alongside history imports whose commit lists are t
     open(number, chain(number, sizes[index], base));
   }
 
-  const otherArchitect = await factory.client();
-  const otherRequest = await otherArchitect.request('Independent repository', 'beta', 'example/client');
-  const [unrelated] = await otherArchitect.addPackages([contract('Independent PR', { branch_pattern: 'feature/delivery-530' })]);
-  await otherArchitect.call('dispatch_work_package', { work_package_id: unrelated });
+  const otherOrchestrator = await factory.client();
+  const otherRequest = await otherOrchestrator.request('Independent repository', 'beta', 'example/client');
+  const [unrelated] = await otherOrchestrator.addPackages([contract('Independent PR', { branch_pattern: 'feature/delivery-530' })]);
+  await otherOrchestrator.call('dispatch_work_package', { work_package_id: unrelated });
   provider.set(530, pr(530, head('a'), { url: 'https://github.com/example/client/pull/530' }));
 
   // Hold the first pair open while the second starts. The watcher must make
@@ -262,7 +262,7 @@ test('independent PRs qualify alongside history imports whose commit lists are t
   const cold = factory.tick('sweep');
   try {
     await Promise.all([first.started, second.started]);
-    expect((await row(otherArchitect, otherRequest, unrelated)).status).toBe('ready');
+    expect((await row(otherOrchestrator, otherRequest, unrelated)).status).toBe('ready');
   } finally {
     first.release();
     second.release();
@@ -271,8 +271,8 @@ test('independent PRs qualify alongside history imports whose commit lists are t
   const [candidate, imported] = packages;
   const [candidateNumber, importNumber] = numbers;
   const candidateHead = oid(candidateNumber, 3);
-  expect((await row(architect, request, candidate)).status).toBe('ready');
-  expect((await row(architect, request, imported)).status).toBe('ready');
+  expect((await row(orchestrator, request, candidate)).status).toBe('ready');
+  expect((await row(orchestrator, request, imported)).status).toBe('ready');
   // A cold sweep reads one snapshot, one short-list batch, each long-PR pair
   // once, and at most one common-history proof read per pair.
   expect(provider.graphql.length).toBe(2);
@@ -281,7 +281,7 @@ test('independent PRs qualify alongside history imports whose commit lists are t
   expect(coldRest).toBeLessThanOrEqual(70);
   await factory.tick('sweep');
   expect([provider.graphql.length, provider.rest.length]).toEqual([3, coldRest]);
-  expect((await sync(architect, candidate, candidateNumber, candidateHead)).pr_sync.readiness_reasons).toEqual([]);
+  expect((await sync(orchestrator, candidate, candidateNumber, candidateHead)).pr_sync.readiness_reasons).toEqual([]);
   expect(provider.rest.slice(coldRest)).toEqual(['/repos/example/service/git/ref/heads/beta']);
 
   // One unreadable comparison holds just the two affected PRs. They can
@@ -294,13 +294,13 @@ test('independent PRs qualify alongside history imports whose commit lists are t
   const beforeFailure = provider.rest.length;
   await factory.tick('sweep');
   expect(provider.rest.slice(beforeFailure).filter((path) => path === comparePath(candidateHead, importHead))).toHaveLength(1);
-  const stale = (await board(architect, request)).work_packages
+  const stale = (await board(orchestrator, request)).work_packages
     .filter((item: any) => item.observation_stale.includes('stacking')).map((item: any) => item.id);
   expect(stale.sort()).toEqual([candidate, imported].sort());
-  expect((await sync(architect, candidate, candidateNumber, candidateHead)).pr_sync.readiness_reasons).toEqual(['stacking_unknown']);
+  expect((await sync(orchestrator, candidate, candidateNumber, candidateHead)).pr_sync.readiness_reasons).toEqual(['stacking_unknown']);
   provider.unreadableComparisons.delete(unavailable);
   await factory.tick('sweep');
-  expect((await row(architect, request, candidate)).observation_stale).toEqual([]);
+  expect((await row(orchestrator, request, candidate)).observation_stale).toEqual([]);
 
   // The older PR picked up the entire history import. Containment wins over
   // PR creation order, including when neither commit list is complete.
@@ -308,10 +308,10 @@ test('independent PRs qualify alongside history imports whose commit lists are t
   const stackedHead = stackedCommits.at(-1)!;
   open(candidateNumber, [...importCommits, ...stackedCommits]);
   await factory.tick('sweep');
-  const stacked = await row(architect, request, candidate);
+  const stacked = await row(orchestrator, request, candidate);
   expect(stacked.status).toBe('dispatched');
-  expect(await stacking(architect, request, candidate)).toEqual([imported]);
-  const synced = (await sync(architect, candidate, candidateNumber, stackedHead)).pr_sync;
+  expect(await stacking(orchestrator, request, candidate)).toEqual([imported]);
+  const synced = (await sync(orchestrator, candidate, candidateNumber, stackedHead)).pr_sync;
   expect(synced.readiness_reasons).toEqual(['stacked_on_unmerged_work']);
   expect(synced.next_action).toBe(`remove ${imported}'s unmerged commits, or wait for its PR to merge`);
 
@@ -321,17 +321,17 @@ test('independent PRs qualify alongside history imports whose commit lists are t
   open(candidateNumber, stackedCommits);
   open(importNumber, [], importHead);
   await factory.tick('sweep');
-  const qualified = await row(architect, request, candidate);
+  const qualified = await row(orchestrator, request, candidate);
   expect(qualified.status).toBe('ready');
-  expect(await stacking(architect, request, candidate)).toEqual([]);
+  expect(await stacking(orchestrator, request, candidate)).toEqual([]);
 });
 
 test('a reachable merge base cannot clear a comparison with additional common history', async ({ watched: { factory, provider } }) => {
-  const architect = await factory.client();
-  const request = await architect.request('Two merge bases');
-  const [older, later] = await architect.addPackages([contract('Long import', { branch_pattern: 'feature/delivery-551' }),
+  const orchestrator = await factory.client();
+  const request = await orchestrator.request('Two merge bases');
+  const [older, later] = await orchestrator.addPackages([contract('Long import', { branch_pattern: 'feature/delivery-551' }),
     contract('Feature', { branch_pattern: 'feature/delivery-552' })]);
-  for (const wp of [older, later]) await architect.call('dispatch_work_package', { work_package_id: wp });
+  for (const wp of [older, later]) await orchestrator.call('dispatch_work_package', { work_package_id: wp });
 
   const [root, merged, unmerged, feature, join] = ['0', '1', '2', '3', '4'].map(head);
   provider.baseTips.set('example/service/beta', merged);
@@ -348,7 +348,7 @@ test('a reachable merge base cannot clear a comparison with additional common hi
   provider.set(552, pr(552, feature, { commits: [unmerged, feature].map((oid) => ({ oid })) }));
   await factory.tick('sweep');
   // The compare endpoint returns `merged`, but both heads also contain `unmerged`.
-  const observed = await row(architect, request, later);
+  const observed = await row(orchestrator, request, later);
   expect(observed.status).toBe('dispatched');
   expect(observed.observation_stale).toEqual(['stacking']);
 });

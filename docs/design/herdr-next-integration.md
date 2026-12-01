@@ -46,7 +46,7 @@ flowchart LR
     SPP --> Host[Herdr-next host adapter]
     Host --> Core[herdr-core on the selected machine]
     Native --> Core
-    Core --> Chief[Chief / architect / worker terminals]
+    Core --> Chief[Chief / orchestrator / worker terminals]
     Chief --> Provider[Codex / Claude / OpenCode]
 ```
 
@@ -65,13 +65,13 @@ One `sympp` mod draws four levels: **Factory > Topic > Space > Job**.
 - **Job:** one WorkRequest as a whole view. It opens beside the overview, or in
   its own tab (`props.job`) in the job's local space when a space folder matches
   one of its repositories, else in the shown space. Do not require a tab for
-  every package or equate a package with an agent; architects, workers,
+  every package or equate a package with an agent; orchestrators, workers,
   reviewers and retries have different identities.
 
 The Job level (the panel's drill-in, or the job's own tab) shows, from canonical
 state only, in the web dashboard's visual language:
 
-- **The task's strip and words:** one box per package, run by the architect's
+- **The task's strip and words:** one box per package, run by the orchestrator's
   top-level groups (landed in a muted merge green, at work in its stage's colour,
   red while its checks fail, still to come hollow). A word appears only when
   something went wrong: Checks failing, Stuck, Review round 3 or a long review,
@@ -131,7 +131,7 @@ A UI package also has a **UI studio**: a tab named after the package in the
 job's local space, holding its verified worker's terminal beside a preview. UI
 work is a package titled with UI as a word, or one whose worker published
 `sympp.preview_url`. Open UI studio on the package, or a scripted `tab.new` with
-`props.studio` (the architect's path; a copy without an endpoint uses the
+`props.studio` (the orchestrator's path; a copy without an endpoint uses the
 connection a connected copy shared), opens it; reopening selects it. The worker is
 placed through `terminal.keep` only after the helper check; a worker another tab
 shows moves only on the person's request. The preview is the published web page
@@ -244,7 +244,7 @@ recovery restores shells rather than restarting the original agent.
 | UI studio | A UI package's tab with its verified worker beside a preview: a published web preview as a link card, or the worktree's own Herdr view live on sample data; a tab glyph through desk-tabs chrome 2. | Node tests cover UI detection, preview addresses, tab placement and hand-over, worker placement, preview choice, sweeping and the builder (sample-only entry, changed-only writes, base gating); `herdr-app check --print-spec` checks the Open UI studio button and each studio state. An isolated Windows home and scratch core, with stand-in workers carrying real launch labels and receipts the helper verified, showed a scripted studio placing a paneless worker on the left, the native preview following a save, the link card, duplicate hand-over, landing cleanup and the chrome 1 to 2 upgrade, dark, light and narrow. Not qualified: a real provider worker, a remote worker, pointer and keyboard input, and Open in a browser. |
 | Native human actions | Intake and persisted question answers, with browser exclusion and canonical scope/status checks. | Landed in [#758](https://github.com/JJLiebig/sympp/pull/758); API/offline acceptance and all required hosted gates passed. |
 | Native bindings/tooling | Explicit core/terminal/process bindings; optional direct work remains simple; correct focus and stale-state handling. | Landed in [#759](https://github.com/JJLiebig/sympp/pull/759); six controlled-core checks and all required hosted gates passed. Native receipt checks also reject mismatched canonical request/package IDs. |
-| Hand-started sessions | Architects, coordinators and workers started in a native terminal report their location; Open verifies the actual MCP bridge as well as the terminal. | [#761](https://github.com/JJLiebig/sympp/pull/761) adds Node bridge discovery and private session receipts without changing worker launch receipts or core/app APIs. Existing bridge processes need a supported reconnect to load it; the PowerShell fallback remains legacy-only. |
+| Hand-started sessions | Orchestrators, coordinators and workers started in a native terminal report their location; Open verifies the actual MCP bridge as well as the terminal. | [#761](https://github.com/JJLiebig/sympp/pull/761) adds Node bridge discovery and private session receipts without changing worker launch receipts or core/app APIs. Existing bridge processes need a supported reconnect to load it; the PowerShell fallback remains legacy-only. |
 | Cross-provider execution | Scoped launches and handoffs through herdr-core, provider qualification and recovery evidence. | Six controlled-core checks; real Windows Codex, Claude Opus and OpenCode launches and both fresh Codex/Opus handoffs passed in an isolated core. In-place sends to done/unknown agents remain unsupported by core 0.1.10. |
 | Delivery qualification | Native view checked in an isolated home, owning source/hosted checks, review, packaged installation and real boundary evidence. | Twelve focused native tests, installed `herdr-app check` and FAST review passed. Installation into isolated and personal Herdr homes preserved layouts, topics and terminals. Exact-head hosted results are recorded in #760. Existing installed factories remain untouched; a new factory needs a fresh host session before use. |
 

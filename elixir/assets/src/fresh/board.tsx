@@ -21,7 +21,7 @@ function laneOf(view: GoalView, at: number): keyof Lanes {
   if (view.phase === "done") return settledLane(view, at);
   // An open question always keeps a goal in sight.
   if (view.ask || view.phase === "active" || view.phase === "unresolved" || view.goal.blockers?.some((blocker) => !blocker.hold)) return "main";
-  // The architect set the goal aside on purpose; it comes back when work resumes.
+  // The orchestrator set the goal aside on purpose; it comes back when work resumes.
   if (view.goal.report?.parked) return "parked";
   if (view.done.length === 0) return "backlog";
   return at - view.lastMoveAt < DORMANT_AFTER ? "main" : "dormant";
@@ -50,7 +50,7 @@ export function Rest({ at, lanes }: { at: number; lanes: Lanes }) {
   return (
     <>
       <Landed at={at} views={lanes.landed} />
-      <Shelf age="parked" at={at} hint="set aside by the architect" label="Parked" views={lanes.parked} />
+      <Shelf age="parked" at={at} hint="set aside by the orchestrator" label="Parked" views={lanes.parked} />
       <Shelf age="idle" at={at} hint="started, then nothing for two weeks or more" label="Dormant" views={lanes.dormant} />
       <Shelf age="waiting" at={at} hint="no package has started" label="Not started" views={lanes.backlog} />
       <Shelf cleanup age="done" at={at} hint="done more than a day ago" label="Settled" views={lanes.settled} />
@@ -90,7 +90,7 @@ function Landed({ at, views }: { at: number; views: GoalView[] }) {
   );
 }
 
-// The architect or chief working on a goal.
+// The orchestrator or chief working on a goal.
 export function GoalOwner({ className, view }: { className?: string; view: GoalView }) {
   if (view.goal.ownerStatus) return <span className={`font-mono text-[11px] text-checks ${className ?? ""}`}>{view.goal.ownerStatus}</span>;
   return <Owner className={className} goalId={view.goal.id} owner={view.goal.owner} />;

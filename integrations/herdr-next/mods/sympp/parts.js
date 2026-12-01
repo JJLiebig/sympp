@@ -12,7 +12,7 @@ import { CLEAR, MONO, SANS, icon, tint, signal, mono, ghost, youButton, field, b
 
 // ---------- Worked on by ----------
 
-const ROLE = { chief: "Chief", architect: "Architect", worker: "Worker", card: "Agent" };
+const ROLE = { chief: "Chief", orchestrator: "Orchestrator", worker: "Worker", card: "Agent" };
 
 // The agent working on something, by its program's icon and name as Herdr shows that terminal, else
 // its role; never its terminal address. A running one is a control that opens its terminal; one that
@@ -92,7 +92,7 @@ export function askBlock(v, t, ask, { where = [], id = ask.key, goTo = null } = 
 
 // ---------- Decisions ----------
 
-// A decision a chief or architect flagged, neutral where an ask is orange: a quiet rule, the call and
+// A decision a chief or orchestrator flagged, neutral where an ask is orange: a quiet rule, the call and
 // why, who made it. A click anywhere on it opens Feedback; Ack is its own button. Feedback that
 // never reached a finished terminal stays as Undelivered until dismissed.
 export function decisionBlock(v, t, d, { where = [], goTo = null } = {}) {
@@ -134,7 +134,7 @@ function undelivered(v, t, d) {
 // The factory delivers feedback to the terminal that made the call. While that terminal runs here,
 // Focus sends it and, once the factory has delivered it there, opens that terminal.
 function feedbackForm(v, t, d, draft) {
-  const role = d.by?.role === "architect" ? "architect" : "chief";
+  const role = d.by?.role === "orchestrator" ? "orchestrator" : "chief";
   const reachable = Boolean(d.by) && v.running(d.by.address);
   return v_flex().gap(8).pt(4).on_mouse_down("left", (_e, cx) => cx.stop_propagation())
     .child(field(t, "Feedback", draft.input, true))

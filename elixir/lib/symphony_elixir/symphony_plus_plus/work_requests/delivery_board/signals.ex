@@ -220,7 +220,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.DeliveryBoard.Signals do
     if reviewed == observation |> map_value("accepted_head") |> bounded_string(), do: nil, else: reviewed
   end
 
-  @doc "An architect's CI override for the package's current head: `reason`, `by` and `head`."
+  @doc "An orchestrator's CI override for the package's current head: `reason`, `by` and `head`."
   @spec ci_override(WorkPackage.t()) :: map() | nil
   def ci_override(%WorkPackage{ci_override: %{} = override}) do
     %{
@@ -392,7 +392,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.DeliveryBoard.Signals do
   defp next_activity(%{status: "ended"}, _summary, _review, _worker), do: {nil, nil, nil}
 
   defp next_activity(_package, %{merge_eligibility: %{next_action: "close_work_package"}}, _review, _worker),
-    do: {"pr_closed", "architect", "close_work_package"}
+    do: {"pr_closed", "orchestrator", "close_work_package"}
 
   defp next_activity(work_package, summary, review, worker) do
     activity = package_activity(work_package, summary, review, worker)
@@ -400,7 +400,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.DeliveryBoard.Signals do
 
     case {blocker_action(blockers), activity} do
       {action, {_reason, _actor, prior}} when is_binary(action) and prior in [nil, "wait", "dispatch_work_package", "deliver_prerequisites", "merge_pr"] ->
-        {"active_blocker", "architect", action}
+        {"active_blocker", "orchestrator", action}
 
       _lifecycle_action ->
         activity

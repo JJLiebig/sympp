@@ -1,6 +1,6 @@
 ---
 name: sympp
-description: Coordinate sympp WorkRequests as a chief or architect, or carry out an assigned task or dispatched WorkPackage as a worker.
+description: Coordinate sympp WorkRequests as a chief or orchestrator, or carry out an assigned task or dispatched WorkPackage as a worker.
 ---
 
 # sympp
@@ -8,7 +8,7 @@ description: Coordinate sympp WorkRequests as a chief or architect, or carry out
 Read the procedure for your role:
 
 - Chief: turns ideas into WorkRequests and settles product calls. [chief](references/symphony-chief/procedure.md)
-- Architect: owns one WorkRequest's plan, workers and delivery. [architect](references/symphony-architect/procedure.md)
+- Orchestrator: owns one WorkRequest's plan, workers and delivery. [orchestrator](references/symphony-orchestrator/procedure.md)
 - Worker: implements one assignment and hands back a PR. [worker](references/symphony-worker/procedure.md)
 
 Ledger work needs the `sympp` MCP tools. If they are missing, the chief asks "This machine

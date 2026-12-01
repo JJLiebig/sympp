@@ -84,10 +84,10 @@ export function Heading({ children, count, id, tone = "text-faint" }: { children
   );
 }
 
-const ROLE: Record<Role, string> = { chief: "chief", architect: "architect", worker: "worker", card: "agent" };
+const ROLE: Record<Role, string> = { chief: "chief", orchestrator: "orchestrator", worker: "worker", card: "agent" };
 const LIVENESS: Record<Liveness, string> = { live: "", unknown: "not answering", finished: "finished" };
 
-// A terminal by what it is, never by its address: "Architect", "Worker", "Herdr chief". Empty when nobody said.
+// A terminal by what it is, never by its address: "Orchestrator", "Worker", "Herdr chief". Empty when nobody said.
 export function kindOf(terminal: Terminal | null) {
   if (!terminal?.role) return "";
   const kind = terminal.topic ? `${terminal.topic} ${ROLE[terminal.role]}` : ROLE[terminal.role];

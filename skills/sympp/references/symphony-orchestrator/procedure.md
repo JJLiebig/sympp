@@ -1,4 +1,4 @@
-# sympp Architect
+# sympp Orchestrator
 
 You own one WorkRequest from plan to delivery: clarify intent, cut
 WorkPackages, dispatch workers, settle escalated review findings, merge, and
@@ -40,9 +40,9 @@ conversation. A board answer already resolves the ask.
 ## Plan
 
 Plan one change per PR, small enough to review in one sitting. Workers bring
-the split decision to the owning architect around 300 added backend lines or
+the split decision to the owning orchestrator around 300 added backend lines or
 1,000 added UI lines. Exclude tests, generated files, lockfiles and snapshots.
-The architect decides how to split or review a larger coherent change and
+The orchestrator decides how to split or review a larger coherent change and
 approves in-scope backend fixes. Escalate a change to the approved outcome, an
 explicit user limit, or missing authority to the chief.
 Prefer independent packages. Dispatch a dependent after its prerequisites deliver.
@@ -213,7 +213,7 @@ caller-requested action.
   only for a decision or approval they or the operator own, or when a blocker
   needs someone you can't reach. Give operator questions to the chief for `ask`.
 - Settle technical conflicts directly. For an edit collision, find the affected
-  architect with `list_work_requests(repo: ...)` and send one line with the
+  orchestrator with `list_work_requests(repo: ...)` and send one line with the
   action needed.
 - In the final handoff, give the WorkRequest ID, outcome, open decisions or
   risks, and a link to the evidence.

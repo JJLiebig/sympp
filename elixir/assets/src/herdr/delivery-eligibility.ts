@@ -27,7 +27,7 @@ export function qualifiedStateLabel(eligibility?: WorkPackageMergeEligibility | 
 
 export function deliveryEligibilityLabel(eligibility?: WorkPackageMergeEligibility | null) {
   if (typeof eligibility?.eligible !== "boolean") return "Unknown";
-  if (eligibility.eligible) return "Eligible · architect verifies current evidence, then integrates";
+  if (eligibility.eligible) return "Eligible · orchestrator verifies current evidence, then integrates";
   const reasons = eligibilityReasons(eligibility);
   if (reasons.length) return `Not eligible · ${reasons.join(", ")}`;
   return eligibility.reason_codes?.includes("not_ready") ? "Not eligible · not qualified yet" : "Not eligible";

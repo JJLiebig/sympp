@@ -15,7 +15,7 @@ test('compiled inspector binds and pins actual request detail without stealing f
   const other = await otherClient.request('Other inspector request');
   const owner = (paneId: string, workRequestId: string) => ({
     pane_id: paneId, tab_id: 'tab-a', workspace_id: 'space-a', agent_session: { agent: 'codex', value: `session-${paneId}` },
-    tokens: { sympp_role: 'architect', sympp_show_inspector: 'true', sympp_work_request_id: workRequestId },
+    tokens: { sympp_role: 'orchestrator', sympp_show_inspector: 'true', sympp_work_request_id: workRequestId },
   });
   const snapshot = {
     focused_pane_id: 'owner-a', layouts: [{ tab_id: 'tab-a', focused_pane_id: 'owner-a' }],

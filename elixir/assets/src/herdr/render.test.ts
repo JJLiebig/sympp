@@ -23,7 +23,7 @@ function state(workPackages: Array<ExecutionGraphWorkPackageRef & ExecutionGraph
       paneId: "pane-a",
       tabId: "tab-a",
       workspaceId: "workspace-a",
-      role: "architect",
+      role: "orchestrator",
       workRequestId: "wr-a",
       endpoint: "http://127.0.0.1:19998",
       agentSessionId: "session-a",

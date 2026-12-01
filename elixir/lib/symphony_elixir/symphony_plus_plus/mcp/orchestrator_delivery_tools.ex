@@ -1,4 +1,4 @@
-defmodule SymphonyElixir.SymphonyPlusPlus.MCP.ArchitectDeliveryTools do
+defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorDeliveryTools do
   @moduledoc false
 
   import SymphonyElixir.SymphonyPlusPlus.MCP.ToolArguments,
@@ -18,9 +18,9 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.ArchitectDeliveryTools do
   alias SymphonyElixir.SymphonyPlusPlus.DashboardPubSub
 
   alias SymphonyElixir.SymphonyPlusPlus.MCP.{
-    ArchitectPRSync,
     Config,
     ErrorDetails,
+    OrchestratorPRSync,
     ToolResult,
     WorkRequestPayloads,
     WorkRequestScope
@@ -50,14 +50,14 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.ArchitectDeliveryTools do
          {:ok, work_package_id} <- required_argument(arguments, "work_package_id"),
          {:ok, work_request, work_package} <- WorkRequestScope.work_package_scope(config.repo, work_request_id, work_package_id),
          scope = WorkRequestPayloads.redacted_work_request_scope(work_request),
-         {:ok, pr_sync} <- ArchitectPRSync.sync(config.repo, Actor.from_terminal(terminal), work_package, arguments),
-         {:ok, result} <- architect_sync_pr_result(config.repo, work_package.id, pr_sync, scope) do
+         {:ok, pr_sync} <- OrchestratorPRSync.sync(config.repo, Actor.from_terminal(terminal), work_package, arguments),
+         {:ok, result} <- orchestrator_sync_pr_result(config.repo, work_package.id, pr_sync, scope) do
       {:ok, result}
     else
       {:tool_error, reason} -> invalid_params_error("sync_pr", reason)
       {:error, :not_found} -> not_found_error("sync_pr")
       {:error, _code, _message, _data} = error -> error
-      {:error, reason} -> architect_error(reason, "sync_pr")
+      {:error, reason} -> orchestrator_error(reason, "sync_pr")
     end
   end
 
@@ -193,7 +193,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.ArchitectDeliveryTools do
     end)
   end
 
-  defp architect_sync_pr_result(repo, work_package_id, %{status: status} = pr_sync, scope)
+  defp orchestrator_sync_pr_result(repo, work_package_id, %{status: status} = pr_sync, scope)
        when status in ["merged", "already_merged", "dispatched", "ready"] do
     with {:ok, work_package} <- WorkPackageRepository.get(repo, work_package_id) do
       {:ok,
@@ -205,7 +205,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.ArchitectDeliveryTools do
     end
   end
 
-  defp architect_sync_pr_result(_repo, _work_package_id, pr_sync, _scope) do
+  defp orchestrator_sync_pr_result(_repo, _work_package_id, pr_sync, _scope) do
     data =
       pr_sync
       |> json_safe_payload()
@@ -248,9 +248,9 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.ArchitectDeliveryTools do
 
   defp terminal_name(%Terminal{display_address: address}), do: address
 
-  defp run_architect_transaction(repo, fun, notify?) do
+  defp run_orchestrator_transaction(repo, fun, notify?) do
     result =
-      case repo.transaction(fn -> rollback_architect_transaction_result(repo, fun.()) end) do
+      case repo.transaction(fn -> rollback_orchestrator_transaction_result(repo, fun.()) end) do
         {:ok, result} -> {:ok, result}
         {:error, {:tool_error, reason}} -> {:tool_error, reason}
         {:error, {:error, reason}} -> {:error, reason}
@@ -260,11 +260,11 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.ArchitectDeliveryTools do
     if notify?, do: DashboardPubSub.broadcast_changed_on_success(result), else: result
   end
 
-  defp rollback_architect_transaction_result(_repo, {:ok, result}), do: result
-  defp rollback_architect_transaction_result(repo, {:error, reason}), do: repo.rollback({:error, reason})
+  defp rollback_orchestrator_transaction_result(_repo, {:ok, result}), do: result
+  defp rollback_orchestrator_transaction_result(repo, {:error, reason}), do: repo.rollback({:error, reason})
 
   defp mutate_product_tree(repo, work_request_id, tool, created_by, mutation_fun) do
-    run_architect_transaction(
+    run_orchestrator_transaction(
       repo,
       fn ->
         with {:ok, result} <- mutation_fun.(),
@@ -334,7 +334,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.ArchitectDeliveryTools do
   defp close_error(:idempotency_key_conflict),
     do: {:error, -32_602, "Invalid params", %{"tool" => "close_work_package", "reason" => "idempotency_key_conflict"}}
 
-  defp close_error(reason), do: architect_error(reason, "close_work_package")
+  defp close_error(reason), do: orchestrator_error(reason, "close_work_package")
 
   defp close_refused(reason, state, outcome, next_action) do
     data =
@@ -348,20 +348,20 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.ArchitectDeliveryTools do
   defp allowed_close_outcomes("ended"), do: nil
   defp allowed_close_outcomes(status), do: Enum.filter(WorkPackageDelivery.close_outcomes(), &(status in Lifecycle.ending_sources(&1)))
 
-  defp architect_error(:database_busy, tool), do: service_error(:database_busy, tool)
-  defp architect_error({:storage_failed, _reason} = reason, tool), do: service_error(reason, tool)
-  defp architect_error({:migration_failed, _reason} = reason, tool), do: service_error(reason, tool)
+  defp orchestrator_error(:database_busy, tool), do: service_error(:database_busy, tool)
+  defp orchestrator_error({:storage_failed, _reason} = reason, tool), do: service_error(reason, tool)
+  defp orchestrator_error({:migration_failed, _reason} = reason, tool), do: service_error(reason, tool)
 
-  defp architect_error({:provider_head_mismatch, expected, actual}, tool),
+  defp orchestrator_error({:provider_head_mismatch, expected, actual}, tool),
     do: {:error, -32_602, "Invalid params", %{"tool" => tool, "reason" => "provider_head_mismatch", "expected_head_sha" => expected, "actual_head_sha" => actual}}
 
-  defp architect_error(:ci_failing, tool),
+  defp orchestrator_error(:ci_failing, tool),
     do: {:error, -32_009, "Precondition Failed", %{"tool" => tool, "reason" => "ci_failing", "next_action" => "fix the failing checks, then sync_pr"}}
 
-  defp architect_error(:work_request_archived, tool),
+  defp orchestrator_error(:work_request_archived, tool),
     do: ErrorDetails.lifecycle_error(tool, :work_request_archived, %{"state" => "archived"})
 
-  defp architect_error(reason, tool),
+  defp orchestrator_error(reason, tool),
     do: {:error, -32_602, "Invalid params", %{"tool" => tool, "reason" => reason_text(reason)}}
 
   defp service_error(_reason, resource),

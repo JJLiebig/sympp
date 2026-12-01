@@ -116,15 +116,15 @@ test("a task sits under its owning chief's topic, even with no space for its rep
   const { topics, spaces } = deskFixture();
   const desk = L.deskOf({ ...topics, groups: [...topics.groups, { id: 't-misc', name: 'Nextide-Misc', spaces: [] }] }, spaces);
   const jobs = boardJobs([
-    // An architect the chief started owns it; only Herdr's labels on its terminal name the chief.
-    { id: 'wr-campaign', repo: 'nextidemedia/daedalus', worked_on: { address: 'core-1/t290', role: 'architect', liveness: 'live' } },
+    // An orchestrator the chief started owns it; only Herdr's labels on its terminal name the chief.
+    { id: 'wr-campaign', repo: 'nextidemedia/daedalus', worked_on: { address: 'core-1/t290', role: 'orchestrator', liveness: 'live' } },
     { id: 'wr-startup', repo: 'herdrdev/herdr-core', dispatched_by: { kind: 'chief', domain: 'Herdr' } },
     { id: 'wr-chief', repo: 'nextidemedia/live-api', worked_on: { address: 'core-1/t81', role: 'chief', domain: 'Nextide-Misc', liveness: 'live' } },
     { id: 'wr-web', repo: 'owner/web' },
-    { id: 'wr-lost', repo: 'nextidemedia/live-triggers', worked_on: { address: 'core-1/t300', role: 'architect', liveness: 'live' } },
+    { id: 'wr-lost', repo: 'nextidemedia/live-triggers', worked_on: { address: 'core-1/t300', role: 'orchestrator', liveness: 'live' } },
   ]);
   const terminals = [
-    { address: 'jjdev/t290', state: 'live', labels: { 'sympp.role': 'architect', 'sympp.domain': 'Nextide-Misc', 'sympp.session_work_request_id': 'wr-campaign' } },
+    { address: 'jjdev/t290', state: 'live', labels: { 'sympp.role': 'orchestrator', 'sympp.domain': 'Nextide-Misc', 'sympp.session_work_request_id': 'wr-campaign' } },
     // The same terminal id bound to another task names no chief for this one.
     { address: 'jjdev/t300', state: 'live', labels: { 'sympp.domain': 'Nextide-Misc', 'sympp.session_work_request_id': 'wr-other' } },
   ];
@@ -138,17 +138,17 @@ test("a task sits under its owning chief's topic, even with no space for its rep
   assert.equal(mapped.home(jobs.at(-1)), 't-tools', 'then the configured repository topics');
 });
 
-test("a task whose unlabelled architect a chief started sits under that chief's topic; an ambiguous terminal id places nothing", () => {
+test("a task whose unlabelled orchestrator a chief started sits under that chief's topic; an ambiguous terminal id places nothing", () => {
   const { topics, spaces } = deskFixture();
   const desk = L.deskOf({ ...topics, groups: [...topics.groups, { id: 't-misc', name: 'Nextide-Misc', spaces: [] }] }, spaces);
-  // The factory names Herdr's jjdev machine nextide-ci-1; the architects carry no labels.
-  const owned = (id, terminal) => ({ id, repo: 'nextidemedia/live-triggers', worked_on: { address: `nextide-ci-1/${terminal}`, role: 'architect', liveness: 'live' } });
+  // The factory names Herdr's jjdev machine nextide-ci-1; the orchestrators carry no labels.
+  const owned = (id, terminal) => ({ id, repo: 'nextidemedia/live-triggers', worked_on: { address: `nextide-ci-1/${terminal}`, role: 'orchestrator', liveness: 'live' } });
   const jobs = boardJobs([owned('wr-registered', 't153t'), owned('wr-labelled', 't153u'), owned('wr-twice', 't153v')]);
   const terminals = [
     { address: 'jjdev/t81', state: 'live' },
     { address: 'jjdev/t153t', state: 'live', parent: 'jjdev/t81' },
     { address: 'jjdev/t90', state: 'live', labels: { 'sympp.role': 'chief', 'sympp.domain': 'Nextide-Misc' } },
-    // Another architect between it and its chief.
+    // Another orchestrator between it and its chief.
     { address: 'jjdev/t91', state: 'live', parent: 'jjdev/t90' },
     { address: 'jjdev/t153u', state: 'live', parent: 'jjdev/t91' },
     { address: 'jjdev/t153v', state: 'live', parent: 'jjdev/t81' },

@@ -1003,7 +1003,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.DeliveryBoard do
     case Templates.for_work_package(work_package) do
       {:ok, policy} ->
         required_gates = Map.get(policy, :required_gates, [])
-        "human_merge" in required_gates or "architect_merge" in required_gates
+        "human_merge" in required_gates or "orchestrator_merge" in required_gates
 
       {:error, _reason} ->
         work_package.kind in @runtime_merge_required_kinds

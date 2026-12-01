@@ -305,7 +305,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkRequestPayloads do
   end
 
   defp worker_completion do
-    %{"completion" => %{"next_owner" => "architect", "next_action" => "return_pr_or_evidence"}}
+    %{"completion" => %{"next_owner" => "orchestrator", "next_action" => "return_pr_or_evidence"}}
   end
 
   defp worker_dependency(%WorkPackage{} = work_package) do

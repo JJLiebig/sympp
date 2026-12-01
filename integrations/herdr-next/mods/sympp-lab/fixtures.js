@@ -23,7 +23,7 @@ const codex = (status, says) => agent("Codex", "worker", status, says);
 const claude = (status, says) => agent("Claude", "worker", status, says);
 
 export const EVENTS = [
-  { at: 0, text: "The architect plans 8 packages", set: Object.fromEntries(PACKAGES.map((p) => [p.id, { room: "yard" }])) },
+  { at: 0, text: "The orchestrator plans 8 packages", set: Object.fromEntries(PACKAGES.map((p) => [p.id, { room: "yard" }])) },
   { at: 4, text: "Board endpoint starts building", set: { "board-endpoint": { room: "build", agent: codex("working", "Reading the board contract") } } },
   { at: 6, text: "Theme tokens starts building", set: { "theme-tokens": { room: "build", agent: claude("working", "Mapping theme tokens") } } },
   { at: 9, text: "Native board model starts building", set: { "board-model": { room: "build", agent: claude("working", "Sketching the board model") } } },
@@ -49,7 +49,7 @@ export const EVENTS = [
   { at: 99, text: "Human actions fails checks; its agent goes idle", set: { "human-actions": { agent: codex("idle", "Checks failed") } } },
   { at: 104, text: "Round 3 finds 2 issues", set: { "board-model": { stage: "fix", agent: claude("working", "Fixing 2 findings") } } },
   { at: 110, text: "Native board model circles back: round 4", set: { "board-model": { round: 4, stage: "review", agent: claude("working", "Review Suite round 4") } } },
-  { at: 112, text: "The architect needs your call", set: { "remote-access": { room: "desk", needs: "Allow a remote factory over a managed tunnel?", agent: agent("Claude", "architect", "blocked", "Waiting for your decision") } } },
+  { at: 112, text: "The orchestrator needs your call", set: { "remote-access": { room: "desk", needs: "Allow a remote factory over a managed tunnel?", agent: agent("Claude", "orchestrator", "blocked", "Waiting for your decision") } } },
   { at: 128, text: "Theme tokens rebases onto beta", set: { "theme-tokens": { agent: claude("working", "Rebasing onto beta") } } },
   { at: 134, text: "Motion spike writes its evidence", set: { "motion-spike": { agent: agent("OpenCode", "investigator", "working", "Writing the evidence handoff") } } },
   { at: 145, text: "Now", set: {} },

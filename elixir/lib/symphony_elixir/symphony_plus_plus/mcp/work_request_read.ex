@@ -353,9 +353,9 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkRequestRead do
 
   defp request_action(phase, _asks, blockers, rows, repo) do
     case Signals.blocker_action(blockers) do
-      action when action in ["replan", "reclassify"] -> {action, "architect"}
+      action when action in ["replan", "reclassify"] -> {action, "orchestrator"}
       "wait" -> request_wait(repo, blockers, rows)
-      nil when phase == "intake" -> {"edit_plan", "architect"}
+      nil when phase == "intake" -> {"edit_plan", "orchestrator"}
       nil -> Enum.find_value(rows, &actionable_package/1) || activity(List.first(rows))
     end
   end
@@ -377,10 +377,10 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkRequestRead do
     end
   end
 
-  defp request_actor(repo, id, "architect") do
+  defp request_actor(repo, id, "orchestrator") do
     case Ownership.owner(repo, id) do
       %{display_address: address} -> address
-      nil -> "architect"
+      nil -> "orchestrator"
     end
   end
 
@@ -446,7 +446,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkRequestRead do
   defp activity(row, _phase), do: activity(row)
 
   defp activity(nil), do: {"wait", nil}
-  defp activity(%{operational_state: %{key: "needs_closeout"}}), do: {"sync_pr", "architect"}
+  defp activity(%{operational_state: %{key: "needs_closeout"}}), do: {"sync_pr", "orchestrator"}
 
   defp activity(row) do
     signal = row.operational_state.activity_signal

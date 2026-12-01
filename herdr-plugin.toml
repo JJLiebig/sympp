@@ -2,7 +2,7 @@ id = "symphony-plus-plus.execution-inspector"
 name = "sympp Execution Inspector"
 version = "0.1.0"
 min_herdr_version = "0.7.5"
-description = "A compact sympp execution view beside bound architect and coordinator panes."
+description = "A compact sympp execution view beside bound orchestrator and coordinator panes."
 platforms = ["linux", "macos", "windows"]
 
 [[build]]

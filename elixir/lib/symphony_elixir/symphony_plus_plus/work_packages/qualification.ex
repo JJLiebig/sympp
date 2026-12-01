@@ -16,7 +16,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.Qualification do
       it qualified on.
 
   CI that reports nothing counts as known only in a repository that has never
-  reported checks, and only on a manual `sync_pr` (`no_ci?`). An architect's
+  reported checks, and only on a manual `sync_pr` (`no_ci?`). An orchestrator's
   `ci_override` for the current head accepts pending or no-state CI on both
   paths; recording a new head clears it. Failing CI is never accepted.
   """
@@ -156,7 +156,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.Qualification do
     :ok
   end
 
-  @doc "Records an architect's CI override for `head`, replacing any earlier one."
+  @doc "Records an orchestrator's CI override for `head`, replacing any earlier one."
   @spec put_ci_override(module(), WorkPackage.t(), %{reason: String.t(), by: String.t(), head: String.t()}) ::
           {:ok, WorkPackage.t()} | {:error, term()}
   def put_ci_override(repo, %WorkPackage{} = package, %{reason: reason, by: by, head: head}) do
@@ -205,7 +205,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.Qualification do
     end
   end
 
-  # On a moved head, CI that reports no state is unproven unless the architect
+  # On a moved head, CI that reports no state is unproven unless the orchestrator
   # overrode CI for that head.
   defp definite_reasons(facts, reasons, unknown, _scope, true = _moved?) do
     ci = if Map.get(facts, :ci_status) == "unknown" and not facts.ci_override?, do: ["ci_unknown"], else: []
@@ -270,11 +270,11 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.Qualification do
     PlanningRepository.append_audit_progress_event_for_work_package(repo, actor, work_package_id, %{
       "summary" => summary(actor),
       "status" => status,
-      "idempotency_key" => "architect_pr_sync:#{status}:#{fingerprint}",
+      "idempotency_key" => "orchestrator_pr_sync:#{status}:#{fingerprint}",
       "payload" => payload
     })
   end
 
   defp summary(%Actor{type: "system"}), do: "Observer recorded provider PR evidence"
-  defp summary(%Actor{}), do: "Architect accepted provider PR evidence"
+  defp summary(%Actor{}), do: "Orchestrator accepted provider PR evidence"
 end

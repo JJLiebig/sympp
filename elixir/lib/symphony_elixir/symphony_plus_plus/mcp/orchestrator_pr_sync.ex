@@ -1,4 +1,4 @@
-defmodule SymphonyElixir.SymphonyPlusPlus.MCP.ArchitectPRSync do
+defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorPRSync do
   @moduledoc false
 
   import Ecto.Query, only: [from: 2]

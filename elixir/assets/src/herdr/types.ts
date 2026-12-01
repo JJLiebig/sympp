@@ -30,7 +30,7 @@ export type SymppBinding = {
   paneId: string;
   tabId: string;
   workspaceId: string;
-  role: "architect" | "coordinator";
+  role: "orchestrator" | "coordinator";
   workRequestId: string;
   workPackageId?: string;
   endpoint: string;

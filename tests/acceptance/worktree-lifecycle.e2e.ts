@@ -104,11 +104,11 @@ test('offline snapshot lifecycle changes leave copied live worktree paths and so
   const { root } = processes;
   const repo = await repository(root, 'source');
   const source = processes.factory();
-  const architect = await source.client();
-  const wp = await workPackage(architect, repo.origin, 'feature/offline');
-  const request = (await architect.call('list_work_requests')).work_requests[0].id;
+  const orchestrator = await source.client();
+  const wp = await workPackage(orchestrator, repo.origin, 'feature/offline');
+  const request = (await orchestrator.call('list_work_requests')).work_requests[0].id;
   const args = { work_package_id: wp, target_repo_root: repo.checkout };
-  const path = (await architect.call('dispatch_work_package', args)).worktree.path;
+  const path = (await orchestrator.call('dispatch_work_package', args)).worktree.path;
   await writeFile(join(path, 'keep.txt'), 'Source worktree content\n');
   await source.stop();
   const database = await snapshot(source);
@@ -133,16 +133,16 @@ for (const mode of ['factory', 'local']) {
     const old = await repository(reposRoot, 'original');
     await githubOrigin(root, old, 'example/service');
     const factory = processes.factory('worktree-move', { env: mode === 'factory' ? { SYMPP_REPOS_ROOT: reposRoot } : {} });
-    const architect = await factory.client();
-    const request = await architect.request('Move factory checkout');
-    const [wp] = await architect.addPackages([contract('Continue existing checkout')]);
-    const original = await architect.call('dispatch_work_package', { work_package_id: wp, target_repo_root: old.checkout });
+    const orchestrator = await factory.client();
+    const request = await orchestrator.request('Move factory checkout');
+    const [wp] = await orchestrator.addPackages([contract('Continue existing checkout')]);
+    const original = await orchestrator.call('dispatch_work_package', { work_package_id: wp, target_repo_root: old.checkout });
 
     const checkout = join(reposRoot, 'renamed');
     await rename(old.checkout, checkout);
     await githubOrigin(root, { ...old, checkout }, 'example/client');
     await git(root, checkout, 'worktree', 'repair', original.worktree.path);
-    const move = await architect.call('move_work_request', {
+    const move = await orchestrator.call('move_work_request', {
       work_request_id: request, repo: 'example/client', base_branch: 'integration', rationale: 'The checkout moved with the repository.',
     });
 
@@ -150,12 +150,12 @@ for (const mode of ['factory', 'local']) {
     const relativeMirror = 'example/client.git';
     await git(root, checkout, 'clone', '--bare', old.origin, relativeMirror);
     await git(root, checkout, 'remote', 'set-url', 'origin', relativeMirror);
-    const denied = await architect.call('dispatch_work_package', args);
+    const denied = await orchestrator.call('dispatch_work_package', args);
     expect(denied.error?.reason).toBe(mode === 'factory' ? 'target_repo_root_required' : 'target_repo_root_scope_mismatch');
     expect(denied.launch_line).toBeUndefined();
     await githubOrigin(root, { ...old, checkout }, 'example/client');
 
-    const replay = await architect.call('dispatch_work_package', args);
+    const replay = await orchestrator.call('dispatch_work_package', args);
     expect(move.base_branch).toBe('integration');
     expect(replay.replay).toBe(true);
     expect(replay.worktree).toMatchObject({ path: original.worktree.path, base_branch: 'beta' });
@@ -163,7 +163,7 @@ for (const mode of ['factory', 'local']) {
 
     await git(root, checkout, 'config', 'protocol.https.allow', 'never');
     await git(root, checkout, 'remote', 'set-url', 'origin', 'https://fixture-user:fixture-password@github.com/example/client.git');
-    const retry = await architect.call('dispatch_work_package', args);
+    const retry = await orchestrator.call('dispatch_work_package', args);
     expect(retry.worktree).toMatchObject({ path: replay.worktree.path });
   });
 }

@@ -10,7 +10,7 @@ import { Brief, DotStrip, GoalPackages, GoalTitle, NeedsYouFlag, PhaseBadge, pha
 import { Reveal } from "./reveal";
 import { SinceChip } from "./since";
 
-// Direction 3: a goal the architect grouped becomes a route of its phases. Ungrouped goals stay a plain line of dots.
+// Direction 3: a goal the orchestrator grouped becomes a route of its phases. Ungrouped goals stay a plain line of dots.
 export function Phases({ at, views }: { at: number; views: GoalView[] }) {
   const lanes = lanesOf(views, at);
 

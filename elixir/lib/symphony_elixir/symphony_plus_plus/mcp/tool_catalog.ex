@@ -1,7 +1,7 @@
 defmodule SymphonyElixir.SymphonyPlusPlus.MCP.ToolCatalog do
   @moduledoc """
   The sympp MCP tools: one list, one schema and one description per tool.
-  Every chief, architect or card terminal is served the same surface; workers
+  Every chief, orchestrator or card terminal is served the same surface; workers
   get none, because the bridge serves no tools in a `sympp.role=worker`
   terminal.
   """
@@ -114,16 +114,16 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.ToolCatalog do
       "Read WorkRequest status (overview), dependencies (plan), or delivery actions (board). Use request for the brief and constraints, package for one contract, ask or decision for one entry, and flagged_decisions for the review index."
 
   defp description("create_work_request"),
-    do: "Create an unowned WorkRequest. An architect takes ownership on its first owner-gated write. default_review_mode sets the review mode dispatch uses when a call names none."
+    do: "Create an unowned WorkRequest. An orchestrator takes ownership on its first owner-gated write. default_review_mode sets the review mode dispatch uses when a call names none."
 
-  defp description("complete_work_request"), do: "Mark a WorkRequest done. Any chief or its owning architect can complete it."
+  defp description("complete_work_request"), do: "Mark a WorkRequest done. Any chief or its owning orchestrator can complete it."
 
   defp description("move_work_request"),
     do:
       "Move a WorkRequest and its open packages in the source repository to another repository. The owner or a chief can move it. GitHub-confirmed renames keep attached PRs. Resolve source PRs before importing. A move to the current repository changes nothing."
 
   defp description("edit_plan"),
-    do: "Edit a WorkRequest plan. Returns ordered receipts in applied. See the symphony-architect skill for contract fields."
+    do: "Edit a WorkRequest plan. Returns ordered receipts in applied. See the symphony-orchestrator skill for contract fields."
 
   defp description("dispatch_work_package"),
     do:

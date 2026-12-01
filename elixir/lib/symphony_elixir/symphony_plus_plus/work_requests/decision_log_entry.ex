@@ -10,7 +10,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.DecisionLogEntry do
   @primary_key {:id, :string, autogenerate: false}
   @foreign_key_type :string
 
-  @source_types ["human", "architect", "operator", "ask_pro_advisory"]
+  @source_types ["human", "orchestrator", "operator", "ask_pro_advisory"]
   @review_states ["recorded", "acknowledged", "feedback"]
 
   @type t :: %__MODULE__{

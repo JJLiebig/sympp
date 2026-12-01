@@ -40,7 +40,7 @@ documents do not remain in the active documentation tree.
 - [sympp × Herdr-next](design/herdr-next-integration.md): optional native client,
   execution-host integration and delivery status; standalone sympp stays complete.
 - [Factory workflow](design/factory-workflow.md): roles, small-work and
-  architect/UI loops, delivery semantics and visibility.
+  orchestrator/UI loops, delivery semantics and visibility.
 - [Editable diagram](design/factory-workflow.excalidraw) and
   [SVG](design/factory-workflow.svg): the approved human workflow sketch.
 

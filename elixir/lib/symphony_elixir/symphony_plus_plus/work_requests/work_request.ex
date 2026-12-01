@@ -25,7 +25,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.WorkRequest do
 
   @dispatch_shapes [
     "single_package",
-    "architect_led_feature_branch",
+    "orchestrator_led_feature_branch",
     "direct_main_fix",
     "investigation_first"
   ]

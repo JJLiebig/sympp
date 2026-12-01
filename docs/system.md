@@ -14,7 +14,7 @@ This guide describes implemented behavior. The approved beta direction is in
 | Entity | Purpose |
 |---|---|
 | WorkRequest | Product goal, repository, base branch, constraints, asks, decisions, plan, and delivery state. |
-| WorkPackage | Canonical bounded assignment from architect planning through worker execution and delivery. |
+| WorkPackage | Canonical bounded assignment from orchestrator planning through worker execution and delivery. |
 | Card | One Herdr terminal's own work outside a WorkPackage (branch, PR, CI, review, asks), observed by the factory with no agent setup. |
 
 A WorkPackage owns its goal, file scope, delivery repository/base, acceptance
@@ -28,7 +28,7 @@ path under its first segment. Groups have no records of their own, and simple
 WorkRequests leave packages ungrouped. Dependencies between packages form one
 effective graph for cycle detection, unmet prerequisites, and dispatch
 readiness. Visual card order and grouping do not create dependencies. The
-architect changes the plan with one atomic `edit_plan` call per change and reads
+orchestrator changes the plan with one atomic `edit_plan` call per change and reads
 it with `read_work_request` views.
 
 A WorkRequest's phase is derived on read from its packages and their endings,
@@ -46,7 +46,7 @@ lineage to resolve; missing or cyclic successors leave the goal unresolved.
 Open questions never change the phase. Writes to an archived WorkRequest are
 refused until the operator restores it; nothing restores it implicitly.
 
-A terminal gets a card when it is a child of a chief or architect terminal, or
+A terminal gets a card when it is a child of a chief or orchestrator terminal, or
 is labelled `sympp.card=1`, and works on a branch other than its base or has a
 PR; dispatched workers (`sympp.role=worker`) never do. The factory's Observer
 reads the terminal from its herdr-core, the branch from `git` in the terminal's
@@ -60,13 +60,13 @@ dispatch. All ledger operations use MCP. The packaged
 
 ## Review And Delivery Authority
 
-The owning architect can set a goal brief, free-text ETA and request-wide wait
+The owning orchestrator can set a goal brief, free-text ETA and request-wide wait
 targets with `set_report`. The dashboard and `read_work_request` expose the
 report with server-written times. A chief can record an explicit hold.
 Use `parking: null` to clear the wait or hold and record when it ended.
 
 A WorkRequest can carry an optional `default_review_mode`, set at creation with
-`create_work_request` and updated later by the owning architect or any chief
+`create_work_request` and updated later by the owning orchestrator or any chief
 with `set_report` (`default_review_mode: null` clears it).
 
 Asks are the only "Needs you". Only a chief opens one with `ask` on a
@@ -80,7 +80,7 @@ An ask on a package is withdrawn when the package ends. Archiving or completing
 a WorkRequest withdraws its open asks.
 Asks never block planning, dispatch or a phase.
 
-A chief or architect that makes an in-scope product call itself records it with
+A chief or orchestrator that makes an in-scope product call itself records it with
 `record_decision(flag: true)`; any Herdr terminal may. The decision starts
 `recorded` and waits on the board. The operator acknowledges it or sends
 feedback over HTTP. The factory submits the full decision and feedback as a
@@ -129,7 +129,7 @@ development. See [Runtime](runtime.md) for lifecycle and installation details.
 | GitHub | Branches, commits, PRs, checks, reviews, and merge truth. |
 
 Workers receive a complete assignment, run native checks/review, and return a
-normal PR or evidence handoff. The architect owns dispatch, readiness, blockers,
+normal PR or evidence handoff. The orchestrator owns dispatch, readiness, blockers,
 and delivery reconciliation from the Herdr terminal that owns the WorkRequest;
 workers make no sympp calls. The server derives repository, base branch and
 worktree context from the ledger and validates supplied context against it.
@@ -147,7 +147,7 @@ the artifact fingerprint and complete tool-name sets for non-Elixir release
 smoke tests. A runtime test keeps those names aligned with `ToolCatalog`; the
 artifact does not duplicate schemas.
 
-Every chief, architect or card terminal is served the same tools, one schema
+Every chief, orchestrator or card terminal is served the same tools, one schema
 each; worker terminals get none. A refused tool call's `error.data` carries
 `code`, `message`, `state` (the actual WorkPackage status, WorkRequest phase or
 ask state, or `null` when the call names nothing that exists) and
@@ -179,15 +179,15 @@ yet is checked on its next sweep. The check matches exact commit IDs, so a
 cherry-pick with a new commit ID is a different commit.
 
 A ready-for-merge package can acquire a new integration blocker without changing
-its readiness or reviewed evidence. The architect declares the target with
+its readiness or reviewed evidence. The orchestrator declares the target with
 `set_blocker`, following the
-[architect blocker procedure](../packages/sympp/skills/symphony-architect/SKILL.md#report).
+[orchestrator blocker procedure](../packages/sympp/skills/symphony-orchestrator/SKILL.md#report).
 An active blocker makes the delivery board's `merge_eligibility.eligible` false.
 The Observer checks for delivery, a closed PR or a withdrawn ask. An unavailable
 lookup keeps the blocker waiting. Package targets use existing plan dependencies.
-Workers route human decisions through the architect or chief.
+Workers route human decisions through the orchestrator or chief.
 
-Before merging, the architect checks the delivery board's `merge_eligibility`
+Before merging, the orchestrator checks the delivery board's `merge_eligibility`
 and native checks/review. External merges are recorded truthfully even when out
 of order; the board flags `delivery_order_violation` for remediation, including
 after the prerequisite eventually delivers.
@@ -207,7 +207,7 @@ Suite fixes a review's mode once it starts; qualification then follows the new
 review. If the worktree can't be prepared, the package stays dispatched and the
 response carries the error and next action. In a worker terminal the sympp
 bridge serves no tools. See the
-[architect procedure](../packages/sympp/skills/symphony-architect/SKILL.md#dispatch).
+[orchestrator procedure](../packages/sympp/skills/symphony-orchestrator/SKILL.md#dispatch).
 Every `read_work_request` view has the same fields in JSON and TOON. The
 `board` view shows the current PR head, checks, review, and merge eligibility
 for live packages.
@@ -224,7 +224,7 @@ unchanged ([review across head changes](operator-board-api.md#review-across-head
 or review state can't be read is flagged `stale` and changes nothing, except
 that a ready package whose PR moved to a new head goes back until that head's
 checks and review are known.
-A package qualifies only on passing CI. An architect's manual `sync_pr` also
+A package qualifies only on passing CI. An orchestrator's manual `sync_pr` also
 qualifies a head whose CI reports nothing when no PR snapshot recorded for the
 repository has ever reported checks (kept per repository, so retention doesn't
 erase it). Otherwise `sync_pr` with `ci_override`

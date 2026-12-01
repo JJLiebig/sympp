@@ -50,7 +50,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.Completion do
   def default_archive_after_days, do: @default_archive_after_days
 
   @doc """
-  Explicit completion by the operator, a chief or the owning architect.
+  Explicit completion by the operator, a chief or the owning orchestrator.
   Withdraws open asks, resolves package blockers and queues cleanup of ended
   packages' worktrees. Refused on an archived WorkRequest.
   """
@@ -77,7 +77,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.Completion do
   defp authorize_completion(_repo, _id, nil), do: :ok
   defp authorize_completion(_repo, _id, %Terminal{role: "chief"}), do: :ok
 
-  defp authorize_completion(repo, id, %Terminal{role: "architect", key: key}) do
+  defp authorize_completion(repo, id, %Terminal{role: "orchestrator", key: key}) do
     if match?(%{terminal_key: ^key}, Ownership.owner(repo, id)), do: :ok, else: {:error, :work_request_owner_required}
   end
 

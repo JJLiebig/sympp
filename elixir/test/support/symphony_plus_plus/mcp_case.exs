@@ -8,11 +8,11 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCPCase do
 
   alias SymphonyElixir.SymphonyPlusPlus.Repo
 
-  @architect_phase_id "phase-mcp-architect-test"
+  @orchestrator_phase_id "phase-mcp-orchestrator-test"
   @handoff_store_process_key :sympp_mcp_test_handoff_store_dir
   @codex_forbidden_top_level_schema_keys ["oneOf", "anyOf", "allOf", "enum", "not"]
 
-  def architect_phase_id, do: @architect_phase_id
+  def orchestrator_phase_id, do: @orchestrator_phase_id
   def handoff_store_process_key, do: @handoff_store_process_key
   def codex_forbidden_top_level_schema_keys, do: @codex_forbidden_top_level_schema_keys
 
@@ -81,7 +81,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCPCase do
       alias SymphonyElixir.TestSupport
       alias SymphonyElixir.WorkPackageFactory
 
-      @architect_phase_id SymphonyElixir.SymphonyPlusPlus.MCPCase.architect_phase_id()
+      @orchestrator_phase_id SymphonyElixir.SymphonyPlusPlus.MCPCase.orchestrator_phase_id()
       @handoff_store_process_key SymphonyElixir.SymphonyPlusPlus.MCPCase.handoff_store_process_key()
       @codex_forbidden_top_level_schema_keys MCPCase.codex_forbidden_top_level_schema_keys()
 

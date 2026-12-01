@@ -313,7 +313,7 @@ function buildPackage(slice, jobRepo) {
     title: slice.title || slice.id,
     repo,
     seq: slice.sequence ?? 0,
-    // The architect's group path ("Backend / Ledger"): its first segment is the package's phase.
+    // The orchestrator's group path ("Backend / Ledger"): its first segment is the package's phase.
     group,
     phase: group[0] ?? null,
     stage,

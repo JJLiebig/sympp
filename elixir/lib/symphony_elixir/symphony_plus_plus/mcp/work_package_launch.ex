@@ -178,7 +178,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkPackageLaunch do
     #{review_step(work_package, worktree.worktree_path, assignment)}
     - Make no sympp MCP calls. Message only your parent terminal: one final handoff with the PR URL, the
       exact head, check and review results, and remaining risks, plus questions or blockers. Never message
-      any other chief or architect, and never send status or acknowledgements. Keep messages short.
+      any other chief or orchestrator, and never send status or acknowledgements. Keep messages short.
     - Follow the worker procedure's decision and escalation rules. Never print or store secrets.
 
     #{delivery_decisions(work_package, decisions)}

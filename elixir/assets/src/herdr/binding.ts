@@ -6,7 +6,7 @@ export function bindingFromPane(pane: HerdrPane): SymppBinding | undefined {
   const tokens = pane.tokens ?? {};
   const role = tokens.sympp_role;
   const agentSessionId = pane.agent_session?.agent === "codex" ? pane.agent_session.value : undefined;
-  if ((role !== "architect" && role !== "coordinator") || tokens.sympp_show_inspector !== "true") return undefined;
+  if ((role !== "orchestrator" && role !== "coordinator") || tokens.sympp_show_inspector !== "true") return undefined;
   if (!tokens.sympp_work_request_id || !tokens.sympp_endpoint || !agentSessionId) return undefined;
   return {
     paneId: pane.pane_id,

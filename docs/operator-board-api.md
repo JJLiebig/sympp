@@ -192,7 +192,7 @@ This does not protect against an untrusted process already running locally.
 Minimal intake JSON is
 `{"title":"Widget","repo":"example/service","base_branch":"beta","human_description":"Build the agreed widget."}`.
 Optional fields use existing operator defaults: `work_type: "feature"`,
-`desired_dispatch_shape: "architect_led_feature_branch"` and `constraints: {}`. Intake creates the request with no
+`desired_dispatch_shape: "orchestrator_led_feature_branch"` and `constraints: {}`. Intake creates the request with no
 owner and starts no agent. Unknown request fields are ignored.
 
 Hydrated and detail reads list every ask in `work_request_details[].asks[]`:
@@ -254,7 +254,7 @@ response. These fields appear on each entry in `work_request_details[].work_pack
 | `board_state.outcome` | Canonical recorded delivery outcome, when present. |
 | `board_state.delivered` | Whether the package merged or completed without a PR. |
 | `repo_signal.has_ci` | `true` when the factory checkout has a `.github/workflows/*.yml` or `*.yaml` file and `false` without one. Omitted while the checkout is being located or when none is known. |
-| `ci_override` | The architect's `sync_pr` CI override for the package's current head: `reason`, `by` (terminal) and `head`. Omitted when there is none; a new head clears it. |
+| `ci_override` | The orchestrator's `sync_pr` CI override for the package's current head: `reason`, `by` (terminal) and `head`. Omitted when there is none; a new head clears it. |
 | `pr_signal.created_at` | GitHub PR creation time, when available. |
 | `pr_signal.updated_at` | GitHub PR update time; this is not a stage-change time. |
 | `pr_signal.observed_at` | Stored provider snapshot observation time, when available. |
@@ -467,7 +467,7 @@ carries `worked_on` when a Herdr terminal owns the goal; it is absent otherwise.
 | Field | Meaning |
 | --- | --- |
 | `address` | Display address of the owning terminal, such as `jjdev/t1q1`. |
-| `role` | `architect` or `chief` (from the terminal's `sympp.role` label). |
+| `role` | `orchestrator` or `chief` (from the terminal's `sympp.role` label). |
 | `domain` | The chief's `sympp.domain`, when the owner is a chief. |
 | `liveness` | `live` when the factory's herdr-core sees the terminal live or its bridge heartbeat is fresh; `finished` when the core reports it finished; otherwise `unknown`. |
 | `since` | When this terminal took ownership. |
@@ -484,7 +484,7 @@ machine `label` and `kind` for a package's current agent run, from the
 
 The hydrated, deferred and Herdr board reads include `cards`: the work of
 terminals the operator talks to, outside WorkPackages. A terminal on the
-factory's herdr-core gets a card when it is a child of a chief or architect
+factory's herdr-core gets a card when it is a child of a chief or orchestrator
 terminal, or carries the label `sympp.card=1`, and works on a branch other than
 its base or has a PR. Dispatched workers never get cards. Open cards come first,
 then the most recently changed.

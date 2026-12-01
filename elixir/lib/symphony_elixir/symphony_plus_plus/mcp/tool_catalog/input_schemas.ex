@@ -38,7 +38,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.ToolCatalog.InputSchemas do
         "desired_dispatch_shape" =>
           WorkRequest.dispatch_shapes()
           |> string_enum_schema()
-          |> Map.put("default", "architect_led_feature_branch"),
+          |> Map.put("default", "orchestrator_led_feature_branch"),
         "constraints" => object_schema(),
         "default_review_mode" =>
           WorkPackage.review_modes()

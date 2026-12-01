@@ -21,7 +21,7 @@ export function agentReport(terminal, now) {
   };
 }
 
-// The freshest report among a package's or architect's bound terminals.
+// The freshest report among a package's or orchestrator's bound terminals.
 export function reportFor(bindings, terminalList, now) {
   const reports = bindings.map((b) => (terminalList ?? []).find((term) => term.address === b.address))
     .filter(Boolean).sort((x, y) => (Number(y.status_ms) || 0) - (Number(x.status_ms) || 0));
@@ -42,7 +42,7 @@ export function liveness(bindings, checks, place, lastSeenAt, now) {
   return { state: "unknown" };
 }
 
-// Every terminal bound to this job: its architect and each package's agents, as bindingsFor finds them.
+// Every terminal bound to this job: its orchestrator and each package's agents, as bindingsFor finds them.
 export function jobBindings(job, bindings) {
   const found = [null, ...job.packages.map((pkg) => pkg.id)].flatMap((pkgId) => bindingsFor(bindings, job.id, pkgId));
   return found.filter((b, i) => found.findIndex((other) => other.address === b.address && other.pkgId === b.pkgId) === i);

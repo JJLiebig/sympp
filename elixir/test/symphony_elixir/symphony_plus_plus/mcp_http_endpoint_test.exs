@@ -395,7 +395,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCPHTTPEndpointTest do
       |> post_json(headers)
 
     assert json_response(first_write, 200)["result"]
-    assert herdr_binding(first_write) == %{"role" => "architect", "work_request_id" => request_id, "show_inspector" => true}
+    assert herdr_binding(first_write) == %{"role" => "orchestrator", "work_request_id" => request_id, "show_inspector" => true}
 
     refused =
       tool_call_request("report", "set_report", %{"work_request_id" => request_id, "brief" => "Not mine"})

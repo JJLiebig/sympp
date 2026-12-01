@@ -21,7 +21,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Dashboard.OperationalProjection do
 
   @stale_heartbeat_after_seconds 300
   @ready_statuses ["ready"]
-  @merge_required_gates ["human_merge", "architect_merge"]
+  @merge_required_gates ["human_merge", "orchestrator_merge"]
   @runtime_merge_required_kinds ["hotfix", "adapter", "mcp", "skill", "hooks"]
   @prepared_worktree_statuses ["prepared", "already_prepared"]
 

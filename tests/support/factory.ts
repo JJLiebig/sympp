@@ -240,7 +240,7 @@ export function contract(title: string, patch: object = {}) {
   return {
     title, goal: `Deliver ${title}`, allowed_file_globs: ['src/**'],
     forbidden_file_globs: ['secrets/**'], acceptance_criteria: ['The agreed behavior is available.'],
-    validation_steps: ['Run relevant hosted checks.'], stop_conditions: ['Return material scope changes to the architect.'],
+    validation_steps: ['Run relevant hosted checks.'], stop_conditions: ['Return material scope changes to the orchestrator.'],
     ...patch,
   };
 }

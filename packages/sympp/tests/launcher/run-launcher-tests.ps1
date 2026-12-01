@@ -42,10 +42,10 @@ $script:DashboardResponse = @{ StatusCode = 200; Content = "<html><title>Unrelat
 Assert-True (-not (Test-HealthySymppDashboard "http://127.0.0.1:21000")) "An unrelated HTML listener must not pass dashboard readiness"
 Remove-Item Function:Invoke-WebRequest
 & (Join-Path $PSScriptRoot "port-selection-tests.ps1")
-$herdrBindingJson = '{"role":"architect","work_request_id":"wr-test","show_inspector":true}'
+$herdrBindingJson = '{"role":"orchestrator","work_request_id":"wr-test","show_inspector":true}'
 $herdrBindingEncoded = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($herdrBindingJson)).TrimEnd("=").Replace("+", "-").Replace("/", "_")
 $herdrBinding = ConvertFrom-SymppHerdrBinding $herdrBindingEncoded
-Assert-True ($herdrBinding.role -eq "architect" -and $herdrBinding.work_request_id -eq "wr-test" -and $herdrBinding.show_inspector) "PowerShell bridge must decode the shared Herdr binding header"
+Assert-True ($herdrBinding.role -eq "orchestrator" -and $herdrBinding.work_request_id -eq "wr-test" -and $herdrBinding.show_inspector) "PowerShell bridge must decode the shared Herdr binding header"
 $script:SymppHerdrInspectorProcess = [pscustomobject]@{ HasExited = $true; ExitCode = 0 }
 $script:SymppHerdrInspectorInflightRevision = 1
 $script:SymppHerdrInspectorRevision = 2

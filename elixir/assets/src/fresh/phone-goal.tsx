@@ -86,7 +86,7 @@ export function GoalScreen({ asks, at, board, decisions, onBack, onHold, onOpen,
   );
 }
 
-// The title, who works on it, and the architect's own words. Exits play on this block.
+// The title, who works on it, and the orchestrator's own words. Exits play on this block.
 function GoalHead({ at, head, view }: { at: number; head: RefObject<HTMLElement | null>; view: GoalView }) {
   const report = reportFor(view);
   const goal = view.goal;
@@ -133,7 +133,7 @@ type Stop = { state: PhaseState; title: string };
 const LOOSE_TITLE: Record<string, string> = { now: "Now", next: "Up next", done: "Ended" };
 const LOOSE_ORDER = ["now", "next", "done"];
 
-// The architect's phases in order, or else now, up next and ended.
+// The orchestrator's phases in order, or else now, up next and ended.
 function stopsOf(view: GoalView): Stop[] {
   const phases = phaseStates(view);
   if (phases.length > 0) return phases.map((state) => ({ state, title: state.phase.title }));

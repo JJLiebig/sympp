@@ -129,7 +129,7 @@ space, with its worker's terminal on the left and a preview on the right, like a
 chat beside its canvas. A package is UI work when its title names UI as a word
 ("UI studio tab", "Token UI") or its worker has published a preview. Open it with
 **Studio** under the selected package in a task view, or U. Opening it again
-selects the open studio. An architect launching a UI worker can open the studio
+selects the open studio. An orchestrator launching a UI worker can open the studio
 with only the ids, once any sympp view has connected:
 
 ```powershell

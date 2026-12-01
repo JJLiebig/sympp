@@ -1,4 +1,4 @@
-// Sample architect wording for goals whose architect has not reported yet, so the sketch can be judged
+// Sample orchestrator wording for goals whose orchestrator has not reported yet, so the sketch can be judged
 // with real-sounding reports. It is operator-owned and loaded from outside the repository.
 export type Sample = { brief: string; eta?: string };
 export type SampleRule = [pattern: string, sample: Sample];

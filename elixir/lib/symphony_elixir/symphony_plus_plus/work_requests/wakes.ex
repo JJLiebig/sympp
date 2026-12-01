@@ -46,7 +46,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.Wakes do
         not Enum.any?(board.blockers, &Map.has_key?(&1, :hold)),
         %{merge_eligibility: %{eligible: true}, operational_state: %{key: key, activity_signal: signal}} = row <-
           board.work_packages,
-        key != "needs_closeout" and signal["next_action"] == "merge_pr" and signal["next_actor"] == "architect",
+        key != "needs_closeout" and signal["next_action"] == "merge_pr" and signal["next_actor"] == "orchestrator",
         %{head_sha: "" <> head, repository: "" <> repo_name, number: number} <- [row.work_package[:pr_signal]],
         do: {id, "#{row.id} #{repo_name}##{number} ready at #{String.slice(head, 0, 7)}. Merge.", {:merge, row.id, head}}
   end
@@ -120,7 +120,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.Wakes do
         as: :owner,
         join: request in WorkRequest,
         on: request.id == owner.subject_id and is_nil(request.vacated_owner_id),
-        where: [subject_kind: "work_request", role: "architect", state: "finished", finish_reason: "terminal_finished"],
+        where: [subject_kind: "work_request", role: "orchestrator", state: "finished", finish_reason: "terminal_finished"],
         where: owner.started_at < ^read_at and not exists(subquery(newer)),
         where: is_nil(request.archived_at) and is_nil(request.operator_completed_at),
         select: {request, owner.id, owner.terminal_key}
@@ -156,7 +156,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.Wakes do
     for {id, owner_id, key} <- vacancies,
         %WorkRequest{vacated_owner_id: ^owner_id} = request <- [repo.get(WorkRequest, id)],
         open?(repo, request),
-        do: HerdrCore.deliver(key, envelope("#{id} No owner. Assign an architect."))
+        do: HerdrCore.deliver(key, envelope("#{id} No owner. Assign an orchestrator."))
   end
 
   defp mark(_repo, _id, nil), do: true
