@@ -9,6 +9,8 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkedOnMigrationTest do
   @previous_version 20_261_108_140_000
   @release_chiefs_version 20_261_128_140_000
   @chief_dispatch_version 20_261_201_130_000
+  @before_orchestrator_version 20_261_201_140_000
+  @orchestrator_version 20_261_201_150_000
 
   # Setup runs in the test process, so the dynamic repo stays selected for the test.
   setup do
@@ -52,7 +54,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkedOnMigrationTest do
   test "a WorkRequest can have only one live owner" do
     insert_owner = fn id, terminal ->
       Repo.query(
-        "INSERT INTO sympp_worked_on (id, subject_kind, subject_id, terminal_key, display_address, role, state, started_at, inserted_at, updated_at) VALUES (?1, 'work_request', 'wr_reported', ?2, ?2, 'architect', 'live', '2026-11-08T00:00:00Z', '2026-11-08T00:00:00Z', '2026-11-08T00:00:00Z')",
+        "INSERT INTO sympp_worked_on (id, subject_kind, subject_id, terminal_key, display_address, role, state, started_at, inserted_at, updated_at) VALUES (?1, 'work_request', 'wr_reported', ?2, ?2, 'orchestrator', 'live', '2026-11-08T00:00:00Z', '2026-11-08T00:00:00Z', '2026-11-08T00:00:00Z')",
         [id, terminal]
       )
     end
@@ -61,7 +63,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkedOnMigrationTest do
     assert {:error, %Exqlite.Error{}} = insert_owner.("wo_two", "core/t2")
   end
 
-  test "releasing chief ownership leaves its history and frees the request for an architect" do
+  test "releasing chief ownership leaves its history and frees the request for an orchestrator" do
     insert = fn id, request, role ->
       Repo.query!(
         """
@@ -73,15 +75,15 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkedOnMigrationTest do
     end
 
     insert.("chief", "wr_reported", "chief")
-    insert.("architect", "wr_quiet", "architect")
+    insert.("orchestrator", "wr_quiet", "orchestrator")
     assert @release_chiefs_version in Ecto.Migrator.run(Repo, Migrations.all(), :up, to: @release_chiefs_version, log: false)
 
     assert %WorkedOn{state: "finished", role: "chief", finish_reason: "chief_ownership_released", started_at: started_at, finished_at: %DateTime{}} =
              Repo.get!(WorkedOn, "chief")
 
     assert DateTime.compare(started_at, ~U[2026-11-08 00:00:00Z]) == :eq
-    assert %WorkedOn{state: "live", role: "architect", finished_at: nil} = Repo.get!(WorkedOn, "architect")
-    insert.("successor", "wr_reported", "architect")
+    assert %WorkedOn{state: "live", role: "orchestrator", finished_at: nil} = Repo.get!(WorkedOn, "orchestrator")
+    insert.("successor", "wr_reported", "orchestrator")
     assert %WorkedOn{state: "live"} = Repo.get!(WorkedOn, "successor")
   end
 
@@ -104,6 +106,57 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkedOnMigrationTest do
     assert [[nil]] = rows!("SELECT dispatched_by FROM sympp_work_requests WHERE id = 'wr_quiet'")
   end
 
+  test "stored architect role values become orchestrator" do
+    assert @before_orchestrator_version in Ecto.Migrator.run(Repo, Migrations.all(), :up, to: @before_orchestrator_version, log: false)
+    at = "2026-12-01T00:00:00Z"
+
+    Repo.query!(
+      """
+      INSERT INTO sympp_worked_on (id, subject_kind, subject_id, terminal_key, display_address, role, state, started_at, inserted_at, updated_at)
+      VALUES ('wo_owner', 'work_request', 'wr_quiet', 'core/t1', 'core/t1', 'architect', 'live', ?1, ?1, ?1)
+      """,
+      [at]
+    )
+
+    Repo.query!(
+      """
+      INSERT INTO sympp_progress_events (id, work_package_id, summary, status, sequence, created_at, inserted_at, updated_at, actor_type, actor_id, idempotency_scope, idempotency_key, payload)
+      VALUES ('sync', 'WP-REAL', 'Architect accepted provider PR evidence', 'recorded', 9, ?1, ?1, ?1, 'architect', 'core/t1', 'terminal:core/t1', 'architect_pr_sync:recorded:abc', '{}')
+      """,
+      [at]
+    )
+
+    Repo.query!(
+      """
+      INSERT INTO sympp_work_request_decision_logs (id, work_request_id, sequence, source_type, decision, rationale, scope_impact, created_by, created_at, inserted_at, updated_at)
+      VALUES ('decision', 'wr_quiet', 1, 'architect', 'Keep scope.', 'Agreed.', 'None', 'core/t1', ?1, ?1, ?1)
+      """,
+      [at]
+    )
+
+    Repo.query!(
+      """
+      INSERT INTO sympp_operator_audit_events (id, actor_id, actor_role, action, target_type, decision, reason, created_at, inserted_at, updated_at)
+      VALUES ('audit', 'core/t1', 'architect', 'merge', 'work_package', 'allowed', 'ready', ?1, ?1, ?1)
+      """,
+      [at]
+    )
+
+    Repo.query!("UPDATE sympp_work_requests SET desired_dispatch_shape = 'architect_led_feature_branch' WHERE id = 'wr_quiet'")
+
+    assert @orchestrator_version in Ecto.Migrator.run(Repo, Migrations.all(), :up, to: @orchestrator_version, log: false)
+
+    assert [["orchestrator"]] = rows!("SELECT role FROM sympp_worked_on WHERE id = 'wo_owner'")
+
+    assert [["orchestrator", "orchestrator_pr_sync:recorded:abc", "Orchestrator accepted provider PR evidence"]] =
+             rows!("SELECT actor_type, idempotency_key, summary FROM sympp_progress_events WHERE id = 'sync'")
+
+    assert [["orchestrator"]] = rows!("SELECT source_type FROM sympp_work_request_decision_logs WHERE id = 'decision'")
+    assert [["orchestrator"]] = rows!("SELECT actor_role FROM sympp_operator_audit_events WHERE id = 'audit'")
+    assert [["orchestrator_led_feature_branch"]] = rows!("SELECT desired_dispatch_shape FROM sympp_work_requests WHERE id = 'wr_quiet'")
+    assert [["single_package"]] = rows!("SELECT desired_dispatch_shape FROM sympp_work_requests WHERE id = 'wr_reported'")
+  end
+
   defp seed! do
     for {id, title} <- [{"wr_reported", "Reported"}, {"wr_quiet", "Quiet"}] do
       Repo.query!(
@@ -113,7 +166,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkedOnMigrationTest do
 
       phase = "phase-wr-architect-" <> suffix(id)
       anchor = "SYMPP-WR-ARCH-" <> suffix(id)
-      Repo.query!("INSERT INTO sympp_phases (id, title, status, inserted_at, updated_at) VALUES (?1, 'Architect', 'active', '2026-11-01T00:00:00Z', '2026-11-01T00:00:00Z')", [phase])
+      Repo.query!("INSERT INTO sympp_phases (id, title, status, inserted_at, updated_at) VALUES (?1, 'Orchestrator', 'active', '2026-11-01T00:00:00Z', '2026-11-01T00:00:00Z')", [phase])
       insert_package!(anchor, nil, "delegation", "planning", phase)
     end
 
@@ -123,7 +176,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkedOnMigrationTest do
     [
       {1, "2026-11-01T10:00:00Z", "grant-a", %{"brief" => "First brief", "eta" => "Friday"}},
       {2, "2026-11-01T11:00:00Z", "grant-a", %{"parking" => %{"reason" => "Waiting on CI"}}},
-      # Ignored: written without an architect grant.
+      # Ignored: written without an orchestrator grant.
       {3, "2026-11-01T12:00:00Z", nil, %{"brief" => "Unattributed"}},
       # Ignored: not a valid patch.
       {4, "2026-11-01T13:00:00Z", "grant-a", %{"brief" => "   "}},

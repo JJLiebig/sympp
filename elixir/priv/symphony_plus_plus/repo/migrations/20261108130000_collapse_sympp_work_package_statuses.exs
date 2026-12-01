@@ -3,7 +3,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Repo.Migrations.CollapseSymppWorkPacka
 
   # WorkPackages keep four stored statuses: planned, dispatched, ready and ended.
   # The ending row in sympp_work_package_deliveries is the only record of how a
-  # package ended. Architect anchors (kind "delegation") are left untouched.
+  # package ended. Orchestrator anchors (kind "delegation") are left untouched.
   def up do
     alter table(:sympp_work_package_deliveries) do
       add(:legacy_status, :text)

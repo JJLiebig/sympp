@@ -1,7 +1,7 @@
 defmodule SymphonyElixir.SymphonyPlusPlus.Repo.Migrations.AddSymppWorkPackageCiOverride do
   use Ecto.Migration
 
-  # `ci_override`: an architect's recorded decision to qualify one PR head
+  # `ci_override`: an orchestrator's recorded decision to qualify one PR head
   # without known CI (`reason`, `by`, `head`). A new head clears it; existing
   # packages have none.
   #

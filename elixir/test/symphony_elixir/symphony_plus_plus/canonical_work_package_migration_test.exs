@@ -302,7 +302,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.CanonicalWorkPackageMigrationTest do
         (id, target_kind, target_id, body, source_type, author_name, status, inserted_at, updated_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
       """,
-      ["COMMENT-LEGACY-SLICE", "planned_slice", "WRS-LINKED", "Legacy comment", "architect", "architect", "open", now, now]
+      ["COMMENT-LEGACY-SLICE", "planned_slice", "WRS-LINKED", "Legacy comment", "orchestrator", "orchestrator", "open", now, now]
     )
 
     query!(
