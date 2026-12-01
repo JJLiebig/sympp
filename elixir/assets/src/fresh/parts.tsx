@@ -4,7 +4,7 @@ import { useState, type ReactNode } from "react";
 import { GoalActions, GoalRefusal, ShelfCleanup } from "./actions";
 import { areaLabel } from "./areas";
 import { blockedOn, type BlockedOn, type BlockerTarget } from "./blocked";
-import { deployAt, inRepos, span, type Ci, type DeployStep, type Goal, type GoalView, type Outcome, type Pr, type PkgView, type Review, type Stage } from "./model";
+import { deployAt, inRepos, span, type Ci, type DeployStep, type Goal, type GoalView, type Outcome, type Pkg, type Pr, type PkgView, type Review, type Stage } from "./model";
 import { focusAsk, focusGoal, focusPkg, liftFilterFor, POP, Presence, useFlash } from "./motion";
 import { Reveal } from "./reveal";
 
@@ -26,6 +26,34 @@ export const OUTCOME: Record<Outcome, { label: string; tone: string }> = {
   abandoned: { label: "Abandoned", tone: "text-fail" },
   skipped: { label: "Skipped", tone: "text-faint" },
 };
+
+// The packages that kept a goal from resolving: their names when there are a few, otherwise a count per outcome
+// with the names on hover, so a long goal doesn't turn into a wall of text.
+export function Unlanded({ pkgs }: { pkgs: Pkg[] }) {
+  const word = (outcome: Outcome | null) => (outcome ? OUTCOME[outcome].label.toLowerCase() : "ended");
+  if (pkgs.length <= 3) {
+    return pkgs.map((pkg, index) => (
+      <span key={pkg.id}>
+        {index > 0 ? " · " : ""}
+        <span className="text-ink">{pkg.title}</span> <span className={pkg.outcome ? OUTCOME[pkg.outcome].tone : ""}>{word(pkg.outcome)}</span>
+      </span>
+    ));
+  }
+  const counts = new Map<Outcome | null, number>();
+  for (const pkg of pkgs) counts.set(pkg.outcome, (counts.get(pkg.outcome) ?? 0) + 1);
+  return (
+    <span title={pkgs.map((pkg) => `${pkg.title} (${word(pkg.outcome)})`).join("\n")}>
+      {[...counts].map(([outcome, count], index) => (
+        <span key={outcome ?? "ended"}>
+          {index > 0 ? " · " : ""}
+          <span className={outcome ? OUTCOME[outcome].tone : ""}>
+            {count} {word(outcome)}
+          </span>
+        </span>
+      ))}
+    </span>
+  );
+}
 
 // Package and card rows are fixed column grids, so every column starts at the same x on every row,
 // whatever is in it. Below 1280px the lifecycle shows only its current stage and the PR and owner columns narrow.

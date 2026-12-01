@@ -6,7 +6,7 @@ import { deployAt, span, unresolvedPkgs, type GoalView } from "./model";
 import { Presence } from "./motion";
 import { Owner } from "./owner";
 import { Reveal } from "./reveal";
-import { Deploy, OUTCOME, Shelf } from "./parts";
+import { Deploy, Shelf, Unlanded } from "./parts";
 import { GoalTitle, reportFor, type Verdict } from "./report";
 
 const DAY = 24 * 3600e3;
@@ -104,12 +104,7 @@ export function UnresolvedLine({ className = "", view }: { className?: string; v
   return (
     <p className={`flex flex-wrap items-baseline gap-x-3 gap-y-1 text-sm ${className}`}>
       <span className="min-w-0 flex-1 text-dim">
-        {stuck.map((pkg, index) => (
-          <span key={pkg.id}>
-            {index > 0 ? " · " : ""}
-            <span className="text-ink">{pkg.title}</span> <span className={pkg.outcome ? OUTCOME[pkg.outcome].tone : ""}>{pkg.outcome ? OUTCOME[pkg.outcome].label.toLowerCase() : ""}</span>
-          </span>
-        ))}
+        <Unlanded pkgs={stuck} />
       </span>
       <ActButton action={{ kind: "goal", goalId: view.goal.id, step: "complete" }} confirm="Complete?" label="Complete" tone="text-ink" />
       <ActButton action={{ kind: "goal", goalId: view.goal.id, step: "archive" }} confirm="Archive?" label="Archive" />
