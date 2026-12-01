@@ -10,7 +10,7 @@ import { useKept } from "./kept";
 import { span, unresolvedPkgs, type Ask, type Board, type Decision, type GoalView, type Liveness, type Role, type Terminal } from "./model";
 import { useAct, type GoalStep, type OperatorAction } from "./operator";
 import { DOT } from "./owner";
-import { CiCell, OrgIcon, OUTCOME, Pip, reviewLabel } from "./parts";
+import { CiCell, OrgIcon, Pip, reviewLabel, Unlanded } from "./parts";
 import { useOperation } from "./pending";
 import { Reveal } from "./reveal";
 import type { Trouble } from "./trouble";
@@ -284,11 +284,7 @@ const DESCRIBE: Describe = {
     headline: view.goal.title,
     under: "",
     tone: "text-dim",
-    reason: unresolvedPkgs(view).map((pkg) => (
-      <span key={pkg.id}>
-        <span className="text-ink">{pkg.title}</span> <span className={pkg.outcome ? OUTCOME[pkg.outcome].tone : ""}>{pkg.outcome ? OUTCOME[pkg.outcome].label.toLowerCase() : ""}</span>
-      </span>
-    )),
+    reason: <Unlanded pkgs={unresolvedPkgs(view)} />,
   }),
   exited: ({ pkg, view }) => ({ mark: <Pip stage="implementing" />, headline: pkg.title, under: view.goal.title, tone: "text-checks", reason: "The worker finished without opening a PR" }),
   silent: ({ pkg, view }) => ({
