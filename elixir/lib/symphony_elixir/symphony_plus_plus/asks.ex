@@ -127,19 +127,19 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Asks do
   defp resolve_in_transaction(repo, terminal, ask_id, to, answer, decision) do
     with {:ok, %Ask{} = ask} <- fetch(repo, Ask, ask_id),
          :ok <- authorize_resolution(repo, ask, terminal) do
-      resolve_authorized(repo, ask, to, answer, decision, terminal.display_address)
+      resolve_authorized(repo, ask, to, answer, decision, terminal)
     end
   end
 
-  defp resolve_authorized(_repo, %Ask{state: "answered"} = ask, "answered", _answer, _decision, _by),
+  defp resolve_authorized(_repo, %Ask{state: "answered"} = ask, "answered", _answer, _decision, _terminal),
     do: {:ok, {:already_answered, ask}}
 
-  defp resolve_authorized(repo, %Ask{} = ask, to, answer, decision, by) do
+  defp resolve_authorized(repo, %Ask{} = ask, to, answer, decision, %Terminal{} = terminal) do
     with :ok <- require_writable_subject(repo, ask),
          :ok <- require_open(ask),
          {:ok, answer} <- resolution_answer(to, answer),
-         {:ok, ask} <- close(repo, ask, to, answer, by),
-         {:ok, decision} <- record_decision(repo, ask, decision, by) do
+         {:ok, ask} <- close(repo, ask, to, answer, terminal.display_address),
+         {:ok, decision} <- record_decision(repo, ask, decision, terminal) do
       {:ok, {:resolved, ask, decision}}
     end
   end
@@ -346,20 +346,20 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Asks do
     {:ok, repo.update!(Ecto.Changeset.change(ask, changes))}
   end
 
-  defp record_decision(_repo, _ask, nil, _by), do: {:ok, nil}
+  defp record_decision(_repo, _ask, nil, _terminal), do: {:ok, nil}
   # Decisions belong to WorkRequests; a card has none.
-  defp record_decision(_repo, %Ask{work_request_id: nil}, _decision, _by), do: {:error, :decision_needs_work_request}
+  defp record_decision(_repo, %Ask{work_request_id: nil}, _decision, _terminal), do: {:error, :decision_needs_work_request}
 
-  defp record_decision(repo, %Ask{} = ask, decision, by) when is_map(decision) do
+  defp record_decision(repo, %Ask{} = ask, decision, %Terminal{} = terminal) when is_map(decision) do
     attrs =
       decision
-      |> Map.take(["decision", "rationale", "scope_impact", "source_type"])
-      |> Map.merge(%{"source_id" => ask.id, "created_by" => by})
+      |> Map.take(["decision", "rationale", "scope_impact"])
+      |> Map.merge(%{"source_type" => terminal.role, "source_id" => ask.id, "created_by" => terminal.display_address})
 
     WorkRequestRepository.record_decision(repo, ask.work_request_id, attrs)
   end
 
-  defp record_decision(_repo, _ask, _decision, _by), do: {:error, :invalid_decision}
+  defp record_decision(_repo, _ask, _decision, _terminal), do: {:error, :invalid_decision}
 
   defp fetch_open(repo, ask_id) do
     with {:ok, %Ask{} = ask} <- fetch(repo, Ask, ask_id),

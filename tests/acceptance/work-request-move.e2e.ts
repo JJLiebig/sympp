@@ -35,7 +35,7 @@ test('moving a renamed repository keeps its attached PR and records the merge un
   await sync(orchestrator, open, 831, head('b'));
 
   await orchestrator.call('record_decision', {
-    work_request_id: request, source_type: 'orchestrator', decision: 'Keep the current plan',
+    work_request_id: request, decision: 'Keep the current plan',
     rationale: 'The rename changes repository scope.', scope_impact: 'Delivery', created_by: orchestrator.address,
   });
   const read = () => orchestrator.inspect(`/api/v1/sympp/herdr/work-requests/${request}`);

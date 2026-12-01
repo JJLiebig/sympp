@@ -58,7 +58,7 @@ test('Kraken-sized status reads fit their model budgets and expose actionable ev
   const flagged = [];
   for (let i = 0; i < 31; i++) {
     const receipt = await orchestrator.call('record_decision', {
-      work_request_id: request, source_type: 'orchestrator', flag: i < 15,
+      work_request_id: request, flag: i < 15,
       decision: `Use the verified source for rollout group ${i + 1}.`,
       rationale: 'It keeps the transition reversible without dropping current service state.',
       scope_impact: 'Delivery', created_by: orchestrator.address,

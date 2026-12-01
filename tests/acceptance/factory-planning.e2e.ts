@@ -18,8 +18,10 @@ test('a failed hand-off leaves the package dispatched and the board gives a reco
   ].join(' ').repeat(4);
   const created = await orchestrator.call('create_work_request', {
     repo: 'example/service', base_branch: 'beta', title: 'Service rollout payload measurement',
-    description, work_type: 'feature',
+    // A session on an older schema may still send a retired shape; it falls back to the default.
+    description, work_type: 'feature', desired_dispatch_shape: 'architect_led_feature_branch',
   });
+  expect(created.work_request.desired_dispatch_shape).toBe('orchestrator_led_feature_branch');
   const request = created.work_request.id;
   orchestrator.workRequest = request;
   const ids = await orchestrator.addPackages(Array.from({ length: 25 }, (_, index) => contract(`Rollout package ${index + 1}`)));

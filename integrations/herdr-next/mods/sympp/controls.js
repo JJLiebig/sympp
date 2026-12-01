@@ -4,7 +4,7 @@ export const OPERATOR = "/api/v1/sympp/herdr";
 export function requestBody(fields) {
   const body = Object.fromEntries(["title", "repo", "base_branch", "human_description"].map((key) => [key, fields[key].trim()]));
   if (Object.values(body).some((value) => !value)) throw new Error("Fill in the title, repository, base branch and request.");
-  return { ...body, work_type: "feature", desired_dispatch_shape: "orchestrator_led_feature_branch", constraints: {} };
+  return { ...body, work_type: "feature", constraints: {} };
 }
 
 export function answerBody(question, choice, text) {

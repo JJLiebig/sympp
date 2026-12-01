@@ -7,6 +7,10 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.ToolArguments do
   @type tool_call_result :: {:ok, arguments()} | {:error, integer(), String.t(), map()}
   @type tool_error :: {:tool_error, String.t()}
 
+  # Arguments the server now derives itself. Sessions that loaded an older
+  # schema still send them, so they are dropped instead of refused.
+  @ignored_arguments %{"record_decision" => ["source_type"]}
+
   @doc """
   Checks a call's arguments against the tool's one input schema: unknown keys
   are refused unless the input schema allows them, in which case they are
@@ -182,6 +186,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.ToolArguments do
 
   defp validate_arguments(name, arguments) do
     schema = ToolCatalog.input_schema(name)
+    arguments = Map.drop(arguments, Map.get(@ignored_arguments, name, []))
     allowed = schema |> Map.get("properties", %{}) |> Map.keys() |> MapSet.new()
     arguments = if schema["additionalProperties"], do: Map.take(arguments, MapSet.to_list(allowed)), else: arguments
     unexpected = arguments |> Map.keys() |> Enum.reject(&MapSet.member?(allowed, &1))

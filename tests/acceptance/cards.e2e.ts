@@ -134,7 +134,7 @@ test('unknown inputs never end a card, a finished terminal without a PR does, an
   const ask = (await early.call('ask', { question: 'Ship the dark theme?' })).ask;
   expect((await cards(orchestrator))['Asking'].asks).toMatchObject([{ id: ask.id, card_id: board['Asking'].id }]);
   await early.reject('resolve_ask', { ask_id: ask.id, to: 'answered', answer: 'Yes',
-    decision: { source_type: 'human', decision: 'Yes', rationale: 'Asked', scope_impact: 'None' } }, 'decision_needs_work_request');
+    decision: { decision: 'Yes', rationale: 'Asked', scope_impact: 'None' } }, 'decision_needs_work_request');
   const answered = await orchestrator.operator(`/api/v1/sympp/operator/asks/${ask.id}/answer`, { answer: 'Yes, ship it.' });
   expect(answered.status).toBe(200);
   expect(answered.body.card_id).toBe(ask.card_id);

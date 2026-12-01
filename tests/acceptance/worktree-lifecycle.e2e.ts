@@ -64,7 +64,7 @@ test('dispatch hands off a real worktree, assignment and launch line, a replay r
   expect((await client.call('read_work_request', { work_request_id: request, view: 'request' })).work_request.default_review_mode).toBe('deep');
   const decided: string[] = [];
   for (const text of ['Oldest decision stays out of the assignment.', `Review every package with deep mode. ${'Long rationale. '.repeat(20)}Tail beyond the cut.`, 'Decision 3.', 'Decision 4.', 'Decision 5.', 'Decision 6.']) {
-    decided.push((await client.call('record_decision', { work_request_id: request, source_type: 'human', decision: text, rationale: 'Agreed with the operator.', scope_impact: 'Delivery only.' })).decision_log_entry.id);
+    decided.push((await client.call('record_decision', { work_request_id: request, decision: text, rationale: 'Agreed with the operator.', scope_impact: 'Delivery only.' })).decision_log_entry.id);
   }
   const defaulted = await client.call('dispatch_work_package', { ...args, review_mode: undefined });
   expect([defaulted.replay, defaulted.worktree.path, defaulted.work_package.review_mode]).toEqual([true, path, 'deep']);

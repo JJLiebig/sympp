@@ -21,7 +21,7 @@ test('a conversational answer records its decision atomically and a resolved ask
   expect(ask.asked_by).toBe(chief.address);
   const args = {
     ask_id: ask.id, to: 'answered', answer: 'Ship the bounded option.',
-    decision: { source_type: 'human', decision: 'Ship the bounded option.', rationale: 'It meets the agreed need.', scope_impact: 'Defer adjacent behavior.' },
+    decision: { decision: 'Ship the bounded option.', rationale: 'It meets the agreed need.', scope_impact: 'Defer adjacent behavior.' },
   };
   const answer = await orchestrator.call('resolve_ask', args);
   expect(answer.ask.state).toBe('answered');
@@ -33,7 +33,7 @@ test('a conversational answer records its decision atomically and a resolved ask
   expect(read.decisions).toHaveLength(1);
   const decision = await observer.readDecision(id, answer.decision_log_entry.id);
   expect(decision.id).toBe(answer.decision_log_entry.id);
-  expect(decision.source_type).toBe('human');
+  expect(decision.source_type).toBe('orchestrator');
   expect(decision.source_id).toBe(ask.id);
   expect(decision.created_by).toBe(orchestrator.address);
   expect(decision.decision).toBe(args.decision.decision);
@@ -67,7 +67,7 @@ deliveryTest('answering or withdrawing an ask changes only the blockers that nam
   expect(await blockerActive(orchestrator, affected)).toBe(true);
   await orchestrator.call('resolve_ask', {
     ask_id: ask, to: 'answered', answer: 'Keep the optional detail deferred.',
-    decision: { source_type: 'human', decision: 'Defer the optional detail.', rationale: 'The current scope is sufficient.', scope_impact: 'No package changes.' },
+    decision: { decision: 'Defer the optional detail.', rationale: 'The current scope is sufficient.', scope_impact: 'No package changes.' },
   });
   await orchestrator.call('resolve_ask', { ask_id: withdrawn, to: 'withdrawn' });
   await factory.tick('sweep');
@@ -306,16 +306,18 @@ coreTest('asks go open to answered or withdrawn, take no ownership, and an answe
   expect(ask).toMatchObject({ state: 'open', asked_by: asker.address, decision_prompt: { tl_dr: 'Pick a region' } });
   // Asking takes no ownership.
   expect((await asker.call('sympp.health')).caller.owns).toEqual([]);
-  const decision = { source_type: 'bot', decision: 'Europe', rationale: 'Cheaper', scope_impact: 'None' };
+  const decision = { decision: 'Europe', rationale: '', scope_impact: 'None' };
   await asker.reject('resolve_ask', { ask_id: ask.id, to: 'answered', answer: 'Europe', decision }, 'invalid_decision');
   const rolledBack = await orchestrator.call('read_work_request', { work_request_id: id });
   const unresolved = await orchestrator.readAsk(id, ask.id);
   expect(unresolved.state).toBe('open');
   expect(unresolved.answer).toBeUndefined();
   expect(rolledBack.decisions).toEqual([]);
-  const answered = await asker.call('resolve_ask', { ask_id: ask.id, to: 'answered', answer: 'Europe, said in chat.', decision: { ...decision, source_type: 'human' } });
+  const answered = await asker.call('resolve_ask', { ask_id: ask.id, to: 'answered', answer: 'Europe, said in chat.',
+    // A session on an older schema still sends source_type; the caller's role wins.
+    decision: { ...decision, rationale: 'Cheaper', source_type: 'architect' } });
   expect(answered.ask).toMatchObject({ state: 'answered', answer: 'Europe, said in chat.', answered_by: asker.address });
-  expect(answered.decision_log_entry).toMatchObject({ source_id: ask.id, decision: 'Europe' });
+  expect(answered.decision_log_entry).toMatchObject({ source_id: ask.id, decision: 'Europe', source_type: 'chief' });
   expect((await orchestrator.reject('resolve_ask', { ask_id: ask.id, to: 'withdrawn' }, 'ask_not_open')).state).toBe('answered');
   const other = (await asker.call('ask', { work_request_id: id, question: 'Need a staging key?' })).ask.id;
   expect((await orchestrator.call('resolve_ask', { ask_id: other, to: 'withdrawn' })).ask).toMatchObject({ state: 'withdrawn', answered_by: orchestrator.address });
@@ -400,7 +402,7 @@ coreTest('asks go open to answered or withdrawn, take no ownership, and an answe
 test('flagged decisions reject long text while unflagged evidence stays unrestricted', async ({ factory }) => {
   const recorder = await factory.client();
   const work_request_id = await recorder.request('Readable product calls');
-  const args = { work_request_id, source_type: 'orchestrator', scope_impact: 'None' };
+  const args = { work_request_id, scope_impact: 'None' };
   const guidance = 'Flagged decisions are read by the owner: one short sentence each (decision up to 160 characters, rationale up to 240); put evidence in the report.';
   const accepted: { id: string; decision: string; rationale: string }[] = [];
 
@@ -433,7 +435,7 @@ coreTest('flagged decisions stay visible for review, with feedback submitted to 
   let recorder = await core.client();
   const leavingRecorder = await core.client();
   const record = async (client: Client, work_request_id: string, decision: string, flag: boolean) =>
-    (await client.call('record_decision', { work_request_id, decision, rationale: 'Why', scope_impact: 'None', source_type: 'orchestrator', flag })).decision_log_entry.id as string;
+    (await client.call('record_decision', { work_request_id, decision, rationale: 'Why', scope_impact: 'None', flag })).decision_log_entry.id as string;
 
   const flagged = await Promise.all(['Keep <EU> & US defaults.', 'Acknowledge me', 'Typed before a crash'].map((text) => record(recorder, reviewed, text, true)));
   const gone = await record(leavingRecorder, reviewed, 'Recorded before leaving', true);

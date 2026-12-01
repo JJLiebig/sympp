@@ -36,7 +36,6 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorProductTreeTools do
   @spec call(String.t(), Config.t(), Terminal.t(), map()) :: {:ok, map()} | {:error, integer(), String.t(), map()}
   def call("record_decision", %Config{} = config, terminal, arguments) do
     with {:ok, work_request_id} <- required_argument(arguments, "work_request_id"),
-         {:ok, source_type} <- required_argument(arguments, "source_type"),
          {:ok, decision} <- required_argument(arguments, "decision"),
          {:ok, rationale} <- required_argument(arguments, "rationale"),
          {:ok, scope_impact} <- required_argument(arguments, "scope_impact"),
@@ -50,7 +49,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorProductTreeTools do
              config.repo,
              work_request_id,
              %{
-               "source_type" => source_type,
+               "source_type" => terminal.role,
                "decision" => decision,
                "rationale" => rationale,
                "scope_impact" => scope_impact,

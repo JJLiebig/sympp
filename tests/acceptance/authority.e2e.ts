@@ -129,7 +129,7 @@ test('HTTP initialization and local origin checks prevent ambient requests from 
   expect(omittedHealthArgs.result.structuredContent.caller.access).toBe('write');
   expect((await fresh.rpc('tools/call', { name: 'sympp.health', arguments: { unexpected: true } })).error.data.code).toBe('invalid_tool_arguments');
   for (const headers of [{ origin: 'https://example.invalid' }, { 'x-forwarded-for': '127.0.0.1' }]) {
-    const ambient = { work_request_id: id, source_type: 'operator', decision: 'Denied ambient decision', rationale: 'Ambient', scope_impact: 'None', created_by: 'attacker' };
+    const ambient = { work_request_id: id, decision: 'Denied ambient decision', rationale: 'Ambient', scope_impact: 'None', created_by: 'attacker' };
     expect((await fresh.raw(tool('record_decision', ambient), headers)).status).toBe(403);
   }
   expect((await fresh.call('read_work_request', { work_request_id: id })).decisions).toEqual([]);
@@ -173,7 +173,7 @@ test('ownership lets every terminal read any request but refuses writes to anoth
   const [otherWp] = await peer.addPackages([contract('Hidden sibling')]);
   const question = (await chief.call('ask', { work_request_id: other, question: 'Which behavior is required?' })).ask;
   const decision = (await peer.call('record_decision', {
-    work_request_id: other, source_type: 'orchestrator', decision: 'Keep scope.', rationale: 'Agreed.', scope_impact: 'None',
+    work_request_id: other, decision: 'Keep scope.', rationale: 'Agreed.', scope_impact: 'None',
   })).decision_log_entry.id;
   expect((await orchestrator.call('read_work_request', { work_request_id: other })).work_request.id).toBe(other);
   for (const target of [
@@ -481,20 +481,22 @@ test('asks and decisions preserve provenance and redact their responses', async 
   expect((await orchestrator.call('resolve_ask', { ask_id: closing, to: 'withdrawn' })).ask.state).toBe('withdrawn');
   const deciding = (await chief.call('ask', { work_request_id: request, question: 'Keep this scope bounded?' })).ask.id;
   const combined = await orchestrator.call('resolve_ask', { ask_id: deciding, to: 'answered', answer: 'Keep the bounded scope.',
-    decision: { source_type: 'orchestrator', decision: 'Keep the bounded scope.', rationale: 'Adjacent work has another owner.', scope_impact: 'No scope expansion.' },
+    decision: { decision: 'Keep the bounded scope.', rationale: 'Adjacent work has another owner.', scope_impact: 'No scope expansion.' },
   });
   expect(combined.ask.state).toBe('answered');
   expect(combined.decision_log_entry.source_id).toBe(deciding);
   const ids: string[] = [combined.decision_log_entry.id];
   const overrideAuthor = 'synthetic-orchestrator-override';
   for (const [source, by] of [['implicit', undefined], ['override', overrideAuthor]] as const) {
-    const result = await orchestrator.call('record_decision', { work_request_id: request, source_type: 'orchestrator', source_id: source,
+    // source_type comes from a session on an older schema: it is ignored, not refused.
+    const result = await orchestrator.call('record_decision', { work_request_id: request, source_id: source, source_type: 'architect',
       decision: 'Exclude raw_secret_synthetic from the decision', rationale: 'Keep the scope bounded.', scope_impact: 'No scope expansion.',
       ...(by ? { created_by: by } : {}),
     });
     expect(JSON.stringify(result)).not.toContain('raw_secret_synthetic');
     ids.push(result.decision_log_entry.id);
   }
+  expect((await orchestrator.readDecision(request, ids[1])).source_type).toBe('orchestrator');
   const persisted = await orchestrator.call('read_work_request', { work_request_id: request });
   expect(persisted.work_request.phase).toBe('intake');
   const asks = await Promise.all([first, deciding, closing].map((id) => orchestrator.readAsk(request, id)));
@@ -509,7 +511,7 @@ test('any Herdr terminal flags a decision, redacted, and the operator reviews it
   const factory = processes.factory();
   const orchestrator = await factory.client();
   const request = await orchestrator.request('Decision feedback');
-  const decisionArgs = { work_request_id: request, source_type: 'orchestrator', decision: 'Use sk-synthetic-note-decision',
+  const decisionArgs = { work_request_id: request, decision: 'Use sk-synthetic-note-decision',
     rationale: 'Context sk-synthetic-note-rationale', scope_impact: 'Bounded sk-synthetic-note-scope' };
   // A terminal that does not own the WorkRequest may still flag a decision.
   const other = await factory.client();
@@ -744,7 +746,7 @@ test('reads list every request, redact what they return, put open asks first and
   await orchestrator.call('resolve_ask', { ask_id: withdrawn, to: 'withdrawn' });
   const answered = await ask('Answered?');
   await orchestrator.call('resolve_ask', { ask_id: answered, to: 'answered', answer: 'Bearer raw-secret-value' });
-  const decision = (await orchestrator.call('record_decision', { work_request_id: id, source_type: 'orchestrator', decision: 'Use https://example.test/path?sig=raw-secret-value', rationale: 'Why', scope_impact: 'None' })).decision_log_entry.id;
+  const decision = (await orchestrator.call('record_decision', { work_request_id: id, decision: 'Use https://example.test/path?sig=raw-secret-value', rationale: 'Why', scope_impact: 'None' })).decision_log_entry.id;
   const reader = await factory.client(null);
   const before = (await orchestrator.inspect(`/api/v1/sympp/operator/work-packages/${plannedWp}`)).progress;
   const listed = await reader.call('list_work_requests', { phase: 'planned' });

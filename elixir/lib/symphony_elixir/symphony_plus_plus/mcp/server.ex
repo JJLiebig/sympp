@@ -514,7 +514,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.Server do
          {:ok, title} <- required_argument(arguments, "title"),
          {:ok, work_type} <- required_argument(arguments, "work_type"),
          {:ok, description} <- required_argument(arguments, "description"),
-         {:ok, dispatch_shape} <- optional_string_argument(arguments, "desired_dispatch_shape", "orchestrator_led_feature_branch"),
+         {:ok, dispatch_shape} <- optional_string_argument(arguments, "desired_dispatch_shape", nil),
          {:ok, constraints} <- optional_object_argument(arguments, "constraints"),
          {:ok, default_review_mode} <- optional_string_argument(arguments, "default_review_mode", nil) do
       {:ok,
@@ -524,7 +524,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.Server do
          "title" => title,
          "work_type" => work_type,
          "human_description" => description,
-         "desired_dispatch_shape" => dispatch_shape,
+         "desired_dispatch_shape" => WorkRequest.dispatch_shape(dispatch_shape),
          "constraints" => constraints || %{},
          "default_review_mode" => default_review_mode,
          "creator_kind" => "agent",

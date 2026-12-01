@@ -127,10 +127,10 @@ test('operator attention differs from explicit blockers and settings/archive act
 
   const intake = await client.operator('/api/v1/sympp/operator/work-requests', {
     title: 'Operator intake', repo: 'example/service', base_branch: 'beta', work_type: 'feature',
-    human_description: 'Synthetic operator intake.', desired_dispatch_shape: 'orchestrator_led_feature_branch', constraints: {},
+    // A panel on an older build still sends a retired shape; it falls back to the default.
+    human_description: 'Synthetic operator intake.', desired_dispatch_shape: 'architect_led_feature_branch', constraints: {},
   });
-  expect(intake.status).toBe(201);
-  const intakeId = intake.body.work_request.work_request.id;
+  expect(intake.status).toBe(201);  const intakeId = intake.body.work_request.work_request.id;
   await browser.reload();
   // The shelf animates open once the reloaded board has data; wait for it rather than sampling it mid-animation.
   await expect(screen.getByText('Not started', { exact: false, visible: true })).toBeVisible();
@@ -149,7 +149,7 @@ test('the person answers a question, reviews flagged decisions and releases a go
   } })).ask.id;
   const recorder = await factory!.client();
   const flag = async (decision: string) => (await recorder.call('record_decision', {
-    work_request_id: request, source_type: 'orchestrator', decision, rationale: 'Pricing differs by region.', scope_impact: 'None', flag: true,
+    work_request_id: request, decision, rationale: 'Pricing differs by region.', scope_impact: 'None', flag: true,
   })).decision_log_entry.id;
   const feedbackOn = await flag('Use regional prices.');
   await candidate.capture('question-and-decision');
