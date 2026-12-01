@@ -102,15 +102,20 @@ the caller set about where tests run.
 
 ## Dispatch
 
-Call `dispatch_work_package(work_package_id, review_mode)`, then run the
-`launch_line` it returns. Review modes: `fast` for small or UI-only changes,
-`normal`, `deep` for security, data integrity, migrations, concurrency or
-billing, and `none` when the worker has no Review Suite. `agent` is `codex`
-(default) or `claude`.
+Call `dispatch_work_package(work_package_id)` with an optional `review_mode`,
+then run the `launch_line` it returns. When `review_mode` is omitted, dispatch
+uses the WorkRequest's `default_review_mode` (set at creation or with
+`set_report`). Review modes: `fast` for small or UI-only changes, `normal`,
+`deep` for security, data integrity, migrations, concurrency or billing, and
+`none` when the worker has no Review Suite. `agent` is `codex` (default) or
+`claude`.
 
-Dispatch again after a contract edit or when a ready package needs more work.
-This reuses the worktree and review ID and writes a fresh assignment. Ask a
-running worker to reread it once. If the handoff fails, fix the `error` and retry.
+Apply each recorded delivery decision to every package it covers, including
+packages already in flight. Dispatch again after a contract edit, to change an
+in-flight package's `review_mode`, or when a ready package needs more work.
+Re-dispatching reuses the worktree and writes a fresh assignment; a changed
+`review_mode` also starts a fresh review. Ask a running worker to reread it
+once. If the handoff fails, fix the `error` and retry.
 
 ## Deliver
 
@@ -135,9 +140,11 @@ after that, its review still counts. If it changed, review only what changed.
 Never restart a whole review because `main` moved.
 
 You own the WorkRequest through delivery: verify the reviewed head against
-acceptance and merge when the board marks it eligible. Keep independent
-packages moving while a PR waits. If CI or DEV has no event that will wake
-you, keep watching it.
+acceptance and merge when the board marks it eligible, keeping independent
+packages moving while a PR waits. The factory wakes you when a PR is ready to
+merge, a blocker clears or becomes impossible, or the WorkRequest goes
+Unresolved, so end your turn while waiting. Keep watching DEV only when
+acceptance needs DEV and nothing will wake you.
 
 Check DEV only when acceptance needs the running feature. Track production
 rollout separately, outside WorkRequest acceptance, blockers and holds.
@@ -150,6 +157,13 @@ intent or authority. Have genuine defects fixed; decline unsupported requests.
 Own reported flaky or broken tests. Dispatch a separate small package to fix,
 rework or remove the test and keep other work moving. Mention it in the final
 handoff only if it still affects delivery.
+
+When the outcome stalls, name the exact input the next step needs and the step
+that consumes it, then check whether that input already exists. Drop
+prerequisites that turn out unnecessary, and run diagnostics only when the
+result will change your next delivery decision. Keep independent cuts landing,
+and take a trade-off to the chief when it changes the agreed outcome or needs
+authority you don't have.
 
 ## Close
 
@@ -208,9 +222,11 @@ caller-requested action.
 
 - Use `set_blocker` for a package wait or `set_report(parking: {targets: [...]})` for a WorkRequest wait. Name a package here, a PR as `owner/repo#number`, another WorkRequest, or an open ask.
 - Use `brief` and `eta` for milestones. Replan impossible blockers and have a chief record explicit holds.
-- Write `brief` for the owner in very plain words: what people will get, how
-  far along it is, and what comes next. One sentence, two at most. Name the
-  feature the way a user would, not the code. No file paths, IDs, PR numbers,
-  commits, counts or tool names.
+- Write `brief` for the owner in plain words: what people will get, how far
+  along it is, and what comes next — one sentence, two at most. Name the
+  feature the way a user would, not the code. When the goal has a measurable
+  target, report where that measure stands and when it was measured instead of
+  PR or package counts. Leave out file paths, IDs, PR numbers, commits and tool
+  names.
 - Handle silent workers, failing checks and stuck tasks before asking anyone.
   Review rounds, CI and dependencies never need the human.
