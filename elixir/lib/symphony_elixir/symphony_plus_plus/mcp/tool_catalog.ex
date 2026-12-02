@@ -138,7 +138,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.ToolCatalog do
 
   defp description("record_decision"),
     do:
-      "Any Herdr terminal can log a decision. Flag in-scope product calls for operator review. Use one plain sentence each when flagged (decision ≤160 chars, rationale ≤240). Put evidence in the report."
+      "Any Herdr terminal can log a decision. Flag in-scope product calls for operator review. When flagged, write in everyday words for a five-second read: `decision` (≤160 chars) gives one concrete example (who does what, and what they see or get); `rationale` (≤240 chars) says what the alternative would have done in that same case and briefly why you picked this option. Put evidence in the report."
 
   defp description("ask"),
     do: "Chief only. Omit both IDs for cards. Read answers with read_work_request(view: ask, ask_id) or sympp.health caller.card."
