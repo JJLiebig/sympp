@@ -495,7 +495,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkRequestRead do
   defp recovery("inspect_worker"), do: "Check the worker and PR. Repeat dispatch_work_package with its review_mode to refresh the assignment."
   defp recovery("sync_pr"), do: "Read the PR on GitHub and sync_pr with its URL."
   defp recovery("replan"), do: "Replace the impossible prerequisite or change the plan."
-  defp recovery("reclassify"), do: "Ask the operator to clear the legacy package hold after recording its replacement."
+  defp recovery("reclassify"), do: "Record the hold's replacement, then clear it with set_blocker(blocker_id, active: false)."
   defp recovery(_action), do: nil
 
   defp put_blockers(row, summary) do

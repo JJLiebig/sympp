@@ -148,7 +148,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.ToolCatalog do
       "Use to: answered only for an answer the operator gave in your conversation. Board answers already resolve the ask. The asker may resolve their asks; a chief or the owner may also resolve WorkRequest asks. A repeat answer returns the stored answer. decision records a decision when the ask first closes."
 
   defp description("set_blocker"),
-    do: "Declare or clear a WorkPackage blocker by target. Package targets are plan dependencies. Other targets clear on observed delivery."
+    do: "Declare or clear a WorkPackage blocker by target. Package targets are plan dependencies. Other targets clear on observed delivery. Clear a hold without a target by blocker_id."
 
   defp description("set_report"),
     do: "Patch the WorkRequest's brief, eta, request-wide blockers and default_review_mode. Chiefs can record an explicit hold. null clears a field."
