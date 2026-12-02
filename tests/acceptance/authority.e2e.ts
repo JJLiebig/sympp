@@ -657,6 +657,10 @@ test('the native board\'s operator actions finish, release, complete, archive, r
     expect((await orchestrator.operator(`/api/v1/sympp/operator/work-packages/${active}/blockers/${encodeURIComponent(blocker.id)}/clear`, {})).status).toBe(200);
     expect(await blockerActive(orchestrator, active)).toBe(false);
   }
+  // Agents clear by the listed id too, which holds without a target need.
+  const { blocker: held } = await orchestrator.call('set_blocker', { work_package_id: active, target: unknownRequest('review-scope'), active: true, summary: 'Reviewer asked for an out-of-scope change.' });
+  await orchestrator.call('set_blocker', { work_package_id: active, blocker_id: held.id, active: false });
+  expect(await blockerActive(orchestrator, active)).toBe(false);
   expect((await row(orchestrator, request, active)).status).toBe('dispatched');
 
   const released = await act(`work-requests/${request}/release`);

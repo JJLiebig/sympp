@@ -14,13 +14,16 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.BlockerTools do
     case arguments["active"] do
       active when is_boolean(active) ->
         config.repo
-        |> Blockers.set(Actor.from_terminal(terminal), arguments["work_package_id"], arguments["target"], active, arguments["summary"])
+        |> Blockers.set(Actor.from_terminal(terminal), arguments["work_package_id"], blocker_input(arguments, active), active, arguments["summary"])
         |> result()
 
       _other ->
         ErrorDetails.invalid_params_error("set_blocker", :invalid_active)
     end
   end
+
+  defp blocker_input(%{"blocker_id" => id}, false) when is_binary(id), do: id
+  defp blocker_input(arguments, _active), do: arguments["target"]
 
   defp result({:ok, blocker, how}) do
     {:ok,

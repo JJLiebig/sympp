@@ -17,7 +17,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.Blockers do
 
   @type repo :: module()
 
-  @doc "Declares a typed blocker or clears one. The operator clear route names the stored id."
+  @doc "Declares a typed blocker or clears one. Clearing can name the stored id, which holds without a target need."
   @spec set(repo(), Actor.t() | nil, String.t(), map() | String.t(), boolean(), String.t() | nil) ::
           {:ok, map(), :changed | :unchanged} | {:error, term()}
   def set(repo, actor, work_package_id, input, active, summary) when is_boolean(active) do
@@ -28,7 +28,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.Blockers do
     end
   end
 
-  defp declaration(nil, id, false, summary) when is_binary(id) do
+  defp declaration(_actor, id, false, summary) when is_binary(id) do
     with {:ok, id} <- text(id, :invalid_blocker_id), do: {:ok, %{id: id, target: nil, active: false, summary: summary}}
   end
 

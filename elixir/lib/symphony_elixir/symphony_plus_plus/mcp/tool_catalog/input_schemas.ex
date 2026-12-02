@@ -167,10 +167,11 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.ToolCatalog.InputSchemas do
       %{
         "work_package_id" => string_schema(),
         "target" => blocker_target_schema(),
+        "blocker_id" => described_string_schema("Listed blocker id. Clears that blocker with active: false; use it for holds without a target."),
         "active" => boolean_schema() |> Map.put("description", "true declares or updates the blocker; false clears it."),
         "summary" => described_string_schema("What blocks the package. Required when active is true.")
       },
-      ["work_package_id", "target", "active"]
+      ["work_package_id", "active"]
     )
   end
 
