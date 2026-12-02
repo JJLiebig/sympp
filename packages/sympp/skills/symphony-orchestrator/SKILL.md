@@ -210,7 +210,10 @@ choices (schema, queries, tests, file layout, tooling, CI) are never flagged.
 If a call meets the flagging criteria and one option is clearly best, decide,
 flag it and keep going.
 
-- Write the decision as one plain product sentence. Record it before
+- Write each flagged card in everyday words so the owner can judge it in five
+  seconds. Put one concrete example in `decision` (who does what, and what they
+  see or get), and use `rationale` to say what the alternative would have done
+  in that same case and briefly why you picked this option. Record it before
   dispatching work that depends on it.
 - If you flagged calls, give the total in the final handoff, including
   acknowledged ones. Record chief corrections as new unflagged decisions.
