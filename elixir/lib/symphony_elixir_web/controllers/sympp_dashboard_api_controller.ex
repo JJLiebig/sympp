@@ -967,6 +967,7 @@ defmodule SymphonyElixirWeb.SymppDashboardApiController do
     do: error_response(conn, 422, "work_request_package_required", "A WorkRequest WorkPackage is required")
 
   defp error_response(conn, :active_runtime), do: error_response(conn, 412, "active_runtime", "Closeout is blocked by active worker state")
+  defp error_response(conn, :work_package_ended), do: error_response(conn, 409, "work_package_ended", "WorkPackage has ended; its blockers were cleared")
   defp error_response(conn, :stale_status), do: error_response(conn, 409, "stale_status", "WorkPackage status changed; refresh and retry")
   defp error_response(conn, :work_package_scope_mismatch), do: error_response(conn, :not_found)
   defp error_response(conn, :work_package_mismatch), do: error_response(conn, 409, "work_package_mismatch", "WorkPackage no longer matches its WorkPackage")
