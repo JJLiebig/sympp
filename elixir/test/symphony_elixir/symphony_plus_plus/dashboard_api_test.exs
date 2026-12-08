@@ -128,8 +128,11 @@ defmodule SymphonyElixir.SymphonyPlusPlus.DashboardApiTest do
     database_path = WorkPackageFactory.database_path()
     original_database = Application.get_env(:symphony_elixir, :sympp_repo_database)
 
-    start_supervised!({Repo, database: database_path, pool_size: 5, busy_timeout: 0})
+    start_supervised!({Repo, database: database_path, pool_size: 1})
     assert :ok = WorkPackageRepository.migrate(Repo)
+    # Create the WAL ledger before starting the pool that refuses lock waits.
+    stop_supervised!(Repo)
+    start_supervised!({Repo, database: database_path, pool_size: 5, busy_timeout: 0})
     Application.put_env(:symphony_elixir, :sympp_repo_database, database_path)
     start_test_endpoint()
 
