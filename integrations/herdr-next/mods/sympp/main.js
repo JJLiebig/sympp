@@ -761,14 +761,19 @@ export default class Lens extends View {
     if (previous?.address === address && previous.agent === agent && previous.pid === pid && now - previous.at < SESSION_READ[!claude && native && session ? 1 : 0]) return;
     const read = { address, agent, pid, at: now };
     reads.set(topic, read);
-    const reply = claude ? claudeSession(address, pid)
-      : hc(["get", address, "--json"]).then((result) => (result.code === 0 ? JSON.parse(result.stdout) : null));
+    const core = () => hc(["get", address, "--json"]).then((result) => (result.code === 0 ? JSON.parse(result.stdout) : null));
+    // Without the file (another config folder), a Claude conversation herdr-core reports still counts.
+    const reply = claude ? claudeSession(address, pid).then(async (id) => {
+      if (id) return id;
+      const saved = await core();
+      return saved?.resume_session ? saved : null;
+    }) : core();
     reply.then((found) => {
       if (!found || reads.get(topic) !== read) return;
       const all = shared(CHIEF_SESSIONS) ?? {}, current = all[topic];
       if (current?.terminal !== address || current.agent !== agent || current.pid !== pid) return;
       const live = recordedChief(current, terminals(), Date.now());
-      const next = claude ? chiefSession(live, current, null, found) : chiefSession(live, current, found);
+      const next = typeof found === "string" ? chiefSession(live, current, null, found) : chiefSession(live, current, found);
       if (next?.agent === agent && next.pid === pid && JSON.stringify(current) !== JSON.stringify(next)) {
         setShared(CHIEF_SESSIONS, { ...all, [topic]: next });
       }

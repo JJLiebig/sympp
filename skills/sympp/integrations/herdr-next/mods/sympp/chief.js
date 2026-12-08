@@ -169,8 +169,9 @@ export function idleChiefNameHolder(terminalList, machine, terminalName, topicNa
 
 // A live chief under the topic's chief name that sympp lost track of, as when Herdr started it but
 // reported the launch failed: it runs an agent, has no sympp role or this topic's, and is no other
-// topic's recorded chief. The last chief's machine first.
-export function namedChief(terminalList, terminalName, topicName, topic, sessions) {
+// topic's recorded chief. A name another topic also gets says nothing. The last chief's machine first.
+export function namedChief(terminalList, terminalName, topicName, topic, sessions, groups = []) {
+  if (groups.some((g) => g?.id !== topic && typeof g?.name === "string" && chiefTerminalName(g.name) === terminalName)) return null;
   const last = sessions?.[topic];
   const others = new Set(Object.entries(sessions ?? {}).filter(([id]) => id !== topic).map(([, s]) => s?.terminal));
   const found = terminalList.filter((t) => t.name === terminalName && !others.has(t.address) &&

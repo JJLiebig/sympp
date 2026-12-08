@@ -127,7 +127,7 @@ export class ChiefStart {
         return;
       }
       // A chief still runs under the topic's chief name: it becomes the topic's chief again.
-      const named = namedChief(terminals(), chiefTerminalName(this.name), this.name, this.topic, sessions);
+      const named = namedChief(terminals(), chiefTerminalName(this.name), this.name, this.topic, sessions, shared("desk.topics")?.groups);
       if (named) {
         this.phase = "resuming";
         cx.spawn(async (cx) => {
@@ -222,21 +222,24 @@ export class ChiefStart {
     const launch = (space) => {
       const target = space ? { space: space.id, name: "chief" }
         : { name: chiefSpaceName(this.name), tab: "chief", machine: machine ?? "" };
-      return launchChief(space ? "tab.new" : "space.new", { ...target, argv, ...(folder ? { folder } : {}) }, terminalName);
+      return launchChief(space ? "tab.new" : "space.new", { ...target, argv, ...(folder ? { folder } : {}) }, terminalName)
+        .catch(async (error) => {
+          // A started chief holds the chief name; Herdr shows it in the space its labels name.
+          if (MAY_HAVE_STARTED.test(error.message)) {
+            for (let waited = 0; waited <= SETTLE_WAIT; waited += 500) {
+              const term = holders().find((t) => !before.has(t.address));
+              if (term) return { terminal: term.address, space: onMachine(term.labels?.["herdr.space"], machine) };
+              await cx.sleep(500);
+            }
+          }
+          throw error;
+        });
     };
-    const made = await launch(own).catch(async (error) => {
+    const made = await launch(own).catch((error) => {
       // Closing the only pane can remove the chief space before Herdr adds the new tab.
       if (released && own && error.message === `no space ${JSON.stringify(own.id)}`) {
         own = null;
         return launch(null);
-      }
-      // A started chief holds the chief name; Herdr shows it in the space its labels name.
-      if (MAY_HAVE_STARTED.test(error.message)) {
-        for (let waited = 0; waited <= SETTLE_WAIT; waited += 500) {
-          const term = holders().find((t) => !before.has(t.address));
-          if (term) return { terminal: term.address, space: onMachine(term.labels?.["herdr.space"], machine) };
-          await cx.sleep(500);
-        }
       }
       throw error;
     });
