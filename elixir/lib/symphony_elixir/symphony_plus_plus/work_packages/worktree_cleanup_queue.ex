@@ -63,14 +63,35 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorktreeCleanupQueue do
 
   @spec enqueue_for_deletion(module(), [WorkPackage.t()], keyword()) :: :ok | {:error, term()}
   def enqueue_for_deletion(repo, work_packages, opts \\ []) when is_list(work_packages) do
-    enqueue_each(work_packages, &enqueue(repo, &1, opts))
+    with false <- OfflineSandbox.enabled?(),
+         {:ok, obligations} <- deletion_obligations(work_packages, opts) do
+      enqueue_obligations(repo, obligations, opts)
+    else
+      true -> :ok
+      error -> error
+    end
+  rescue
+    error in Exqlite.Error -> {:error, error}
+  end
+
+  # Older packages can need a Git lookup. Resolve every target before the
+  # first insert takes the write lock in the caller's deferred transaction.
+  defp deletion_obligations(work_packages, opts) do
+    work_packages
+    |> Enum.reject(&is_nil(&1.worktree_path))
+    |> Enum.reduce_while({:ok, []}, fn package, {:ok, obligations} ->
+      case WorktreeLifecycle.cleanup_obligation(package, opts) do
+        {:ok, attrs} -> {:cont, {:ok, [attrs | obligations]}}
+        {:error, :unsafe_worktree_path} -> {:cont, {:ok, obligations}}
+        {:error, _reason} = error -> {:halt, error}
+      end
+    end)
   end
 
   defp enqueue_each(work_packages, enqueue) do
     Enum.reduce_while(work_packages, :ok, fn work_package, :ok ->
       case enqueue.(work_package) do
         :ok -> {:cont, :ok}
-        :ignored -> {:cont, :ok}
         {:error, reason} -> {:halt, {:error, reason}}
       end
     end)
@@ -145,16 +166,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorktreeCleanupQueue do
   defp enqueue_online(repo, work_package, opts) do
     case WorktreeLifecycle.cleanup_obligation(work_package, opts) do
       {:ok, attrs} ->
-        now = DateTime.utc_now(:microsecond)
-
-        repo.insert_all(
-          Entry,
-          [Map.merge(attrs, %{attempts: 0, inserted_at: now, updated_at: now})],
-          on_conflict: :nothing,
-          conflict_target: [:worktree_path]
-        )
-
-        wake(Keyword.get(opts, :reconciler, __MODULE__))
+        enqueue_obligations(repo, [attrs], opts)
 
       {:error, :unsafe_worktree_path} ->
         :ignored
@@ -164,6 +176,23 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorktreeCleanupQueue do
     end
   rescue
     error in Exqlite.Error -> {:error, error}
+  end
+
+  defp enqueue_obligations(_repo, [], _opts), do: :ok
+
+  defp enqueue_obligations(repo, obligations, opts) do
+    now = DateTime.utc_now(:microsecond)
+
+    Enum.each(Enum.reverse(obligations), fn attrs ->
+      repo.insert_all(
+        Entry,
+        [Map.merge(attrs, %{attempts: 0, inserted_at: now, updated_at: now})],
+        on_conflict: :nothing,
+        conflict_target: [:worktree_path]
+      )
+    end)
+
+    wake(Keyword.get(opts, :reconciler, __MODULE__))
   end
 
   defp run_and_schedule(state) do

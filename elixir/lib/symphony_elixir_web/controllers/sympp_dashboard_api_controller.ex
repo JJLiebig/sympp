@@ -20,6 +20,7 @@ defmodule SymphonyElixirWeb.SymppDashboardApiController do
   alias SymphonyElixir.SymphonyPlusPlus.OperatorDashboardOpener
   alias SymphonyElixir.SymphonyPlusPlus.OperatorSettings.Repository, as: OperatorSettingsRepository
   alias SymphonyElixir.SymphonyPlusPlus.Ownership
+  alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorktreeCleanupQueue
   alias SymphonyElixir.SymphonyPlusPlus.WorkRequests.DecisionFeedback
   alias SymphonyElixir.SymphonyPlusPlus.WorkRequests.Service, as: WorkRequestService
   alias SymphonyElixirWeb.Endpoint
@@ -29,6 +30,7 @@ defmodule SymphonyElixirWeb.SymppDashboardApiController do
   alias SymphonyElixirWeb.SymppDashboardAPI.LocalOperatorDashboard
 
   @dangerous_local_operator_actions [:dangerous_override, :dangerous_delete]
+  @immediate_operator_tools [:operator_release_work_request, :operator_clear_work_package_blocker]
 
   @spec local_operator_browser?(Conn.t()) :: boolean()
   def local_operator_browser?(%Conn{} = conn) do
@@ -472,10 +474,7 @@ defmodule SymphonyElixirWeb.SymppDashboardApiController do
   @spec operator_update_settings(Conn.t(), map()) :: Conn.t()
   def operator_update_settings(conn, params) do
     send_local_operator_response(conn, :dangerous_override, Target.ledger(), :operator_update_settings, fn repo ->
-      with {:ok, settings} <- OperatorSettingsRepository.update(repo, LocalOperatorDashboard.operator_settings_attrs(params)),
-           :ok <- LocalOperatorDashboard.run_operator_retention(repo, settings, force: true) do
-        json(conn, mutation_success_payload(%{settings: LocalOperatorDashboard.operator_settings_payload(settings)}))
-      end
+      OperatorSettingsRepository.update(repo, LocalOperatorDashboard.operator_settings_attrs(params))
     end)
   end
 
@@ -493,7 +492,7 @@ defmodule SymphonyElixirWeb.SymppDashboardApiController do
     send.(conn, :dangerous_delete, work_request_target(work_request_id), :operator_archive_work_request, fn repo ->
       with {:ok, work_request} <- WorkRequestService.archive(repo, work_request_id),
            {:ok, payload} <- LocalOperatorDashboard.work_request_mutation_payload(repo, work_request) do
-        json(conn, mutation_success_payload(%{work_request: payload}, %{work_request_id: work_request.id}))
+        {:ok, mutation_success_payload(%{work_request: payload}, %{work_request_id: work_request.id})}
       end
     end)
   end
@@ -507,7 +506,7 @@ defmodule SymphonyElixirWeb.SymppDashboardApiController do
   defp delete_work_request(send, conn, %{"work_request_id" => work_request_id}) do
     send.(conn, :dangerous_delete, work_request_target(work_request_id), :operator_delete_work_request, fn repo ->
       with {:ok, deleted_id} <- WorkRequestService.delete(repo, work_request_id) do
-        json(conn, mutation_success_payload(%{work_request: %{id: deleted_id}}, %{work_request_id: deleted_id}))
+        {:ok, mutation_success_payload(%{work_request: %{id: deleted_id}}, %{work_request_id: deleted_id})}
       end
     end)
   end
@@ -522,7 +521,7 @@ defmodule SymphonyElixirWeb.SymppDashboardApiController do
     send.(conn, :dangerous_override, work_request_target(work_request_id), :operator_restore_work_request, fn repo ->
       with {:ok, work_request} <- WorkRequestService.restore(repo, work_request_id),
            {:ok, payload} <- LocalOperatorDashboard.work_request_mutation_payload(repo, work_request) do
-        json(conn, mutation_success_payload(%{work_request: payload}, %{work_request_id: work_request.id}))
+        {:ok, mutation_success_payload(%{work_request: payload}, %{work_request_id: work_request.id})}
       end
     end)
   end
@@ -537,7 +536,7 @@ defmodule SymphonyElixirWeb.SymppDashboardApiController do
     send.(conn, :dangerous_override, work_request_target(work_request_id), :operator_complete_work_request, fn repo ->
       with {:ok, work_request} <- WorkRequestService.complete(repo, work_request_id),
            {:ok, payload} <- LocalOperatorDashboard.work_request_mutation_payload(repo, work_request) do
-        json(conn, mutation_success_payload(%{work_request: payload}, %{dashboard: false, work_request_id: work_request.id}))
+        {:ok, mutation_success_payload(%{work_request: payload}, %{dashboard: false, work_request_id: work_request.id})}
       end
     end)
   end
@@ -552,7 +551,7 @@ defmodule SymphonyElixirWeb.SymppDashboardApiController do
     send.(conn, :dangerous_override, work_package_target(work_package_id), :operator_finish_work_package, fn repo ->
       with {:ok, work_package} <- LocalOperatorActions.finish_work_package_for_local_operator(repo, work_package_id) do
         payload = %{work_package_id: work_package.id, status: work_package.status}
-        json(conn, mutation_success_payload(payload, %{work_package_id: work_package.id}))
+        {:ok, mutation_success_payload(payload, %{work_package_id: work_package.id})}
       end
     end)
   end
@@ -572,7 +571,7 @@ defmodule SymphonyElixirWeb.SymppDashboardApiController do
     send.(conn, :dangerous_override, work_request_target(work_request_id), :operator_release_work_request, fn repo ->
       with {:ok, released} <- Ownership.release(repo, work_request_id) do
         payload = %{work_request_id: work_request_id, released: Ownership.public(released)}
-        json(conn, mutation_success_payload(payload, %{work_request_id: work_request_id}))
+        {:ok, mutation_success_payload(payload, %{work_request_id: work_request_id})}
       end
     end)
   end
@@ -592,13 +591,11 @@ defmodule SymphonyElixirWeb.SymppDashboardApiController do
                  blocker_id,
                  params
                ) do
-          json(
-            conn,
-            mutation_success_payload(
-              %{progress_event: %{id: blocker.event_id, blocker_id: blocker.id}},
-              %{work_package_id: work_package_id}
-            )
-          )
+          {:ok,
+           mutation_success_payload(
+             %{progress_event: %{id: blocker.event_id, blocker_id: blocker.id}},
+             %{work_package_id: work_package_id}
+           )}
         end
       end
     )
@@ -613,7 +610,7 @@ defmodule SymphonyElixirWeb.SymppDashboardApiController do
       :operator_archive_work_package,
       fn repo ->
         with {:ok, work_package} <- LocalOperatorActions.hide_work_package_for_local_operator(repo, work_package_id) do
-          json(conn, mutation_success_payload(%{work_package_id: work_package.id}, %{work_package_id: work_package.id}))
+          {:ok, mutation_success_payload(%{work_package_id: work_package.id}, %{work_package_id: work_package.id})}
         end
       end
     )
@@ -773,14 +770,60 @@ defmodule SymphonyElixirWeb.SymppDashboardApiController do
       {:error, reason} -> error_response(conn, reason)
       %Conn{} = conn -> conn
     end
+  rescue
+    error in Exqlite.Error ->
+      if sqlite_busy?(error.message), do: error_response(conn, :database_busy), else: reraise(error, __STACKTRACE__)
+
+    error in DBConnection.ConnectionError ->
+      if error.reason == :queue_timeout, do: error_response(conn, :database_busy), else: reraise(error, __STACKTRACE__)
   end
 
-  defp local_operator_response(repo, conn, action, %Target{} = target, tool_name, fun) do
-    with :ok <- maybe_append_operator_audit(repo, conn, action, target, tool_name) do
-      {result, invalidated?} = run_local_operator_action(repo, action, fun)
-      finalize_local_operator_result(result, action, invalidated?)
+  defp local_operator_response(repo, conn, action, %Target{} = target, tool_name, fun)
+       when action in @dangerous_local_operator_actions do
+    audit = fn -> OperatorAudit.append(repo, action, target, operator_request_metadata(conn), operator_tool_metadata(tool_name)) end
+    mode = if tool_name in @immediate_operator_tools, do: :immediate, else: :deferred
+    {result, invalidated?} = DashboardPubSub.coalesce_changed(fn -> commit_operator_action(repo, fun, audit, mode) end)
+
+    with {:ok, result} <- result do
+      repo
+      |> audited_operator_response(conn, tool_name, result)
+      |> finalize_local_operator_result(action, invalidated?)
     end
   end
+
+  defp local_operator_response(repo, _conn, action, _target, _tool_name, fun) do
+    {result, invalidated?} = run_local_operator_action(repo, action, fun)
+    finalize_local_operator_result(result, action, invalidated?)
+  end
+
+  defp commit_operator_action(repo, fun, audit, mode) do
+    repo.transact(
+      fn ->
+        with {:ok, result} <- fun.(repo),
+             {:ok, %OperatorAudit{}} <- audit.() do
+          {:ok, result}
+        end
+      end,
+      mode: mode
+    )
+  end
+
+  defp audited_operator_response(repo, conn, :operator_update_settings, settings) do
+    case LocalOperatorDashboard.run_operator_retention(repo, settings, force: true) do
+      :ok -> :ok
+      {:error, reason} -> Logger.warning("sympp retention skipped after settings update: #{inspect(reason)}")
+    end
+
+    json(conn, mutation_success_payload(%{settings: LocalOperatorDashboard.operator_settings_payload(settings)}))
+  end
+
+  defp audited_operator_response(_repo, conn, :operator_finish_work_package, result) do
+    # The closeout's own wake can arrive while the outer audit transaction is open.
+    WorktreeCleanupQueue.wake()
+    json(conn, result)
+  end
+
+  defp audited_operator_response(_repo, conn, _tool_name, result), do: json(conn, result)
 
   defp run_local_operator_action(repo, action, fun) when action in [:dashboard_read, :work_package_read],
     do: {fun.(repo), false}
@@ -866,17 +909,6 @@ defmodule SymphonyElixirWeb.SymppDashboardApiController do
     "event: dashboard_changed\ndata: #{Jason.encode!(%{version: version, schema_version: 1})}\n\n"
   end
 
-  defp maybe_append_operator_audit(repo, conn, action, %Target{} = target, tool_name) do
-    if action in @dangerous_local_operator_actions do
-      case OperatorAudit.append(repo, action, target, operator_request_metadata(conn), operator_tool_metadata(tool_name)) do
-        {:ok, %OperatorAudit{}} -> :ok
-        {:error, reason} -> {:error, reason}
-      end
-    else
-      :ok
-    end
-  end
-
   defp operator_request_metadata(%Conn{} = conn) do
     %{
       method: conn.method,
@@ -937,7 +969,7 @@ defmodule SymphonyElixirWeb.SymppDashboardApiController do
   defp error_response(conn, :card_not_found), do: error_response(conn, 404, "not_found", "Card not found")
   defp error_response(conn, :unauthorized), do: error_response(conn, 401, "unauthorized", "Unauthorized")
   defp error_response(conn, :forbidden), do: error_response(conn, 403, "forbidden", "Forbidden")
-  defp error_response(conn, :database_busy), do: error_response(conn, 503, "database_busy", "Dashboard ledger is busy")
+  defp error_response(conn, :database_busy), do: error_response(conn, 503, "database_busy", "The board is busy. Try again.")
   defp error_response(conn, {:ask_not_open, state}), do: error_response(conn, 409, "ask_not_open", "This ask is already #{state}")
   defp error_response(conn, :invalid_answer_choice), do: error_response(conn, 422, "invalid_answer_choice", "Answer choice is invalid")
   defp error_response(conn, :invalid_archive_after_days), do: error_response(conn, 422, "invalid_archive_after_days", "Archive cutoff is invalid")
@@ -992,8 +1024,16 @@ defmodule SymphonyElixirWeb.SymppDashboardApiController do
     error_response(conn, 422, "invalid_work_package_status", "WorkPackage is not ready for this action")
   end
 
-  defp error_response(conn, {:storage_failed, _reason}) do
-    error_response(conn, 503, "storage_failed", "Dashboard ledger storage failed")
+  defp error_response(conn, {:storage_failed, reason}) do
+    if sqlite_busy?(reason),
+      do: error_response(conn, :database_busy),
+      else: error_response(conn, 503, "storage_failed", "Dashboard ledger storage failed")
+  end
+
+  defp error_response(conn, {:worktree_cleanup_failed, %Exqlite.Error{message: reason}}) do
+    if sqlite_busy?(reason),
+      do: error_response(conn, :database_busy),
+      else: error_response(conn, 409, "request_delete_cleanup_failed", "Request could not be deleted safely")
   end
 
   defp error_response(conn, {:worktree_cleanup_failed, _reason}) do
@@ -1001,6 +1041,14 @@ defmodule SymphonyElixirWeb.SymppDashboardApiController do
   end
 
   defp error_response(conn, _reason), do: error_response(conn, 500, "dashboard_unavailable", "Dashboard API unavailable")
+
+  defp sqlite_busy?(reason) when is_binary(reason) do
+    reason
+    |> String.downcase()
+    |> String.starts_with?(["database busy", "database is busy", "database is locked", "database table is locked"])
+  end
+
+  defp sqlite_busy?(_reason), do: false
 
   defp changeset_error_message(%Ecto.Changeset{} = changeset) do
     changeset

@@ -174,8 +174,10 @@ services, response shapes and dashboard invalidation as their operator siblings:
 | `/work-requests/:work_request_id/restore` | Restore. No input; HTTP 200 with the archive result. |
 | `/work-requests/:work_request_id/delete` | Delete. No input; HTTP 200 with `{ok:true, work_request:{id}, refresh:{dashboard:true, work_request_id}}`. |
 
-The last six run the operator routes' handlers: same preconditions, refusals
-and operator audit entry, with the native path in the audit's request metadata.
+The last six share the operator routes' preconditions and refusals. The action
+and its audit entry commit together, with the native path in the audit's
+request metadata. If SQLite cannot grant the write lock, the action returns
+HTTP 503 with `error.code: "database_busy"` and can be retried.
 
 Native human authority trusts the direct local process or tailnet peer,
 not a Herdr application identity. All native POSTs require JSON. For
