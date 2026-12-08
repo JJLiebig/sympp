@@ -118,9 +118,8 @@ function launchSession(term, agent) {
 
 export const canResumeAgent = (agent) => Object.hasOwn(RESUME, agent);
 
-// Claude Code's file for a running process, in its config folder (~/.claude): the conversation it
-// has open now. It goes when the process ends.
-export const claudeSessionFile = (pid) => `sessions/${pid}.json`;
+// Claude Code's file for a running process (sessions/<pid>.json in its config folder, ~/.claude):
+// the conversation it has open now. It goes when the process ends.
 export function claudeSessionOf(text, pid) {
   try {
     const file = JSON.parse(text);
@@ -142,7 +141,7 @@ export function chiefSession(term, last, saved = null, current = null) {
   const app = saved?.status?.app;
   const currentReport = saved?.state === "live" && chiefPid(saved) === pid && (app === agent || (agent === "claude" && app === "claude-code"));
   const fromCore = currentReport ? uuid(saved.resume_session) : null;
-  const live = uuid(current);
+  const live = current ?? null;
   const remembered = same ? uuid(last.session) : null;
   const resumable = canResumeAgent(agent);
   const native = resumable && (fromCore !== null || live !== null || (same && last.native === true));
@@ -174,7 +173,7 @@ export function idleChiefNameHolder(terminalList, machine, terminalName, topicNa
 export function namedChief(terminalList, terminalName, topicName, topic, sessions) {
   const last = sessions?.[topic];
   const others = new Set(Object.entries(sessions ?? {}).filter(([id]) => id !== topic).map(([, s]) => s?.terminal));
-  const found = terminalList.filter((t) => t.state === "live" && t.name === terminalName && !others.has(t.address) &&
+  const found = terminalList.filter((t) => t.name === terminalName && !others.has(t.address) &&
     (!t.labels?.["sympp.role"] || (t.labels["sympp.role"] === "chief" && t.labels["sympp.domain"] === topicName)) &&
     chiefAgentKey(t, last?.agent));
   const machine = last?.terminal ? machineOf(last.terminal) : undefined;

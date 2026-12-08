@@ -47,7 +47,7 @@ import * as O from "./overview.js";
 import * as Lv from "./scopeview.js";
 import { studioView } from "./studioview.js";
 import { ChiefStart, ChiefMenu } from "./chiefview.js";
-import { CHIEF_SESSIONS, CHIEF_SPACES, canResumeAgent, chiefSession, claudeSessionOf, claudeSessionFile, machineOf, recordedChief } from "./chief.js";
+import { CHIEF_SESSIONS, CHIEF_SPACES, canResumeAgent, chiefSession, claudeSessionOf, machineOf, recordedChief } from "./chief.js";
 
 const TICK = 5000;
 const REPAINT = 30000;
@@ -71,7 +71,7 @@ const SESSION_READ = [10e3, 60e3];
 // The conversation a running Claude Code has open, from its file on the chief's machine.
 function claudeSession(address, pid) {
   if (!Number.isSafeInteger(pid) || pid <= 0) return Promise.resolve(null);
-  const machine = machineOf(address), file = claudeSessionFile(pid);
+  const machine = machineOf(address), file = `sessions/${pid}.json`;
   const text = machine
     ? exec("sh", ["-c", 'cat -- "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/$1"', "sh", file], { on: machine, timeout: 5000 })
       .then((result) => (result.code === 0 ? result.stdout : null))

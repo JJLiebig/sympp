@@ -268,8 +268,7 @@ export class ChiefStart {
   // failure is retried and then said. Herdr applies labels before saving them; a slow save fails
   // the call after the labels hold.
   async label(terminal, cx) {
-    const wanted = Object.fromEntries(chiefLabelArgs(terminal, this.name).slice(2).map((pair) => pair.split("=", 2)));
-    const holds = (labels) => Object.entries(wanted).every(([key, value]) => labels?.[key] === value);
+    const holds = (labels) => labels?.["sympp.role"] === "chief" && labels["sympp.domain"] === this.name;
     let failure = null;
     for (let attempt = 0; attempt < 3; attempt++) {
       if (attempt) await cx.sleep(1000);
