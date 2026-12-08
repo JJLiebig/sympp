@@ -57,17 +57,9 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Planning.Repository do
 
   @spec append_progress_event(repo(), map()) :: {:ok, ProgressEvent.t()} | {:error, error()}
   def append_progress_event(repo, attrs) when is_atom(repo) and is_map(attrs) do
-    repo.transaction(fn ->
-      changeset_fun = &ProgressEvent.create_changeset/1
-      opts = [trusted_audit_metadata: false]
-
-      case append_progress_event_in_transaction(repo, attrs, changeset_fun, opts) do
-        {:ok, event} -> event
-        {:error, reason} -> repo.rollback(reason)
-      end
+    write_with_retry(repo, fn ->
+      append_progress_event_in_transaction(repo, attrs, &ProgressEvent.create_changeset/1, false)
     end)
-  rescue
-    error in Exqlite.Error -> normalize_exqlite_error(error)
   end
 
   @doc "Appends a progress event attributed to a terminal; replays with the same key return the original event."
@@ -75,47 +67,30 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Planning.Repository do
           {:ok, ProgressEvent.t()} | {:error, error()}
   def append_audit_progress_event_for_work_package(repo, %Actor{} = actor, work_package_id, attrs, opts \\ [])
       when is_atom(repo) and is_binary(work_package_id) and is_map(attrs) and is_list(opts) do
-    repo.transaction(fn ->
-      attrs = actor |> audit_attrs(attrs, opts) |> Map.put("work_package_id", work_package_id)
+    attrs = actor |> audit_attrs(attrs, opts) |> Map.put("work_package_id", work_package_id)
+    changeset_fun = &ProgressEvent.create_changeset(&1, trusted_audit_metadata: true)
 
-      with :not_found <- existing_progress_event_by_idempotency_key_with_retry(repo, attrs, append_retry_attempts()),
-           {:ok, event} <-
-             append_progress_event_in_transaction(
-               repo,
-               attrs,
-               &ProgressEvent.create_changeset(&1, trusted_audit_metadata: true),
-               trusted_audit_metadata: true
-             ),
+    write_with_retry(repo, fn ->
+      # An attributed replay remains readable even after the request is archived.
+      result =
+        case existing_progress_event_by_idempotency_key(repo, attrs) do
+          :not_found -> append_progress_event_in_transaction(repo, attrs, changeset_fun, true)
+          result -> result
+        end
+
+      with {:ok, event} <- result,
            :ok <- validate_replayed_event_scope(actor, event) do
-        event
-      else
-        {:ok, %ProgressEvent{} = event} -> replayed_event(repo, actor, event)
-        {:error, reason} -> repo.rollback(reason)
+        {:ok, event}
       end
     end)
   end
 
-  defp replayed_event(repo, actor, event) do
-    case validate_replayed_event_scope(actor, event) do
-      :ok -> event
-      {:error, reason} -> repo.rollback(reason)
-    end
-  end
-
-  # Callers hold a transaction, so the archive check and the insert are atomic.
-  defp append_progress_event_in_transaction(repo, attrs, changeset_fun, opts) do
+  # The archive check, sequence allocation and insert use the same snapshot.
+  defp append_progress_event_in_transaction(repo, attrs, changeset_fun, trusted_audit_metadata?) do
     with :ok <- require_writable_progress(repo, attrs),
-         {:ok, attrs} <- normalize_append_attrs(attrs, Keyword.fetch!(opts, :trusted_audit_metadata)),
-         :not_found <-
-           existing_progress_event_by_idempotency_key_with_retry(repo, attrs, append_retry_attempts()) do
-      repo
-      |> insert_with_allocated_value(
-        stamp_pr_observation(repo, attrs),
-        ProgressEvent,
-        :sequence,
-        changeset_fun
-      )
-      |> fetch_after_idempotency_conflict(repo, attrs)
+         {:ok, attrs} <- normalize_append_attrs(attrs, trusted_audit_metadata?),
+         :not_found <- existing_progress_event_by_idempotency_key(repo, attrs) do
+      insert_next(repo, stamp_pr_observation(repo, attrs), ProgressEvent, :sequence, changeset_fun)
     end
   end
 
@@ -243,13 +218,6 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Planning.Repository do
     |> Changeset.change(attrs)
     |> update(repo)
   end
-
-  # Planning records belong to a package, and an archived WorkRequest takes no new
-  # ones. Progress events are checked by `append_progress_event_in_transaction/4`.
-  defp require_writable_insert(_repo, ProgressEvent, _attrs), do: :ok
-
-  defp require_writable_insert(repo, _schema, attrs),
-    do: WorkRequestPhase.require_writable_package(repo, Map.get(attrs, "work_package_id"))
 
   defp require_writable_progress(repo, attrs) do
     attrs = normalize_keys(attrs)
@@ -590,60 +558,6 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Planning.Repository do
     end
   end
 
-  defp existing_progress_event_by_idempotency_key_with_retry(repo, attrs, attempts_left) do
-    case existing_progress_event_by_idempotency_key(repo, attrs) do
-      {:error, :database_busy} when attempts_left > 0 ->
-        Process.sleep(retry_delay_ms(attempts_left, append_retry_attempts()))
-        existing_progress_event_by_idempotency_key_with_retry(repo, attrs, attempts_left - 1)
-
-      result ->
-        result
-    end
-  end
-
-  defp fetch_after_idempotency_conflict({:error, :idempotency_key_conflict}, repo, attrs) do
-    with work_package_id when is_binary(work_package_id) <- attr(attrs, :work_package_id),
-         idempotency_key when is_binary(idempotency_key) <- attr(attrs, :idempotency_key),
-         idempotency_scope <- attr(attrs, :idempotency_scope),
-         idempotency_key <- String.trim(idempotency_key) do
-      get_progress_event_by_idempotency_key_with_retry(
-        repo,
-        work_package_id,
-        idempotency_key,
-        idempotency_scope,
-        append_retry_attempts()
-      )
-    else
-      _value -> {:error, :idempotency_key_conflict}
-    end
-  end
-
-  defp fetch_after_idempotency_conflict(result, _repo, _attrs), do: result
-
-  defp get_progress_event_by_idempotency_key_with_retry(
-         repo,
-         work_package_id,
-         idempotency_key,
-         idempotency_scope,
-         attempts_left
-       ) do
-    case get_progress_event_by_idempotency_key(repo, work_package_id, idempotency_key, idempotency_scope) do
-      {:error, :database_busy} when attempts_left > 0 ->
-        Process.sleep(retry_delay_ms(attempts_left, append_retry_attempts()))
-
-        get_progress_event_by_idempotency_key_with_retry(
-          repo,
-          work_package_id,
-          idempotency_key,
-          idempotency_scope,
-          attempts_left - 1
-        )
-
-      result ->
-        result
-    end
-  end
-
   defp validate_replayed_event_scope(%Actor{} = actor, %ProgressEvent{} = event) do
     if event.idempotency_scope == actor.idempotency_scope and event.actor_id == actor.id and event.actor_type == actor.type,
       do: :ok,
@@ -666,78 +580,53 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Planning.Repository do
   end
 
   defp insert_with_allocated_value(repo, attrs, schema, field, changeset_fun) do
-    normalized_attrs = normalize_keys(attrs)
-    string_field = Atom.to_string(field)
-    auto_allocate? = Map.get(normalized_attrs, string_field) in [nil, ""]
-
-    do_insert_with_allocated_value(
-      repo,
-      normalized_attrs,
-      schema,
-      field,
-      changeset_fun,
-      auto_allocate?,
-      append_retry_attempts()
-    )
-  end
-
-  defp do_insert_with_allocated_value(repo, attrs, schema, field, changeset_fun, auto_allocate?, attempts_left) do
-    repo
-    |> insert_transaction(attrs, schema, field, changeset_fun, auto_allocate?)
-    |> handle_insert_result(repo, attrs, schema, field, changeset_fun, auto_allocate?, attempts_left)
-  end
-
-  defp insert_transaction(repo, attrs, schema, field, changeset_fun, auto_allocate?) do
-    repo.transaction(fn ->
-      with :ok <- require_writable_insert(repo, schema, attrs),
-           {:ok, row} <-
-             attrs
-             |> maybe_put_next_value(repo, schema, field, auto_allocate?)
-             |> changeset_fun.()
-             |> insert(repo) do
-        row
-      else
-        {:error, reason} -> repo.rollback(reason)
+    write_with_retry(repo, fn ->
+      with :ok <- WorkRequestPhase.require_writable_package(repo, Map.get(attrs, "work_package_id")) do
+        insert_next(repo, attrs, schema, field, changeset_fun)
       end
     end)
+  end
+
+  defp insert_next(repo, attrs, schema, field, changeset_fun) do
+    attrs
+    |> maybe_put_next_value(repo, schema, field)
+    |> changeset_fun.()
+    |> insert(repo)
+  end
+
+  defp write_with_retry(repo, write) do
+    # A nested rollback marks the caller's transaction for rollback. Only the
+    # owner of the outer transaction can start a fresh attempt.
+    attempts = if repo.in_transaction?(), do: 0, else: append_retry_attempts()
+    write_with_retry(repo, write, attempts)
+  end
+
+  defp write_with_retry(repo, write, attempts_left) do
+    case write_transaction(repo, write) do
+      {:error, {:constraint_failed, constraint}} = error ->
+        if append_order_constraint?(constraint),
+          do: retry_write(repo, write, attempts_left, :sequence_conflict),
+          else: error
+
+      {:error, reason} when reason in [:database_busy, :idempotency_key_conflict] ->
+        retry_write(repo, write, attempts_left, reason)
+
+      result ->
+        result
+    end
+  end
+
+  defp write_transaction(repo, write) do
+    repo.transact(write)
   rescue
     error in Exqlite.Error -> normalize_exqlite_error(error)
   end
 
-  defp handle_insert_result({:ok, row}, _repo, _attrs, _schema, _field, _changeset_fun, _auto_allocate?, _attempts_left) do
-    {:ok, row}
-  end
+  defp retry_write(_repo, _write, 0, reason), do: {:error, reason}
 
-  defp handle_insert_result(
-         {:error, {:constraint_failed, constraint}},
-         repo,
-         attrs,
-         schema,
-         field,
-         changeset_fun,
-         true,
-         attempts_left
-       ) do
-    if append_order_constraint?(constraint) do
-      retry_or_error(repo, attrs, schema, field, changeset_fun, attempts_left, :sequence_conflict)
-    else
-      {:error, {:constraint_failed, constraint}}
-    end
-  end
-
-  defp handle_insert_result({:error, :database_busy}, repo, attrs, schema, field, changeset_fun, true, attempts_left) do
-    retry_or_error(repo, attrs, schema, field, changeset_fun, attempts_left, :database_busy)
-  end
-
-  defp handle_insert_result({:error, reason}, _repo, _attrs, _schema, _field, _changeset_fun, _auto_allocate?, _attempts_left) do
-    {:error, reason}
-  end
-
-  defp retry_or_error(_repo, _attrs, _schema, _field, _changeset_fun, 0, terminal_error), do: {:error, terminal_error}
-
-  defp retry_or_error(repo, attrs, schema, field, changeset_fun, attempts_left, _terminal_error) do
+  defp retry_write(repo, write, attempts_left, _reason) do
     Process.sleep(retry_delay_ms(attempts_left, append_retry_attempts()))
-    do_insert_with_allocated_value(repo, attrs, schema, field, changeset_fun, true, attempts_left - 1)
+    write_with_retry(repo, write, attempts_left - 1)
   end
 
   defp retry_delay_ms(attempts_left, total_attempts) do
@@ -757,17 +646,11 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Planning.Repository do
     |> max(0)
   end
 
-  defp maybe_put_next_value(attrs, repo, schema, field, true) do
-    if is_binary(Map.get(attrs, "work_package_id")) do
-      Map.put(attrs, Atom.to_string(field), next_value(repo, schema, field, Map.fetch!(attrs, "work_package_id")))
-    else
-      attrs
-    end
+  defp maybe_put_next_value(%{"work_package_id" => work_package_id} = attrs, repo, schema, field) when is_binary(work_package_id) do
+    Map.put(attrs, Atom.to_string(field), next_value(repo, schema, field, work_package_id))
   end
 
-  defp maybe_put_next_value(attrs, _repo, _schema, _field, false) do
-    attrs
-  end
+  defp maybe_put_next_value(attrs, _repo, _schema, _field), do: attrs
 
   defp next_value(repo, schema, field, work_package_id) do
     current_max =

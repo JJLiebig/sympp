@@ -189,9 +189,18 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorWorkRequestTools do
   defp hand_off_failed_payload(%{work_package: work_package} = dispatch, error) do
     {:error, _code, _message, data} =
       case error do
-        {:tool_error, reason, details} -> {:error, -32_602, "Invalid params", Map.put(details, "reason", reason)}
-        {:tool_error, reason} -> invalid_params_error("dispatch_work_package", reason)
-        {:error, reason} -> orchestrator_error(reason, "dispatch_work_package")
+        {:tool_error, reason, details} ->
+          {:error, -32_602, "Invalid params", Map.put(details, "reason", reason)}
+
+        {:tool_error, reason} ->
+          invalid_params_error("dispatch_work_package", reason)
+
+        {:error, {:worktree_progress_failed, reason}} ->
+          {:error, code, message, data} = orchestrator_error(reason, "dispatch_work_package")
+          {:error, code, message, Map.put(data, "stage", "worktree_progress")}
+
+        {:error, reason} ->
+          orchestrator_error(reason, "dispatch_work_package")
       end
 
     dispatch

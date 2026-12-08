@@ -88,7 +88,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkPackageLaunch do
 
     actor = Actor.from_terminal(terminal)
 
-    PlanningRepository.append_audit_progress_event_for_work_package(repo, actor, work_package_id, %{
+    attrs = %{
       "summary" => if(result.status == "already_prepared", do: "WorkPackage worktree already prepared", else: "Prepared WorkPackage worktree"),
       "status" => result.status,
       "idempotency_key" => "worktree_lifecycle:dispatch_work_package:#{work_package_id}:#{fingerprint}",
@@ -103,7 +103,15 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkPackageLaunch do
         "base_branch" => result.base_branch,
         "status" => result.status
       }
-    })
+    }
+
+    case PlanningRepository.append_audit_progress_event_for_work_package(repo, actor, work_package_id, attrs) do
+      {:ok, event} -> {:ok, event}
+      {:error, reason} -> {:error, {:worktree_progress_failed, reason}}
+    end
+  rescue
+    error in DBConnection.ConnectionError ->
+      {:error, {:worktree_progress_failed, {:storage_failed, Exception.message(error)}}}
   end
 
   defp write_assignment(repo, worktree, assignment, decisions) do
