@@ -12,6 +12,8 @@ defmodule SymphonyElixir.SymphonyPlusPlus.DashboardApiTest do
   alias SymphonyElixir.SymphonyPlusPlus.OperatorAudit
   alias SymphonyElixir.SymphonyPlusPlus.OperatorSettings.RetentionThrottle
   alias SymphonyElixir.SymphonyPlusPlus.OperatorSettings.Settings, as: OperatorSettings
+  alias SymphonyElixir.SymphonyPlusPlus.Ownership
+  alias SymphonyElixir.SymphonyPlusPlus.Ownership.Terminal
   alias SymphonyElixir.SymphonyPlusPlus.Ownership.WorkedOn
   alias SymphonyElixir.SymphonyPlusPlus.Phases.Phase
   alias SymphonyElixir.SymphonyPlusPlus.Planning.Artifact
@@ -126,7 +128,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.DashboardApiTest do
     database_path = WorkPackageFactory.database_path()
     original_database = Application.get_env(:symphony_elixir, :sympp_repo_database)
 
-    start_supervised!({Repo, database: database_path, pool_size: 5})
+    start_supervised!({Repo, database: database_path, pool_size: 5, busy_timeout: 0})
     assert :ok = WorkPackageRepository.migrate(Repo)
     Application.put_env(:symphony_elixir, :sympp_repo_database, database_path)
     start_test_endpoint()
@@ -140,7 +142,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.DashboardApiTest do
       File.rm(database_path)
     end)
 
-    {:ok, repo: Repo}
+    {:ok, repo: Repo, database_path: database_path}
   end
 
   setup %{repo: repo} do
@@ -166,6 +168,98 @@ defmodule SymphonyElixir.SymphonyPlusPlus.DashboardApiTest do
   test "hydrated dashboard rejects unsupported methods" do
     assert json_response(post(build_conn(), "/api/v1/sympp/operator/dashboard/hydrated", %{}), 405) ==
              %{"error" => %{"code" => "method_not_allowed", "message" => "Method not allowed"}}
+  end
+
+  test "Release can commit while Herdr confirms the previous owner's liveness", %{repo: repo} do
+    request_id = operator_request_id()
+    owner = operator_test_terminal("owner")
+    assert {:ok, original, :acquired} = Ownership.acquire(repo, request_id, owner)
+    parent = self()
+    old_core = Application.fetch_env(:symphony_elixir, :sympp_herdr_core)
+
+    Application.put_env(:symphony_elixir, :sympp_herdr_core, fn ->
+      case Process.get(:owner_confirmation) do
+        :first_check ->
+          Process.put(:owner_confirmation, :confirm)
+
+        :confirm ->
+          Process.delete(:owner_confirmation)
+          send(parent, {:confirming_owner, self()})
+          receive do: (:finish_confirmation -> :ok)
+
+        nil ->
+          :ok
+      end
+
+      {:ok, %{core_id: owner.core_id, terminals: %{}}}
+    end)
+
+    on_exit(fn ->
+      case old_core do
+        {:ok, value} -> Application.put_env(:symphony_elixir, :sympp_herdr_core, value)
+        :error -> Application.delete_env(:symphony_elixir, :sympp_herdr_core)
+      end
+    end)
+
+    contender =
+      Task.async(fn ->
+        Process.put(:owner_confirmation, :first_check)
+        Ownership.acquire(repo, request_id, operator_test_terminal("contender"))
+      end)
+
+    contender_pid = contender.pid
+    assert_receive {:confirming_owner, ^contender_pid}, 1_000
+
+    try do
+      body = json_response(post(local_operator_conn(), release_path(request_id), %{}), 200)
+      assert body["released"]["address"] == "owner"
+      assert repo.get!(WorkedOn, original.id).finish_reason == "released_by_operator"
+      # Reacquisition by the same terminal creates a different ownership row.
+      assert {:ok, replacement, :acquired} = Ownership.acquire(repo, request_id, owner)
+      refute replacement.id == original.id
+      send(contender_pid, :finish_confirmation)
+      assert {:error, {:owned_by_other_terminal, %{"address" => "owner"}}} = Task.await(contender)
+      assert Ownership.owner(repo, request_id).id == replacement.id
+    after
+      send(contender_pid, :finish_confirmation)
+    end
+  end
+
+  test "a locked Release returns a retryable refusal and commits the audit only on success", %{repo: repo, database_path: database_path} do
+    request_id = operator_request_id()
+    assert {:ok, owner, :acquired} = Ownership.acquire(repo, request_id, operator_test_terminal("owner"))
+    path = release_path(request_id)
+    {:ok, writer} = Exqlite.Sqlite3.open(database_path)
+
+    try do
+      :ok = Exqlite.Sqlite3.execute(writer, "BEGIN IMMEDIATE")
+
+      assert %{"error" => %{"code" => "database_busy", "message" => "The board is busy. Try again."}} =
+               json_response(post(local_operator_conn(), path, %{}), 503)
+
+      assert Ownership.owner(repo, request_id).id == owner.id
+      assert repo.all(OperatorAudit) == []
+    after
+      :ok = Exqlite.Sqlite3.close(writer)
+    end
+
+    repo.query!("""
+    CREATE TRIGGER reject_release_audit BEFORE INSERT ON sympp_operator_audit_events
+    BEGIN SELECT RAISE(ABORT, 'test audit insert failure'); END
+    """)
+
+    try do
+      assert_error_sent(500, fn -> post(local_operator_conn(), path, %{}) end)
+      assert Ownership.owner(repo, request_id).id == owner.id
+      assert repo.all(OperatorAudit) == []
+    after
+      repo.query!("DROP TRIGGER reject_release_audit")
+    end
+
+    assert %{"ok" => true} = json_response(post(local_operator_conn(), path, %{}), 200)
+    assert is_nil(Ownership.owner(repo, request_id))
+    assert %{"error" => %{"code" => "not_owned"}} = json_response(post(local_operator_conn(), path, %{}), 409)
+    assert [%OperatorAudit{target_id: ^request_id, tool_metadata: %{"name" => "operator_release_work_request"}}] = repo.all(OperatorAudit)
   end
 
   test "an unchanged web board receives delivery completion and releases its connection on close" do
@@ -374,6 +468,25 @@ defmodule SymphonyElixir.SymphonyPlusPlus.DashboardApiTest do
     assert filtered["secret"] == "[FILTERED]"
     assert filtered["operator_bootstrap"] == "[FILTERED]"
     assert filtered["work_package_id"] == "SYMPP-P10-LOG-FILTER"
+  end
+
+  defp operator_request_id do
+    response =
+      post(local_operator_conn(), "/api/v1/sympp/operator/work-requests", %{
+        "title" => "Release under load",
+        "human_description" => "Verify operator Release against a concurrent writer.",
+        "repo" => "example/service",
+        "base_branch" => "main"
+      })
+
+    json_response(response, 201)["work_request"]["work_request"]["id"]
+  end
+
+  defp release_path(request_id), do: "/api/v1/sympp/operator/work-requests/#{request_id}/release"
+
+  defp operator_test_terminal(address) do
+    core_id = "release-test"
+    %Terminal{key: Terminal.key(core_id, address), core_id: core_id, address: address, display_address: address, role: "orchestrator"}
   end
 
   defp local_operator_conn do
