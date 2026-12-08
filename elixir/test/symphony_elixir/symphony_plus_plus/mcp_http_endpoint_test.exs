@@ -21,6 +21,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCPHTTPEndpointTest do
   alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorkPackage
   alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorktreeCleanupQueue
   alias SymphonyElixir.SymphonyPlusPlus.WorkRequests.Repository, as: WorkRequestRepository
+  alias SymphonyElixir.TestSupport
   alias SymphonyElixir.WorkPackageFactory
   alias SymphonyElixirWeb.Endpoint
 
@@ -361,6 +362,119 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCPHTTPEndpointTest do
     end
 
     assert Repo.get!(WorkPackage, blocked_id).status == "planned"
+  end
+
+  test "retries a recorded dispatch after its worktree progress write is rejected" do
+    fixture = TestSupport.git_repo_fixture!("main")
+    previous_home = System.get_env("CODEX_HOME")
+    System.put_env("CODEX_HOME", Path.join(fixture.root, "codex-home"))
+    on_exit(fn -> if previous_home, do: System.put_env("CODEX_HOME", previous_home), else: System.delete_env("CODEX_HOME") end)
+
+    retry_key = :sympp_planning_append_retry_attempts
+    previous_attempts = Application.get_env(:symphony_elixir, retry_key)
+    Application.put_env(:symphony_elixir, retry_key, 1)
+    on_exit(fn -> restore_app_env(retry_key, previous_attempts) end)
+
+    init = post_json(initialize_request("dispatch-progress-init"))
+    headers = [{"mcp-session-id", hd(get_resp_header(init, "mcp-session-id"))}]
+
+    created =
+      terminal_call(headers, "t1", "create_work_request", %{
+        "repo" => fixture.repo_root,
+        "base_branch" => "main",
+        "title" => "Recover dispatch after rejected progress",
+        "work_type" => "docs",
+        "description" => "Prepare a worktree and launch a worker",
+        "desired_dispatch_shape" => "single_package"
+      })
+
+    assert %{"result" => %{"structuredContent" => %{"work_request" => %{"id" => request_id}}}} = created
+
+    sliced =
+      terminal_call(headers, "t1", "edit_plan", %{
+        "work_request_id" => request_id,
+        "ops" => [
+          add_package_op(
+            repo: fixture.repo_root,
+            goal: "Deliver package",
+            allowed_file_globs: ["docs/**"],
+            validation_steps: [],
+            stop_conditions: []
+          )
+        ]
+      })
+
+    [package_id] = added_package_ids(sliced)
+
+    arguments = %{
+      "work_request_id" => request_id,
+      "work_package_id" => package_id,
+      "review_mode" => "deep",
+      "machine" => "dispatch-test-route",
+      "target_repo_root" => fixture.repo_root
+    }
+
+    # Fail the insert itself with the SQLite message the allocator treats as retryable.
+    Repo.query!("""
+    CREATE TRIGGER reject_dispatch_progress BEFORE INSERT ON sympp_progress_events
+    WHEN json_extract(NEW.payload, '$.source_tool') = 'dispatch_work_package'
+    BEGIN
+      SELECT RAISE(ABORT, 'database is locked');
+    END
+    """)
+
+    handler = {__MODULE__, make_ref()}
+
+    :ok =
+      :telemetry.attach(
+        handler,
+        Repo.config()[:telemetry_prefix] ++ [:query],
+        fn _, _, %{query: sql}, test ->
+          if String.starts_with?(sql, ~s(INSERT INTO "sympp_progress_events")), do: send(test, :progress_insert)
+        end,
+        self()
+      )
+
+    first =
+      try do
+        terminal_call(headers, "t1", "dispatch_work_package", arguments)
+      after
+        :telemetry.detach(handler)
+        Repo.query!("DROP TRIGGER reject_dispatch_progress")
+      end
+
+    assert_received :progress_insert
+    assert_received :progress_insert
+
+    assert %WorkPackage{status: "dispatched", review_id: review_id, worktree_path: path} = Repo.get!(WorkPackage, package_id)
+    assert is_binary(review_id)
+    assert File.dir?(path)
+
+    assert %{
+             "replay" => false,
+             "work_package" => %{"id" => ^package_id, "review_id" => ^review_id},
+             "error" => %{"stage" => "worktree_progress"},
+             "next_action" => next_action
+           } = get_in(first, ["result", "structuredContent"])
+
+    assert next_action =~ "same arguments, including any machine override"
+    assert next_action =~ "review_mode deep"
+
+    replay = terminal_call(headers, "t1", "dispatch_work_package", arguments)
+
+    assert %{
+             "replay" => true,
+             "work_package" => %{"id" => ^package_id, "review_id" => ^review_id},
+             "worktree" => %{"path" => ^path},
+             "assignment_file" => file,
+             "launch_line" => line
+           } = get_in(replay, ["result", "structuredContent"])
+
+    assert line =~ "--on dispatch-test-route"
+    assert line =~ "sympp.review_id=#{review_id}"
+    assert File.read!(file) =~ review_id
+    worktrees = TestSupport.git_output!(fixture.repo_root, ["worktree", "list", "--porcelain"])
+    assert Enum.count(String.split(worktrees, "\n"), &String.starts_with?(&1, "worktree ")) == 2
   end
 
   test "the Herdr binding header follows owner-gated writes, never reads" do
