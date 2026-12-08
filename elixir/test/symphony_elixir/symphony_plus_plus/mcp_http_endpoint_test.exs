@@ -410,6 +410,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCPHTTPEndpointTest do
       "work_request_id" => request_id,
       "work_package_id" => package_id,
       "review_mode" => "deep",
+      "machine" => "dispatch-test-route",
       "target_repo_root" => fixture.repo_root
     }
 
@@ -456,7 +457,8 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCPHTTPEndpointTest do
              "next_action" => next_action
            } = get_in(first, ["result", "structuredContent"])
 
-    assert next_action =~ "call dispatch_work_package again with review_mode deep"
+    assert next_action =~ "same arguments, including any machine override"
+    assert next_action =~ "review_mode deep"
 
     replay = terminal_call(headers, "t1", "dispatch_work_package", arguments)
 
@@ -468,6 +470,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCPHTTPEndpointTest do
              "launch_line" => line
            } = get_in(replay, ["result", "structuredContent"])
 
+    assert line =~ "--on dispatch-test-route"
     assert line =~ "sympp.review_id=#{review_id}"
     assert File.read!(file) =~ review_id
     worktrees = TestSupport.git_output!(fixture.repo_root, ["worktree", "list", "--porcelain"])
