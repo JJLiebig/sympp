@@ -15,7 +15,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.GitHub.Checks do
                 __typename
                 ... on CheckRun {
                   name status conclusion startedAt
-                  checkSuite { app { databaseId slug } workflowRun { workflow { id } } }
+                  checkSuite { id app { databaseId slug } workflowRun { databaseId workflow { id } } }
                 }
                 ... on StatusContext { context state }
               }
@@ -32,7 +32,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.GitHub.Checks do
     variables = %{"owner" => owner, "repo" => repo, "head" => head}
 
     with {:ok, [_ | _] = checks} <- read_page(variables, nil, [], graphql),
-         current = Enum.reject(checks, &superseded_cancelled?(&1, checks)),
+         current = current_checks(checks),
          statuses = Enum.map(current, &status/1),
          false <- "unknown" in statuses do
       pending = Enum.count(statuses, &(&1 == "pending"))
@@ -73,14 +73,33 @@ defmodule SymphonyElixir.SymphonyPlusPlus.GitHub.Checks do
     end
   end
 
-  defp superseded_cancelled?(%{"__typename" => "CheckRun", "conclusion" => "CANCELLED"} = check, checks) do
-    with {app, workflow, name} <- context(check),
+  defp current_checks(checks) do
+    checks
+    |> Enum.group_by(&context/1)
+    |> Enum.flat_map(fn
+      {nil, unidentified} ->
+        unidentified
+
+      {_context, matching} ->
+        # A run can contain several jobs with the same displayed name.
+        unique_runs =
+          matching
+          |> Enum.group_by(&execution/1)
+          |> Enum.flat_map(fn
+            {id, [check]} when not is_nil(id) -> [check]
+            _ambiguous -> []
+          end)
+
+        Enum.reject(matching, &superseded_cancelled?(&1, unique_runs))
+    end)
+  end
+
+  defp superseded_cancelled?(%{"conclusion" => "CANCELLED"} = check, unique_runs) do
+    with true <- check in unique_runs,
          {:ok, started, _} <- timestamp(check["startedAt"]) do
-      Enum.any?(checks, fn candidate ->
-        with {^app, ^workflow, ^name} <- context(candidate),
-             {:ok, later, _} <- timestamp(candidate["startedAt"]) do
-          DateTime.compare(later, started) == :gt
-        else
+      Enum.any?(unique_runs, fn candidate ->
+        case timestamp(candidate["startedAt"]) do
+          {:ok, later, _} -> DateTime.compare(later, started) == :gt
           _unproven -> false
         end
       end)
@@ -101,6 +120,10 @@ defmodule SymphonyElixir.SymphonyPlusPlus.GitHub.Checks do
   end
 
   defp context(_check), do: nil
+
+  defp execution(%{"checkSuite" => %{"workflowRun" => %{"databaseId" => id}}}) when is_integer(id), do: id
+  defp execution(%{"checkSuite" => %{"id" => id, "workflowRun" => nil}}) when is_binary(id), do: id
+  defp execution(_check), do: nil
 
   defp timestamp(value) when is_binary(value), do: DateTime.from_iso8601(value)
   defp timestamp(_value), do: :error

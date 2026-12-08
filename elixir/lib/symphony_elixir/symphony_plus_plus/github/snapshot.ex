@@ -64,6 +64,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.GitHub.Snapshot do
       {:ok, results}, acc -> Map.merge(acc, results)
       {:exit, _reason}, acc -> acc
     end)
+    |> refresh_cancelled_checks(graphql, priority)
     |> then(fn results -> Map.new(entries, &{&1, Map.get(results, &1, {:error, :request_failed})}) end)
   end
 
@@ -72,9 +73,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.GitHub.Snapshot do
     {query, variables} = document(indexed)
 
     case graphql.(query, variables, priority) do
-      {:ok, data} ->
-        read_checks = &graphql.(&1, &2, priority)
-        Map.new(indexed, fn {entry, index} -> {entry, decode_entry(entry, Map.get(data, "e#{index}"), read_checks)} end)
+      {:ok, data} -> Map.new(indexed, fn {entry, index} -> {entry, decode_entry(entry, Map.get(data, "e#{index}"))} end)
       {:error, reason} -> Map.new(entries, &{&1, {:error, reason}})
     end
   end
@@ -226,29 +225,27 @@ defmodule SymphonyElixir.SymphonyPlusPlus.GitHub.Snapshot do
     end
   end
 
-  defp decode_entry({:pr, owner, repo, _number}, %{"pullRequest" => %{} = node}, graphql), do: {:ok, decode_pr(node, owner, repo, graphql)}
-  defp decode_entry({:pr, _owner, _repo, _number}, %{"pullRequest" => nil}, _graphql), do: {:ok, nil}
+  defp decode_entry({:pr, owner, repo, _number}, %{"pullRequest" => %{} = node}), do: {:ok, decode_pr(node, owner, repo)}
+  defp decode_entry({:pr, _owner, _repo, _number}, %{"pullRequest" => nil}), do: {:ok, nil}
 
-  defp decode_entry({:branch, owner, repo, _branch, _base}, %{"pullRequests" => %{"nodes" => nodes}}, graphql) when is_list(nodes),
-    do: branch_pr(nodes, owner, repo, graphql)
-  defp decode_entry({:head, owner, repo, _branch}, %{"pullRequests" => %{"nodes" => nodes}}, graphql) when is_list(nodes),
-    do: branch_pr(nodes, owner, repo, graphql)
+  defp decode_entry({:branch, owner, repo, _branch, _base}, %{"pullRequests" => %{"nodes" => nodes}}) when is_list(nodes), do: branch_pr(nodes, owner, repo)
+  defp decode_entry({:head, owner, repo, _branch}, %{"pullRequests" => %{"nodes" => nodes}}) when is_list(nodes), do: branch_pr(nodes, owner, repo)
 
   # The repository itself is missing or not visible to this credential.
-  defp decode_entry(_entry, nil, _graphql), do: {:error, :not_found}
-  defp decode_entry(_entry, _unusable, _graphql), do: {:error, :request_failed}
+  defp decode_entry(_entry, nil), do: {:error, :not_found}
+  defp decode_entry(_entry, _unusable), do: {:error, :request_failed}
 
   # The branch's open PR if it has one, else its newest.
-  defp branch_pr(nodes, owner, repo, graphql) do
+  defp branch_pr(nodes, owner, repo) do
     nodes
     |> Enum.filter(&(is_map(&1) and same_owner?(get_in(&1, ["headRepositoryOwner", "login"]), owner)))
-    |> Enum.map(&decode_pr(&1, owner, repo, graphql))
+    |> Enum.map(&decode_pr(&1, owner, repo))
     |> Enum.sort_by(&if(&1["state"] == "open", do: 0, else: 1))
     |> List.first()
     |> then(&{:ok, &1})
   end
 
-  defp decode_pr(node, owner, repo, graphql) do
+  defp decode_pr(node, owner, repo) do
     merged? = node["merged"] == true
     commit = get_in(node, ["commits", "nodes"]) |> List.wrap() |> List.last() |> then(&(&1 && &1["commit"]))
 
@@ -268,24 +265,47 @@ defmodule SymphonyElixir.SymphonyPlusPlus.GitHub.Snapshot do
       "branch" => node["headRefName"],
       "base_branch" => node["baseRefName"],
       "mergeable" => node["mergeable"] && String.downcase(node["mergeable"]),
-      "ci" => current_ci(commit, node["headRefOid"], owner, repo, graphql),
+      "ci" => ci(commit && commit["statusCheckRollup"]),
+      "cancelled_checks" => cancelled_checks?(commit, node["headRefOid"]),
       "github_review" => codex_review(get_in(node, ["reviews", "nodes"]))
     }
     |> Map.reject(fn {_key, value} -> is_nil(value) end)
   end
 
-  defp current_ci(%{"oid" => head, "statusCheckRollup" => rollup}, head, owner, repo, graphql) when is_binary(head) do
+  defp cancelled_checks?(%{"oid" => head, "statusCheckRollup" => rollup}, head) when is_binary(head) do
     counts = get_in(rollup, ["contexts", "checkRunCountsByState"]) || []
-
-    with true <- Enum.any?(counts, &match?(%{"state" => "CANCELLED", "count" => count} when count > 0, &1)),
-         {:ok, summary} <- Checks.current(owner, repo, head, graphql) do
-      summary
-    else
-      _unavailable -> ci(rollup)
-    end
+    Enum.any?(counts, &match?(%{"state" => "CANCELLED", "count" => count} when is_integer(count) and count > 0, &1))
   end
 
-  defp current_ci(commit, _head, _owner, _repo, _graphql), do: ci(commit && commit["statusCheckRollup"])
+  defp cancelled_checks?(_commit, _head), do: false
+
+  # A slow detail read only falls back to its own PR's already-read rollup.
+  defp refresh_cancelled_checks(results, graphql, priority) do
+    cancelled =
+      for {entry, {:ok, %{"cancelled_checks" => true} = pr}} <- results do
+        {entry, pr}
+      end
+
+    cancelled
+    |> Task.async_stream(
+      fn {entry, pr} ->
+        [owner, repo] = String.split(pr["repository"], "/", parts: 2)
+        {entry, Checks.current(owner, repo, pr["head_sha"], &graphql.(&1, &2, priority))}
+      end,
+      max_concurrency: @max_concurrency,
+      ordered: false,
+      timeout: 30_000,
+      on_timeout: :kill_task
+    )
+    |> Enum.reduce(results, fn
+      {:ok, {entry, {:ok, ci}}}, acc -> Map.update!(acc, entry, fn {:ok, pr} -> {:ok, Map.put(pr, "ci", ci)} end)
+      _unavailable, acc -> acc
+    end)
+    |> Map.new(fn
+      {entry, {:ok, %{} = pr}} -> {entry, {:ok, Map.delete(pr, "cancelled_checks")}}
+      unchanged -> unchanged
+    end)
+  end
 
   defp ci(%{} = rollup) do
     counts =

@@ -1231,7 +1231,10 @@ test('only a later check from the same context replaces a cancelled check', asyn
 
   const check = {
     __typename: 'CheckRun', name: 'PR Checks', workflowName: 'PR Checks', status: 'COMPLETED',
-    checkSuite: { app: { databaseId: 15368, slug: 'github-actions' }, workflowRun: { workflow: { id: 'workflow-pr-checks' } } },
+    checkSuite: {
+      id: 'suite-old', app: { databaseId: 15368, slug: 'github-actions' },
+      workflowRun: { databaseId: 46926445434, workflow: { id: 'workflow-pr-checks' } },
+    },
   };
   const cancelled = {
     ...check, conclusion: 'CANCELLED', startedAt: '2026-12-02T16:32:41Z', completedAt: '2026-12-02T16:39:32Z',
@@ -1240,6 +1243,7 @@ test('only a later check from the same context replaces a cancelled check', asyn
   const replacement = {
     ...check, conclusion: 'SUCCESS', startedAt: '2026-12-02T16:40:04Z', completedAt: '2026-12-02T16:51:20Z',
     detailsUrl: 'https://github.com/example/service/actions/runs/46927597531/job/143626832480',
+    checkSuite: { ...check.checkSuite, id: 'suite-new', workflowRun: { ...check.checkSuite.workflowRun, databaseId: 46927597531 } },
   };
   const setChecks = (...checks: object[]) => provider.set(933, pr(933, head('a'), { statusCheckRollup: checks }));
   const read = () => sync(orchestrator, wp, 933, head('a'));
@@ -1248,9 +1252,10 @@ test('only a later check from the same context replaces a cancelled check', asyn
   expect((await read()).pr_sync.readiness_reasons).toContain('ci_not_green');
   for (const candidate of [
     { ...replacement, startedAt: '2026-12-02T16:20:00Z' },
+    { ...replacement, checkSuite: cancelled.checkSuite },
     { ...replacement, name: 'Different job' },
-    { ...replacement, checkSuite: { ...check.checkSuite, app: { databaseId: 500, slug: 'other-app' } } },
-    { ...replacement, checkSuite: { ...check.checkSuite, workflowRun: { workflow: { id: 'workflow-other' } } } },
+    { ...replacement, checkSuite: { ...replacement.checkSuite, app: { databaseId: 500, slug: 'other-app' } } },
+    { ...replacement, checkSuite: { ...replacement.checkSuite, workflowRun: { ...replacement.checkSuite.workflowRun, workflow: { id: 'workflow-other' } } } },
   ]) {
     setChecks(cancelled, candidate);
     expect((await read()).pr_sync.readiness_reasons).toContain('ci_not_green');
