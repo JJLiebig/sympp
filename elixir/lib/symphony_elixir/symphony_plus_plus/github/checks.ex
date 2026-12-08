@@ -14,8 +14,8 @@ defmodule SymphonyElixir.SymphonyPlusPlus.GitHub.Checks do
               nodes {
                 __typename
                 ... on CheckRun {
-                  name status conclusion startedAt
-                  checkSuite { id app { databaseId slug } workflowRun { databaseId event workflow { id } } }
+                  name status conclusion
+                  checkSuite { app { databaseId slug } workflowRun { runNumber event workflow { id } } }
                 }
                 ... on StatusContext { context state }
               }
@@ -77,58 +77,35 @@ defmodule SymphonyElixir.SymphonyPlusPlus.GitHub.Checks do
     checks
     |> Enum.group_by(&context/1)
     |> Enum.flat_map(fn
-      {nil, unidentified} ->
-        unidentified
-
-      {_context, matching} ->
-        # A run can contain several jobs with the same displayed name.
-        unique_runs =
-          matching
-          |> Enum.group_by(&execution/1)
-          |> Enum.flat_map(fn
-            {id, [check]} when not is_nil(id) -> [check]
-            _ambiguous -> []
-          end)
-
-        Enum.reject(matching, &superseded_cancelled?(&1, unique_runs))
+      {nil, unidentified} -> unidentified
+      {_context, matching} -> discard_superseded_cancellations(matching)
     end)
   end
 
-  defp superseded_cancelled?(%{"conclusion" => "CANCELLED"} = check, unique_runs) do
-    with true <- check in unique_runs,
-         {:ok, started, _} <- timestamp(check["startedAt"]) do
-      Enum.any?(unique_runs, &started_after?(&1, started))
+  defp discard_superseded_cancellations(checks) do
+    run_numbers = Enum.map(checks, &run_number/1)
+
+    # Multiple jobs in one run can have the same display name.
+    if nil in run_numbers or length(Enum.uniq(run_numbers)) != length(run_numbers) do
+      checks
     else
-      _unproven -> false
+      latest = Enum.max(run_numbers)
+      Enum.reject(checks, &(&1["conclusion"] == "CANCELLED" and run_number(&1) < latest))
     end
   end
 
-  defp superseded_cancelled?(_check, _checks), do: false
-
-  defp started_after?(check, started) do
-    case timestamp(check["startedAt"]) do
-      {:ok, later, _} -> DateTime.compare(later, started) == :gt
-      _unproven -> false
-    end
-  end
-
-  defp context(%{"__typename" => "CheckRun", "name" => name, "checkSuite" => %{"app" => %{"databaseId" => app, "slug" => slug}, "workflowRun" => run}})
-       when is_integer(app) and is_binary(slug) and is_binary(name) do
+  defp context(%{"__typename" => "CheckRun", "name" => name, "checkSuite" => %{"app" => %{"databaseId" => app, "slug" => "github-actions"}, "workflowRun" => run}})
+       when is_integer(app) and is_binary(name) do
     case run do
-      nil when slug != "github-actions" -> {app, nil, name}
-      %{"event" => event, "workflow" => %{"id" => id}} when is_binary(event) and is_binary(id) -> {app, {id, event}, name}
+      %{"event" => event, "workflow" => %{"id" => id}} when event in ["pull_request", "pull_request_target"] and is_binary(id) -> {app, id, name, event}
       _unidentified -> nil
     end
   end
 
   defp context(_check), do: nil
 
-  defp execution(%{"checkSuite" => %{"workflowRun" => %{"databaseId" => id}}}) when is_integer(id), do: id
-  defp execution(%{"checkSuite" => %{"id" => id, "workflowRun" => nil}}) when is_binary(id), do: id
-  defp execution(_check), do: nil
-
-  defp timestamp(value) when is_binary(value), do: DateTime.from_iso8601(value)
-  defp timestamp(_value), do: :error
+  defp run_number(%{"checkSuite" => %{"workflowRun" => %{"runNumber" => number}}}) when is_integer(number), do: number
+  defp run_number(_check), do: nil
 
   defp status(%{"__typename" => "CheckRun", "conclusion" => value}) when value in ~w(SUCCESS NEUTRAL SKIPPED), do: "passing"
   defp status(%{"__typename" => "CheckRun", "conclusion" => value}) when value in ~w(FAILURE CANCELLED TIMED_OUT STARTUP_FAILURE ACTION_REQUIRED STALE), do: "failing"

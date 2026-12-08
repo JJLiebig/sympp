@@ -1232,8 +1232,8 @@ test('only a later check from the same context replaces a cancelled check', asyn
   const check = {
     __typename: 'CheckRun', name: 'PR Checks', workflowName: 'PR Checks', status: 'COMPLETED',
     checkSuite: {
-      id: 'suite-old', app: { databaseId: 15368, slug: 'github-actions' },
-      workflowRun: { databaseId: 46926445434, event: 'pull_request_target', workflow: { id: 'workflow-pr-checks' } },
+      app: { databaseId: 15368, slug: 'github-actions' },
+      workflowRun: { runNumber: 10173, event: 'pull_request_target', workflow: { id: 'workflow-pr-checks' } },
     },
   };
   const cancelled = {
@@ -1243,7 +1243,7 @@ test('only a later check from the same context replaces a cancelled check', asyn
   const replacement = {
     ...check, conclusion: 'SUCCESS', startedAt: '2026-12-02T16:40:04Z', completedAt: '2026-12-02T16:51:20Z',
     detailsUrl: 'https://github.com/example/service/actions/runs/46927597531/job/143626832480',
-    checkSuite: { ...check.checkSuite, id: 'suite-new', workflowRun: { ...check.checkSuite.workflowRun, databaseId: 46927597531 } },
+    checkSuite: { ...check.checkSuite, workflowRun: { ...check.checkSuite.workflowRun, runNumber: 10179 } },
   };
   const setChecks = (...checks: object[]) => provider.set(933, pr(933, head('a'), { statusCheckRollup: checks }));
   const read = () => sync(orchestrator, wp, 933, head('a'));
@@ -1251,7 +1251,7 @@ test('only a later check from the same context replaces a cancelled check', asyn
   setChecks(cancelled);
   expect((await read()).pr_sync.readiness_reasons).toContain('ci_not_green');
   for (const candidate of [
-    { ...replacement, startedAt: '2026-12-02T16:20:00Z' },
+    { ...replacement, checkSuite: { ...replacement.checkSuite, workflowRun: { ...replacement.checkSuite.workflowRun, runNumber: 10172 } } },
     { ...replacement, checkSuite: cancelled.checkSuite },
     { ...replacement, checkSuite: { ...replacement.checkSuite, workflowRun: { ...replacement.checkSuite.workflowRun, event: 'push' } } },
     { ...replacement, name: 'Different job' },
@@ -1261,6 +1261,12 @@ test('only a later check from the same context replaces a cancelled check', asyn
     setChecks(cancelled, candidate);
     expect((await read()).pr_sync.readiness_reasons).toContain('ci_not_green');
   }
+
+  const manual = (job: typeof cancelled) => ({
+    ...job, checkSuite: { ...job.checkSuite, workflowRun: { ...job.checkSuite.workflowRun, event: 'workflow_dispatch' } },
+  });
+  setChecks(manual(cancelled), manual(replacement));
+  expect((await read()).pr_sync.readiness_reasons).toContain('ci_not_green');
 
   setChecks(cancelled, { ...replacement, status: 'IN_PROGRESS', conclusion: null });
   expect((await read()).work_package.status).toBe('dispatched');
