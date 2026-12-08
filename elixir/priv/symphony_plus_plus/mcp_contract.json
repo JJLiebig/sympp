@@ -1,5 +1,5 @@
 {
-  "mcp_contract_fingerprint": "5db791f0ec23e2ee0b6bf7b1de8c3f1e1036fd1626a307a567fba54cf2d70e1d",
+  "mcp_contract_fingerprint": "afe648638c6d8555ac47d2a1d3edeb4691b85df536c696b3e60aadbfb95fbe88",
   "tool_sets": {
     "owner_gated_tools": [
       "move_work_request",
@@ -22,6 +22,7 @@
       "read_work_request",
       "create_work_request",
       "complete_work_request",
+      "release_work_request",
       "move_work_request",
       "edit_plan",
       "dispatch_work_package",

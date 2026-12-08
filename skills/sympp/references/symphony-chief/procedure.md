@@ -20,6 +20,7 @@ WorkRequest ID. State constraints by outcome. If work must stop for a decision,
 name it. Orchestrators may change in-repo CI and tests without asking.
 
 Orchestrators own WorkRequests. Chiefs can edit or complete them without taking ownership.
+Any chief can call `release_work_request` to release a stuck owner. The next orchestrator write takes ownership.
 
 Name a package here, a PR as `owner/repo#number`, another WorkRequest, or an open ask for a wait. Use `set_report(parking: {hold: "..."})` for an explicit operator or chief hold.
 

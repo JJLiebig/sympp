@@ -11,6 +11,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Ownership do
   | live | the owner's bridge sent `detach` and the factory's core can't see it live | finished (`terminal_finished`) |
   | live | heartbeat lapsed without `detach`, or the core is unreachable | live (liveness `unknown`) |
   | live | operator Release | finished (`released_by_operator`) |
+  | live | chief release | finished (`chief_ownership_released`) |
   | live | WorkRequest archived | finished (`subject_ended`) |
 
   Liveness is never inferred from how recently a tool was called. A partial
@@ -21,7 +22,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Ownership do
   import Ecto.Query, only: [from: 2]
 
   alias SymphonyElixir.SymphonyPlusPlus.Dashboard.Inputs
-  alias SymphonyElixir.SymphonyPlusPlus.{DashboardPubSub, HerdrCore, Id}
+  alias SymphonyElixir.SymphonyPlusPlus.{DashboardPubSub, HerdrCore, Id, OperatorAudit}
   alias SymphonyElixir.SymphonyPlusPlus.MCP.ClientLeases
   alias SymphonyElixir.SymphonyPlusPlus.Ownership.{Terminal, WorkedOn}
   alias SymphonyElixir.SymphonyPlusPlus.WorkRequests.WorkRequest
@@ -149,12 +150,19 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Ownership do
 
   @doc "Operator Release: ends a WorkRequest's live ownership so another terminal can take it."
   @spec release(repo(), String.t()) :: {:ok, WorkedOn.t()} | {:error, :not_found | :not_owned}
-  def release(repo, work_request_id) when is_binary(work_request_id) do
+  def release(repo, work_request_id) when is_binary(work_request_id), do: release(repo, work_request_id, nil)
+
+  @doc "Ends a WorkRequest's live ownership and records the chief who released it."
+  @spec release_as_chief(repo(), String.t(), Terminal.t()) :: {:ok, WorkedOn.t()} | {:error, term()}
+  def release_as_chief(repo, work_request_id, %Terminal{role: "chief"} = terminal) when is_binary(work_request_id),
+    do: release(repo, work_request_id, terminal)
+
+  defp release(repo, work_request_id, chief) do
     repo.transaction(
       fn ->
         cond do
           is_nil(repo.get(WorkRequest, work_request_id)) -> {:error, :not_found}
-          row = live_row(repo, @subject, work_request_id) -> {:ok, finish(repo, row, "released_by_operator")}
+          row = live_row(repo, @subject, work_request_id) -> finish_release(repo, row, chief)
           true -> {:error, :not_owned}
         end
       end,
@@ -164,6 +172,14 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Ownership do
       {:ok, {:ok, row}} -> DashboardPubSub.broadcast_changed_on_success({:ok, row})
       {:ok, error} -> error
       {:error, reason} -> {:error, reason}
+    end
+  end
+
+  defp finish_release(repo, row, nil), do: {:ok, finish(repo, row, "released_by_operator")}
+
+  defp finish_release(repo, row, chief) do
+    with {:ok, _audit} <- OperatorAudit.append_chief_release(repo, row.subject_id, chief) do
+      {:ok, finish(repo, row, "chief_ownership_released")}
     end
   end
 
@@ -390,7 +406,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Ownership do
       "role" => row.role,
       "status_state" => status,
       "since" => DateTime.to_iso8601(row.started_at),
-      "next_action" => "ask #{row.display_address}, or wait until it finishes"
+      "next_action" => "Ask #{row.display_address} to act or wait for it to finish. If the owner is stuck, ask a chief to call release_work_request."
     }
   end
 

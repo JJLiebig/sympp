@@ -472,9 +472,9 @@ carries `worked_on` when a Herdr terminal owns the goal; it is absent otherwise.
 | `liveness` | `live` when the factory's herdr-core sees the terminal live or its bridge heartbeat is fresh; `finished` when the core reports it finished; otherwise `unknown`. |
 | `since` | When this terminal took ownership. |
 
-`unknown` keeps the owner: only a finished terminal, a clean bridge `detach` on a
-machine the factory's core can't see, operator Release, or archiving the goal ends
-ownership. Use Release on an `unknown` owner that you know has crashed.
+`unknown` keeps the owner. Ownership ends when the terminal finishes, its bridge
+sends a clean `detach` on a machine the factory's core can't see, a chief calls
+`release_work_request`, the operator presses Release, or the goal is archived.
 
 `work_request_details[].work_packages[].session_location` remains the configured
 machine `label` and `kind` for a package's current agent run, from the

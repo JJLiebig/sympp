@@ -27,7 +27,7 @@ the problem.
 
 Your first owner-gated write claims the WorkRequest. Restarting or `/clear`
 keeps ownership. If a write names another owner, ask them to act. Ask the chief
-to recover ownership if the factory can't see the crashed owner.
+to call `release_work_request` if the owner is stuck.
 
 ## Read
 

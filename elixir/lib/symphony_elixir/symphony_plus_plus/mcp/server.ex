@@ -440,6 +440,28 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.Server do
     end
   end
 
+  defp run("release_work_request" = tool, %{"work_request_id" => id}, %Terminal{role: "chief"} = terminal, %__MODULE__{config: config}) do
+    id = String.trim(id)
+
+    case Ownership.release_as_chief(config.repo, id, terminal) do
+      {:ok, released} ->
+        {:ok, ToolResult.receipt_result(%{"work_request_id" => id, "released" => Ownership.public(released), "finish_reason" => released.finish_reason})}
+
+      {:error, :not_owned} ->
+        {:error, -32_003, "Forbidden", %{"tool" => tool, "reason" => "not_owned", "message" => "This WorkRequest has no live owner.", "next_action" => "read_work_request"}}
+
+      {:error, :not_found} ->
+        not_found_error(tool)
+
+      {:error, _reason} ->
+        service_error(tool)
+    end
+  end
+
+  defp run("release_work_request" = tool, _arguments, _terminal, _server) do
+    {:error, -32_003, "Forbidden", %{"tool" => tool, "reason" => "chief_only", "next_action" => "Ask a chief to release this WorkRequest."}}
+  end
+
   defp run("set_report", arguments, terminal, %__MODULE__{config: config}) do
     case OperatorReport.set(config.repo, Map.fetch!(arguments, "work_request_id"), arguments, terminal.role) do
       {:ok, %WorkRequest{id: work_request_id}, applied} ->

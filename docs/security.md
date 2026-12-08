@@ -14,8 +14,9 @@ dashboard improve workflow but cannot grant authority.
   terminal. Recording decisions, asking or answering questions, creating a
   WorkRequest and recording `finished` are open to any Herdr terminal.
 - Ownership ends only when the terminal finishes, its bridge detaches cleanly on
-  a machine the factory's core can't see, the operator presses Release, or the
-  WorkRequest is archived. A lapsed heartbeat or unreachable core keeps the owner.
+  a machine the factory's core can't see, any chief calls `release_work_request`,
+  the operator presses Release, or the WorkRequest is archived. A lapsed heartbeat
+  or unreachable core keeps the owner.
 - Workers make no sympp calls and hold no ledger authority. No secrets are minted
   for agents.
 - Repository, branch and worktree values are derived from the ledger and treated

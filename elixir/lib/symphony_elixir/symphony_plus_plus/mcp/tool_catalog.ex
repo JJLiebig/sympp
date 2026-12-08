@@ -28,6 +28,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.ToolCatalog do
     "read_work_request",
     "create_work_request",
     "complete_work_request",
+    "release_work_request",
     "move_work_request",
     "edit_plan",
     "dispatch_work_package",
@@ -117,6 +118,9 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.ToolCatalog do
     do: "Create an unowned WorkRequest. An orchestrator takes ownership on its first owner-gated write. default_review_mode sets the review mode dispatch uses when a call names none."
 
   defp description("complete_work_request"), do: "Mark a WorkRequest done. Any chief or its owning orchestrator can complete it."
+
+  defp description("release_work_request"),
+    do: "Chief only. End a WorkRequest's live ownership so the next orchestrator's owner-gated write can take it."
 
   defp description("move_work_request"),
     do:
