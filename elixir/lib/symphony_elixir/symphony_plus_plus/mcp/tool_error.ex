@@ -58,6 +58,11 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.ToolError do
   defp needs_target?(_code, data), do: not Map.has_key?(data, "state") or is_nil(data["next_action"])
 
   defp target(repo, "complete_work_request", arguments), do: target(repo, nil, Map.take(arguments, ["work_request_id"]))
+
+  defp target(repo, "release_work_request", %{"work_request_id" => id}) when is_binary(id),
+    do: target(repo, nil, %{"work_request_id" => String.trim(id)})
+
+  defp target(_repo, "release_work_request", _arguments), do: nil
   defp target(repo, _tool, %{"work_package_id" => id}) when is_binary(id) and id != "", do: lookup(fn -> repo.get(WorkPackage, id) end)
   defp target(repo, _tool, %{"ask_id" => id}) when is_binary(id) and id != "", do: lookup(fn -> repo.get(Ask, id) end)
   defp target(repo, _tool, %{"work_request_id" => id}) when is_binary(id) and id != "", do: lookup(fn -> work_request_target(repo, id) end)

@@ -448,8 +448,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.Server do
         {:ok, ToolResult.receipt_result(%{"work_request_id" => id, "released" => Ownership.public(released), "finish_reason" => released.finish_reason})}
 
       {:error, :not_owned} ->
-        {:error, -32_003, "Forbidden",
-         %{"tool" => tool, "reason" => "not_owned", "message" => "This WorkRequest has no live owner.", "next_action" => "An orchestrator can take ownership with a plan write."}}
+        {:error, -32_003, "Forbidden", %{"tool" => tool, "reason" => "not_owned", "message" => "This WorkRequest has no live owner.", "next_action" => "read_work_request"}}
 
       {:error, :not_found} ->
         not_found_error(tool)

@@ -220,7 +220,9 @@ test('ownership lets every terminal read any request but refuses writes to anoth
     work_request_id: other, released: { address: peer.address, liveness: 'finished' }, finish_reason: 'chief_ownership_released',
   });
   expect((await chief.call('sympp.health')).caller.owns).toEqual([]);
-  await chief.reject('release_work_request', { work_request_id: other }, 'not_owned');
+  const unowned = await chief.reject('release_work_request', { work_request_id: ` ${other} `, work_package_id: otherWp }, 'not_owned');
+  const releasedRequest = await chief.call('read_work_request', { work_request_id: other });
+  expect(unowned.state).toBe(releasedRequest.work_request.phase);
   await orchestrator.call('set_report', takeover);
   expect((await peer.reject('set_report', takeover, 'owned_by_other_terminal')).owner.address).toBe(orchestrator.address);
 
