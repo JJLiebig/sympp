@@ -118,9 +118,23 @@ function launchSession(term, agent) {
 
 export const canResumeAgent = (agent) => Object.hasOwn(RESUME, agent);
 
+// Claude Code's file for a running process, in its config folder (~/.claude): the conversation it
+// has open now. It goes when the process ends.
+export const claudeSessionFile = (pid) => `sessions/${pid}.json`;
+export function claudeSessionOf(text, pid) {
+  try {
+    const file = JSON.parse(text);
+    return file?.pid === pid ? uuid(file.sessionId) : null;
+  } catch {
+    return null;
+  }
+}
+
 // A fresh core reply can supply an updated native conversation. The app snapshot doesn't
-// refresh resume_session on status events. Keep a known ID only for the same agent and process.
-export function chiefSession(term, last, saved = null) {
+// refresh resume_session on status events. Claude Code reports its current conversation, which
+// /clear replaces, in a file per process (current, read for this process). Keep a known ID only
+// for the same agent and process.
+export function chiefSession(term, last, saved = null, current = null) {
   const agent = chiefAgentKey(term, last?.agent);
   if (!agent) return null;
   const pid = chiefPid(term);
@@ -128,12 +142,13 @@ export function chiefSession(term, last, saved = null) {
   const app = saved?.status?.app;
   const currentReport = saved?.state === "live" && chiefPid(saved) === pid && (app === agent || (agent === "claude" && app === "claude-code"));
   const fromCore = currentReport ? uuid(saved.resume_session) : null;
+  const live = uuid(current);
   const remembered = same ? uuid(last.session) : null;
   const resumable = canResumeAgent(agent);
-  const native = resumable && (fromCore !== null || (same && last.native === true));
+  const native = resumable && (fromCore !== null || live !== null || (same && last.native === true));
   let session = null;
   if (resumable) {
-    session = native ? (currentReport ? fromCore : remembered) : launchSession(term, agent) ?? remembered;
+    session = native ? live ?? (currentReport ? fromCore : remembered) : launchSession(term, agent) ?? remembered;
   }
   return { terminal: term.address, agent, session, cwd: term.foreground?.cwd || term.cwd || "", pid,
     ...(native ? { native: true } : {}) };
@@ -151,6 +166,19 @@ export function idleChiefNameHolder(terminalList, machine, terminalName, topicNa
   // Core also ends terminals that depend on this parent when it exits.
   if (terminalList.some((t) => t.state === "live" && t.parent === holder.address && t.die_with_parent)) return null;
   return holder;
+}
+
+// A live chief under the topic's chief name that sympp lost track of, as when Herdr started it but
+// reported the launch failed: it runs an agent, has no sympp role or this topic's, and is no other
+// topic's recorded chief. The last chief's machine first.
+export function namedChief(terminalList, terminalName, topicName, topic, sessions) {
+  const last = sessions?.[topic];
+  const others = new Set(Object.entries(sessions ?? {}).filter(([id]) => id !== topic).map(([, s]) => s?.terminal));
+  const found = terminalList.filter((t) => t.state === "live" && t.name === terminalName && !others.has(t.address) &&
+    (!t.labels?.["sympp.role"] || (t.labels["sympp.role"] === "chief" && t.labels["sympp.domain"] === topicName)) &&
+    chiefAgentKey(t, last?.agent));
+  const machine = last?.terminal ? machineOf(last.terminal) : undefined;
+  return found.find((t) => machineOf(t.address) === machine) ?? found[0] ?? null;
 }
 
 export const canResume = (last) => Boolean(last && canResumeAgent(last.agent) && typeof last.session === "string" && last.session);

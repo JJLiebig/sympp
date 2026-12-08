@@ -9,9 +9,9 @@
 
 import { div, svg, image } from "gpui-kit";
 import { h_flex, v_flex, InputState, Input, Button } from "gpui-base";
-import { theme, props, closeOverlay, openOverlay, knownAgents, machines, spaces, terminals, panes, shared, setShared, exec, hc, home, layout, run, settings } from "herdr";
+import { theme, props, closeOverlay, openOverlay, knownAgents, machines, spaces, terminals, panes, shared, setShared, exec, hc, home, layout, notify, run, settings } from "herdr";
 import { chiefBrief, chiefArgv, chiefLabelArgs, chiefSpaceName, chiefTerminalName, factoryMachine, chiefCheckouts, chiefFolders, intoTopic, isChiefSpace, CHIEF_SPACES, chiefMenu,
-  CHIEF_SESSIONS, canResume, machineOf, resumeArgv, idleChiefNameHolder } from "./chief.js";
+  CHIEF_SESSIONS, canResume, chiefSession, machineOf, namedChief, resumeArgv, idleChiefNameHolder } from "./chief.js";
 import { chiefEntries, deskOf } from "./levels.js";
 
 const W = 560;
@@ -25,6 +25,8 @@ const CHIEFS = "sympp.chiefs";
 // A resumed agent counts as started once it has run this long; one that ends sooner failed.
 const SETTLE = 3000;
 const SETTLE_WAIT = 20000;
+// Herdr can start a terminal and still report failure, as when its machine's disk is slow to save.
+const MAY_HAVE_STARTED = /may already have completed|no reply from core/;
 
 // A Herdr command through the app's own CLI, which says what it made or why it couldn't.
 async function app(command, args) {
@@ -76,6 +78,9 @@ async function releaseChiefName(machine, terminalName, topicName, topic) {
 // Herdr's first sentence says what failed; the rest is advice for scripts.
 const reason = (error) => String(error?.message ?? error).split(/(?<=\.)\s/)[0];
 
+// A label's space or tab id as the app names it: with its machine.
+const onMachine = (id, machine) => (id && machine ? `${machine}/${id}` : id || null);
+
 // Switches to a chief's tab, or peeks at it when it has none.
 function showChief(terminal) {
   if (!panes().some((p) => p.terminal === terminal)) return run("terminal.peek", { terminal });
@@ -119,6 +124,17 @@ export class ChiefStart {
         this.phase = "resuming";
         showChief(terminal.address);
         this.close();
+        return;
+      }
+      // A chief still runs under the topic's chief name: it becomes the topic's chief again.
+      const named = namedChief(terminals(), chiefTerminalName(this.name), this.name, this.topic, sessions);
+      if (named) {
+        this.phase = "resuming";
+        cx.spawn(async (cx) => {
+          await this.adopt(named, cx);
+          showChief(named.address);
+          this.close();
+        });
         return;
       }
     }
@@ -197,37 +213,102 @@ export class ChiefStart {
 
   // Starts the chief as the "chief" tab in the topic's chief space on the machine, made once and
   // reused, and records its terminal as the topic's latest chief.
-  async place(machine, folder, argv, record) {
+  async place(machine, folder, argv, record, cx) {
     const terminalName = chiefTerminalName(this.name);
     const released = await releaseChiefName(machine, terminalName, this.name, this.topic);
     let { own } = this.where(machine);
+    const holders = () => terminals().filter((t) => t.state === "live" && t.name === terminalName && machineOf(t.address) === machine);
+    const before = new Set(holders().map((t) => t.address));
     const launch = (space) => {
       const target = space ? { space: space.id, name: "chief" }
         : { name: chiefSpaceName(this.name), tab: "chief", machine: machine ?? "" };
       return launchChief(space ? "tab.new" : "space.new", { ...target, argv, ...(folder ? { folder } : {}) }, terminalName);
     };
-    const made = await launch(own).catch((error) => {
+    const made = await launch(own).catch(async (error) => {
       // Closing the only pane can remove the chief space before Herdr adds the new tab.
       if (released && own && error.message === `no space ${JSON.stringify(own.id)}`) {
         own = null;
         return launch(null);
       }
+      // A started chief holds the chief name; Herdr shows it in the space its labels name.
+      if (MAY_HAVE_STARTED.test(error.message)) {
+        for (let waited = 0; waited <= SETTLE_WAIT; waited += 500) {
+          const term = holders().find((t) => !before.has(t.address));
+          if (term) return { terminal: term.address, space: onMachine(term.labels?.["herdr.space"], machine) };
+          await cx.sleep(500);
+        }
+      }
       throw error;
     });
-    // Its labels make it the topic's chief for sympp. Without them it still runs, unattributed.
-    await hc(chiefLabelArgs(made.terminal, this.name)).catch(() => {});
-    if (!own) {
-      const next = intoTopic(shared("desk.topics"), this.topic, made.space);
+    await this.claim(made.terminal, own?.id ?? made.space, record, cx);
+    return made;
+  }
+
+  // Makes a running terminal the topic's chief: labelled, recorded, in the topic's chief space
+  // (space, when given) and reached from the topic's mark.
+  async claim(terminal, space, record, cx) {
+    await this.label(terminal, cx);
+    if (space) {
+      const group = shared("desk.topics")?.groups?.find((g) => g.id === this.topic);
+      const next = group && !(group.spaces ?? []).includes(space) && intoTopic(shared("desk.topics"), this.topic, space);
       if (next) setShared("desk.topics", next);
+      setShared(CHIEF_SPACES, { ...shared(CHIEF_SPACES), [space]: this.topic });
     }
-    setShared(CHIEF_SPACES, { ...shared(CHIEF_SPACES), [own?.id ?? made.space]: this.topic });
-    const { agent, session, cwd } = record;
-    setShared(CHIEF_SESSIONS, { ...shared(CHIEF_SESSIONS), [this.topic]: { terminal: made.terminal, agent, session, cwd, started: Date.now() } });
+    const { agent, session, cwd, pid, native } = record;
+    setShared(CHIEF_SESSIONS, { ...shared(CHIEF_SESSIONS), [this.topic]: { terminal, agent, session, cwd,
+      ...(pid == null ? { started: Date.now() } : { pid }), ...(native ? { native } : {}) } });
     // It is the topic's chief from now on: the mark lights and leads to it before its agent starts.
-    setShared(CHIEFS, { ...shared(CHIEFS), [this.topic]: [{ domain: this.name, terminal: made.terminal }] });
+    setShared(CHIEFS, { ...shared(CHIEFS), [this.topic]: [{ domain: this.name, terminal }] });
     // A desk shows its spaces' tabs in its workspace view.
     if (find(layout(), "desk-views")) run("layout.select", { stack: "desk-views", child: "desk-workspace" });
-    return made;
+    if (space) await this.nameSpace(terminal, space, cx);
+  }
+
+  // Its labels make it the topic's chief for sympp. Without them it still runs, unattributed, so a
+  // failure is retried and then said. Herdr applies labels before saving them; a slow save fails
+  // the call after the labels hold.
+  async label(terminal, cx) {
+    const wanted = Object.fromEntries(chiefLabelArgs(terminal, this.name).slice(2).map((pair) => pair.split("=", 2)));
+    const holds = (labels) => Object.entries(wanted).every(([key, value]) => labels?.[key] === value);
+    let failure = null;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      if (attempt) await cx.sleep(1000);
+      const result = await hc(chiefLabelArgs(terminal, this.name)).catch((error) => ({ code: -1, stderr: String(error?.message ?? error) }));
+      if (result.code === 0) return;
+      const now = await hc(["get", terminal, "--json"]).then((r) => (r.code === 0 ? JSON.parse(r.stdout) : null)).catch(() => null);
+      if (holds(now?.labels)) return;
+      failure = result.stderr?.trim() || result.stdout?.trim() || "hc label failed";
+    }
+    notify({ title: `Couldn't label the ${this.name} chief`, body: reason(failure), level: "warning" });
+  }
+
+  // A chief space that Herdr made from a started terminal's labels has no names: it gets the ones
+  // Start chief gives, when it holds only the chief.
+  async nameSpace(terminal, space, cx) {
+    for (let waited = 0; waited <= SETTLE_WAIT; waited += 500) {
+      const pane = panes().find((p) => p.terminal === terminal);
+      const found = pane && spaces().find((s) => s.id === space);
+      const tab = found?.tabs.find((t) => t.id === pane.tab);
+      if (tab) {
+        if (!found.named && found.tabs.length === 1 && tab.panes === 1) run("space.rename", { id: space, name: chiefSpaceName(this.name) });
+        if (!tab.named) run("tab.rename", { id: tab.id, name: "chief" });
+        return;
+      }
+      await cx.sleep(500);
+    }
+  }
+
+  // Takes back a chief that runs under the chief name; its space becomes the topic's chief space
+  // when it holds only the chief.
+  async adopt(term, cx) {
+    const machine = machineOf(term.address);
+    const id = onMachine(term.labels?.["herdr.space"], machine);
+    const topic = shared("desk.topics")?.groups?.find((g) => g.id === this.topic) ?? { id: this.topic, name: this.name };
+    const space = spaces().find((s) => s.id === id);
+    const alone = space && (isChiefSpace(space, topic, shared(CHIEF_SPACES)) || (space.tabs.length === 1 && space.tabs[0].panes === 1));
+    const last = shared(CHIEF_SESSIONS)?.[this.topic];
+    const record = chiefSession(term, last?.terminal === term.address ? last : null) ?? { agent: last?.agent, session: null, cwd: term.cwd ?? "" };
+    await this.claim(term.address, alone ? id : null, record, cx);
   }
 
   start(cx) {
@@ -257,7 +338,7 @@ export class ChiefStart {
         }
         // Else the machine's home, said outright: left out, Herdr would start in the focused pane's folder.
         if (!folder) folder = machine ? await exec("pwd", [], { on: machine }).then((r) => (r.code === 0 ? r.stdout.trim() : ""), () => "") : home();
-        await this.place(machine, folder, chiefArgv(agent, chiefBrief(this.name, text)), { agent: agent.key, session: null, cwd: folder });
+        await this.place(machine, folder, chiefArgv(agent, chiefBrief(this.name, text)), { agent: agent.key, session: null, cwd: folder }, cx);
         setShared(LAST, { key: agent.key, name: agent.name, icon: agent.icon, tint: agent.tint, run: agent.run });
         this.close();
       } catch (error) {
@@ -279,7 +360,7 @@ export class ChiefStart {
         const machine = machineOf(last.terminal);
         const agent = (await knownAgents({ on: machine })).find((a) => a.key === last.agent && a.installed);
         if (!agent) throw new Error(`${last.agent} isn't installed on ${machine ?? "this computer"}.`);
-        made = await this.place(machine, last.cwd, resumeArgv(agent, last, this.name), last);
+        made = await this.place(machine, last.cwd, resumeArgv(agent, last, this.name), { agent: last.agent, session: last.session, cwd: last.cwd }, cx);
         if (!(await this.settled(made.terminal, last.agent, cx))) throw new Error("it ended right away.");
         // Close only the finished chief's tab, when it contains just that terminal.
         const pane = panes().find((p) => p.terminal === last.terminal);
@@ -293,6 +374,8 @@ export class ChiefStart {
         if (made) {
           const tab = panes().find((p) => p.terminal === made.terminal)?.tab;
           if (tab) run("tab.close", { id: tab, confirmed: true });
+          // Without a tab yet, it would keep the chief name, unrecorded.
+          else await hc(["kill", made.terminal]).catch(() => {});
           const sessions = shared(CHIEF_SESSIONS);
           if (sessions?.[this.topic]?.terminal === made.terminal) setShared(CHIEF_SESSIONS, { ...sessions, [this.topic]: last });
         }

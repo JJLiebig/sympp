@@ -1,19 +1,21 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { registerHooks } from 'node:module';
-import { CHIEF_SESSIONS, chiefCheckouts, chiefFolders, chiefSession, chiefTerminalName } from './mods/sympp/chief.js';
+import { CHIEF_SESSIONS, CHIEF_SPACES, chiefCheckouts, chiefFolders, chiefSession, chiefTerminalName, claudeSessionOf } from './mods/sympp/chief.js';
 
 const hostModules = {
   'gpui-kit': 'export const div = null, svg = null, image = null;',
-  'gpui-base': 'export const h_flex = null, v_flex = null, InputState = null, Input = null, Button = null;',
+  'gpui-base': `export const h_flex = null, v_flex = null, Input = null, Button = null;
+    export const InputState = { new: () => ({ on() {}, focus() {} }) };`,
   herdr: `
     let host;
     export const useHost = (next) => { host = next; };
     export const exec = (...args) => host.exec(...args), hc = (args) => host.hc(args);
-    export const terminals = () => host.terminals, spaces = () => host.spaces;
+    export const terminals = () => host.terminals, spaces = () => host.spaces, panes = () => host.panes ?? [];
     export const shared = (key) => host.shared.get(key), setShared = (key, value) => host.shared.set(key, value);
-    export const layout = () => null, props = null, theme = null, panes = null, run = null,
-      closeOverlay = null, openOverlay = null, knownAgents = null, machines = null, home = null, settings = null;
+    export const run = (name, args) => host.runs?.push([name, args]), notify = (n) => host.notices?.push(n);
+    export const layout = () => null, props = () => ({}), closeOverlay = () => null, theme = null,
+      openOverlay = null, knownAgents = null, machines = null, home = null, settings = null;
   `,
 };
 const hooks = registerHooks({
@@ -40,6 +42,8 @@ test('chief terminal names fit Herdr even for long or punctuation-only topics', 
 });
 
 const shell = { key: 'shell', shell: true, agent: false };
+const cx = { sleep: async () => {}, notify() {}, timer: { after() {} }, focus_handle: () => ({}),
+  spawn(work) { this.work = work(this); return this.work; } };
 const chiefLabels = { 'sympp.role': 'chief', 'sympp.domain': 'Tools' };
 
 // Herdr rejects a name already in use on the machine and releases it once the holder ends.
@@ -75,7 +79,7 @@ async function replaceChief(terminals, { machine = null, last, closesSpace = fal
     },
   });
   const start = Object.assign(Object.create(ChiefStart.prototype), { topic: 'tools', name: 'Tools' });
-  await start.place(machine, '/work', ['codex'], { agent: 'codex', session: null, cwd: '/work' });
+  await start.place(machine, '/work', ['codex'], { agent: 'codex', session: null, cwd: '/work' }, cx);
   return terminals.find((t) => t.address === shared.get(CHIEF_SESSIONS).tools.terminal);
 }
 
@@ -118,6 +122,84 @@ test('relaunch keeps a shell that still has child processes before Herdr reports
   }
 });
 
+// Herdr started the chief, then its machine's slow disk failed the save and the reply.
+const lateReply = 'cannot start a terminal: terminal.run: registry persistence timed out; the operation may already have completed (check the terminal and disk before retrying)';
+const claude = { key: 'claude', agent: true };
+
+test('a launch Herdr reports failed after starting it becomes the chief, in its own chief space', async () => {
+  const terminals = [], launches = [], runs = [], labels = [];
+  const shared = new Map([[CHIEF_SESSIONS, {}], ['desk.topics', { groups: [{ id: 'kraken', name: 'Kraken', spaces: [] }] }]]);
+  const host = { terminals, shared, spaces: [], panes: [], runs, notices: [],
+    async hc([command, address, ...rest]) {
+      if (command === 'label') labels.push([address, ...rest]);
+      return { code: 0 };
+    },
+    async exec(_app, [, command, json]) {
+      launches.push(command);
+      const { terminal_name: name } = JSON.parse(json);
+      // The app never adds the space; it later shows the terminal by its labels, unnamed.
+      terminals.push({ address: 'jj/t5', state: 'live', name, labels: { 'herdr.space': 'sp9', 'herdr.tab': 'tb9' } });
+      host.spaces = [{ id: 'jj/sp9', name: 'repo', named: false, machine: 'jj', tabs: [{ id: 'jj/tb9', name: '1', named: false, panes: 1 }] }];
+      host.panes = [{ terminal: 'jj/t5', tab: 'jj/tb9' }];
+      return { code: 1, stdout: JSON.stringify({ error: lateReply }) };
+    },
+  };
+  useHost(host);
+  const start = Object.assign(Object.create(ChiefStart.prototype), { topic: 'kraken', name: 'Kraken' });
+  const made = await start.place('jj', '/work', ['claude'], { agent: 'claude', session: null, cwd: '/work' }, cx);
+  assert.deepEqual(launches, ['space.new'], 'one launch, no second chief');
+  assert.equal(made.terminal, 'jj/t5');
+  assert.deepEqual(labels, [['jj/t5', 'sympp.role=chief', 'sympp.domain=Kraken']]);
+  assert.equal(shared.get(CHIEF_SESSIONS).kraken.terminal, 'jj/t5');
+  assert.equal(shared.get(CHIEF_SPACES)['jj/sp9'], 'kraken');
+  assert.deepEqual(shared.get('desk.topics').groups[0].spaces, ['jj/sp9']);
+  assert.deepEqual(runs.filter(([name]) => name.endsWith('.rename')),
+    [['space.rename', { id: 'jj/sp9', name: 'Kraken chief' }], ['tab.rename', { id: 'jj/tb9', name: 'chief' }]]);
+});
+
+test('opening the mark takes back a running chief under the chief name instead of starting another', async () => {
+  const old = '11111111-1111-4111-8111-111111111111';
+  const chief = { address: 'jj/t7', state: 'live', name: 'kraken-chief', program: claude, cwd: '/work',
+    labels: { 'herdr.space': 'sp9' }, foreground: { pid: 30, argv: ['claude', '--resume', old] } };
+  const shared = new Map([[CHIEF_SESSIONS, { kraken: { terminal: 'jj/t1', agent: 'claude', session: old, cwd: '/work' } }],
+    ['desk.topics', { groups: [{ id: 'kraken', name: 'Kraken', spaces: [] }] }]]);
+  const launches = [], labels = [], runs = [];
+  useHost({ terminals: [{ address: 'jj/t1', state: 'finished' }, chief], shared, runs, notices: [],
+    spaces: [{ id: 'jj/sp9', name: 'work', named: false, machine: 'jj', tabs: [{ id: 'jj/tb9', name: '1', named: false, panes: 1 }] }],
+    panes: [{ terminal: 'jj/t7', tab: 'jj/tb9' }],
+    async hc([command, address, ...rest]) {
+      if (command === 'label') labels.push([address, ...rest]);
+      return { code: 0 };
+    },
+    async exec(_app, [, command]) { launches.push(command); return { code: 1, stdout: '{}' }; },
+  });
+  const view = new ChiefStart({ topic: 'kraken', name: 'Kraken' }, null, null, cx);
+  await cx.work;
+  assert.equal(view.phase, 'resuming');
+  assert.deepEqual(launches, [], 'nothing resumed or started');
+  assert.deepEqual(labels, [['jj/t7', 'sympp.role=chief', 'sympp.domain=Kraken']]);
+  assert.deepEqual(shared.get(CHIEF_SESSIONS).kraken, { terminal: 'jj/t7', agent: 'claude', session: old, cwd: '/work', pid: 30 });
+  assert.equal(shared.get(CHIEF_SPACES)['jj/sp9'], 'kraken');
+  assert.ok(runs.some(([name, args]) => name === 'pane.focus' && args.terminal === 'jj/t7'), 'the chief is shown');
+});
+
+test('a chief label that does not hold is retried, then said', async () => {
+  for (const holds of [false, true]) {
+    const notices = [];
+    let tries = 0;
+    useHost({ terminals: [], shared: new Map(), spaces: [], notices,
+      async hc([command]) {
+        if (command === 'label') { tries++; return { code: 1, stderr: 'registry persistence timed out; the operation may already have completed' }; }
+        return { code: 0, stdout: JSON.stringify({ labels: holds ? { 'sympp.role': 'chief', 'sympp.domain': 'Kraken' } : {} }) };
+      },
+    });
+    const start = Object.assign(Object.create(ChiefStart.prototype), { topic: 'kraken', name: 'Kraken' });
+    await start.label('jj/t5', cx);
+    assert.equal(tries, holds ? 1 : 3);
+    assert.equal(notices.length, holds ? 0 : 1, holds ? 'labels Herdr applied before a slow save count' : 'a failure is said');
+  }
+});
+
 const factory = { machine: 'build', root: '/srv/ana/Code' };
 const checkout = (folder, machine = null) => ({ folder, machine });
 
@@ -143,6 +225,19 @@ test('an unreported Claude conversation cannot resume from a bridge ID or a fork
     labels: { 'sympp.session_id': '22222222-2222-4222-8222-222222222222' },
     foreground: { pid: 20, argv: ['claude', '--resume', source, '--fork-session'] } };
   assert.equal(chiefSession(term).session, null);
+});
+
+test("Claude's current conversation outlives launch arguments that name the one before /clear", () => {
+  const launched = '11111111-1111-4111-8111-111111111111';
+  const current = '22222222-2222-4222-8222-222222222222';
+  const term = { address: 'jj/t1', state: 'live', program: claude, foreground: { pid: 20, argv: ['claude', '--resume', launched] } };
+  const file = JSON.stringify({ pid: 20, sessionId: current });
+  assert.equal(claudeSessionOf(file, 21), null, "another process's file says nothing");
+  const read = chiefSession(term, chiefSession(term), null, claudeSessionOf(file, 20));
+  assert.equal(read.session, current);
+  assert.equal(chiefSession(term, read).session, current, 'the next snapshot still has the launch arguments');
+  const replacement = { ...term, foreground: { pid: 21, argv: ['claude'] } };
+  assert.equal(chiefSession(replacement, read).session, null, 'a new process does not inherit it');
 });
 
 test('a resumed Codex chief takes its conversation from the session positional', () => {
