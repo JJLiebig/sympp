@@ -9,22 +9,32 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.Wakes do
   alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorkPackage
   alias SymphonyElixir.SymphonyPlusPlus.WorkRequests.{BlockerObservations, DeliveryBoard, Phase, WorkRequest}
 
+  # Terminal input can interrupt agents during compaction.
+  @pr_wakes_enabled false
+
   @type vacancy :: {String.t(), String.t(), String.t()}
   @type mark :: nil | :unresolved | {:merge, String.t(), String.t()}
   @type notice :: {String.t(), String.t(), mark()}
   @type batch :: {:owners, [notice()]} | {:vacancies, [vacancy()]}
 
-  @doc "One owner notice per blocker transition. The transition is already stored."
+  @doc "Owner notices for already stored blocker transitions."
   @spec blocker_notices([BlockerObservations.transition()]) :: [notice()]
-  def blocker_notices(changes), do: for({id, target, state} <- changes, do: {id, "#{target["id"]} #{state}. #{action(state)}", nil})
+  def blocker_notices(changes) do
+    for {id, target, state} <- changes,
+        @pr_wakes_enabled or state != "cleared",
+        do: {id, "#{target["id"]} #{state}. #{action(state)}", nil}
+  end
 
   @doc """
-  Notices for merge-eligible packages on a head not yet announced and for
-  WorkRequests that entered `unresolved`. Each is marked only when it is sent,
-  so an owner who is missing or unreachable now hears once they can.
+  Notices for WorkRequests that entered `unresolved` and, when enabled,
+  merge-eligible packages on a head not yet announced. Each is marked only when
+  it is sent, so an owner who is missing or unreachable now hears once they can.
   """
   @spec owner_notices(module()) :: [notice()]
-  def owner_notices(repo), do: merge_notices(repo) ++ unresolved_notices(repo)
+  def owner_notices(repo) do
+    merges = if @pr_wakes_enabled, do: merge_notices(repo), else: []
+    merges ++ unresolved_notices(repo)
+  end
 
   defp merge_notices(repo) do
     requests =
