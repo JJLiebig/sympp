@@ -3,6 +3,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequestDecisionsTest do
 
   alias Ecto.Adapters.SQL
   alias SymphonyElixir.SymphonyPlusPlus.Repo
+  alias SymphonyElixir.SymphonyPlusPlus.WorkRequests.DecisionFeedback
   alias SymphonyElixir.SymphonyPlusPlus.WorkRequests.DecisionLogEntry
   alias SymphonyElixir.SymphonyPlusPlus.WorkRequests.Repository
   alias SymphonyElixir.SymphonyPlusPlus.WorkRequests.WorkRequest
@@ -85,6 +86,20 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequestDecisionsTest do
 
     assert {:error, {:constraint_failed, "foreign_key"}} =
              Repository.record_decision(repo, "WR-MISSING", decision_attrs(id: "WRD-MISSING-PARENT"))
+  end
+
+  test "an archived WorkRequest's flagged decisions leave review until it is restored", %{repo: repo} do
+    work_request = create_work_request!(repo)
+    attrs = Map.merge(decision_attrs(id: "WRD-ARCHIVED"), DecisionFeedback.record_attrs(true))
+    assert {:ok, _decision} = Repository.record_decision(repo, work_request.id, attrs)
+    assert %{} = review = DecisionFeedback.to_review(repo, [work_request.id])
+    assert [%DecisionLogEntry{id: "WRD-ARCHIVED"}] = review[work_request.id]
+
+    repo.update!(Ecto.Changeset.change(work_request, archived_at: DateTime.utc_now(:microsecond)))
+    assert DecisionFeedback.to_review(repo, [work_request.id]) == %{}
+
+    repo.update!(Ecto.Changeset.change(repo.get!(WorkRequest, work_request.id), archived_at: nil))
+    assert [%DecisionLogEntry{id: "WRD-ARCHIVED"}] = DecisionFeedback.to_review(repo, [work_request.id])[work_request.id]
   end
 
   test "retries repeated sequence conflicts and database busy responses" do
