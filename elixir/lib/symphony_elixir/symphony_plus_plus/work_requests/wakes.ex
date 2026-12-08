@@ -9,9 +9,6 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.Wakes do
   alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorkPackage
   alias SymphonyElixir.SymphonyPlusPlus.WorkRequests.{BlockerObservations, DeliveryBoard, Phase, WorkRequest}
 
-  # Terminal input can interrupt agents during compaction.
-  @pr_wakes_enabled false
-
   @type vacancy :: {String.t(), String.t(), String.t()}
   @type mark :: nil | :unresolved | {:merge, String.t(), String.t()}
   @type notice :: {String.t(), String.t(), mark()}
@@ -20,8 +17,10 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.Wakes do
   @doc "Owner notices for already stored blocker transitions."
   @spec blocker_notices([BlockerObservations.transition()]) :: [notice()]
   def blocker_notices(changes) do
+    include_cleared? = pr_wakes_enabled?()
+
     for {id, target, state} <- changes,
-        @pr_wakes_enabled or state != "cleared",
+        include_cleared? or state != "cleared",
         do: {id, "#{target["id"]} #{state}. #{action(state)}", nil}
   end
 
@@ -32,9 +31,12 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.Wakes do
   """
   @spec owner_notices(module()) :: [notice()]
   def owner_notices(repo) do
-    merges = if @pr_wakes_enabled, do: merge_notices(repo), else: []
+    merges = if pr_wakes_enabled?(), do: merge_notices(repo), else: []
     merges ++ unresolved_notices(repo)
   end
+
+  # Terminal input can interrupt agents during compaction.
+  defp pr_wakes_enabled?, do: Application.get_env(:symphony_elixir, :sympp_pr_wakes_enabled, false) == true
 
   defp merge_notices(repo) do
     requests =
