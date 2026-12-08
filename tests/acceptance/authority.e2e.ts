@@ -189,7 +189,7 @@ test('ownership lets every terminal read any request but refuses writes to anoth
   ] as const) {
     const refused = await orchestrator.reject(name, args, 'owned_by_other_terminal');
     expect(refused.owner.address).toBe(peer.address);
-    expect(refused.next_action).toBe(`ask ${peer.address}, or wait until it finishes`);
+    expect(refused.next_action).toContain('ask a chief to call release_work_request');
   }
   await orchestrator.reject('sync_pr', { work_request_id: own, work_package_id: otherWp }, 'not_found');
   await orchestrator.reject('dispatch_work_package', { work_request_id: own, work_package_id: 'missing-package' }, 'not_found');
@@ -212,6 +212,29 @@ test('ownership lets every terminal read any request but refuses writes to anoth
   expect(unchanged.work_packages[0].status).toBe('planned');
   expect(unchanged.asks.map((entry: any) => entry.id)).toContain(question.id);
   await peer.call('dispatch_work_package', { work_package_id: otherWp });
+
+  const takeover = { work_request_id: other, brief: 'Replacement orchestrator takes over' };
+  await orchestrator.reject('release_work_request', { work_request_id: other }, 'chief_only');
+  await orchestrator.reject('set_report', takeover, 'owned_by_other_terminal');
+  expect(await chief.call('release_work_request', { work_request_id: other })).toMatchObject({
+    work_request_id: other, released: { address: peer.address, liveness: 'finished' }, finish_reason: 'chief_ownership_released',
+  });
+  expect((await chief.call('sympp.health')).caller.owns).toEqual([]);
+  await chief.reject('release_work_request', { work_request_id: other }, 'not_owned');
+  await orchestrator.call('set_report', takeover);
+  expect((await peer.reject('set_report', takeover, 'owned_by_other_terminal')).owner.address).toBe(orchestrator.address);
+
+  const db = new DatabaseSync(factory.database, { readOnly: true });
+  try {
+    expect(db.prepare("SELECT finish_reason FROM sympp_worked_on WHERE subject_id = ? AND state = 'finished'").get(other))
+      .toMatchObject({ finish_reason: 'chief_ownership_released' });
+    const audits = db.prepare(`SELECT actor_id, actor_role, actor_source, action, json_extract(tool_metadata, '$.name') AS tool
+      FROM sympp_operator_audit_events WHERE target_work_request_id = ?`).all(other);
+    expect(audits).toEqual([{
+      actor_id: `acceptance-core/${chief.terminal}`, actor_role: 'chief', actor_source: 'mcp',
+      action: 'dangerous_override', tool: 'release_work_request',
+    }]);
+  } finally { db.close(); }
 
   const secondary = await factory.client();
   await secondary.request('Secondary repository reader', 'integration', 'example/client');

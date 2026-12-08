@@ -36,7 +36,6 @@ test('competing terminals end with one owner, Release hands over and ownership s
   const refused = results[1 - won].error.data;
   expect(refused.code).toBe('owned_by_other_terminal');
   expect(refused.owner.address).toBe(winner.address);
-  expect(refused.next_action).toBe(`ask ${winner.address}, or wait until it finishes`);
   expect((await winner.call('read_work_request', { work_request_id: request })).work_request.operator_report.brief.text).toBe(`Contender ${won}`);
   // The pane label follows the owner-gated write, never a read.
   const write = await winner.raw({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: winner.toolParams('set_report', { work_request_id: request, eta: 'Soon' }) });
@@ -330,7 +329,6 @@ coreTest('ownership follows the factory core: a live owner keeps its request and
   const successor = await core.client();
   const early = await successor.reject('set_report', { work_request_id: request, brief: 'Too early' }, 'owned_by_other_terminal');
   expect(early.owner).toMatchObject({ address: owner.address, status_state: 'idle' });
-  expect(early.next_action).toBe(`ask ${owner.address}, or wait until it finishes`);
   // A clean bridge detach does not end ownership while the core still sees the terminal live.
   const leases = new Client(await core.factory.endpoint, core.factory.receipt);
   const lease = (action: string) => leases.raw({ client_id: 'owner-bridge', action, terminal: { core_id: core.host.id, terminal_id: owner.terminal } }, {}, 'POST', '/mcp/client-lease');

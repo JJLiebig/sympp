@@ -7,6 +7,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.OperatorAudit do
 
   alias SymphonyElixir.SymphonyPlusPlus.Id
   alias SymphonyElixir.SymphonyPlusPlus.OperatorAudit.Target
+  alias SymphonyElixir.SymphonyPlusPlus.Ownership.Terminal
   alias SymphonyElixir.SymphonyPlusPlus.Planning.Redactor
 
   @primary_key {:id, :string, autogenerate: false}
@@ -51,15 +52,28 @@ defmodule SymphonyElixir.SymphonyPlusPlus.OperatorAudit do
   @spec append(module(), atom(), Target.t(), map(), map()) :: {:ok, t()} | {:error, Ecto.Changeset.t()}
   def append(repo, action, %Target{} = target, request_metadata, tool_metadata)
       when is_atom(repo) and is_atom(action) and is_map(request_metadata) and is_map(tool_metadata) do
-    repo.insert(changeset(action, target, request_metadata, tool_metadata))
+    action
+    |> attrs(target)
+    |> attrs(request_metadata, tool_metadata)
+    |> insert(repo)
   end
 
-  defp changeset(action, target, request_metadata, tool_metadata) do
-    attrs =
-      action
-      |> attrs(target)
-      |> attrs(request_metadata, tool_metadata)
-      |> redact_attrs()
+  @spec append_chief_release(module(), String.t(), Terminal.t()) :: {:ok, t()} | {:error, Ecto.Changeset.t()}
+  def append_chief_release(repo, work_request_id, %Terminal{role: "chief"} = terminal) do
+    :dangerous_override
+    |> attrs(Target.work_request(work_request_id))
+    |> Map.merge(%{
+      "actor_id" => terminal.key,
+      "actor_role" => terminal.role,
+      "actor_source" => "mcp",
+      "reason" => "chief_ownership_released"
+    })
+    |> attrs(%{method: "tools/call"}, %{name: "release_work_request"})
+    |> insert(repo)
+  end
+
+  defp insert(attrs, repo) do
+    attrs = redact_attrs(attrs)
 
     %__MODULE__{}
     |> cast(attrs, [
@@ -90,6 +104,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.OperatorAudit do
       :tool_metadata,
       :created_at
     ])
+    |> repo.insert()
   end
 
   defp attrs(action, %Target{} = target) do

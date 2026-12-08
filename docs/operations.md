@@ -37,8 +37,8 @@ you last looked, and each figure on it takes you to the goals behind it.
 
 Each goal is worked on by at most one Herdr terminal. The board API reports that
 terminal and whether it is live, unknown or finished; if an owner crashed on a
-machine the factory can't see, release it with the operator Release route so
-another terminal can take the goal. See
+machine the factory can't see, any chief can call `release_work_request`.
+The next owner-gated write takes the goal. See
 [worked on by](operator-board-api.md#worked-on-by).
 
 On a phone, or any screen up to 640 px wide, the board has two tabs at the
