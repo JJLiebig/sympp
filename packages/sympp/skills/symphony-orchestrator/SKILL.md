@@ -138,8 +138,8 @@ It moves the package to `ready` and back, and records the merge. Read the board
 and act on each package's `next_action`: `run_launch_line`, `inspect_worker`
 (the worker exited, or sits idle with failures), `merge_pr`.
 
-Call `sync_pr` only to attach a PR the factory can't find, such as a fork or
-upstream PR (`url`).
+Pass the PR's `url` to `sync_pr` to attach a PR the factory can't find, such as a
+fork or upstream PR, or to refresh an attached PR on demand.
 
 Override CI (`sync_pr` with `ci_override`) only when it's busy, stuck or
 irrelevant to the change, and say why.
@@ -155,10 +155,10 @@ Never restart a whole review because `main` moved.
 
 You own the WorkRequest through delivery: verify the reviewed head against
 acceptance and merge when the board marks it eligible, keeping independent
-packages moving while a PR waits. The factory wakes you when a PR is ready to
-merge, a blocker clears or becomes impossible, or the WorkRequest goes
-Unresolved, so end your turn while waiting. Keep watching DEV only when
-acceptance needs DEV and nothing will wake you.
+packages moving while a PR waits. Check the board for merge eligibility and
+cleared blockers. Use `sync_pr` with the PR URL when you need a fresh read.
+The factory wakes you when a blocker becomes impossible or the WorkRequest goes
+Unresolved.
 
 Check DEV only when acceptance needs the running feature. Track production
 rollout separately, outside WorkRequest acceptance, blockers and holds.

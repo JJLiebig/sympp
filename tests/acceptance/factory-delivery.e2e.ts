@@ -597,7 +597,7 @@ test('orchestrator integration holds gate a ready PR without reopening work or c
   expect(await blockerActive(orchestrator, wp)).toBe(false);
 });
 
-test('the watcher wakes a busy orchestrator once for merged and closed PR blockers', async ({ watched: { factory, provider, restart } }) => {
+test('the watcher clears merged PR blockers and wakes a busy orchestrator for impossible blockers', async ({ watched: { factory, provider, restart } }) => {
   const orchestrator = await factory.client();
   provider.terminal({ address: orchestrator.terminal!, state: 'live', status: 'working' });
   const request = await orchestrator.request('External prerequisites');
@@ -639,7 +639,7 @@ test('the watcher wakes a busy orchestrator once for merged and closed PR blocke
   await restored.tick('sweep');
   const wake = [
     '--raw', orchestrator.terminal,
-    `<sympp> ${request} example/client#971 cleared. Dispatch. | ${request} example/client#972 impossible. Replan. | ${request} example/client#974 impossible. Replan.</sympp>`,
+    `<sympp> ${request} example/client#972 impossible. Replan. | ${request} example/client#974 impossible. Replan.</sympp>`,
   ];
   expect(provider.sent).toEqual([wake]);
   expect(await blockerActive(reader, wp)).toBe(false);
@@ -696,7 +696,7 @@ test('the watcher wakes a busy orchestrator once for merged and closed PR blocke
   expect(provider.sent).toEqual([wake, replan]);
 });
 
-test('a package plan edge wakes the orchestrator when its prerequisite delivers', async ({ watched: { factory, provider } }) => {
+test('a package plan edge clears when its prerequisite delivers', async ({ watched: { factory } }) => {
   const orchestrator = await factory.client();
   const request = await orchestrator.request('Package prerequisite');
   const [prerequisite, dependent] = await orchestrator.addPackages([contract('Prerequisite'), contract('Dependent work')]);
@@ -706,46 +706,7 @@ test('a package plan edge wakes the orchestrator when its prerequisite delivers'
   expect(blocker.blocker.state).toBe('waiting');
   await close(orchestrator, prerequisite);
   await factory.tick('sweep');
-  expect(provider.sent).toEqual([
-    ['--raw', orchestrator.terminal, `<sympp> ${request} ${prerequisite} cleared. Dispatch.</sympp>`],
-  ]);
   expect((await orchestrator.call('dispatch_work_package', { work_package_id: dependent })).work_package.id).toBe(dependent);
-});
-
-test('the watcher wakes a busy owning orchestrator once per merge-ready head, after the core is reachable', async ({ watched: { factory, provider, restart } }) => {
-  const orchestrator = await factory.client();
-  provider.terminal({ address: orchestrator.terminal!, state: 'live', status: 'working' });
-  const request = await orchestrator.request('Merge wakes');
-  const [wp] = await orchestrator.addPackages([contract('Ready change', { branch_pattern: 'feature/delivery-911' })]);
-  await orchestrator.call('dispatch_work_package', { work_package_id: wp });
-  const merge = (sha: string) => ['--raw', orchestrator.terminal, `<sympp> ${request} ${wp} example/service#911 ready at ${sha.slice(0, 7)}. Merge.</sympp>`];
-  provider.set(911, pr(911, head('a'), { statusCheckRollup: [{ name: 'required', status: 'IN_PROGRESS', conclusion: null }] }));
-  await factory.tick('sweep');
-  expect((await row(orchestrator, request, wp)).status).toBe('dispatched');
-  expect(provider.sent).toEqual([]);
-
-  const core = provider.core;
-  provider.core = null;
-  provider.set(911, pr(911, head('a')));
-  await factory.tick('sweep');
-  expect((await row(orchestrator, request, wp)).merge_eligibility.eligible).toBe(true);
-  expect(provider.sent).toEqual([]);
-  provider.core = core;
-  await factory.tick('sweep');
-  expect(provider.sent).toEqual([merge(head('a'))]);
-
-  const restarted = await restart();
-  const reader = await restarted.client(orchestrator.terminal);
-  await restarted.tick('sweep');
-  await restarted.tick('sweep');
-  expect(provider.sent).toEqual([merge(head('a'))]);
-
-  provider.set(911, pr(911, head('b')));
-  await restarted.tick('sweep');
-  await restarted.tick('sweep');
-  expect((await row(reader, request, wp)).status).toBe('ready');
-  await restarted.tick('sweep');
-  expect(provider.sent).toEqual([merge(head('a')), merge(head('b'))]);
 });
 
 test('the watcher wakes the owning orchestrator once per entry into unresolved, and only once someone owns it', async ({ watched: { factory, provider, restart } }) => {

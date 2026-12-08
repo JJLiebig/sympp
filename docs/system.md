@@ -232,6 +232,9 @@ erase it). Otherwise `sync_pr` with `ci_override`
 reports nothing; the override is stored on the package for that head, shows on
 both boards as `ci_override`, and a new head clears it. Failing CI is never
 overridden.
+Check the board for merge eligibility and cleared dependencies. Pass the PR URL
+to `sync_pr` for an on-demand refresh. The Observer sends terminal notices
+for blockers that become impossible and for WorkRequests that become unresolved.
 Terminal packages have no pending merge next action. WorkRequest reads expose
 the derived `phase`, plus `next_action` when the operator has to act
 (`complete_or_archive` for `unresolved`, `restore` for `archived`). Native Herdr
