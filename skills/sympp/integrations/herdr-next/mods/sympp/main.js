@@ -763,7 +763,7 @@ export default class Lens extends View {
     reads.set(topic, read);
     const core = () => hc(["get", address, "--json"]).then((result) => (result.code === 0 ? JSON.parse(result.stdout) : null));
     // Without the file (another config folder), a Claude conversation herdr-core reports still counts.
-    const reply = claude ? claudeSession(address, pid).then(async (id) => {
+    const reply = claude ? claudeSession(address, pid).catch(() => null).then(async (id) => {
       if (id) return id;
       const saved = await core();
       return saved?.resume_session ? saved : null;
