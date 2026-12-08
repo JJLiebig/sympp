@@ -30,6 +30,7 @@ defmodule SymphonyElixirWeb.SymppDashboardApiController do
   alias SymphonyElixirWeb.SymppDashboardAPI.LocalOperatorDashboard
 
   @dangerous_local_operator_actions [:dangerous_override, :dangerous_delete]
+  @immediate_operator_tools [:operator_release_work_request, :operator_clear_work_package_blocker]
 
   @spec local_operator_browser?(Conn.t()) :: boolean()
   def local_operator_browser?(%Conn{} = conn) do
@@ -780,7 +781,8 @@ defmodule SymphonyElixirWeb.SymppDashboardApiController do
   defp local_operator_response(repo, conn, action, %Target{} = target, tool_name, fun)
        when action in @dangerous_local_operator_actions do
     audit = fn -> OperatorAudit.append(repo, action, target, operator_request_metadata(conn), operator_tool_metadata(tool_name)) end
-    {result, invalidated?} = DashboardPubSub.coalesce_changed(fn -> commit_operator_action(repo, fun, audit) end)
+    mode = if tool_name in @immediate_operator_tools, do: :immediate, else: :deferred
+    {result, invalidated?} = DashboardPubSub.coalesce_changed(fn -> commit_operator_action(repo, fun, audit, mode) end)
 
     with {:ok, result} <- result do
       repo
@@ -794,7 +796,7 @@ defmodule SymphonyElixirWeb.SymppDashboardApiController do
     finalize_local_operator_result(result, action, invalidated?)
   end
 
-  defp commit_operator_action(repo, fun, audit) do
+  defp commit_operator_action(repo, fun, audit, mode) do
     repo.transact(
       fn ->
         with {:ok, result} <- fun.(repo),
@@ -802,7 +804,7 @@ defmodule SymphonyElixirWeb.SymppDashboardApiController do
           {:ok, result}
         end
       end,
-      mode: :immediate
+      mode: mode
     )
   end
 

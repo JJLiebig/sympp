@@ -175,9 +175,8 @@ defmodule SymphonyElixir.SymphonyPlusPlus.DashboardApiTest do
     owner = operator_test_terminal("owner")
     assert {:ok, original, :acquired} = Ownership.acquire(repo, request_id, owner)
     parent = self()
-    old_core = Application.fetch_env(:symphony_elixir, :sympp_herdr_core)
 
-    Application.put_env(:symphony_elixir, :sympp_herdr_core, fn ->
+    test_herdr_core(fn ->
       case Process.get(:owner_confirmation) do
         :first_check ->
           Process.put(:owner_confirmation, :confirm)
@@ -194,13 +193,6 @@ defmodule SymphonyElixir.SymphonyPlusPlus.DashboardApiTest do
       {:ok, %{core_id: owner.core_id, terminals: %{}}}
     end)
 
-    on_exit(fn ->
-      case old_core do
-        {:ok, value} -> Application.put_env(:symphony_elixir, :sympp_herdr_core, value)
-        :error -> Application.delete_env(:symphony_elixir, :sympp_herdr_core)
-      end
-    end)
-
     contender =
       Task.async(fn ->
         Process.put(:owner_confirmation, :first_check)
@@ -210,19 +202,25 @@ defmodule SymphonyElixir.SymphonyPlusPlus.DashboardApiTest do
     contender_pid = contender.pid
     assert_receive {:confirming_owner, ^contender_pid}, 1_000
 
-    try do
-      body = json_response(post(local_operator_conn(), release_path(request_id), %{}), 200)
-      assert body["released"]["address"] == "owner"
-      assert repo.get!(WorkedOn, original.id).finish_reason == "released_by_operator"
-      # Reacquisition by the same terminal creates a different ownership row.
-      assert {:ok, replacement, :acquired} = Ownership.acquire(repo, request_id, owner)
-      refute replacement.id == original.id
-      send(contender_pid, :finish_confirmation)
-      assert {:error, {:owned_by_other_terminal, %{"address" => "owner"}}} = Task.await(contender)
-      assert Ownership.owner(repo, request_id).id == replacement.id
-    after
-      send(contender_pid, :finish_confirmation)
-    end
+    replacement =
+      try do
+        body = json_response(post(local_operator_conn(), release_path(request_id), %{}), 200)
+        assert body["released"]["address"] == "owner"
+        assert repo.get!(WorkedOn, original.id).finish_reason == "released_by_operator"
+        # Reacquisition by the same terminal creates a different ownership row.
+        assert {:ok, replacement, :acquired} = Ownership.acquire(repo, request_id, owner)
+        refute replacement.id == original.id
+        replacement
+      rescue
+        error ->
+          send(contender_pid, :finish_confirmation)
+          Task.await(contender)
+          reraise error, __STACKTRACE__
+      end
+
+    send(contender_pid, :finish_confirmation)
+    assert {:error, {:owned_by_other_terminal, %{"address" => "owner"}}} = Task.await(contender)
+    assert Ownership.owner(repo, request_id).id == replacement.id
   end
 
   test "a locked Release returns a retryable refusal and commits the audit only on success", %{repo: repo, database_path: database_path} do
@@ -260,6 +258,26 @@ defmodule SymphonyElixir.SymphonyPlusPlus.DashboardApiTest do
     assert is_nil(Ownership.owner(repo, request_id))
     assert %{"error" => %{"code" => "not_owned"}} = json_response(post(local_operator_conn(), path, %{}), 409)
     assert [%OperatorAudit{target_id: ^request_id, tool_metadata: %{"name" => "operator_release_work_request"}}] = repo.all(OperatorAudit)
+  end
+
+  test "SQLite contention in post-save retention does not refuse a committed settings update", %{repo: repo} do
+    ended_at = ~U[2020-01-01 00:00:00.000000Z]
+    card = repo.insert!(%Card{id: "expired-card", terminal_key: "other-core/t1", state: "dismissed", ended_at: ended_at, observed_at: ended_at})
+    settings_id = OperatorSettings.settings_id()
+
+    test_herdr_core(fn ->
+      # Advance the WAL on a second connection while retention holds its read
+      # snapshot. Its attempted delete then hits SQLITE_BUSY_SNAPSHOT.
+      writer = Task.async(fn -> repo.query!("UPDATE sympp_cards SET title = ? WHERE id = ?", ["Concurrent update", card.id]) end)
+      assert %{num_rows: 1} = Task.await(writer)
+      {:ok, %{core_id: "factory-core", terminals: %{}}}
+    end)
+
+    response = post(local_operator_conn(), "/api/v1/sympp/operator/settings", %{"card_retention_days" => 14})
+    assert %{"ok" => true, "settings" => %{"card_retention_days" => 14}} = json_response(response, 200)
+    assert repo.get!(OperatorSettings, settings_id).card_retention_days == 14
+    assert repo.get!(Card, card.id).title == "Concurrent update"
+    assert [%OperatorAudit{tool_metadata: %{"name" => "operator_update_settings"}}] = repo.all(OperatorAudit)
   end
 
   test "an unchanged web board receives delivery completion and releases its connection on close" do
@@ -487,6 +505,18 @@ defmodule SymphonyElixir.SymphonyPlusPlus.DashboardApiTest do
   defp operator_test_terminal(address) do
     core_id = "release-test"
     %Terminal{key: Terminal.key(core_id, address), core_id: core_id, address: address, display_address: address, role: "orchestrator"}
+  end
+
+  defp test_herdr_core(fun) do
+    old_core = Application.fetch_env(:symphony_elixir, :sympp_herdr_core)
+    Application.put_env(:symphony_elixir, :sympp_herdr_core, fun)
+
+    on_exit(fn ->
+      case old_core do
+        {:ok, value} -> Application.put_env(:symphony_elixir, :sympp_herdr_core, value)
+        :error -> Application.delete_env(:symphony_elixir, :sympp_herdr_core)
+      end
+    end)
   end
 
   defp local_operator_conn do

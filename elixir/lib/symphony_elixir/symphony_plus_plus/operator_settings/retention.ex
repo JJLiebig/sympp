@@ -37,6 +37,8 @@ defmodule SymphonyElixir.SymphonyPlusPlus.OperatorSettings.Retention do
   @spec run(module(), Settings.t(), keyword()) :: :ok | {:error, term()}
   def run(repo, %Settings{} = settings, opts \\ []) do
     RetentionThrottle.run(repo, settings, &run_pass(repo, settings, &1), opts)
+  rescue
+    error in [DBConnection.ConnectionError, Exqlite.Error] -> {:error, error}
   end
 
   defp run_pass(repo, settings, now) do
