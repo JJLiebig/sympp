@@ -92,7 +92,6 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorktreeCleanupQueue do
     Enum.reduce_while(work_packages, :ok, fn work_package, :ok ->
       case enqueue.(work_package) do
         :ok -> {:cont, :ok}
-        :ignored -> {:cont, :ok}
         {:error, reason} -> {:halt, {:error, reason}}
       end
     end)
