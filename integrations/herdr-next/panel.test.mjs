@@ -21,12 +21,15 @@ const hostModules = {
     export const setShared = (key, value) => values.set(key, value);
     export const setAppHome = (path) => { homePath = path; };
     export const appHome = () => homePath;
-    export const spaces = () => [], panes = () => [], terminals = () => [];
+    let host = {};
+    export const useHost = (next) => { host = next; };
+    export const spaces = () => [], panes = () => [], terminals = () => host.terminals ?? [];
+    export const exec = (...args) => host.exec(...args);
     export const window = () => ({ active: true });
     export const hc = async () => ({ stdout: '{}' });
-    export const props = null, theme = null, focused = null, notify = null, run = null, exec = null,
+    export const props = null, theme = null, focused = null, notify = null, run = null,
       watchFolder = null, closeOverlay = null, openOverlay = null, knownAgents = null,
-      machines = null, home = null, layout = null, settings = null;
+      machines = null, home = null, readTextFile = null, layout = null, settings = null;
   `,
 };
 const hooks = registerHooks({
@@ -36,7 +39,7 @@ const hooks = registerHooks({
   },
 });
 const { default: Lens } = await import('./mods/sympp/main.js');
-const { setAppHome } = await import('herdr');
+const { setAppHome, useHost, shared, setShared } = await import('herdr');
 hooks.deregister();
 
 class BoardView extends Lens {
@@ -520,4 +523,23 @@ test('folded tasks stay folded in the next view, and Collapse all covers tasks f
   assert.equal(next.view.folded('wr-cross'), true);
   next.view.foldAll(false, next.cx);
   assert.equal(open(props).view.folded('wr-cross'), false);
+});
+
+test("the panel keeps a Claude chief's conversation from its process file, not its launch arguments", async () => {
+  const launched = '11111111-1111-4111-8111-111111111111';
+  const current = '22222222-2222-4222-8222-222222222222';
+  const chief = { address: 'jj/t5', state: 'live', program: { key: 'claude', agent: true },
+    foreground: { pid: 40, cwd: '/work', argv: ['claude', '--resume', launched] } };
+  const reads = [];
+  useHost({ terminals: [chief], async exec(command, args, options) {
+    reads.push([command, args.at(-1), options.on]);
+    return { code: 0, stdout: JSON.stringify({ pid: 40, sessionId: current }) };
+  } });
+  setShared('sympp.chief.sessions', { kraken: { terminal: 'jj/t5', agent: 'claude', session: launched, cwd: '/work', pid: 40 } });
+  new BoardView().readSession('kraken', shared('sympp.chief.sessions').kraken, Date.now());
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(reads, [['sh', 'sessions/40.json', 'jj']]);
+  assert.equal(shared('sympp.chief.sessions').kraken.session, current);
+  useHost({});
+  setShared('sympp.chief.sessions', null);
 });

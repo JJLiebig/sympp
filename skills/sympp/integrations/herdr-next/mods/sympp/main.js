@@ -31,7 +31,7 @@
 import { View } from "gpui-kit";
 import { v_flex, InputState, TextareaState } from "gpui-base";
 import * as fs from "fs/promises";
-import { props, theme, shared, setShared, spaces, panes, terminals, focused, notify, run, window as appWindow, exec, hc, appHome, watchFolder } from "herdr";
+import { props, theme, shared, setShared, spaces, panes, terminals, focused, notify, run, window as appWindow, exec, hc, home, appHome, readTextFile, watchFolder } from "herdr";
 import * as M from "./model.js";
 import * as L from "./levels.js";
 import * as J from "./job.js";
@@ -47,7 +47,7 @@ import * as O from "./overview.js";
 import * as Lv from "./scopeview.js";
 import { studioView } from "./studioview.js";
 import { ChiefStart, ChiefMenu } from "./chiefview.js";
-import { CHIEF_SESSIONS, CHIEF_SPACES, canResumeAgent, chiefSession, recordedChief } from "./chief.js";
+import { CHIEF_SESSIONS, CHIEF_SPACES, canResumeAgent, chiefSession, claudeSessionOf, machineOf, recordedChief } from "./chief.js";
 
 const TICK = 5000;
 const REPAINT = 30000;
@@ -65,7 +65,20 @@ const DASHBOARD = "sympp.dashboard_url";
 // terminal }] }, terminal only while its agent runs or Start chief is in its starting grace.
 const CHIEFS = "sympp.chiefs";
 // Read sooner until the core confirms the session. Launch arguments can name an older conversation.
+// Claude Code's file is always read sooner: /clear can replace its conversation at any time.
 const SESSION_READ = [10e3, 60e3];
+
+// The conversation a running Claude Code has open, from its file on the chief's machine.
+function claudeSession(address, pid) {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return Promise.resolve(null);
+  const machine = machineOf(address), file = `sessions/${pid}.json`;
+  const text = machine
+    ? exec("sh", ["-c", 'cat -- "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/$1"', "sh", file], { on: machine, timeout: 5000 })
+      .then((result) => (result.code === 0 ? result.stdout : null))
+    : readTextFile(`${home()}/.claude/${file}`);
+  return text.then((value) => (value ? claudeSessionOf(value, pid) : null));
+}
+
 const STAGES = ["build", "checks", "review", "merge"];
 const SWEEP = 60e3;
 // A copy starting sympp records when ("sympp.starting"); other copies leave it to that one meanwhile.
@@ -738,20 +751,29 @@ export default class Lens extends View {
     if (home) setShared("desk.topics", home);
   }
 
-  // Refresh the conversation from herdr-core. A pending reply belongs to the observed process;
-  // a replacement chief can take over before it arrives.
+  // Refresh the conversation: Claude Code's from its process file, which follows /clear, others'
+  // from herdr-core. A pending reply belongs to the observed process; a replacement chief can take
+  // over before it arrives. A failed read keeps what is known.
   readSession(topic, record, now) {
     const { terminal: address, agent, pid, session, native } = record;
+    const claude = agent === "claude";
     const reads = (this.sessionReads ??= new Map()), previous = reads.get(topic);
-    if (previous?.address === address && previous.agent === agent && previous.pid === pid && now - previous.at < SESSION_READ[native && session ? 1 : 0]) return;
+    if (previous?.address === address && previous.agent === agent && previous.pid === pid && now - previous.at < SESSION_READ[!claude && native && session ? 1 : 0]) return;
     const read = { address, agent, pid, at: now };
     reads.set(topic, read);
-    hc(["get", address, "--json"]).then((result) => {
-      if (result.code !== 0 || reads.get(topic) !== read) return;
+    const core = () => hc(["get", address, "--json"]).then((result) => (result.code === 0 ? JSON.parse(result.stdout) : null));
+    // Without the file (another config folder), a Claude conversation herdr-core reports still counts.
+    const reply = claude ? claudeSession(address, pid).catch(() => null).then(async (id) => {
+      if (id) return id;
+      const saved = await core();
+      return saved?.resume_session ? saved : null;
+    }) : core();
+    reply.then((found) => {
+      if (!found || reads.get(topic) !== read) return;
       const all = shared(CHIEF_SESSIONS) ?? {}, current = all[topic];
       if (current?.terminal !== address || current.agent !== agent || current.pid !== pid) return;
       const live = recordedChief(current, terminals(), Date.now());
-      const next = chiefSession(live, current, JSON.parse(result.stdout));
+      const next = typeof found === "string" ? chiefSession(live, current, null, found) : chiefSession(live, current, found);
       if (next?.agent === agent && next.pid === pid && JSON.stringify(current) !== JSON.stringify(next)) {
         setShared(CHIEF_SESSIONS, { ...all, [topic]: next });
       }
