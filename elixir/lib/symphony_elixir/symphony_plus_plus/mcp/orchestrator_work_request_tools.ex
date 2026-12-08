@@ -207,7 +207,8 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorWorkRequestTools do
     |> dispatched_payload()
     |> Map.merge(%{
       "error" => Map.delete(data, "tool"),
-      "next_action" => "Fix the error, then call dispatch_work_package again with review_mode #{work_package.review_mode}. Keep the same arguments, including any machine override, to reuse this dispatch."
+      "next_action" =>
+        "Fix the error, then call dispatch_work_package again with review_mode #{work_package.review_mode}. Keep the same arguments, including any machine override, to reuse this dispatch."
     })
   end
 
