@@ -15,7 +15,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.GitHub.Checks do
                 __typename
                 ... on CheckRun {
                   name status conclusion startedAt
-                  checkSuite { id app { databaseId slug } workflowRun { databaseId workflow { id } } }
+                  checkSuite { id app { databaseId slug } workflowRun { databaseId event workflow { id } } }
                 }
                 ... on StatusContext { context state }
               }
@@ -97,12 +97,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.GitHub.Checks do
   defp superseded_cancelled?(%{"conclusion" => "CANCELLED"} = check, unique_runs) do
     with true <- check in unique_runs,
          {:ok, started, _} <- timestamp(check["startedAt"]) do
-      Enum.any?(unique_runs, fn candidate ->
-        case timestamp(candidate["startedAt"]) do
-          {:ok, later, _} -> DateTime.compare(later, started) == :gt
-          _unproven -> false
-        end
-      end)
+      Enum.any?(unique_runs, &started_after?(&1, started))
     else
       _unproven -> false
     end
@@ -110,11 +105,18 @@ defmodule SymphonyElixir.SymphonyPlusPlus.GitHub.Checks do
 
   defp superseded_cancelled?(_check, _checks), do: false
 
+  defp started_after?(check, started) do
+    case timestamp(check["startedAt"]) do
+      {:ok, later, _} -> DateTime.compare(later, started) == :gt
+      _unproven -> false
+    end
+  end
+
   defp context(%{"__typename" => "CheckRun", "name" => name, "checkSuite" => %{"app" => %{"databaseId" => app, "slug" => slug}, "workflowRun" => run}})
        when is_integer(app) and is_binary(slug) and is_binary(name) do
     case run do
       nil when slug != "github-actions" -> {app, nil, name}
-      %{"workflow" => %{"id" => id}} when is_binary(id) -> {app, id, name}
+      %{"event" => event, "workflow" => %{"id" => id}} when is_binary(event) and is_binary(id) -> {app, {id, event}, name}
       _unidentified -> nil
     end
   end

@@ -1233,7 +1233,7 @@ test('only a later check from the same context replaces a cancelled check', asyn
     __typename: 'CheckRun', name: 'PR Checks', workflowName: 'PR Checks', status: 'COMPLETED',
     checkSuite: {
       id: 'suite-old', app: { databaseId: 15368, slug: 'github-actions' },
-      workflowRun: { databaseId: 46926445434, workflow: { id: 'workflow-pr-checks' } },
+      workflowRun: { databaseId: 46926445434, event: 'pull_request_target', workflow: { id: 'workflow-pr-checks' } },
     },
   };
   const cancelled = {
@@ -1253,6 +1253,7 @@ test('only a later check from the same context replaces a cancelled check', asyn
   for (const candidate of [
     { ...replacement, startedAt: '2026-12-02T16:20:00Z' },
     { ...replacement, checkSuite: cancelled.checkSuite },
+    { ...replacement, checkSuite: { ...replacement.checkSuite, workflowRun: { ...replacement.checkSuite.workflowRun, event: 'push' } } },
     { ...replacement, name: 'Different job' },
     { ...replacement, checkSuite: { ...replacement.checkSuite, app: { databaseId: 500, slug: 'other-app' } } },
     { ...replacement, checkSuite: { ...replacement.checkSuite, workflowRun: { ...replacement.checkSuite.workflowRun, workflow: { id: 'workflow-other' } } } },

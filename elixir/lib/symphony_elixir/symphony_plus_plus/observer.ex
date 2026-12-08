@@ -82,15 +82,9 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Observer do
   end
 
   def handle_info(:sweep, %{pending: nil} = state) do
-    case safely(fn -> prepare_sweep(state.repo, [], state.sweep_round, &background_wakes/2) end, nil) do
-      nil ->
-        finish_sweep(state)
-
-      {read, publish} ->
-        # Keep terminal observations on their own timer during slow compares.
-        task = Task.Supervisor.async_nolink(SymphonyElixir.TaskSupervisor, read)
-        {:noreply, %{state | pending: {task.ref, publish}}}
-    end
+    state.repo
+    |> safely_prepare_sweep(state.sweep_round)
+    |> continue_sweep(state)
   end
 
   def handle_info(:sweep, state), do: {:noreply, state}
@@ -104,16 +98,24 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Observer do
     {:noreply, %{state | closeout_tasks: Map.delete(tasks, ref)}}
   end
 
-  def handle_info({ref, stacks}, %{pending: {ref, publish}} = state) do
+  def handle_info({ref, results}, %{pending: {ref, publish, _fallback}} = state) do
     Process.demonitor(ref, [:flush])
-    safely(fn -> publish.(stacks) end)
-    finish_sweep(state)
+    safely(fn -> publish.(results) end) |> continue_sweep(state)
   end
 
-  def handle_info({:DOWN, ref, :process, _pid, _reason}, %{pending: {ref, publish}} = state) do
-    safely(fn -> publish.(%{}) end)
-    finish_sweep(state)
+  def handle_info({:DOWN, ref, :process, _pid, _reason}, %{pending: {ref, publish, fallback}} = state) do
+    safely(fn -> publish.(fallback) end) |> continue_sweep(state)
   end
+
+  defp safely_prepare_sweep(repo, round), do: safely(fn -> prepare_sweep(repo, [], round, &background_wakes/2) end, nil)
+
+  defp continue_sweep({read, publish, fallback}, state) do
+    # Leave the terminal timer free during GitHub reads.
+    task = Task.Supervisor.async_nolink(SymphonyElixir.TaskSupervisor, read)
+    {:noreply, %{state | pending: {task.ref, publish, fallback}}}
+  end
+
+  defp continue_sweep(_finished, state), do: finish_sweep(state)
 
   defp start_worker_closeout(state, :lookup_reachable_workers) do
     start_closeout_task(state, :lookup, fn -> reachable_ended_workers(state.repo) end)
@@ -303,11 +305,11 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Observer do
   """
   @spec sweep(module(), keyword()) :: :ok
   def sweep(repo, opts \\ []) do
-    case prepare_sweep(repo, opts, 0, &Wakes.deliver/2) do
-      nil -> :ok
-      {read, publish} -> publish.(read.())
-    end
+    repo |> prepare_sweep(opts, 0, &Wakes.deliver/2) |> run_sweep()
   end
+
+  defp run_sweep({read, publish, _fallback}), do: read.() |> publish.() |> run_sweep()
+  defp run_sweep(_finished), do: :ok
 
   defp prepare_sweep(repo, opts, round, notify) do
     watched = watched_packages(repo)
@@ -318,7 +320,13 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Observer do
     safely(fn -> BlockerObservations.publish_dependencies(repo, :baseline) end)
 
     watched = Enum.map(watched, &Map.put(&1, :entry, github_entry(&1)))
-    {github, results} = github_results(watched, Enum.map(cards, & &1.entry) ++ BlockerObservations.pr_entries(blockers), opts)
+    other_entries = Enum.map(cards, & &1.entry) ++ BlockerObservations.pr_entries(blockers)
+
+    {fn -> github_results(watched, other_entries, opts) end,
+     fn results -> publish_snapshot(repo, watched, cards, blockers, results, opts, round, notify) end, {%{}, %{}}}
+  end
+
+  defp publish_snapshot(repo, watched, cards, blockers, {github, results}, opts, round, notify) do
     github = with_commits(watched, github, opts)
 
     watched =
@@ -358,7 +366,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Observer do
        fn stacks ->
          {result, _changed?} = DashboardPubSub.coalesce_changed(fn -> observe_packages(repo, deferred, reviews, Map.merge(fallback, stacks)) end)
          result
-       end}
+       end, %{}}
     end
   end
 
