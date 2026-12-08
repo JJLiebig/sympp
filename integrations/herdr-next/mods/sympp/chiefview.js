@@ -122,13 +122,14 @@ export class ChiefStart {
       const terminal = chiefEntries(desk, sessions, terminals()).find(({ topic }) => topic.id === this.topic)?.terminal;
       if (terminal) {
         this.phase = "resuming";
-        if (!this.strayed(terminal)) {
+        const stray = this.strayed(terminal);
+        if (!stray) {
           showChief(terminal.address);
           this.close();
           return;
         }
         cx.spawn(async (cx) => {
-          await this.adopt(terminal, cx);
+          await this.house(terminal.address, stray, cx);
           showChief(terminal.address);
           this.close();
         });
@@ -259,12 +260,6 @@ export class ChiefStart {
   // (space, when given) and reached from the topic's mark.
   async claim(terminal, space, record, cx) {
     await this.label(terminal, cx);
-    if (space) {
-      const group = shared("desk.topics")?.groups?.find((g) => g.id === this.topic);
-      const next = group && !(group.spaces ?? []).includes(space) && intoTopic(shared("desk.topics"), this.topic, space);
-      if (next) setShared("desk.topics", next);
-      setShared(CHIEF_SPACES, { ...shared(CHIEF_SPACES), [space]: this.topic });
-    }
     const { agent, session, cwd, pid, native } = record;
     setShared(CHIEF_SESSIONS, { ...shared(CHIEF_SESSIONS), [this.topic]: { terminal, agent, session, cwd,
       ...(pid == null ? { started: Date.now() } : { pid }), ...(native ? { native } : {}) } });
@@ -272,7 +267,17 @@ export class ChiefStart {
     setShared(CHIEFS, { ...shared(CHIEFS), [this.topic]: [{ domain: this.name, terminal }] });
     // A desk shows its spaces' tabs in its workspace view.
     if (find(layout(), "desk-views")) run("layout.select", { stack: "desk-views", child: "desk-workspace" });
-    if (space) await this.nameSpace(terminal, space, cx);
+    if (space) await this.house(terminal, space, cx);
+  }
+
+  // Makes the space the topic's chief space: in the topic, recorded, and named when it holds only
+  // the chief.
+  async house(terminal, space, cx) {
+    const group = shared("desk.topics")?.groups?.find((g) => g.id === this.topic);
+    const next = group && !(group.spaces ?? []).includes(space) && intoTopic(shared("desk.topics"), this.topic, space);
+    if (next) setShared("desk.topics", next);
+    setShared(CHIEF_SPACES, { ...shared(CHIEF_SPACES), [space]: this.topic });
+    await this.nameSpace(terminal, space, cx);
   }
 
   // Its labels make it the topic's chief for sympp. Without them it still runs, unattributed, so a
@@ -308,13 +313,14 @@ export class ChiefStart {
     }
   }
 
-  // A chief started or restored outside Start chief can sit alone in a space of its own, outside the
-  // topic: opening the mark takes it back into the topic's chief space.
+  // A chief started or restored outside Start chief can sit alone in a space in no topic: the id of
+  // that space, which opening the mark makes the topic's chief space, or null.
   strayed(term) {
     const id = onMachine(term.labels?.["herdr.space"], machineOf(term.address));
     const space = spaces().find((s) => s.id === id);
-    const topic = shared("desk.topics")?.groups?.find((g) => g.id === this.topic) ?? { id: this.topic, name: this.name };
-    return !!space && !isChiefSpace(space, topic, shared(CHIEF_SPACES)) && space.tabs.length === 1 && space.tabs[0].panes === 1;
+    const sorted = (shared("desk.topics")?.groups ?? []).some((g) => (g.spaces ?? []).includes(id));
+    const alone = space?.tabs.length === 1 && space.tabs[0].panes === 1;
+    return alone && !sorted && shared(CHIEF_SPACES)?.[id] !== this.topic ? id : null;
   }
 
   // Takes back a chief that runs under the chief name; its space becomes the topic's chief space

@@ -183,27 +183,36 @@ test('opening the mark takes back a running chief under the chief name instead o
   assert.ok(runs.some(([name, args]) => name === 'pane.focus' && args.terminal === 'jj/t7'), 'the chief is shown');
 });
 
-test('opening the mark takes a recorded chief alone in a space outside the topic into its chief space', async () => {
+test('opening the mark takes a recorded chief alone in a space in no topic into the chief space, and leaves sorted spaces', async () => {
   const session = '22222222-2222-4222-8222-222222222222';
-  const chief = { address: 'jj/t7', state: 'live', name: 'kraken-chief', program: claude, cwd: '/work',
-    labels: { 'herdr.space': 'sp9', 'sympp.role': 'chief', 'sympp.domain': 'Kraken' }, foreground: { pid: 30, argv: ['claude'] } };
-  const record = { terminal: 'jj/t7', agent: 'claude', session, cwd: '/work', pid: 30, native: true };
-  const shared = new Map([[CHIEF_SESSIONS, { kraken: record }],
-    ['desk.topics', { groups: [{ id: 'kraken', name: 'Kraken', spaces: [] }] }]]);
-  const runs = [];
-  useHost({ terminals: [chief], shared, runs, notices: [],
-    spaces: [{ id: 'jj/sp9', name: 'work', named: false, machine: 'jj', tabs: [{ id: 'jj/tb9', name: '1', named: false, panes: 1 }] }],
-    panes: [{ terminal: 'jj/t7', tab: 'jj/tb9' }],
-    async hc() { return { code: 0 }; },
-    async exec() { throw new Error('nothing starts'); },
-  });
-  new ChiefStart({ topic: 'kraken', name: 'Kraken' }, null, null, cx);
-  await cx.work;
-  assert.deepEqual(shared.get(CHIEF_SESSIONS).kraken, record, 'the conversation it resumes is kept');
-  assert.equal(shared.get(CHIEF_SPACES)['jj/sp9'], 'kraken');
-  assert.deepEqual(shared.get('desk.topics').groups[0].spaces, ['jj/sp9']);
-  assert.ok(runs.some(([name, args]) => name === 'space.rename' && args.name === 'Kraken chief'));
-  assert.ok(runs.some(([name, args]) => name === 'pane.focus' && args.terminal === 'jj/t7'), 'the chief is shown');
+  for (const sorted of [false, true]) {
+    const chief = { address: 'jj/t7', state: 'live', name: 'kraken-chief', program: claude, cwd: '/work',
+      labels: { 'herdr.space': 'sp9', 'sympp.role': 'chief', 'sympp.domain': 'Kraken' }, foreground: { pid: 30, argv: ['claude'] } };
+    const record = { terminal: 'jj/t7', agent: 'claude', session, cwd: '/work', pid: 30, native: true };
+    const shared = new Map([[CHIEF_SESSIONS, { kraken: record }],
+      ['desk.topics', { groups: [{ id: 'kraken', name: 'Kraken', spaces: sorted ? ['jj/sp9'] : [] }] }]]);
+    const runs = [], labels = [];
+    useHost({ terminals: [chief], shared, runs, notices: [],
+      spaces: [{ id: 'jj/sp9', name: 'work', named: false, machine: 'jj', tabs: [{ id: 'jj/tb9', name: '1', named: false, panes: 1 }] }],
+      panes: [{ terminal: 'jj/t7', tab: 'jj/tb9' }],
+      async hc(args) { labels.push(args); return { code: 0 }; },
+      async exec() { throw new Error('nothing starts'); },
+    });
+    cx.work = null;
+    new ChiefStart({ topic: 'kraken', name: 'Kraken' }, null, null, cx);
+    await cx.work;
+    assert.equal(shared.get(CHIEF_SESSIONS).kraken, record, 'its record is left alone');
+    assert.deepEqual(labels, []);
+    assert.ok(runs.some(([name, args]) => name === 'pane.focus' && args.terminal === 'jj/t7'), 'the chief is shown');
+    if (sorted) {
+      assert.equal(shared.get(CHIEF_SPACES), undefined, 'a space the person sorted into a topic stays theirs');
+      assert.ok(!runs.some(([name]) => name.endsWith('.rename')));
+    } else {
+      assert.equal(shared.get(CHIEF_SPACES)['jj/sp9'], 'kraken');
+      assert.deepEqual(shared.get('desk.topics').groups[0].spaces, ['jj/sp9']);
+      assert.ok(runs.some(([name, args]) => name === 'space.rename' && args.name === 'Kraken chief'));
+    }
+  }
 });
 
 test('a chief label that does not hold is retried, then said', async () => {
