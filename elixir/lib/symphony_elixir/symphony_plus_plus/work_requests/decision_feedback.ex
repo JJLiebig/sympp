@@ -97,7 +97,8 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.DecisionFeedback do
 
   @doc """
   Flagged decisions that need the operator, keyed by WorkRequest id: recorded
-  ones, and feedback that wasn't delivered. Oldest first.
+  ones, and feedback that wasn't delivered. Oldest first. An archived
+  WorkRequest has none until it is restored: review refuses its decisions.
   """
   @spec to_review(repo(), [String.t()]) :: %{String.t() => [DecisionLogEntry.t()]}
   def to_review(_repo, []), do: %{}
@@ -109,8 +110,10 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.DecisionFeedback do
     |> Enum.flat_map(fn ids ->
       repo.all(
         from(decision in DecisionLogEntry,
+          join: request in WorkRequest,
+          on: request.id == decision.work_request_id,
           where:
-            decision.work_request_id in ^ids and decision.flagged and
+            decision.work_request_id in ^ids and decision.flagged and is_nil(request.archived_at) and
               (decision.review_state == "recorded" or not is_nil(decision.undelivered_reason)),
           order_by: [asc: decision.sequence, asc: decision.id]
         )
