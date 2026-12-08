@@ -122,8 +122,16 @@ export class ChiefStart {
       const terminal = chiefEntries(desk, sessions, terminals()).find(({ topic }) => topic.id === this.topic)?.terminal;
       if (terminal) {
         this.phase = "resuming";
-        showChief(terminal.address);
-        this.close();
+        if (!this.strayed(terminal)) {
+          showChief(terminal.address);
+          this.close();
+          return;
+        }
+        cx.spawn(async (cx) => {
+          await this.adopt(terminal, cx);
+          showChief(terminal.address);
+          this.close();
+        });
         return;
       }
       // A chief still runs under the topic's chief name: it becomes the topic's chief again.
@@ -298,6 +306,15 @@ export class ChiefStart {
       }
       await cx.sleep(500);
     }
+  }
+
+  // A chief started or restored outside Start chief can sit alone in a space of its own, outside the
+  // topic: opening the mark takes it back into the topic's chief space.
+  strayed(term) {
+    const id = onMachine(term.labels?.["herdr.space"], machineOf(term.address));
+    const space = spaces().find((s) => s.id === id);
+    const topic = shared("desk.topics")?.groups?.find((g) => g.id === this.topic) ?? { id: this.topic, name: this.name };
+    return !!space && !isChiefSpace(space, topic, shared(CHIEF_SPACES)) && space.tabs.length === 1 && space.tabs[0].panes === 1;
   }
 
   // Takes back a chief that runs under the chief name; its space becomes the topic's chief space
