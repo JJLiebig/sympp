@@ -15,7 +15,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.GitHub.Snapshot do
   A PR's commit list is a separate read (`commits/2`), made only when needed.
   """
 
-  alias SymphonyElixir.SymphonyPlusPlus.GitHub.Api
+  alias SymphonyElixir.SymphonyPlusPlus.GitHub.{Api, Checks}
 
   @batch_size 25
   @max_concurrency 4
@@ -72,7 +72,9 @@ defmodule SymphonyElixir.SymphonyPlusPlus.GitHub.Snapshot do
     {query, variables} = document(indexed)
 
     case graphql.(query, variables, priority) do
-      {:ok, data} -> Map.new(indexed, fn {entry, index} -> {entry, decode_entry(entry, Map.get(data, "e#{index}"))} end)
+      {:ok, data} ->
+        read_checks = &graphql.(&1, &2, priority)
+        Map.new(indexed, fn {entry, index} -> {entry, decode_entry(entry, Map.get(data, "e#{index}"), read_checks)} end)
       {:error, reason} -> Map.new(entries, &{&1, {:error, reason}})
     end
   end
@@ -224,27 +226,29 @@ defmodule SymphonyElixir.SymphonyPlusPlus.GitHub.Snapshot do
     end
   end
 
-  defp decode_entry({:pr, owner, repo, _number}, %{"pullRequest" => %{} = node}), do: {:ok, decode_pr(node, owner, repo)}
-  defp decode_entry({:pr, _owner, _repo, _number}, %{"pullRequest" => nil}), do: {:ok, nil}
+  defp decode_entry({:pr, owner, repo, _number}, %{"pullRequest" => %{} = node}, graphql), do: {:ok, decode_pr(node, owner, repo, graphql)}
+  defp decode_entry({:pr, _owner, _repo, _number}, %{"pullRequest" => nil}, _graphql), do: {:ok, nil}
 
-  defp decode_entry({:branch, owner, repo, _branch, _base}, %{"pullRequests" => %{"nodes" => nodes}}) when is_list(nodes), do: branch_pr(nodes, owner, repo)
-  defp decode_entry({:head, owner, repo, _branch}, %{"pullRequests" => %{"nodes" => nodes}}) when is_list(nodes), do: branch_pr(nodes, owner, repo)
+  defp decode_entry({:branch, owner, repo, _branch, _base}, %{"pullRequests" => %{"nodes" => nodes}}, graphql) when is_list(nodes),
+    do: branch_pr(nodes, owner, repo, graphql)
+  defp decode_entry({:head, owner, repo, _branch}, %{"pullRequests" => %{"nodes" => nodes}}, graphql) when is_list(nodes),
+    do: branch_pr(nodes, owner, repo, graphql)
 
   # The repository itself is missing or not visible to this credential.
-  defp decode_entry(_entry, nil), do: {:error, :not_found}
-  defp decode_entry(_entry, _unusable), do: {:error, :request_failed}
+  defp decode_entry(_entry, nil, _graphql), do: {:error, :not_found}
+  defp decode_entry(_entry, _unusable, _graphql), do: {:error, :request_failed}
 
   # The branch's open PR if it has one, else its newest.
-  defp branch_pr(nodes, owner, repo) do
+  defp branch_pr(nodes, owner, repo, graphql) do
     nodes
     |> Enum.filter(&(is_map(&1) and same_owner?(get_in(&1, ["headRepositoryOwner", "login"]), owner)))
-    |> Enum.map(&decode_pr(&1, owner, repo))
+    |> Enum.map(&decode_pr(&1, owner, repo, graphql))
     |> Enum.sort_by(&if(&1["state"] == "open", do: 0, else: 1))
     |> List.first()
     |> then(&{:ok, &1})
   end
 
-  defp decode_pr(node, owner, repo) do
+  defp decode_pr(node, owner, repo, graphql) do
     merged? = node["merged"] == true
     commit = get_in(node, ["commits", "nodes"]) |> List.wrap() |> List.last() |> then(&(&1 && &1["commit"]))
 
@@ -264,11 +268,24 @@ defmodule SymphonyElixir.SymphonyPlusPlus.GitHub.Snapshot do
       "branch" => node["headRefName"],
       "base_branch" => node["baseRefName"],
       "mergeable" => node["mergeable"] && String.downcase(node["mergeable"]),
-      "ci" => ci(commit && commit["statusCheckRollup"]),
+      "ci" => current_ci(commit, node["headRefOid"], owner, repo, graphql),
       "github_review" => codex_review(get_in(node, ["reviews", "nodes"]))
     }
     |> Map.reject(fn {_key, value} -> is_nil(value) end)
   end
+
+  defp current_ci(%{"oid" => head, "statusCheckRollup" => rollup}, head, owner, repo, graphql) when is_binary(head) do
+    counts = get_in(rollup, ["contexts", "checkRunCountsByState"]) || []
+
+    with true <- Enum.any?(counts, &match?(%{"state" => "CANCELLED", "count" => count} when count > 0, &1)),
+         {:ok, summary} <- Checks.current(owner, repo, head, graphql) do
+      summary
+    else
+      _unavailable -> ci(rollup)
+    end
+  end
+
+  defp current_ci(commit, _head, _owner, _repo, _graphql), do: ci(commit && commit["statusCheckRollup"])
 
   defp ci(%{} = rollup) do
     counts =

@@ -1223,6 +1223,53 @@ test('a manual sync needs known CI once the repository has CI, unless the orches
   expect(clientSync.work_package.status).toBe('ready');
 });
 
+test('only a later check from the same context replaces a cancelled check', async ({ watched: { factory, provider } }) => {
+  const orchestrator = await factory.client();
+  const request = await orchestrator.request('Reopened PR checks');
+  const [wp] = await orchestrator.addPackages([contract('Reopened change')]);
+  await orchestrator.call('dispatch_work_package', { work_package_id: wp });
+
+  const check = {
+    __typename: 'CheckRun', name: 'PR Checks', workflowName: 'PR Checks', status: 'COMPLETED',
+    checkSuite: { app: { databaseId: 15368, slug: 'github-actions' }, workflowRun: { workflow: { id: 'workflow-pr-checks' } } },
+  };
+  const cancelled = {
+    ...check, conclusion: 'CANCELLED', startedAt: '2026-12-02T16:32:41Z', completedAt: '2026-12-02T16:39:32Z',
+    detailsUrl: 'https://github.com/example/service/actions/runs/46926445434/job/143622481372',
+  };
+  const replacement = {
+    ...check, conclusion: 'SUCCESS', startedAt: '2026-12-02T16:40:04Z', completedAt: '2026-12-02T16:51:20Z',
+    detailsUrl: 'https://github.com/example/service/actions/runs/46927597531/job/143626832480',
+  };
+  const setChecks = (...checks: object[]) => provider.set(933, pr(933, head('a'), { statusCheckRollup: checks }));
+  const read = () => sync(orchestrator, wp, 933, head('a'));
+
+  setChecks(cancelled);
+  expect((await read()).pr_sync.readiness_reasons).toContain('ci_not_green');
+  for (const candidate of [
+    { ...replacement, startedAt: '2026-12-02T16:20:00Z' },
+    { ...replacement, name: 'Different job' },
+    { ...replacement, checkSuite: { ...check.checkSuite, app: { databaseId: 500, slug: 'other-app' } } },
+    { ...replacement, checkSuite: { ...check.checkSuite, workflowRun: { workflow: { id: 'workflow-other' } } } },
+  ]) {
+    setChecks(cancelled, candidate);
+    expect((await read()).pr_sync.readiness_reasons).toContain('ci_not_green');
+  }
+
+  setChecks(cancelled, { ...replacement, status: 'IN_PROGRESS', conclusion: null });
+  expect((await read()).work_package.status).toBe('dispatched');
+
+  setChecks(cancelled, { ...replacement, conclusion: 'FAILURE' });
+  await orchestrator.reject('sync_pr', {
+    work_package_id: wp, url: prUrl(933), ci_override: 'Skip CI',
+  }, 'ci_failing');
+
+  setChecks(replacement, cancelled);
+  expect((await read()).work_package.status).toBe('ready');
+  await factory.tick('sweep');
+  expect((await row(orchestrator, request, wp)).status).toBe('ready');
+});
+
 test('the watcher follows worker terminals from launch to exit and never treats an unreachable core as finished', async ({ watched: { factory, provider } }) => {
   const orchestrator = await factory.client();
   const request = await orchestrator.request('Watched workers');

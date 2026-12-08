@@ -121,6 +121,8 @@ defmodule SymphonyElixir.SymphonyPlusPlus.GitHub.GhCliClient do
 
   @behaviour SymphonyElixir.SymphonyPlusPlus.GitHub.Client
 
+  alias SymphonyElixir.SymphonyPlusPlus.GitHub.Checks
+
   @default_timeout 5_000
   @json_fields [
     "id",
@@ -171,11 +173,35 @@ defmodule SymphonyElixir.SymphonyPlusPlus.GitHub.GhCliClient do
 
     with {:ok, output} <- run_gh(args, opts),
          {:ok, decoded} <- decode_json(output) do
-      {:ok, normalize_pull_request(decoded, ref)}
+      {:ok, decoded |> normalize_pull_request(ref) |> refresh_cancelled_checks(ref, opts)}
     end
   end
 
   def fetch_pull_request(_ref, _opts), do: {:error, :invalid_pr_reference}
+
+  defp refresh_cancelled_checks(%{"head" => %{"sha" => head}, "check_rollup" => checks} = metadata, ref, opts)
+       when is_binary(head) and is_list(checks) do
+    if Keyword.get(opts, :provider_snapshot, false) and Enum.any?(checks, &match?(%{"conclusion" => "CANCELLED"}, &1)) do
+      case Checks.current(ref.owner, ref.repo, head, &check_graphql(&1, &2, opts)) do
+        {:ok, %{"status" => status}} -> Map.put(metadata, "check_summary", %{"status" => status})
+        :unavailable -> metadata
+      end
+    else
+      metadata
+    end
+  end
+
+  defp refresh_cancelled_checks(metadata, _ref, _opts), do: metadata
+
+  defp check_graphql(query, variables, opts) do
+    fields = Enum.flat_map(variables, fn {name, value} -> ["-f", "#{name}=#{value}"] end)
+
+    with {:ok, output} <- run_gh(["api", "graphql", "-f", "query=#{query}" | fields], opts),
+         {:ok, %{"data" => data} = response} <- decode_json(output),
+         false <- Map.has_key?(response, "errors") do
+      {:ok, data}
+    end
+  end
 
   @spec get_json(String.t(), keyword()) :: {:ok, map()} | {:error, term()}
   def get_json("repos/" <> _rest = path, opts) do

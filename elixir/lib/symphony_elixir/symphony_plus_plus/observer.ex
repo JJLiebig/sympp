@@ -690,6 +690,8 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Observer do
   end
 
   # Failing check names are a detail read, made only when a head turns failing.
+  defp with_failing_checks(%{"ci" => %{"failing" => names}} = pr, _previous, _opts) when is_list(names), do: pr
+
   defp with_failing_checks(%{"ci" => %{"status" => "failing"}} = pr, previous, opts) do
     if get_in(previous || %{}, ["ci", "status"]) == "failing" and previous["head_sha"] == pr["head_sha"] do
       put_in(pr, ["ci", "failing"], get_in(previous, ["ci", "failing"]))

@@ -111,6 +111,11 @@ export class Provider {
   private gh(argv: string[]): Reply {
     if (JSON.stringify(argv) === JSON.stringify(['auth', 'status', '--hostname', 'github.com'])) {
       return { stdout: 'Synthetic protocol available', exitCode: 0 };
+    } else if (argv[0] === 'api' && argv[1] === 'graphql') {
+      const fields = Object.fromEntries(argv.slice(2).filter((_, i) => i % 2 === 1).map((field) => field.split(/=(.*)/s, 2)));
+      const { query, ...variables } = fields;
+      const [status, body] = this.http('POST', '/graphql', JSON.stringify({ query, variables }));
+      return { stdout: JSON.stringify(body), exitCode: status === 200 ? 0 : 1 };
     } else if (argv.length === 6 && JSON.stringify(argv.slice(0, 5)) ===
       JSON.stringify(['api', '--hostname', 'github.com', '--method', 'GET'])) {
       return this.apiReplies.get(argv[5]) ?? { stdout: 'HTTP 404 synthetic API not found', exitCode: 1 };
@@ -201,6 +206,15 @@ export class Provider {
     if (method === 'POST' && url === '/graphql') {
       const { query, variables } = JSON.parse(body);
       this.graphql.push({ query, variables });
+      if (typeof variables.head === 'string') {
+        const pr = this.prs(`${variables.owner}/${variables.repo}`).find((candidate) => candidate.headRefOid === variables.head);
+        const checks: any[] = pr?.statusCheckRollup ?? [];
+        const offset = Number(variables.cursor ?? 0);
+        const end = Math.min(offset + 100, checks.length);
+        const nodes = checks.slice(offset, end);
+        const contexts = { totalCount: checks.length, nodes, pageInfo: { hasNextPage: end < checks.length, endCursor: String(end) } };
+        return [200, { data: { repository: { object: pr ? { oid: pr.headRefOid, statusCheckRollup: { contexts } } : null } } }];
+      }
       if (typeof variables.c === 'string') {
         const pr = this.pr(variables.n);
         return [200, { data: { repository: { pullRequest: pr && commitsNode(pr, this.baseTip(pr), Number(variables.c)) } } }];
