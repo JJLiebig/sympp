@@ -138,7 +138,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.ToolCatalog do
 
   defp description("close_work_package"),
     do:
-      "End a WorkPackage without a merge; the factory records merges itself. skipped: a planned package. completed_no_pr: delivered without a PR (evidence). superseded: replaced by successor_work_package_id in the same WorkRequest (rationale). abandoned: dropped (rationale). Repeating the same close changes nothing; a different close of an ended package is refused with its outcome."
+      "End a WorkPackage without a factory-tracked merge. skipped: planned work no longer needed. completed_no_pr: delivered without a factory-tracked PR, including planned work delivered outside the factory (evidence). superseded: replaced by successor_work_package_id in the same WorkRequest (rationale). abandoned: dropped (rationale). Repeating the same close changes nothing; a different close of an ended package is refused with its outcome."
 
   defp description("record_decision"),
     do:

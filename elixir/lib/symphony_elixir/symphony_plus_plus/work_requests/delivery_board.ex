@@ -69,18 +69,12 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.DeliveryBoard do
              opts
            ),
          {:ok, context} <- projection_context(repo, visible_work_packages, deliveries_by_slice_id, opts) do
-      slices_by_scope = work_packages_by_scope(visible_work_packages)
-
       context =
         context
         |> Map.put(:execution_graphs, execution_graphs)
         |> Map.put(:dependency_indexes, Signals.dependency_context(execution_graphs))
 
-      slices =
-        Enum.map(visible_work_packages, fn %WorkPackage{} = work_package ->
-          project_slice(work_package, deliveries_by_slice_id, slices_by_scope, context, opts)
-        end)
-
+      slices = project_slices(work_request, visible_work_packages, deliveries_by_slice_id, context, opts)
       {:ok, board_payload(work_request, slices)}
     end
   rescue
@@ -152,8 +146,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.DeliveryBoard do
          opts
        ) do
     visible_request_work_packages = Map.get(visible_work_packages_by_request, work_request.id, [])
-    slices_by_scope = work_packages_by_scope(visible_request_work_packages)
-    slices = Enum.map(visible_request_work_packages, &project_slice(&1, deliveries_by_slice_id, slices_by_scope, context, opts))
+    slices = project_slices(work_request, visible_request_work_packages, deliveries_by_slice_id, context, opts)
 
     board = board_payload(work_request, slices)
 
@@ -502,6 +495,12 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.DeliveryBoard do
     |> Enum.reduce(%{}, &Map.merge/2)
   end
 
+  defp project_slices(work_request, work_packages, deliveries_by_slice_id, context, opts) do
+    slices_by_scope = work_packages_by_scope(work_packages)
+    context = Map.put(context, :request_completed?, not is_nil(work_request.operator_completed_at))
+    Enum.map(work_packages, &project_slice(&1, deliveries_by_slice_id, slices_by_scope, context, opts))
+  end
+
   defp project_slice(%WorkPackage{} = work_package, deliveries_by_slice_id, slices_by_scope, context, opts) do
     delivery = delivery_for_slice(deliveries_by_slice_id, work_package)
     work_package_summary = slice_work_package_summary(work_package.id, delivery, context, opts)
@@ -520,6 +519,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.DeliveryBoard do
         events
       )
 
+    activity_signal = if context.request_completed?, do: Map.drop(activity_signal, ["next_action", "next_actor"]), else: activity_signal
     operational_state = Map.put(operational_state, :activity_signal, activity_signal)
     work_package_summary = if(work_package_summary, do: Map.put(work_package_summary, :activity_signal, activity_signal))
 
@@ -537,8 +537,10 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.DeliveryBoard do
 
   defp package_blockers(%WorkPackage{status: "ended"}, _context, _events), do: []
 
-  defp package_blockers(work_package, context, events),
-    do: BlockerProjection.blockers(events) ++ Signals.dependency_blockers(context, work_package.id)
+  defp package_blockers(work_package, context, events) do
+    blockers = BlockerProjection.blockers(events) ++ Signals.dependency_blockers(context, work_package.id)
+    if context.request_completed?, do: Enum.map(blockers, &Map.put(&1, :next_action, nil)), else: blockers
+  end
 
   defp operational_slice(%WorkPackage{} = work_package, delivery, operational_state, eligibility, context) do
     %{
@@ -570,6 +572,9 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.DeliveryBoard do
       attention_reason_codes: Enum.uniq(Map.fetch!(operational_state, :attention_reason_codes) ++ dependency_attention(eligibility))
     }
   end
+
+  defp merge_eligibility(%WorkPackage{status: status}, %{request_completed?: true}, _operational_key, _blockers) when status != "ended",
+    do: %{eligible: false, reason_codes: ["work_request_completed"], next_action: nil}
 
   defp merge_eligibility(work_package, context, operational_key, blockers) do
     entries = get_in(context, [:execution_graphs, work_package.work_request_id, :merge_eligibility]) || []
@@ -620,6 +625,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.DeliveryBoard do
 
   defp observed_review(context, work_package_id) do
     case get_in(context, [:observations, work_package_id]) do
+      %{review: %{} = review} when context.request_completed? -> Map.delete(review, "next_action")
       %{review: %{} = review} -> review
       _none -> nil
     end

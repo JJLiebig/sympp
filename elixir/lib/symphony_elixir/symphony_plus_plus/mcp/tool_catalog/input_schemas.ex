@@ -125,7 +125,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.ToolCatalog.InputSchemas do
       %{
         "work_package_id" => string_schema(),
         "outcome" => string_enum_schema(WorkPackageDelivery.close_outcomes()),
-        "evidence" => markdown_string_schema("How the work was delivered without a PR. Required for completed_no_pr."),
+        "evidence" => markdown_string_schema("How the work was delivered without a factory-tracked PR. Required for completed_no_pr."),
         "successor_work_package_id" => described_string_schema("The package that replaces this one. Required for superseded."),
         "rationale" => markdown_string_schema("Why it was superseded or abandoned. Required for both."),
         "idempotency_key" => described_string_schema("Optional key for a deliberate replay; defaults to the package and outcome.")

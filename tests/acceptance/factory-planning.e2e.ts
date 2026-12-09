@@ -191,9 +191,12 @@ test('package endings follow their allowed statuses, replay idempotently and cle
   const id = await orchestrator.request('Ending rules');
   const [planned, dispatched, sibling, skipped] = await orchestrator.addPackages(['Planned scope', 'Dispatched scope', 'Sibling scope', 'Retired scope'].map((title) => contract(title)));
   for (const work_package_id of [dispatched, sibling]) await orchestrator.call('dispatch_work_package', { work_package_id });
-  const early = await orchestrator.reject('close_work_package', { work_package_id: planned, outcome: 'abandoned', rationale: 'No longer needed.' }, 'ending_not_allowed');
-  expect(early).toMatchObject({ state: 'planned', outcome: 'abandoned' });
-  expect([...early.allowed_outcomes].sort()).toEqual(['skipped', 'superseded']);
+  const { error } = await orchestrator.tool('close_work_package', { work_package_id: planned, outcome: 'abandoned', rationale: 'No longer needed.' });
+  expect(error).toMatchObject({
+    code: -32009,
+    message: 'Precondition Failed: package is planned and cannot close as abandoned; allowed outcomes: skipped, completed_no_pr, superseded',
+    data: { code: 'ending_not_allowed', state: 'planned', outcome: 'abandoned', allowed_outcomes: ['skipped', 'completed_no_pr', 'superseded'] },
+  });
   expect((await orchestrator.reject('close_work_package', { work_package_id: dispatched, outcome: 'skipped' }, 'ending_not_allowed')).state).toBe('dispatched');
   expect((await orchestrator.call('close_work_package', { work_package_id: skipped, outcome: 'skipped' })).work_package_delivery.outcome).toBe('skipped');
   for (const [work_package_id, blocker_id] of [[dispatched, 'ended-blocker'], [sibling, 'sibling-blocker']]) {
