@@ -105,7 +105,6 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.Wakes do
 
     for {request, owner} <- vacated,
         key = chief(request, owner, terminals, chiefs),
-        key != nil,
         do: {request.id, request.vacated_owner_id, key}
   end
 

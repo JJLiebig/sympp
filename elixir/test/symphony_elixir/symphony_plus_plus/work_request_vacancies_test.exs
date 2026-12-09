@@ -15,12 +15,6 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequestVacanciesTest do
     {:ok, repo: Repo}
   end
 
-  setup %{repo: repo} do
-    repo.delete_all(WorkedOn)
-    repo.delete_all(WorkRequest)
-    :ok
-  end
-
   test "the chief that started an ended owner hears it has no owner; with no link among several chiefs, none does", %{repo: repo} do
     chiefs = %{"t18" => chief("Herdr"), "t81" => chief("Nextide")}
 
