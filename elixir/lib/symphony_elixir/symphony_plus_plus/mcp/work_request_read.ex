@@ -133,7 +133,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkRequestRead do
 
     report = report_preview(OperatorReport.public(request.report))
     phase = payload["work_request"]["phase"]
-    request_blockers = OperatorReport.blockers(request.report)
+    request_blockers = request_blockers(request, phase)
     {action, actor} = request_action(phase, asks, request_blockers, rows, repo)
 
     work_request =
@@ -200,7 +200,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkRequestRead do
 
     board = %{
       "work_packages" => Enum.map(rows, &board_row(&1, phase)),
-      "blockers" => blocker_rows(OperatorReport.blockers(request.report), rows),
+      "blockers" => blocker_rows(request_blockers(request, phase), rows),
       "recovery" => recovery
     }
 
@@ -211,6 +211,12 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkRequestRead do
       cursor
     )
   end
+
+  defp request_blockers(request, "done") do
+    request.report |> OperatorReport.blockers() |> Enum.map(&Map.delete(&1, :next_action))
+  end
+
+  defp request_blockers(request, _phase), do: OperatorReport.blockers(request.report)
 
   defp blocker_rows(request_blockers, rows) do
     package_blockers =
