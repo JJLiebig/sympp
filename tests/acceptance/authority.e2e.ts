@@ -303,10 +303,14 @@ test('an owning orchestrator or any chief can complete a WorkRequest', async ({ 
     contract('Planned package'), contract('Skip this package'), contract('Dispatched package'),
   ]);
   await orchestrator.call('dispatch_work_package', { work_package_id: inFlight });
+  await orchestrator.call('edit_plan', { ops: [{ op: 'set_dependency', from: planned, to: skipped }] });
   expect(await chief.call('close_work_package', { work_package_id: skipped, outcome: 'skipped' })).toMatchObject({
     work_package_delivery: { outcome: 'skipped' }, note: expect.stringContaining('without taking ownership'),
   });
   expect((await orchestrator.call('sympp.health')).caller.owns.map((entry: any) => entry.work_request_id)).toContain(chiefTarget.work_request_id);
+  expect((await orchestrator.board(chiefTarget.work_request_id)).blockers).toEqual(expect.arrayContaining([
+    expect.objectContaining({ work_package_id: planned, next_action: 'replan' }),
+  ]));
   expect(await chief.call('complete_work_request', chiefTarget)).toEqual({ ...chiefTarget, phase: 'done' });
   const done = await orchestrator.call('read_work_request', chiefTarget);
   expect(done.work_request.phase).toBe('done');
@@ -319,6 +323,13 @@ test('an owning orchestrator or any chief can complete a WorkRequest', async ({ 
     { id: planned, next_action: null, merge_eligibility: { eligible: false, next_action: null } },
     { id: inFlight, next_action: null, merge_eligibility: { eligible: false, next_action: null } },
   ]);
+  const blocker = board.blockers.find((entry: any) => entry.work_package_id === planned);
+  expect(blocker).toBeDefined();
+  expect(blocker.next_action).toBeUndefined();
+  for (const id of [planned, inFlight]) {
+    const inspected = await row(orchestrator, chiefTarget.work_request_id, id);
+    expect(inspected.activity_signal.next_action).toBeUndefined();
+  }
 });
 
 test('read views give a terminal that owns another request the same live plan and ended counts as the owner', async ({ processes }) => {
