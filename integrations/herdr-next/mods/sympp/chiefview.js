@@ -397,9 +397,9 @@ export class ChiefStart {
   shell(previous, endpoint, cx) {
     cx.spawn(async (cx) => {
       try {
-        const machine = previous?.terminal ? machineOf(previous.terminal) : (await factoryOf(endpoint)) ?? null;
-        this.factory = machine;
+        this.factory = (await factoryOf(endpoint)) ?? null;
         this.finding = false;
+        const machine = previous?.terminal ? machineOf(previous.terminal) : this.factory;
         // The folder is there when a program can start in it; a removed one falls back like Start chief.
         const kept = previous?.cwd && await exec("git", ["--version"], { cwd: previous.cwd, on: machine }).then((r) => r.code === 0, () => false);
         const folder = kept ? previous.cwd : await this.folderOn(machine, cx);
