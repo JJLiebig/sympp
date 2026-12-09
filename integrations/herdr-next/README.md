@@ -94,9 +94,11 @@ The desk mods currently consume:
   desk-agents uses these to identify sympp terminals even without board data.
   Workers started by a dispatch's launch line carry `sympp.role=worker` and
   `sympp.work_package_id` instead; `sympp.agents` covers them from the board.
-- `shared('sympp.chiefs')`: map from topic ID to arrays of `{ domain, terminal }`.
-  `terminal` is present only while confirmed running. desk-topics uses it for
-  chief marks and navigation. `shared('sympp.chief.spaces')` maps space IDs to
+- `shared('sympp.chiefs')`: map from topic ID to arrays of `{ domain, terminal, idle? }`.
+  `terminal` is present while confirmed running, or with `idle: true` while the
+  topic's chief terminal lives with only a shell in it (its agent exited); the
+  agent started there becomes the chief. desk-topics uses it for chief marks and
+  navigation. `shared('sympp.chief.spaces')` maps space IDs to
   topic IDs so chief spaces can be hidden from ordinary space rows.
 - `shared('workspace.tab_marks')`: array of `{ tab, icon, iconDark?, label }`;
   sympp publishes its studio marks here. desk-tabs reads the first mark per tab.
@@ -116,7 +118,10 @@ The desk mods currently consume:
 jjstack's desk-tabs owns the `workspace.panel_buttons` registration for sympp
 (`id`, `label`, `icon`, `iconDark`) and expects a layout child named `sympp` in
 `panel-body`. desk-topics opens sympp overlays with `role: 'chief'` and
-`{ topic, name }`, or `role: 'chief-menu'` and `{ topic, name, terminal }`.
+`{ topic, name, shell? }`, or `role: 'chief-menu'` and `{ topic, name, terminal }`.
+With `shell: true`, a topic without a chief terminal gets a plain shell in its
+chief space as one, instead of the Start chief dialog or a resume; the menu's
+Resume chief opens `role: 'chief'` without it.
 These entry points remain part of the desk integration.
 
 Contract changes only add fields. Flag any breaking change to the user before

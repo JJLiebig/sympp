@@ -222,7 +222,8 @@ test('with no chief terminal, opening the mark gives the chief space a plain she
   const launches = [], runs = [];
   useHost({ terminals, shared, runs, notices: [], spaces: [],
     async hc() { return { code: 0 }; },
-    async exec(_app, [, command, json]) {
+    async exec(app, [, command, json]) {
+      if (app === 'git') return { code: 0 };
       const args = JSON.parse(json);
       launches.push([command, args]);
       terminals.push({ address: 'jj/t9', state: 'live', name: args.terminal_name, program: { key: 'shell', shell: true } });
@@ -239,8 +240,8 @@ test('with no chief terminal, opening the mark gives the chief space a plain she
   assert.equal(args.argv, undefined, 'a shell, no agent');
   assert.equal(args.machine, 'jj');
   assert.equal(args.folder, '/work', "the last chief's folder");
-  const { terminal, agent, session } = shared.get(CHIEF_SESSIONS).kraken;
-  assert.deepEqual({ terminal, agent, session }, { terminal: 'jj/t9', agent: null, session: null });
+  assert.deepEqual(shared.get(CHIEF_SESSIONS).kraken, { terminal: 'jj/t9', agent: 'codex', session: last.session, cwd: '/work' },
+    'idle at once, and the last conversation stays resumable');
   assert.ok(runs.some(([name, a]) => name === 'terminal.peek' && a.terminal === 'jj/t9'), 'the shell is shown');
 });
 

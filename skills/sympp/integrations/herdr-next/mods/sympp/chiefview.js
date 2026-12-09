@@ -270,9 +270,10 @@ export class ChiefStart {
   // (space, when given) and reached from the topic's mark.
   async claim(terminal, space, record, cx) {
     await this.label(terminal, cx);
-    const { agent, session, cwd, pid, native } = record;
+    const { agent, session, cwd, pid, native, shell } = record;
+    // An agent launch counts as running until its agent shows; a plain shell is idle at once.
     setShared(CHIEF_SESSIONS, { ...shared(CHIEF_SESSIONS), [this.topic]: { terminal, agent, session, cwd,
-      ...(pid == null ? { started: Date.now() } : { pid }), ...(native ? { native } : {}) } });
+      ...(pid != null ? { pid } : shell ? {} : { started: Date.now() }), ...(native ? { native } : {}) } });
     // It is the topic's chief from now on: the mark lights and leads to it before its agent starts.
     setShared(CHIEFS, { ...shared(CHIEFS), [this.topic]: [{ domain: this.name, terminal }] });
     // A desk shows its spaces' tabs in its workspace view.
@@ -397,8 +398,12 @@ export class ChiefStart {
         const machine = previous?.terminal ? machineOf(previous.terminal) : (await factoryOf(endpoint)) ?? null;
         this.factory = machine;
         this.finding = false;
-        const folder = previous?.cwd || await this.folderOn(machine, cx);
-        const made = await this.place(machine, folder, undefined, { agent: null, session: null, cwd: folder }, cx);
+        // The folder is there when a program can start in it; a removed one falls back like Start chief.
+        const kept = previous?.cwd && await exec("git", ["--version"], { cwd: previous.cwd, on: machine }).then((r) => r.code === 0, () => false);
+        const folder = kept ? previous.cwd : await this.folderOn(machine, cx);
+        // The last conversation stays resumable until an agent started in the shell replaces it.
+        const made = await this.place(machine, folder, undefined,
+          { agent: previous?.agent ?? null, session: previous?.session ?? null, cwd: folder, shell: true }, cx);
         showChief(made.terminal);
       } catch (error) {
         notify({ title: `Couldn't open the ${this.name} chief space`, body: reason(error), level: "warning" });
