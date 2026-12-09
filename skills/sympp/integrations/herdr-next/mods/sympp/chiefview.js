@@ -37,6 +37,14 @@ async function app(command, args) {
   return out;
 }
 
+// The Herdr machine the factory at the endpoint runs on, or undefined while unknown.
+async function factoryOf(endpoint) {
+  let list = [];
+  try { list = JSON.parse((await hc(["machine", "ls", "--json"])).stdout).machines.filter((m) => !m.temporary); } catch {}
+  const ssh = async (target) => (await exec("ssh", ["-G", target])).stdout.match(/^hostname\s+(.+)$/mi)?.[1].trim();
+  return factoryMachine(endpoint, list, ssh).catch(() => undefined);
+}
+
 function launchChief(command, args, terminalName) {
   return app(command, { ...args, terminal_name: terminalName }).catch((error) => {
     // Both refusals happen before creating a terminal, so retrying cannot create a second one.
@@ -147,6 +155,11 @@ export class ChiefStart {
         return;
       }
     }
+    if (own.shell) {
+      this.phase = "resuming";
+      this.shell(previous, endpoint, cx);
+      return;
+    }
     if (canResume(previous)) this.resume(previous, cx);
     else {
       this.input.focus();
@@ -154,10 +167,7 @@ export class ChiefStart {
     }
     this.load(null, cx);
     cx.spawn(async (cx) => {
-      let list = [];
-      try { list = JSON.parse((await hc(["machine", "ls", "--json"])).stdout).machines.filter((m) => !m.temporary); } catch {}
-      const ssh = async (target) => (await exec("ssh", ["-G", target])).stdout.match(/^hostname\s+(.+)$/mi)?.[1].trim();
-      const machine = await factoryMachine(endpoint, list, ssh).catch(() => undefined);
+      const machine = await factoryOf(endpoint);
       // Picked meanwhile: keep it.
       if (machine && !this.picked) { this.machine = machine; this.load(machine, cx); }
       this.factory = machine;
@@ -346,23 +356,7 @@ export class ChiefStart {
     const machine = this.machine, text = this.input.value();
     cx.spawn(async (cx) => {
       try {
-        const { all, topicSpaces } = this.where(machine);
-        const topicIds = new Set(topicSpaces.map((s) => s.id));
-        const relevantMachines = new Set([machine, ...topicSpaces.map((s) => s.machine ?? null)]);
-        const checkoutSpaces = all.filter((s) => relevantMachines.has(s.machine ?? null));
-        const timeout = 4;
-        const checkouts = await chiefCheckouts(checkoutSpaces, panes(), (cwd, on) =>
-          exec("git", ["rev-parse", "--show-toplevel"], { cwd, on, timeout }).then((r) => r.code === 0 ? r.stdout.trim() : null, () => null),
-        () => cx.sleep(timeout * 1000));
-        const topicCheckouts = checkouts.filter((s) => topicIds.has(s.id));
-        const factory = this.finding ? null : { machine: this.factory, root: await this.factoryRoot() };
-        let folder = "";
-        for (const candidate of chiefFolders(topicCheckouts, checkouts, machine, factory)) {
-          // The folder is there when a program can start in it.
-          if (await exec("git", ["--version"], { cwd: candidate, on: machine }).then((r) => r.code === 0, () => false)) { folder = candidate; break; }
-        }
-        // Else the machine's home, said outright: left out, Herdr would start in the focused pane's folder.
-        if (!folder) folder = machine ? await exec("pwd", [], { on: machine }).then((r) => (r.code === 0 ? r.stdout.trim() : ""), () => "") : home();
+        const folder = await this.folderOn(machine, cx);
         await this.place(machine, folder, chiefArgv(agent, chiefBrief(this.name, text)), { agent: agent.key, session: null, cwd: folder }, cx);
         setShared(LAST, { key: agent.key, name: agent.name, icon: agent.icon, tint: agent.tint, run: agent.run });
         this.close();
@@ -372,6 +366,44 @@ export class ChiefStart {
         this.input.focus();
         cx.notify();
       }
+    });
+  }
+
+  // The folder a chief starts in on the machine: a checkout the topic works in, else the factory's.
+  async folderOn(machine, cx) {
+    const { all, topicSpaces } = this.where(machine);
+    const topicIds = new Set(topicSpaces.map((s) => s.id));
+    const relevantMachines = new Set([machine, ...topicSpaces.map((s) => s.machine ?? null)]);
+    const checkoutSpaces = all.filter((s) => relevantMachines.has(s.machine ?? null));
+    const timeout = 4;
+    const checkouts = await chiefCheckouts(checkoutSpaces, panes(), (cwd, on) =>
+      exec("git", ["rev-parse", "--show-toplevel"], { cwd, on, timeout }).then((r) => r.code === 0 ? r.stdout.trim() : null, () => null),
+    () => cx.sleep(timeout * 1000));
+    const topicCheckouts = checkouts.filter((s) => topicIds.has(s.id));
+    const factory = this.finding ? null : { machine: this.factory, root: await this.factoryRoot() };
+    for (const candidate of chiefFolders(topicCheckouts, checkouts, machine, factory)) {
+      // The folder is there when a program can start in it.
+      if (await exec("git", ["--version"], { cwd: candidate, on: machine }).then((r) => r.code === 0, () => false)) return candidate;
+    }
+    // Else the machine's home, said outright: left out, Herdr would start in the focused pane's folder.
+    return machine ? await exec("pwd", [], { on: machine }).then((r) => (r.code === 0 ? r.stdout.trim() : ""), () => "") : home();
+  }
+
+  // With no chief terminal, the topic's chief space gets a plain shell as its chief terminal, where
+  // the person starts the agent they want: on the last chief's machine and folder, else the factory's.
+  shell(previous, endpoint, cx) {
+    cx.spawn(async (cx) => {
+      try {
+        const machine = previous?.terminal ? machineOf(previous.terminal) : (await factoryOf(endpoint)) ?? null;
+        this.factory = machine;
+        this.finding = false;
+        const folder = previous?.cwd || await this.folderOn(machine, cx);
+        const made = await this.place(machine, folder, undefined, { agent: null, session: null, cwd: folder }, cx);
+        showChief(made.terminal);
+      } catch (error) {
+        notify({ title: `Couldn't open the ${this.name} chief space`, body: reason(error), level: "warning" });
+      }
+      this.close();
     });
   }
 
@@ -525,7 +557,7 @@ export class ChiefStart {
   }
 }
 
-const MENU_ICONS = { space: "terminal", composition: "layers", start: "plus" };
+const MENU_ICONS = { space: "terminal", composition: "layers", resume: "clock", start: "plus" };
 
 // The topic mark's right-click menu (props.terminal: its running chief), drawn like the desk's context
 // menus. Add to composition opens the desk's own composition menu for the chief, as the mark's
@@ -541,13 +573,16 @@ export class ChiefMenu {
   }
 
   items() {
-    return chiefMenu(this.terminal, terminals(), panes());
+    return chiefMenu(this.terminal, terminals(), panes(), shared(CHIEF_SESSIONS)?.[this.topic]);
   }
 
   choose(item) {
     if (!item) return;
     closeOverlay(props().overlay);
     if (item.action === "space") showChief(this.terminal);
+    else if (item.action === "resume") {
+      openOverlay({ mod: "sympp", kind: "window", frame: "none", width: 1, height: 1, props: { role: "chief", topic: this.topic, name: this.name } });
+    }
     else if (item.action === "composition") {
       openOverlay({ mod: "desk-compositions", kind: "popup", width: 524, frame: "none", props: { role: "context-menu", tab: "agent", target: { terminal: this.terminal } } });
     } else {

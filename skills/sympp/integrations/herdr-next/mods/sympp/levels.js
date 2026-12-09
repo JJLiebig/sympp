@@ -5,7 +5,7 @@
 
 import { shortRepo, lanesOf, chiefBindings, chiefsOf } from "./model.js";
 import * as J from "./job.js";
-import { intoTopic, chiefAgentKey, recordedChief } from "./chief.js";
+import { intoTopic, chiefAgentKey, chiefTerminal, recordedChief } from "./chief.js";
 
 export const UNSORTED = "unsorted";
 export const NOWHERE = "nowhere";
@@ -277,12 +277,15 @@ export function chiefEntries(desk, sessions, terminalList, repoTopics, now = Dat
     const available = (chief) => !owners.has(chief.terminal) || owners.get(chief.terminal) === topic.id;
     const matches = chiefsFor(topic, labelled, desk, repoTopics);
     const active = chiefsFor(topic, labelled.filter((chief) => available(chief) && live.has(chief.terminal)), desk, repoTopics);
-    const terminal = recorded.get(topic.id) ?? live.get(active[0]?.terminal) ?? null;
+    const running = recorded.get(topic.id) ?? live.get(active[0]?.terminal) ?? null;
+    // With no agent running anywhere, the recorded chief terminal left with a shell is still the chief's.
+    const idle = running ? null : chiefTerminal(latest, terminalList);
+    const terminal = running ?? (idle && available({ terminal: idle.address }) ? idle : null);
     const shown = new Map([...active, ...matches.filter(available)].map((chief) => [chief.terminal, chief.domain]));
     const entries = [];
     if (terminal) {
       owners.set(terminal.address, topic.id);
-      entries.push({ domain: shown.get(terminal.address) ?? topic.name, terminal: terminal.address });
+      entries.push({ domain: shown.get(terminal.address) ?? topic.name, terminal: terminal.address, ...(running ? {} : { idle: true }) });
       shown.delete(terminal.address);
     }
     for (const [address, domain] of shown) entries.push({ domain, terminal: live.has(address) ? address : null });
