@@ -625,6 +625,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.DeliveryBoard do
 
   defp observed_review(context, work_package_id) do
     case get_in(context, [:observations, work_package_id]) do
+      %{review: %{} = review} when context.request_completed? -> Map.delete(review, "next_action")
       %{review: %{} = review} -> review
       _none -> nil
     end

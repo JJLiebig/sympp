@@ -3,7 +3,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { parseBoard } from '../../integrations/herdr-next/mods/sympp/model.js';
 import { Client, contract, nextTerminal, unknownRequest } from '../support/factory.js';
 import { initialize, packages, test, tool } from '../support/authority.js';
-import { blockerActive, close, head, pr, prUrl, row, test as deliveryTest } from '../support/delivery.js';
+import { blockerActive, close, head, installReviewSuite, pr, prUrl, row, test as deliveryTest } from '../support/delivery.js';
 
 test('HTTP initialization and local origin checks prevent ambient requests from writing', async ({ processes }) => {
   const factory = processes.factory();
@@ -281,8 +281,7 @@ test('ownership lets every terminal read any request but refuses writes to anoth
   }
 });
 
-test('an owning orchestrator or any chief can complete a WorkRequest', async ({ processes }) => {
-  const factory = processes.factory();
+deliveryTest('an owning orchestrator or any chief can complete a WorkRequest', async ({ watched: { factory, provider } }) => {
   const chief = await factory.client(undefined, { 'sympp.role': 'chief' });
   const orchestrator = await factory.client();
   const target = { work_request_id: await orchestrator.request('Orchestrator completion authority') };
@@ -299,10 +298,17 @@ test('an owning orchestrator or any chief can complete a WorkRequest', async ({ 
   expect((await orchestrator.call('read_work_request', target)).work_request.phase).toBe('done');
 
   const chiefTarget = { work_request_id: await orchestrator.request('Chief completion authority') };
+  const branch = 'feature/delivery-116';
   const [planned, skipped, inFlight] = await orchestrator.addPackages([
-    contract('Planned package'), contract('Skip this package'), contract('Dispatched package'),
+    contract('Planned package'), contract('Skip this package'), contract('Dispatched package', { branch_pattern: branch }),
   ]);
-  await orchestrator.call('dispatch_work_package', { work_package_id: inFlight });
+  const { work_package: { review_id: reviewId } } = await orchestrator.call('dispatch_work_package', { work_package_id: inFlight, review_mode: 'fast' });
+  const review = await installReviewSuite(factory.home);
+  await review.answer({ review: reviewId, branch, done: false, status: 'created', next_action: 'continue' });
+  provider.set(116, pr(116, head('a')));
+  await orchestrator.call('sync_pr', { work_package_id: inFlight, url: prUrl(116) });
+  await factory.tick('sweep');
+  expect((await row(orchestrator, chiefTarget.work_request_id, inFlight)).review_signal.next_action).toBe('continue');
   await orchestrator.call('edit_plan', { ops: [{ op: 'set_dependency', from: planned, to: skipped }] });
   expect(await chief.call('close_work_package', { work_package_id: skipped, outcome: 'skipped' })).toMatchObject({
     work_package_delivery: { outcome: 'skipped' }, note: expect.stringContaining('without taking ownership'),
@@ -330,6 +336,9 @@ test('an owning orchestrator or any chief can complete a WorkRequest', async ({ 
     const inspected = await row(orchestrator, chiefTarget.work_request_id, id);
     expect(inspected.activity_signal.next_action).toBeUndefined();
   }
+  const { review_signal: reviewAfter } = await row(orchestrator, chiefTarget.work_request_id, inFlight);
+  expect(reviewAfter).toMatchObject({ provider_status: 'created' });
+  expect(reviewAfter.next_action).toBeUndefined();
 });
 
 test('read views give a terminal that owns another request the same live plan and ended counts as the owner', async ({ processes }) => {
