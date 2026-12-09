@@ -299,13 +299,26 @@ test('an owning orchestrator or any chief can complete a WorkRequest', async ({ 
   expect((await orchestrator.call('read_work_request', target)).work_request.phase).toBe('done');
 
   const chiefTarget = { work_request_id: await orchestrator.request('Chief completion authority') };
-  const [, skipped] = await orchestrator.addPackages([contract('Planned package'), contract('Skip this package')]);
+  const [planned, skipped, inFlight] = await orchestrator.addPackages([
+    contract('Planned package'), contract('Skip this package'), contract('Dispatched package'),
+  ]);
+  await orchestrator.call('dispatch_work_package', { work_package_id: inFlight });
   expect(await chief.call('close_work_package', { work_package_id: skipped, outcome: 'skipped' })).toMatchObject({
     work_package_delivery: { outcome: 'skipped' }, note: expect.stringContaining('without taking ownership'),
   });
   expect((await orchestrator.call('sympp.health')).caller.owns.map((entry: any) => entry.work_request_id)).toContain(chiefTarget.work_request_id);
   expect(await chief.call('complete_work_request', chiefTarget)).toEqual({ ...chiefTarget, phase: 'done' });
-  expect((await orchestrator.call('read_work_request', chiefTarget)).work_request.phase).toBe('done');
+  const done = await orchestrator.call('read_work_request', chiefTarget);
+  expect(done.work_request.phase).toBe('done');
+  expect(done.work_packages).toMatchObject([
+    { id: planned, status: 'planned', next_action: null },
+    { id: inFlight, status: 'dispatched', next_action: null },
+  ]);
+  const { delivery_board: board } = await orchestrator.call('read_work_request', { ...chiefTarget, view: 'board' });
+  expect(board.work_packages).toMatchObject([
+    { id: planned, next_action: null, merge_eligibility: { eligible: false, next_action: null } },
+    { id: inFlight, next_action: null, merge_eligibility: { eligible: false, next_action: null } },
+  ]);
 });
 
 test('read views give a terminal that owns another request the same live plan and ended counts as the owner', async ({ processes }) => {

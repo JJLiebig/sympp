@@ -196,7 +196,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkRequestRead do
 
   defp board(request, payload, rows, cursor) do
     phase = payload["work_request"]["phase"]
-    recovery = if phase == "archived", do: %{}, else: recovery_actions(rows)
+    recovery = if phase in ["archived", "done"], do: %{}, else: recovery_actions(rows)
     board = %{"work_packages" => Enum.map(rows, &board_row(&1, phase)), "blockers" => blocker_rows(OperatorReport.blockers(request.report), rows), "recovery" => recovery}
 
     WorkRequestReadPage.rows(
@@ -442,9 +442,11 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkRequestRead do
   end
 
   defp merge_eligibility(_row, "archived"), do: %{eligible: false, reason_codes: ["work_request_archived"], next_action: "restore"}
+  defp merge_eligibility(_row, "done"), do: %{eligible: false, reason_codes: ["work_request_completed"], next_action: nil}
   defp merge_eligibility(row, _phase), do: Map.take(row.merge_eligibility, [:eligible, :reason_codes, :next_action])
 
   defp activity(_row, "archived"), do: {"restore", "operator"}
+  defp activity(_row, "done"), do: {nil, nil}
   defp activity(row, _phase), do: activity(row)
 
   defp activity(nil), do: {"wait", nil}

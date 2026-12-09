@@ -452,6 +452,20 @@ test('provider errors and incomplete or wrong-head evidence cannot complete a di
   expect((await orchestrator.call('sync_pr', { work_package_id: wp })).pr_sync.status).toBe('already_merged');
 });
 
+test('planned work delivered outside the factory closes as delivered with evidence', async ({ delivery: { factory } }) => {
+  const orchestrator = await factory.client();
+  const request = await orchestrator.request('External delivery');
+  const [planned] = await orchestrator.addPackages([contract('Externally delivered work')]);
+  await orchestrator.reject('close_work_package', { work_package_id: planned, outcome: 'completed_no_pr' }, 'missing_evidence');
+  const evidence = 'Delivered externally and verified from the merged change.';
+  const result = await orchestrator.call('close_work_package', { work_package_id: planned, outcome: 'completed_no_pr', evidence });
+  expect(result).toMatchObject({
+    work_package: { status: 'ended' },
+    work_package_delivery: { outcome: 'completed_no_pr' },
+  });
+  expect((await orchestrator.call('read_work_request', { work_request_id: request })).ended).toEqual({ completed_no_pr: 1 });
+});
+
 test('typed no-PR closeout resolves blockers once and terminal packages cannot reactivate', async ({ delivery: { factory } }) => {
   const orchestrator = await factory.client();
   const request = await orchestrator.request('No code needed');
