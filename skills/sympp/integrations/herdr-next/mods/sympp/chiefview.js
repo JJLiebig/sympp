@@ -143,14 +143,6 @@ export class ChiefStart {
         });
         return;
       }
-      // While the last chief's machine is out of reach its terminals aren't listed, so it may still run
-      // there: nothing starts until Herdr sees that machine again.
-      const away = machineOf(previous?.terminal ?? "");
-      if (away && machines().find((m) => m.name === away)?.layout !== "ready") {
-        notify({ title: `Can't reach ${away}`, body: `The ${this.name} chief may still be running there, so nothing new was started. Try again once ${away} reconnects.`, level: "warning" });
-        this.close();
-        return;
-      }
       // A chief still runs under the topic's chief name: it becomes the topic's chief again.
       const named = namedChief(terminals(), chiefTerminalName(this.name), this.name, this.topic, sessions, shared("desk.topics")?.groups);
       if (named) {
@@ -160,6 +152,14 @@ export class ChiefStart {
           showChief(named.address);
           this.close();
         });
+        return;
+      }
+      // While the last chief's machine is out of reach its terminals aren't listed, so it may still run
+      // there: nothing starts until Herdr sees that machine again.
+      const away = machineOf(previous?.terminal ?? "");
+      if (away && machines().find((m) => m.name === away)?.layout !== "ready") {
+        notify({ title: `Can't reach ${away}`, body: `The ${this.name} chief may still be running there, so nothing new was started. Try again once ${away} reconnects.`, level: "warning" });
+        this.close();
         return;
       }
     }
