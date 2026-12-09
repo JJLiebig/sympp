@@ -311,7 +311,7 @@ test('credential rotation starts a separate read and a refusal invalidates the a
   const panel = open({ endpoint, role: 'panel', remote: true });
   await panel.finish();
   assert.equal(jobTitle(panel.view), 'first');
-  const chief = open({ role: 'chief', topic: 'fixture' });
+  const chief = open({ role: 'chief', topic: 'fixture', fresh: true });
   await chief.finish();
   assert.equal(await chief.view.chief.factoryRoot(), '/fixture/first');
   panel.view.retry(panel.cx);

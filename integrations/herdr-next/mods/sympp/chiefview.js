@@ -155,12 +155,14 @@ export class ChiefStart {
         return;
       }
     }
-    if (own.shell) {
+    // The mark's click: a plain shell as the chief terminal. Resume chief asks for the last conversation.
+    if (!own.fresh && !own.resume) {
       this.phase = "resuming";
       this.shell(previous, endpoint, cx);
       return;
     }
-    if (canResume(previous)) this.resume(previous, cx);
+    const target = previous?.resume ?? previous;
+    if (canResume(target)) this.resume(target, cx);
     else {
       this.input.focus();
       cx.timer.after(600, () => this.input.focus());
@@ -270,12 +272,12 @@ export class ChiefStart {
   // (space, when given) and reached from the topic's mark.
   async claim(terminal, space, record, cx) {
     await this.label(terminal, cx);
-    const { agent, session, cwd, pid, native, shell } = record;
+    const { agent, session, cwd, pid, native, shell, resume } = record;
     // An agent launch counts as running until its agent shows; a plain shell is idle at once.
     setShared(CHIEF_SESSIONS, { ...shared(CHIEF_SESSIONS), [this.topic]: { terminal, agent, session, cwd,
-      ...(pid != null ? { pid } : shell ? {} : { started: Date.now() }), ...(native ? { native } : {}) } });
-    // It is the topic's chief from now on: the mark lights and leads to it before its agent starts.
-    setShared(CHIEFS, { ...shared(CHIEFS), [this.topic]: [{ domain: this.name, terminal }] });
+      ...(pid != null ? { pid } : shell ? {} : { started: Date.now() }), ...(native ? { native } : {}), ...(resume ? { resume } : {}) } });
+    // It is the topic's chief from now on: the mark leads to it before its agent starts.
+    setShared(CHIEFS, { ...shared(CHIEFS), [this.topic]: [{ domain: this.name, terminal, ...(shell ? { idle: true } : {}) }] });
     // A desk shows its spaces' tabs in its workspace view.
     if (find(layout(), "desk-views")) run("layout.select", { stack: "desk-views", child: "desk-workspace" });
     if (space) await this.house(terminal, space, cx);
@@ -401,9 +403,10 @@ export class ChiefStart {
         // The folder is there when a program can start in it; a removed one falls back like Start chief.
         const kept = previous?.cwd && await exec("git", ["--version"], { cwd: previous.cwd, on: machine }).then((r) => r.code === 0, () => false);
         const folder = kept ? previous.cwd : await this.folderOn(machine, cx);
-        // The last conversation stays resumable until an agent started in the shell replaces it.
-        const made = await this.place(machine, folder, undefined,
-          { agent: previous?.agent ?? null, session: previous?.session ?? null, cwd: folder, shell: true }, cx);
+        // The last conversation stays resumable, apart from the shell, until an agent started there
+        // replaces the record.
+        const resume = previous?.resume ?? (canResume(previous) ? previous : undefined);
+        const made = await this.place(machine, folder, undefined, { agent: null, session: null, cwd: folder, shell: true, resume }, cx);
         showChief(made.terminal);
       } catch (error) {
         notify({ title: `Couldn't open the ${this.name} chief space`, body: reason(error), level: "warning" });
@@ -586,7 +589,7 @@ export class ChiefMenu {
     closeOverlay(props().overlay);
     if (item.action === "space") showChief(this.terminal);
     else if (item.action === "resume") {
-      openOverlay({ mod: "sympp", kind: "window", frame: "none", width: 1, height: 1, props: { role: "chief", topic: this.topic, name: this.name } });
+      openOverlay({ mod: "sympp", kind: "window", frame: "none", width: 1, height: 1, props: { role: "chief", topic: this.topic, name: this.name, resume: true } });
     }
     else if (item.action === "composition") {
       openOverlay({ mod: "desk-compositions", kind: "popup", width: 524, frame: "none", props: { role: "context-menu", tab: "agent", target: { terminal: this.terminal } } });

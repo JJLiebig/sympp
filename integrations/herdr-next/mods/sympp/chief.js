@@ -32,7 +32,8 @@ export function chiefTerminalName(name) {
 // after the agent's own command.
 const RESUME = { codex: (id) => ["resume", id], claude: (id) => ["--resume", id] };
 
-// Each topic's latest chief: { [topic id]: { terminal, agent, session, cwd, started?, pid?, native? } }.
+// Each topic's latest chief: { [topic id]: { terminal, agent, session, cwd, started?, pid?, native?, resume? } }.
+// A plain chief shell keeps the conversation before it as `resume`, apart from its own.
 // Start chief records its launch. The panel follows the live agent and keeps its conversation
 // after it exits so the mark can resume it.
 export const CHIEF_SESSIONS = "sympp.chief.sessions";
@@ -356,7 +357,7 @@ export function chiefMenu(terminal, terminalList, paneList, last) {
   return [
     ...(live && paneList.some((p) => p.terminal === terminal) ? [{ label: "Go to chief space", action: "space" }] : []),
     ...(live ? [{ label: "Add to composition", action: "composition" }] : []),
-    ...(!live && canResume(last) ? [{ label: "Resume chief", action: "resume" }] : []),
+    ...(!live && canResume(last?.resume ?? last) ? [{ label: "Resume chief", action: "resume" }] : []),
     { label: "Start new chief", action: "start" },
   ];
 }

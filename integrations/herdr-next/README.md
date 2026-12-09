@@ -118,10 +118,10 @@ The desk mods currently consume:
 jjstack's desk-tabs owns the `workspace.panel_buttons` registration for sympp
 (`id`, `label`, `icon`, `iconDark`) and expects a layout child named `sympp` in
 `panel-body`. desk-topics opens sympp overlays with `role: 'chief'` and
-`{ topic, name, shell? }`, or `role: 'chief-menu'` and `{ topic, name, terminal }`.
-With `shell: true`, a topic without a chief terminal gets a plain shell in its
-chief space as one, instead of the Start chief dialog or a resume; the menu's
-Resume chief opens `role: 'chief'` without it.
+`{ topic, name }`, or `role: 'chief-menu'` and `{ topic, name, terminal }`.
+With no chief terminal, `role: 'chief'` gives the topic's chief space a plain
+shell as one; the chief menu's Resume chief and Start new chief add `resume` or
+`fresh`.
 These entry points remain part of the desk integration.
 
 Contract changes only add fields. Flag any breaking change to the user before

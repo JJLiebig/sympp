@@ -231,7 +231,7 @@ test('with no chief terminal, opening the mark gives the chief space a plain she
     },
   });
   cx.work = null;
-  const view = new ChiefStart({ topic: 'kraken', name: 'Kraken', shell: true }, null, null, cx);
+  const view = new ChiefStart({ topic: 'kraken', name: 'Kraken' }, null, null, cx);
   await cx.work;
   assert.equal(view.phase, 'resuming');
   assert.equal(launches.length, 1);
@@ -240,8 +240,9 @@ test('with no chief terminal, opening the mark gives the chief space a plain she
   assert.equal(args.argv, undefined, 'a shell, no agent');
   assert.equal(args.machine, 'jj');
   assert.equal(args.folder, '/work', "the last chief's folder");
-  assert.deepEqual(shared.get(CHIEF_SESSIONS).kraken, { terminal: 'jj/t9', agent: 'codex', session: last.session, cwd: '/work' },
-    'idle at once, and the last conversation stays resumable');
+  assert.deepEqual(shared.get(CHIEF_SESSIONS).kraken, { terminal: 'jj/t9', agent: null, session: null, cwd: '/work', resume: last },
+    'idle at once; the last conversation stays resumable, apart from the shell');
+  assert.deepEqual(shared.get('sympp.chiefs').kraken, [{ domain: 'Kraken', terminal: 'jj/t9', idle: true }]);
   assert.ok(runs.some(([name, a]) => name === 'terminal.peek' && a.terminal === 'jj/t9'), 'the shell is shown');
 });
 
