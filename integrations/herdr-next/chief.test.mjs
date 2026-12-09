@@ -15,7 +15,8 @@ const hostModules = {
     export const shared = (key) => host.shared.get(key), setShared = (key, value) => host.shared.set(key, value);
     export const run = (name, args) => host.runs?.push([name, args]), notify = (n) => host.notices?.push(n);
     export const layout = () => null, props = () => ({}), closeOverlay = () => null, theme = null,
-      openOverlay = null, knownAgents = null, machines = null, home = null, settings = null;
+      openOverlay = null, knownAgents = null, home = null, settings = null;
+    export const machines = () => host.machines ?? [{ name: 'jj', layout: 'ready' }];
   `,
 };
 const hooks = registerHooks({
@@ -244,6 +245,22 @@ test('with no chief terminal, opening the mark gives the chief space a plain she
     'idle at once; the last conversation stays resumable, apart from the shell');
   assert.deepEqual(shared.get('sympp.chiefs').kraken, [{ domain: 'Kraken', terminal: 'jj/t9', idle: true }]);
   assert.ok(runs.some(([name, a]) => name === 'terminal.peek' && a.terminal === 'jj/t9'), 'the shell is shown');
+});
+
+test('with the last chief on a machine out of reach, opening the mark starts nothing and says why', async () => {
+  const last = { terminal: 'jj/t1', agent: 'codex', session: '44444444-4444-4444-8444-444444444444', cwd: '/work' };
+  const shared = new Map([[CHIEF_SESSIONS, { kraken: last }], ['desk.topics', { groups: [{ id: 'kraken', name: 'Kraken', spaces: [] }] }]]);
+  const notices = [], calls = [];
+  useHost({ terminals: [], shared, notices, spaces: [], machines: [{ name: 'jj', layout: 'unavailable' }],
+    async hc(args) { calls.push(args); return { code: 1 }; },
+    async exec(app, args) { calls.push([app, ...args]); return { code: 1 }; },
+  });
+  cx.work = null;
+  new ChiefStart({ topic: 'kraken', name: 'Kraken' }, null, null, cx);
+  await cx.work;
+  assert.deepEqual(calls, [], 'nothing is launched or looked up');
+  assert.equal(notices.length, 1);
+  assert.equal(shared.get(CHIEF_SESSIONS).kraken, last, 'the record stays');
 });
 
 test('a chief label that does not hold is retried, then said', async () => {
