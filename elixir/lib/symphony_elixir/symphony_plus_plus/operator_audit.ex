@@ -60,15 +60,25 @@ defmodule SymphonyElixir.SymphonyPlusPlus.OperatorAudit do
 
   @spec append_chief_release(module(), String.t(), Terminal.t()) :: {:ok, t()} | {:error, Ecto.Changeset.t()}
   def append_chief_release(repo, work_request_id, %Terminal{role: "chief"} = terminal) do
-    :dangerous_override
+    append_chief_action(repo, work_request_id, terminal, :dangerous_override, "chief_ownership_released", %{name: "release_work_request"})
+  end
+
+  @spec append_completion(module(), String.t(), Terminal.t(), String.t()) :: {:ok, t()} | {:error, Ecto.Changeset.t()}
+  def append_completion(repo, work_request_id, %Terminal{role: "chief"} = terminal, action) when action in ["archive", "delete"] do
+    metadata = %{name: "complete_work_request", then: action}
+    append_chief_action(repo, work_request_id, terminal, :dangerous_delete, "chief_work_request_completed", metadata)
+  end
+
+  defp append_chief_action(repo, work_request_id, terminal, action, reason, tool_metadata) do
+    action
     |> attrs(Target.work_request(work_request_id))
     |> Map.merge(%{
       "actor_id" => terminal.key,
       "actor_role" => terminal.role,
       "actor_source" => "mcp",
-      "reason" => "chief_ownership_released"
+      "reason" => reason
     })
-    |> attrs(%{method: "tools/call"}, %{name: "release_work_request"})
+    |> attrs(%{method: "tools/call"}, tool_metadata)
     |> insert(repo)
   end
 

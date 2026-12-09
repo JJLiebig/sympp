@@ -185,7 +185,7 @@ Use `close_work_package` with an `outcome` when the factory has no merge to trac
 
 - `skipped`: planned work that is no longer needed;
 - `completed_no_pr`: delivered without a factory-tracked PR, including work
-  delivered outside the factory while the package was still planned. Give
+  delivered outside the factory while the package was planned or skipped. Give
   `evidence` of delivery;
 - `superseded`, with `successor_work_package_id` (same WorkRequest) and
   `rationale`; create the successors first;
@@ -200,8 +200,9 @@ Blockers are for packages you still intend to deliver.
 Delivery requires every required PR to merge and acceptance to pass. Use
 `complete_work_request` to close a delivered request that still shows unresolved
 after superseded or abandoned work. Record each package's delivery before
-completing the request. Completion stops suggesting package actions and
-preserves their recorded status and outcomes. Leave archiving to the operator.
+completing the request. Completion skips remaining planned packages and
+abandons remaining dispatched or ready packages. Chiefs can archive or delete
+the request.
 
 ## Product calls
 

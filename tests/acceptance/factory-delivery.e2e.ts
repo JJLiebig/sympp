@@ -38,6 +38,13 @@ test('deployment observations cover every delivered revision and preserve comple
   expect((await orchestrator.inspect(`/api/v1/sympp/operator/work-requests/${request}`)).work_request.phase).toBe('done');
   await orchestrator.call('resolve_ask', { ask_id: ask, to: 'withdrawn' });
   expect((await hydrated()).completed_at).toBe(completed);
+  const [, inFlight] = await orchestrator.addPackages([contract('Undelivered planned work'), contract('Undelivered in-flight work')]);
+  await orchestrator.call('dispatch_work_package', { work_package_id: inFlight });
+  await chief.call('complete_work_request', { work_request_id: request });
+  expect((await chief.call('read_work_request', { work_request_id: request })).ended).toEqual({
+    pr_merged: 2, skipped: 1, abandoned: 1,
+  });
+  const explicitlyCompleted = (await hydrated()).completed_at;
   const run = (id: number, sha: string, conclusion: string | null, hour = 11, patch: object = {}) => ({
     id, head_sha: sha, conclusion, status: 'completed', event: 'push',
     updated_at: `2026-10-10T${hour}:00:00Z`, repository: { full_name: 'example/service' },
@@ -57,7 +64,7 @@ test('deployment observations cover every delivered revision and preserve comple
       current = await hydrated();
       return current.deployments['example/service'].dev;
     }).toMatchObject(expected);
-    expect(current.completed_at).toBe(completed);
+    expect(current.completed_at).toBe(explicitlyCompleted);
     await expect.poll(async () => (await hydrated()).default_branch).toBe('trunk');
     return current.deployments['example/service'].dev;
   };

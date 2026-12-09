@@ -76,20 +76,42 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.DeliveryCloseout do
          {:ok, work_package} <-
            Repository.get_work_package(repo, work_request_id, work_package_id),
          {:ok, delivery} <- validate_delivery_input(work_request_id, work_package_id, attrs),
-         :ok <- validate_pre_cleanup_closeout(repo, work_package, delivery),
-         {:ok, delivery} <-
-           Repository.record_work_package_delivery_in_transaction(
-             repo,
-             work_request_id,
-             work_package_id,
-             attrs
-           ),
-         {:ok, {delivery, closeout_context}} <- complete_closeout(repo, work_request, work_package, delivery) do
+         {:ok, {delivery, closeout_context}} <- record_delivery(repo, work_request, work_package, delivery, attrs) do
       {:ok, {delivery, work_package, closeout_context}}
     end
   rescue
     error in Ecto.ConstraintError -> normalize_constraint_error(error)
     error in Exqlite.Error -> normalize_exqlite_error(error)
+  end
+
+  defp record_delivery(repo, work_request, work_package, candidate, attrs) do
+    existing = existing_work_package_delivery(repo, work_package.id)
+
+    case {work_package.status, existing, candidate.outcome} do
+      {"ended", %WorkPackageDelivery{outcome: "skipped"}, "completed_no_pr"} ->
+        correct_skipped_delivery(repo, work_request, work_package, existing, candidate)
+
+      _ ->
+        with :ok <- validate_pre_cleanup_closeout(repo, work_package, candidate, existing),
+             {:ok, delivery} <-
+               Repository.record_work_package_delivery_in_transaction(repo, work_request.id, work_package.id, attrs) do
+          complete_closeout(repo, work_request, work_package, delivery)
+        end
+    end
+  end
+
+  defp correct_skipped_delivery(repo, work_request, work_package, existing, candidate) do
+    closeout = %{work_package: work_package, previous_status: "ended", next_status: "ended", changed?: false}
+    context = linked_closeout_context(repo, work_package)
+
+    with :ok <- validate_closeout_progress_slot(repo, work_package, candidate),
+         {:ok, delivery} <-
+           existing
+           |> Ecto.Changeset.change(Map.take(candidate, [:outcome, :idempotency_key, :recorded_by, :recorded_at, :no_pr_evidence]))
+           |> repo.update(),
+         {:ok, _event} <- append_closeout_progress(repo, work_request, work_package, delivery, closeout, context) do
+      {:ok, {delivery, context}}
+    end
   end
 
   @doc false
@@ -120,8 +142,8 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.DeliveryCloseout do
     |> Ecto.Changeset.apply_action(:insert)
   end
 
-  defp validate_pre_cleanup_closeout(repo, %WorkPackage{} = work_package, %WorkPackageDelivery{} = delivery) do
-    case existing_delivery_state(repo, work_package, delivery) do
+  defp validate_pre_cleanup_closeout(repo, %WorkPackage{} = work_package, %WorkPackageDelivery{} = delivery, existing) do
+    case existing_delivery_state(repo, work_package, delivery, existing) do
       :replayed_closeout ->
         :ok
 
@@ -195,9 +217,10 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.DeliveryCloseout do
   defp existing_delivery_state(
          repo,
          %WorkPackage{} = work_package,
-         %WorkPackageDelivery{} = delivery
+         %WorkPackageDelivery{} = delivery,
+         existing
        ) do
-    case existing_work_package_delivery(repo, delivery.work_package_id) do
+    case existing do
       nil ->
         :new_or_unclosed_replay
 
@@ -475,7 +498,15 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.DeliveryCloseout do
     |> String.downcase()
   end
 
-  defp closeout_progress_summary(%WorkPackageDelivery{} = delivery, closeout_context) do
+  defp closeout_progress_summary(%WorkPackageDelivery{work_package_id: id, idempotency_key: key} = delivery, closeout_context) do
+    if key == WorkPackageDelivery.completion_key(id) do
+      "WorkRequest completed by #{delivery.recorded_by}. Package ended as #{delivery.outcome}."
+    else
+      delivery_progress_summary(delivery, closeout_context)
+    end
+  end
+
+  defp delivery_progress_summary(%WorkPackageDelivery{} = delivery, closeout_context) do
     if closeout_context.active_blocker_ids != [] do
       "Recorded WorkRequest delivery closeout: #{delivery.outcome} (active blockers cleared)"
     else
