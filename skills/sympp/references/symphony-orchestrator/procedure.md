@@ -176,10 +176,12 @@ authority you don't have.
 
 ## Close
 
-End a package that won't merge with `close_work_package` and an `outcome`:
+Use `close_work_package` with an `outcome` when the factory has no merge to track:
 
 - `skipped`: planned work that is no longer needed;
-- `completed_no_pr`, with `evidence`;
+- `completed_no_pr`: delivered without a factory-tracked PR, including work
+  delivered outside the factory while the package was still planned. Give
+  `evidence` of delivery;
 - `superseded`, with `successor_work_package_id` (same WorkRequest) and
   `rationale`; create the successors first;
 - `abandoned`, with `rationale`.
@@ -192,7 +194,9 @@ Blockers are for packages you still intend to deliver.
 
 Delivery requires every required PR to merge and acceptance to pass. Use
 `complete_work_request` to close a delivered request that still shows unresolved
-after superseded or abandoned work. Leave archiving to the operator.
+after superseded or abandoned work. Record each package's delivery before
+completing the request. Completion stops suggesting package actions and
+preserves their recorded status and outcomes. Leave archiving to the operator.
 
 ## Product calls
 
