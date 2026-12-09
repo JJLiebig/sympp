@@ -32,7 +32,8 @@ export function chiefTerminalName(name) {
 // after the agent's own command.
 const RESUME = { codex: (id) => ["resume", id], claude: (id) => ["--resume", id] };
 
-// Each topic's latest chief: { [topic id]: { terminal, agent, session, cwd, started?, pid?, native? } }.
+// Each topic's latest chief: { [topic id]: { terminal, agent, session, cwd, started?, pid?, native?, resume? } }.
+// A plain chief shell keeps the conversation before it as `resume`, apart from its own.
 // Start chief records its launch. The panel follows the live agent and keeps its conversation
 // after it exits so the mark can resume it.
 export const CHIEF_SESSIONS = "sympp.chief.sessions";
@@ -48,16 +49,21 @@ export function chiefAgentKey(term, recordedAgent) {
 }
 const chiefPid = (term) => term.foreground?.pid ?? term.pid ?? null;
 
-// The record associates the terminal with a topic ID. That association survives a topic rename
-// or failure to apply the terminal's labels during launch.
-export function recordedChief(last, terminalList, now) {
-  if (!last?.terminal) return null;
-  const term = terminalList.find((t) => t.address === last.terminal);
+// The topic's recorded chief terminal while it lives, whatever runs in it: after its agent exits it
+// keeps a shell, where the next agent started becomes the chief. The record associates the terminal
+// with a topic ID; that survives a topic rename or failure to apply the terminal's labels at launch.
+export function chiefTerminal(last, terminalList) {
+  const term = last?.terminal ? terminalList.find((t) => t.address === last.terminal) : null;
   if (term?.state !== "live") return null;
   const role = term.labels?.["sympp.role"];
-  if (role && role !== "chief") return null;
-  const starting = last.started > 0 && now - last.started < STARTING;
-  return chiefAgentKey(term, last.agent) || starting ? term : null;
+  return role && role !== "chief" ? null : term;
+}
+
+// The recorded chief terminal while its agent runs, or just after Start chief launched it.
+export function recordedChief(last, terminalList, now) {
+  const term = chiefTerminal(last, terminalList);
+  const starting = last?.started > 0 && now - last.started < STARTING;
+  return term && (chiefAgentKey(term, last.agent) || starting) ? term : null;
 }
 
 const uuid = (value) => typeof value === "string" && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(value) ? value : null;
@@ -343,13 +349,15 @@ export function intoTopic(deskTopics, topic, space) {
   return next;
 }
 
-// The topic mark's right-click menu, only what applies: a running chief's space (when it has a pane
-// there) and adding it to a composition, then starting a new chief, whose labels make it the topic's chief.
-export function chiefMenu(terminal, terminalList, paneList) {
+// The topic mark's right-click menu, only what applies: a chief terminal's space (when it has a pane
+// there) and adding it to a composition; without one, resuming the last chief's conversation; then
+// starting a new chief, whose labels make it the topic's chief.
+export function chiefMenu(terminal, terminalList, paneList, last) {
   const live = Boolean(terminal) && terminalList.some((k) => k.address === terminal && k.state === "live");
   return [
     ...(live && paneList.some((p) => p.terminal === terminal) ? [{ label: "Go to chief space", action: "space" }] : []),
     ...(live ? [{ label: "Add to composition", action: "composition" }] : []),
+    ...(!live && canResume(last?.resume ?? last) ? [{ label: "Resume chief", action: "resume" }] : []),
     { label: "Start new chief", action: "start" },
   ];
 }

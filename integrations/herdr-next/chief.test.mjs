@@ -215,6 +215,37 @@ test('opening the mark takes a recorded chief alone in a space in no topic into 
   }
 });
 
+test('with no chief terminal, opening the mark gives the chief space a plain shell as the chief terminal', async () => {
+  const last = { terminal: 'jj/t1', agent: 'codex', session: '33333333-3333-4333-8333-333333333333', cwd: '/work' };
+  const terminals = [{ address: 'jj/t1', state: 'finished' }];
+  const shared = new Map([[CHIEF_SESSIONS, { kraken: last }], ['desk.topics', { groups: [{ id: 'kraken', name: 'Kraken', spaces: [] }] }]]);
+  const launches = [], runs = [];
+  useHost({ terminals, shared, runs, notices: [], spaces: [],
+    async hc() { return { code: 0 }; },
+    async exec(app, [, command, json]) {
+      if (app === 'git') return { code: 0 };
+      const args = JSON.parse(json);
+      launches.push([command, args]);
+      terminals.push({ address: 'jj/t9', state: 'live', name: args.terminal_name, program: { key: 'shell', shell: true } });
+      return { code: 0, stdout: JSON.stringify({ terminal: 'jj/t9', space: 'jj/sp9' }) };
+    },
+  });
+  cx.work = null;
+  const view = new ChiefStart({ topic: 'kraken', name: 'Kraken' }, null, null, cx);
+  await cx.work;
+  assert.equal(view.phase, 'resuming');
+  assert.equal(launches.length, 1);
+  const [command, args] = launches[0];
+  assert.equal(command, 'space.new');
+  assert.equal(args.argv, undefined, 'a shell, no agent');
+  assert.equal(args.machine, 'jj');
+  assert.equal(args.folder, '/work', "the last chief's folder");
+  assert.deepEqual(shared.get(CHIEF_SESSIONS).kraken, { terminal: 'jj/t9', agent: null, session: null, cwd: '/work', resume: last },
+    'idle at once; the last conversation stays resumable, apart from the shell');
+  assert.deepEqual(shared.get('sympp.chiefs').kraken, [{ domain: 'Kraken', terminal: 'jj/t9', idle: true }]);
+  assert.ok(runs.some(([name, a]) => name === 'terminal.peek' && a.terminal === 'jj/t9'), 'the shell is shown');
+});
+
 test('a chief label that does not hold is retried, then said', async () => {
   for (const holds of [false, true]) {
     const notices = [];

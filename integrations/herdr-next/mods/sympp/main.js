@@ -5,8 +5,9 @@
 // says when something newly needs the person. Intake and answers persist through sympp; board
 // agent controls require a trusted execution helper's check. A copy opened with props.studio is one
 // UI package's studio: its worker's terminal beside a preview, in a tab named after the package. A copy
-// opened with props.role "chief" is the Start chief dialog for props.topic; "chief-menu" is the topic
-// mark's right-click menu.
+// opened with props.role "chief" gives props.topic's chief space a plain shell as its chief terminal
+// (with props.resume, resumes the last chief; with props.fresh, is the Start chief dialog); "chief-menu"
+// is the topic mark's right-click menu.
 //
 // A copy opened with props.scope is that Topic or Space, or the Factory, as its own big tab.
 //

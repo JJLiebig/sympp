@@ -28,13 +28,13 @@ test('a chief is Live only after a helper check of the chief session in its own 
   assert.equal(L.chiefAgent(live, bindings, [terminal], checks, NOW).state, 'unknown', 'no chief session in its terminal is unknown');
 });
 
-test('a newly started chief has a 30-second grace while its terminal is live', () => {
+test('a chief terminal counts as running for 30 seconds after its start, then as idle while only a shell runs in it', () => {
   const term = { address: 'build/t9', state: 'live', program: { key: 'shell', agent: false }, labels: { 'sympp.role': 'chief', 'sympp.domain': 'Herdr' } };
   const topic = { id: 'herdr', kind: 'topic', name: 'Herdr' };
   const last = { terminal: term.address, agent: 'codex', started: NOW };
   const entries = (list, at) => topicChief(topic, last, list, at).entries;
   assert.deepEqual(entries([term], NOW + 29_999), [{ domain: topic.name, terminal: term.address }]);
-  assert.deepEqual(entries([term], NOW + 30_000), [{ domain: topic.name, terminal: null }]);
+  assert.deepEqual(entries([term], NOW + 30_000), [{ domain: topic.name, terminal: term.address, idle: true }]);
   assert.deepEqual(entries([{ ...term, state: 'finished' }], NOW), []);
 });
 
