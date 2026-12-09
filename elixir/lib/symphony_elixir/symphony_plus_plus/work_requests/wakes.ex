@@ -152,7 +152,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.Wakes do
   # else the chief that created it, else the only chief. With several chiefs and
   # none of these, nobody is told; the board shows the request without an owner.
   defp chief(request, owner, terminals, chiefs) do
-    starter(owner, terminals, chiefs, MapSet.new()) || linked(request, chiefs) || only(chiefs)
+    starter(owner, terminals, chiefs, []) || linked(request, chiefs) || only(chiefs)
   end
 
   defp linked(request, chiefs) do
@@ -174,9 +174,9 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.Wakes do
     parent = get_in(terminals, [address, "parent"])
 
     cond do
-      not is_binary(parent) or MapSet.member?(seen, parent) -> nil
+      not is_binary(parent) or parent in seen -> nil
       chief = List.keyfind(chiefs, parent, 0) -> elem(chief, 1)
-      true -> starter(parent, terminals, chiefs, MapSet.put(seen, parent))
+      true -> starter(parent, terminals, chiefs, [parent | seen])
     end
   end
 
