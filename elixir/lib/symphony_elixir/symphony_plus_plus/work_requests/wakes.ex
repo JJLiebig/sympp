@@ -148,16 +148,23 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.Wakes do
   end
 
   # Who hears about a vacancy: the live chief that started the ended owner, else
-  # a chief of the domain the request was dispatched under, else the chief that
-  # created it, else the only chief. With several chiefs and none of these,
-  # nobody is told; the board shows the request without an owner.
+  # a chief of the domain the request was dispatched under (its creator first),
+  # else the chief that created it, else the only chief. With several chiefs and
+  # none of these, nobody is told; the board shows the request without an owner.
   defp chief(request, owner, terminals, chiefs) do
-    domain = request.dispatched_by["domain"]
+    starter(owner, terminals, chiefs, MapSet.new()) || linked(request, chiefs) || only(chiefs)
+  end
 
-    starter(owner, terminals, chiefs, MapSet.new()) ||
-      Enum.find_value(chiefs, fn {_address, key, candidate} -> domain != nil and candidate == domain and key end) ||
-      Enum.find_value(chiefs, fn {_address, key, _domain} -> key == request.creator_terminal and key end) ||
-      only(chiefs)
+  defp linked(request, chiefs) do
+    domain = request.dispatched_by["domain"]
+    creator = request.creator_terminal
+
+    ranked =
+      for {_address, key, candidate} <- chiefs,
+          (domain != nil and candidate == domain) or key == creator,
+          do: {candidate != domain, key != creator, key}
+
+    if ranked != [], do: ranked |> Enum.min() |> elem(2)
   end
 
   defp only([{_address, key, _domain}]), do: key
