@@ -154,7 +154,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.DeliveryBoard.Signals do
   review requirement.
   """
   @spec review(WorkPackage.t(), map(), map() | nil) :: map() | nil
-  def review(%WorkPackage{review_mode: mode, review_id: review_id}, _metadata, observation) when mode in ["fast", "normal", "deep"] do
+  def review(%WorkPackage{status: status, review_mode: mode, review_id: review_id}, _metadata, observation) when mode in ["fast", "normal", "deep"] do
     %{
       type: "review-suite",
       mode: map_value(observation, "mode") || mode,
@@ -167,7 +167,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.DeliveryBoard.Signals do
       reviewed_head: reviewed_head(observation),
       validation: observation |> map_value("validation") |> Sanitizer.redacted_json(),
       provider_status: observation |> map_value("provider_status") |> bounded_string(),
-      next_action: observation |> map_value("next_action") |> bounded_string(),
+      next_action: if(status != "ended", do: observation |> map_value("next_action") |> bounded_string()),
       round: observation |> map_value("round") |> integer_value(),
       steps: map_value(observation, "steps"),
       round_history: map_value(observation, "round_history"),
@@ -181,7 +181,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.DeliveryBoard.Signals do
 
   def review(%WorkPackage{review_requirement: nil}, _metadata, _observation), do: nil
 
-  def review(%WorkPackage{review_requirement: requirement}, _metadata, observation) when is_map(requirement) do
+  def review(%WorkPackage{status: status, review_requirement: requirement}, _metadata, observation) when is_map(requirement) do
     type = bounded_string(map_value(requirement, "type"))
     args = map_value(requirement, "args")
     evidence = [observation, args]
@@ -199,7 +199,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.DeliveryBoard.Signals do
       current_head: observation |> map_value("current_head") |> bounded_string(),
       validation: observation |> map_value("validation") |> Sanitizer.redacted_json(),
       provider_status: observation |> map_value("provider_status") |> bounded_string(),
-      next_action: observation |> map_value("next_action") |> bounded_string(),
+      next_action: if(status != "ended", do: observation |> map_value("next_action") |> bounded_string()),
       round: observation |> map_value("round") |> integer_value(),
       steps: map_value(observation, "steps"),
       round_history: map_value(observation, "round_history"),

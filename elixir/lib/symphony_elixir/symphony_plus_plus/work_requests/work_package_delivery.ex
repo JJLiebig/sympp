@@ -94,6 +94,10 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorkPackageDelivery do
     timestamps(type: :utc_datetime_usec)
   end
 
+  @doc false
+  @spec completion_key(String.t()) :: String.t()
+  def completion_key(work_package_id), do: "complete_work_request:#{work_package_id}"
+
   @spec outcomes() :: [String.t()]
   def outcomes, do: @outcomes
 

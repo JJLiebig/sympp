@@ -21,7 +21,9 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.Completion do
   alias SymphonyElixir.SymphonyPlusPlus.Ownership.Terminal
   alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.Lifecycle
   alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorkPackage
+  alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorkPackageDelivery
   alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorktreeCleanupQueue
+  alias SymphonyElixir.SymphonyPlusPlus.WorkRequests.DeliveryCloseout
   alias SymphonyElixir.SymphonyPlusPlus.WorkRequests.NeverStartedRetention
   alias SymphonyElixir.SymphonyPlusPlus.WorkRequests.Phase
   alias SymphonyElixir.SymphonyPlusPlus.WorkRequests.Repository
@@ -52,7 +54,8 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.Completion do
   @doc """
   Explicit completion by the operator, a chief or the owning orchestrator.
   Withdraws open asks, resolves package blockers and queues cleanup of ended
-  packages' worktrees. Refused on an archived WorkRequest.
+  packages' worktrees. Ends planned work as skipped and in-flight work as
+  abandoned. Refused on an archived WorkRequest.
   """
   @spec complete(Repository.repo(), String.t()) :: {:ok, WorkRequest.t()} | {:error, Repository.error() | :work_request_archived}
   @spec complete(Repository.repo(), String.t(), Terminal.t() | nil) ::
@@ -63,7 +66,8 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.Completion do
            :ok <- Phase.require_writable(work_request),
            :ok <- authorize_completion(repo, work_request_id, terminal),
            {:ok, work_packages} <- Repository.list_work_packages(repo, work_request_id),
-           :ok <- clear_completed_attention(repo, work_request.id, work_packages),
+           :ok <- end_open_packages(repo, work_request.id, work_packages, terminal),
+           :ok <- clear_completed_attention(repo, work_request.id, Enum.filter(work_packages, &Lifecycle.ended?/1)),
            {:ok, updated} <- mark_operator_completed(repo, work_request) do
         updated
       else
@@ -173,6 +177,30 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.Completion do
     work_request
     |> Ecto.Changeset.change(operator_completed_at: DateTime.utc_now(:microsecond))
     |> update_work_request(repo)
+  end
+
+  defp end_open_packages(repo, work_request_id, work_packages, terminal) do
+    actor = if terminal, do: terminal.display_address, else: "operator"
+
+    work_packages
+    |> Enum.reject(&Lifecycle.ended?/1)
+    |> Enum.reduce_while(:ok, fn package, :ok ->
+      attrs = %{
+        "idempotency_key" => WorkPackageDelivery.completion_key(package.id),
+        "recorded_by" => actor,
+        "outcome" => if(Lifecycle.planned?(package), do: "skipped", else: "abandoned")
+      }
+
+      attrs =
+        if Lifecycle.in_flight?(package),
+          do: Map.put(attrs, "abandoned_rationale", "WorkRequest completed by #{actor}."),
+          else: attrs
+
+      case DeliveryCloseout.record_in_transaction(repo, work_request_id, package.id, attrs) do
+        {:ok, _closeout} -> {:cont, :ok}
+        {:error, reason} -> {:halt, {:error, reason}}
+      end
+    end)
   end
 
   defp clear_completed_attention(repo, work_request_id, work_packages) do

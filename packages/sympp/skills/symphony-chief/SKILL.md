@@ -29,7 +29,10 @@ Any chief can call `release_work_request` to release a stuck owner. The next orc
 
 Before completing a WorkRequest, use `close_work_package` with
 `outcome: "completed_no_pr"` and delivery `evidence` for any package delivered
-outside the factory, even if it is still planned.
+outside the factory, including packages already skipped. `complete_work_request`
+skips planned packages and abandons dispatched or ready packages. Repeat it to
+end leftover packages on a done request. Set `then: "archive"` to file the request
+where the operator can restore it, or `then: "delete"` to delete it permanently.
 
 Name a package here, a PR as `owner/repo#number`, another WorkRequest, or an open ask for a wait. Use `set_report(parking: {hold: "..."})` for an explicit operator or chief hold.
 

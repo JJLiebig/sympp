@@ -49,7 +49,12 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.ToolCatalog.InputSchemas do
     )
   end
 
-  defp tool_schema(name) when name in ["complete_work_request", "release_work_request"] do
+  defp tool_schema("complete_work_request") do
+    schema(%{"work_request_id" => string_schema(), "then" => string_enum_schema(["archive", "delete"])}, ["work_request_id"])
+    |> Map.put("additionalProperties", true)
+  end
+
+  defp tool_schema("release_work_request") do
     schema(%{"work_request_id" => string_schema()}, ["work_request_id"])
     |> Map.put("additionalProperties", true)
   end

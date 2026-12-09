@@ -133,7 +133,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkRequestRead do
 
     report = report_preview(OperatorReport.public(request.report))
     phase = payload["work_request"]["phase"]
-    request_blockers = OperatorReport.blockers(request.report)
+    request_blockers = request_blockers(request, phase)
     {action, actor} = request_action(phase, asks, request_blockers, rows, repo)
 
     work_request =
@@ -151,7 +151,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkRequestRead do
       Map.merge(payload, %{
         "work_request" => work_request,
         "work_packages" => Enum.map(rows, &overview_row(&1, phase)),
-        "blockers" => blocker_rows(request_blockers, [], phase),
+        "blockers" => blocker_rows(request_blockers, []),
         "asks" => asks,
         "decisions" => Enum.map(decisions, &headline/1),
         "older_decision_count" => repo.aggregate(query, :count, :id) - length(decisions)
@@ -196,11 +196,11 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkRequestRead do
 
   defp board(request, payload, rows, cursor) do
     phase = payload["work_request"]["phase"]
-    recovery = if phase in ["archived", "done"], do: %{}, else: recovery_actions(rows)
+    recovery = if phase == "archived", do: %{}, else: recovery_actions(rows)
 
     board = %{
       "work_packages" => Enum.map(rows, &board_row(&1, phase)),
-      "blockers" => blocker_rows(OperatorReport.blockers(request.report), rows, phase),
+      "blockers" => blocker_rows(request_blockers(request, phase), rows),
       "recovery" => recovery
     }
 
@@ -212,7 +212,13 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkRequestRead do
     )
   end
 
-  defp blocker_rows(request_blockers, rows, phase) do
+  defp request_blockers(request, "done") do
+    request.report |> OperatorReport.blockers() |> Enum.map(&Map.delete(&1, :next_action))
+  end
+
+  defp request_blockers(request, _phase), do: OperatorReport.blockers(request.report)
+
+  defp blocker_rows(request_blockers, rows) do
     package_blockers =
       for row <- rows,
           blockers = get_in(row, [:work_package, :blockers]) || [],
@@ -222,7 +228,6 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkRequestRead do
     Enum.map(request_blockers ++ package_blockers, fn blocker ->
       blocker
       |> Map.take([:id, :target, :summary, :state, :unknown, :next_action, :hold, :work_package_id])
-      |> Map.update(:next_action, nil, &if(phase != "done", do: &1))
       |> Map.update(:summary, nil, &preview(&1, 140))
       |> Map.reject(fn {_key, value} -> value in [nil, false] end)
     end)
@@ -451,7 +456,6 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkRequestRead do
   defp merge_eligibility(row, _phase), do: Map.take(row.merge_eligibility, [:eligible, :reason_codes, :next_action])
 
   defp activity(_row, "archived"), do: {"restore", "operator"}
-  defp activity(_row, "done"), do: {nil, nil}
   defp activity(row, _phase), do: activity(row)
 
   defp activity(nil), do: {"wait", nil}

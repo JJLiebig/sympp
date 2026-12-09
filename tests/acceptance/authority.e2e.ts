@@ -319,26 +319,75 @@ deliveryTest('an owning orchestrator or any chief can complete a WorkRequest', a
   ]));
   expect(await chief.call('complete_work_request', chiefTarget)).toEqual({ ...chiefTarget, phase: 'done' });
   const done = await orchestrator.call('read_work_request', chiefTarget);
-  expect(done.work_request.phase).toBe('done');
-  expect(done.work_packages).toMatchObject([
-    { id: planned, status: 'planned', next_action: null },
-    { id: inFlight, status: 'dispatched', next_action: null },
-  ]);
+  expect(done).toMatchObject({ work_request: { phase: 'done' }, work_packages: [], ended: { skipped: 2, abandoned: 1 } });
   const { delivery_board: board } = await orchestrator.call('read_work_request', { ...chiefTarget, view: 'board' });
-  expect(board.work_packages).toMatchObject([
-    { id: planned, next_action: null, merge_eligibility: { eligible: false, next_action: null } },
-    { id: inFlight, next_action: null, merge_eligibility: { eligible: false, next_action: null } },
-  ]);
-  const blocker = board.blockers.find((entry: any) => entry.work_package_id === planned);
-  expect(blocker).toBeDefined();
-  expect(blocker.next_action).toBeUndefined();
-  for (const id of [planned, inFlight]) {
-    const inspected = await row(orchestrator, chiefTarget.work_request_id, id);
-    expect(inspected.activity_signal.next_action).toBeUndefined();
+  expect(board).toMatchObject({ work_packages: [], blockers: [], recovery: {} });
+  expect((await row(orchestrator, chiefTarget.work_request_id, planned)).delivery).toMatchObject({ outcome: 'skipped' });
+  const stopped = await row(orchestrator, chiefTarget.work_request_id, inFlight);
+  expect(stopped.activity_signal.next_action).toBeUndefined();
+  expect(stopped.review_signal.next_action).toBeUndefined();
+  const inFlightEnding = { outcome: 'abandoned', rationale: `WorkRequest completed by ${chief.address}.` };
+  const { work_package_delivery: abandonedDelivery } = await chief.call('close_work_package', { work_package_id: inFlight, ...inFlightEnding });
+  expect(abandonedDelivery).toMatchObject({ outcome: 'abandoned', recorded_by: chief.address });
+  const correction = { work_package_id: planned, outcome: 'completed_no_pr', evidence: 'The operator accepted the external delivery.' };
+  await chief.reject('close_work_package', { work_package_id: planned, outcome: correction.outcome }, 'missing_evidence');
+  const { work_package_delivery: corrected } = await chief.call('close_work_package', correction);
+  expect(corrected).toMatchObject({ outcome: 'completed_no_pr', recorded_by: chief.address });
+  expect((await chief.call('close_work_package', correction)).work_package_delivery).toEqual(corrected);
+  await chief.reject('close_work_package', { ...correction, work_package_id: inFlight }, 'delivery_outcome_conflict');
+  expect((await orchestrator.call('read_work_request', chiefTarget)).ended).toEqual({ skipped: 1, completed_no_pr: 1, abandoned: 1 });
+});
+
+deliveryTest('completion repairs open packages on a historical done request', async ({ delivery: { factory, restart } }) => {
+  const client = await factory.client();
+  const work_request_id = await client.request('Historical completion');
+  const [wp] = await client.addPackages([contract('Historical leftover')]);
+  await factory.stop();
+  // Prior versions set the completion timestamp while leaving the package open.
+  const db = new DatabaseSync(factory.database);
+  try {
+    db.prepare("UPDATE sympp_work_requests SET operator_completed_at = CURRENT_TIMESTAMP WHERE id = ?").run(work_request_id);
+  } finally { db.close(); }
+  const recovered = await restart();
+  const chief = await recovered.client(undefined, { 'sympp.role': 'chief' });
+  expect((await chief.readPackage(work_request_id, wp)).status).toBe('planned');
+  const args = { work_request_id };
+  expect((await chief.call('read_work_request', args)).work_request.phase).toBe('done');
+  for (const _attempt of [1, 2]) {
+    expect(await chief.call('complete_work_request', args)).toEqual({ ...args, phase: 'done' });
+    expect((await chief.call('read_work_request', args)).ended).toEqual({ skipped: 1 });
   }
-  const { review_signal: reviewAfter } = await row(orchestrator, chiefTarget.work_request_id, inFlight);
-  expect(reviewAfter).toMatchObject({ provider_status: 'created' });
-  expect(reviewAfter.next_action).toBeUndefined();
+});
+
+test('chief completion can archive or delete and audits the chosen action', async ({ processes }) => {
+  const factory = processes.factory();
+  const chief = await factory.client(undefined, { 'sympp.role': 'chief' });
+  const orchestrator = await factory.client();
+  const work_request_id = await orchestrator.request('Stale work to archive');
+  const [wp] = await packages(orchestrator, ['Stale dispatched package']);
+  const archive = { work_request_id, then: 'archive' };
+  const refused = await orchestrator.tool('complete_work_request', archive);
+  expect(refused.error).toMatchObject({ message: expect.stringContaining('Only chiefs'), data: { code: 'chief_only' } });
+  expect((await orchestrator.readPackage(work_request_id, wp)).status).toBe('dispatched');
+  expect(await chief.call('complete_work_request', archive)).toEqual({ work_request_id, phase: 'archived' });
+  expect((await chief.call('read_work_request', { work_request_id })).ended).toEqual({ abandoned: 1 });
+  const restored = await chief.operator(`/api/v1/sympp/operator/work-requests/${work_request_id}/restore`, {});
+  expect(restored.body.work_request.phase).toBe('done');
+
+  const deleted = await orchestrator.request('Stale work to delete');
+  await orchestrator.addPackages([contract('Unstarted package')]);
+  expect(await chief.call('complete_work_request', { work_request_id: deleted, then: 'delete' }))
+    .toEqual({ work_request_id: deleted, phase: 'deleted' });
+  expect((await chief.tool('read_work_request', { work_request_id: deleted })).error.data.code).toBe('not_found');
+
+  const db = new DatabaseSync(factory.database, { readOnly: true });
+  try {
+    const audits = db.prepare("SELECT target_id, actor_role, action, tool_metadata FROM sympp_operator_audit_events WHERE actor_source = 'mcp' ORDER BY created_at").all();
+    expect(audits.map((entry) => [entry.target_id, entry.actor_role, entry.action, JSON.parse(String(entry.tool_metadata))])).toEqual([
+      [work_request_id, 'chief', 'dangerous_delete', { name: 'complete_work_request', then: 'archive' }],
+      [deleted, 'chief', 'dangerous_delete', { name: 'complete_work_request', then: 'delete' }],
+    ]);
+  } finally { db.close(); }
 });
 
 test('read views give a terminal that owns another request the same live plan and ended counts as the owner', async ({ processes }) => {
@@ -734,14 +783,12 @@ test('the native board\'s operator actions finish, release, complete, archive, r
   expect(completed.body.refresh).toEqual({ dashboard: false, work_request_id: request });
   const done = await orchestrator.call('read_work_request', { work_request_id: request });
   expect((await orchestrator.readAsk(request, ask)).state).toBe('withdrawn');
-  expect(done.work_packages.find((wp: any) => wp.id === planned).status).toBe('planned');
+  expect(done.ended).toMatchObject({ skipped: 1, abandoned: 1 });
   expect((await act(`work-requests/${request}/archive`)).body.work_request.phase).toBe('archived');
   expect((await chief.reject('close_work_package', closeArgs, 'work_request_archived')).next_action).toBe('restore');
   const archived = await orchestrator.call('read_work_request', { work_request_id: request, view: 'board' });
   expect(archived.work_request).toMatchObject({ phase: 'archived', next_action: 'restore' });
-  expect(archived.delivery_board.work_packages.find((entry: any) => entry.id === planned)).toMatchObject({
-    status: 'planned', next_action: 'restore', next_actor: 'operator', merge_eligibility: { eligible: false },
-  });
+  expect(archived.delivery_board.work_packages).toEqual([]);
   // The browser board drops an archived request and the packages only it links.
   const browser = await orchestrator.inspect('/api/v1/sympp/operator/dashboard/hydrated');
   expect(browser.work_request_details.map((detail: any) => detail.work_request.id)).not.toContain(request);

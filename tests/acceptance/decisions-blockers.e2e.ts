@@ -125,6 +125,13 @@ deliveryTest('typed dependencies reuse plan edges and reject cycles across packa
   const completedId = await completed.request('Delivered with old wait');
   await completed.call('set_report', { parking: { targets: [requestTarget(otherId)] } });
   await completed.call('complete_work_request', { work_request_id: completedId });
+  const completedOverview = await completed.call('read_work_request', { work_request_id: completedId });
+  const completedBoard = await completed.board(completedId);
+  for (const blockers of [completedOverview.blockers, completedBoard.blockers]) {
+    const blocker = blockers.find((item: any) => item.target?.id === otherId);
+    expect(blocker).toBeDefined();
+    expect(blocker.next_action).toBeUndefined();
+  }
   expect((await other.call('set_blocker', declare(foreign, requestTarget(completedId)))).blocker.state).toBe('cleared');
 
   await close(orchestrator, replacement);
