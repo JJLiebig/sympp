@@ -1271,10 +1271,11 @@ test('only a confirmed vacancy marks No owner and wakes one live chief per vacan
   expect((await read(reader)).owner_status).toBe('No owner');
   expect(provider.sent).toEqual([notice('t20')]);
 
-  // The chief that started the owner hears first; unrelated chiefs never do.
+  // The chief that started the owner, through any helper between them, hears first; unrelated chiefs never do.
+  provider.terminal({ address: 't40', state: 'live', parent: 't02' });
   for (const [address, exited, parent, expected] of [
     ['t31', ['t20'], undefined, 't10'],
-    ['t32', ['t10'], 't02', 't02'],
+    ['t32', ['t10'], 't40', 't02'],
     ['t33', [], undefined, null],
   ] as const) {
     const successor = await restored.client(address);
