@@ -94,14 +94,19 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.Wakes do
 
   @spec vacancies(module(), HerdrCore.snapshot(), DateTime.t()) :: [vacancy()]
   def vacancies(repo, %{core_id: core_id, terminals: terminals}, read_at) do
-    {:ok, requests} = repo.transaction(fn -> mark_vacancies(repo, core_id, terminals, read_at) end, mode: :immediate)
-    if requests != [], do: DashboardPubSub.broadcast_changed()
+    {:ok, vacated} = repo.transaction(fn -> mark_vacancies(repo, core_id, terminals, read_at) end, mode: :immediate)
+    if vacated != [], do: DashboardPubSub.broadcast_changed()
 
     chiefs =
-      for {address, %{"state" => "live", "labels" => %{"sympp.role" => "chief"} = labels}} <- terminals,
-          do: {Terminal.key(core_id, address), labels["sympp.domain"]}
+      Enum.sort(
+        for {address, %{"state" => "live", "labels" => %{"sympp.role" => "chief"} = labels}} <- terminals,
+            do: {address, Terminal.key(core_id, address), labels["sympp.domain"]}
+      )
 
-    for request <- requests, {key, _domain} <- [chief(request, chiefs)], do: {request.id, request.vacated_owner_id, key}
+    for {request, owner} <- vacated,
+        key = chief(request, owner, terminals, chiefs),
+        key != nil,
+        do: {request.id, request.vacated_owner_id, key}
   end
 
   # A detach can end authority without proving the terminal is gone. Confirm
@@ -111,10 +116,13 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.Wakes do
       for {request, owner_id, key} <- ended_owners(repo, read_at),
           {^core_id, address} <- [Terminal.split_key(key)],
           terminals[address] == nil or match?(%{"state" => "finished"}, terminals[address]),
-          do: {request, owner_id}
+          do: {request, owner_id, address}
 
     {:ok, phases} = Phase.load(repo, Enum.map(vacancies, &elem(&1, 0)))
-    for {request, owner_id} <- vacancies, phases[request.id].phase != "done", do: repo.update!(Ecto.Changeset.change(request, vacated_owner_id: owner_id))
+
+    for {request, owner_id, address} <- vacancies,
+        phases[request.id].phase != "done",
+        do: {repo.update!(Ecto.Changeset.change(request, vacated_owner_id: owner_id)), address}
   end
 
   defp ended_owners(repo, read_at) do
@@ -140,10 +148,30 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.Wakes do
     )
   end
 
-  defp chief(request, chiefs) do
+  # Who hears about a vacancy: the live chief that started the ended owner, else
+  # a chief of the domain the request was dispatched under, else the chief that
+  # created it, else the only chief. With several chiefs and none of these,
+  # nobody is told; the board shows the request without an owner.
+  defp chief(request, owner, terminals, chiefs) do
     domain = request.dispatched_by["domain"]
-    rank = fn {key, candidate} -> {is_nil(domain) or domain != candidate, key != request.creator_terminal, key} end
-    Enum.min_by(chiefs, rank, fn -> nil end)
+
+    starter(owner, terminals, chiefs, MapSet.new()) ||
+      Enum.find_value(chiefs, fn {_address, key, candidate} -> domain != nil and candidate == domain and key end) ||
+      Enum.find_value(chiefs, fn {_address, key, _domain} -> key == request.creator_terminal and key end) ||
+      only(chiefs)
+  end
+
+  defp only([{_address, key, _domain}]), do: key
+  defp only(_chiefs), do: nil
+
+  defp starter(address, terminals, chiefs, seen) do
+    parent = get_in(terminals, [address, "parent"])
+
+    cond do
+      not is_binary(parent) or MapSet.member?(seen, parent) -> nil
+      chief = List.keyfind(chiefs, parent, 0) -> elem(chief, 1)
+      true -> starter(parent, terminals, chiefs, MapSet.put(seen, parent))
+    end
   end
 
   @spec deliver(module(), batch()) :: :ok
