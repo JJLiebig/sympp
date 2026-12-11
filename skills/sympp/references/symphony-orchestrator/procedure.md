@@ -164,8 +164,10 @@ doesn't qualify.
 after that, its review still counts. If it changed, review only what changed.
 Never restart a whole review because `main` moved.
 
-Board eligibility confirms the mechanical gates. Before `gh pr merge`, read the
-current PR diff with `gh pr diff` against acceptance, non-goals and recorded
+Board eligibility uses the accepted local Review Suite result for the current
+PR head when review is required, along with the required CI checks.
+Before `gh pr merge`, read the current PR diff with `gh pr diff` against
+acceptance, non-goals and recorded
 decisions. For each material addition to the design, check what failure it
 prevents in the actual deployment and whether deletion or an existing path
 would suffice.

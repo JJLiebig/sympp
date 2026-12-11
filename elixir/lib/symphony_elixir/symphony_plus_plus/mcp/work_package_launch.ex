@@ -258,7 +258,8 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkPackageLaunch do
       review.py --id #{review_id} --mode #{mode} --cd #{shell_arg(worktree_path)} --review-brief=#{shell_arg(WorkerContext.encode_tool_payload(assignment))}
       ```
 
-      It blocks until numbered findings or `done: accepted <short-sha>`; never start it again while it runs.
+      Wait for numbered findings or the next local review action. Never start it again while it runs.
+      `done: accepted <short-sha>` for the current head completes the local review.
       After committing fixes, reply to all findings in one call:
       `review.py reply --id #{review_id} '[[[1,3],"fixed","abc1234","how"],[2,"rejected","why"]]'`.
       Follow the worker procedure for validation flags and caller decisions. For a
