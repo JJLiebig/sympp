@@ -109,7 +109,7 @@ boundary checks that a journey cannot reasonably prove:
 - worktree cleanup safety, and workspace path, symlink and shell safety;
 - Windows process, port and path identity;
 - packaging, release and MCP manifests;
-- provider protocols, with live provider qualification opt-in.
+- provider protocols.
 
 Boundary checks run once, without partitions or coverage thresholds. Prove any
 other behaviour in its owning journey, and delete tests that mirror the
