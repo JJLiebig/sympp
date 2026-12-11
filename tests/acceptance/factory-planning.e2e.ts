@@ -271,6 +271,7 @@ deliveryTest('the launch assignment opens with what the request builds and where
   const created = await orchestrator.call('create_work_request', {
     repo: repo.origin, base_branch: 'beta', title: 'Improve WorkRequest intake', work_type: 'feature',
     description: 'Operators file requests in one place.\n\nThe intake form keeps drafts.',
+    constraints: { rollout: 'Keep existing drafts intact', deployment: { production: false } },
   });
   orchestrator.workRequest = created.work_request.id;
   const [reviewed, unreviewed] = await orchestrator.addPackages(['feat/reviewed', 'feat/unreviewed'].map((branch) =>
@@ -297,6 +298,7 @@ deliveryTest('the launch assignment opens with what the request builds and where
   const reviewCommand = assignment.match(/```sh\n([\s\S]*?)\n\s*```/)![1];
   const reviewArgs = await run(reviewCommand);
   const literalContract = assignment.match(/```toon\n([\s\S]*?)\n```/)![1];
+  expect(literalContract).toContain('parent_work_request:\n  constraints:\n    deployment:\n      production: false\n    rollout: Keep existing drafts intact');
   expect(reviewArgs).toEqual(['--id', launched.work_package.review_id, '--mode', 'fast', '--cd', launched.worktree.path,
     `--review-brief=${literalContract}`]);
   expect(launched.replay).toBe(false);

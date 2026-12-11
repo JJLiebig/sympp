@@ -25,13 +25,13 @@ if not values.get('SYMPP_HOME') or not values.get('SYMPP_SERVICE_HOST'):
     raise SystemExit('Factory service is not installed. Run its installer first.')
 if len(sys.argv) > 2 and sys.argv[2] != values.get('SYMPP_BACKEND_PORT', '19998'):
     raise SystemExit('Selected factory service does not match the saved server port. Rerun setup with its service name.')
-allowed = ['PATH', 'SYMPP_HOME', 'SYMPP_DATABASE', 'SYMPP_REPOS_ROOT', 'SYMPP_BACKEND_PORT', 'SYMPP_SERVICE_HOST', 'SYMPP_WORKFLOW_FILE', 'ERL_FLAGS', 'SYMPP_SERVICE_SOURCE', 'SYMPP_SERVICE_REF']
+allowed = ['PATH', 'SYMPP_HOME', 'SYMPP_DATABASE', 'SYMPP_REPOS_ROOT', 'SYMPP_BACKEND_PORT', 'SYMPP_SERVICE_HOST', 'SYMPP_WORKFLOW_FILE', 'ERL_FLAGS', 'SYMPP_SERVICE_REF']
 env = dict(os.environ, **{key: values[key] for key in allowed if key in values})
 env['SYMPP_SERVICE_NAME'] = sys.argv[1]
 fragment = subprocess.check_output(['systemctl', '--user', 'show', unit, '-p', 'FragmentPath', '--value'], text=True).strip()
 env['XDG_CONFIG_HOME'] = str(Path(fragment).resolve().parents[2])
-# Use the saved factory source and ref.
-source = Path(values.get('SYMPP_SERVICE_SOURCE', str(Path.home() / '.local/share/symphony-plus-plus/source')))
+# Older units may point at a developer checkout; only update the managed source.
+source = Path(os.environ.get('XDG_DATA_HOME') or Path.home() / '.local/share') / 'symphony-plus-plus/source'
 ref = values.get('SYMPP_SERVICE_REF', 'main')
 lock_path = Path(os.environ.get('XDG_RUNTIME_DIR', '/run/user/' + str(os.getuid()))) / 'sympp-factory-update.lock'
 lock_path.parent.mkdir(parents=True, exist_ok=True)
@@ -41,10 +41,13 @@ try:
 except BlockingIOError:
     raise SystemExit('Another factory update is running. Retry later.')
 env['SYMPP_UPDATE_LOCK_FD'] = str(lock.fileno())
-if subprocess.check_output(['git', '-C', str(source), 'status', '--porcelain'], text=True).strip():
-    raise SystemExit('Factory checkout has local changes. Commit or remove them before updating.')
 phase = 'fetching'
 print('factory: fetching ' + ref, flush=True)
+if not (source / '.git').is_dir():
+    subprocess.run(['git', 'clone', '--quiet', 'https://github.com/JJLiebig/sympp.git', str(source)], check=True,
+                   env={**env, 'GIT_TERMINAL_PROMPT': '0'})
+if subprocess.check_output(['git', '-C', str(source), 'status', '--porcelain'], text=True).strip():
+    raise SystemExit('Factory checkout has local changes. Commit or remove them before updating.')
 subprocess.run(['git', '-C', str(source), 'fetch', '--quiet', 'origin', ref], check=True, env={**env, 'GIT_TERMINAL_PROMPT': '0'})
 target = subprocess.check_output(['git', '-C', str(source), 'rev-parse', 'FETCH_HEAD'], text=True).strip()
 pid = subprocess.check_output(['systemctl', '--user', 'show', unit, '-p', 'MainPID', '--value'], text=True).strip()

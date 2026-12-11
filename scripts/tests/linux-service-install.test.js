@@ -90,6 +90,8 @@ test('update streams factory phases, installs an exact CI runtime, and builds on
   git('add', '.'); git('commit', '-qm', 'candidate');
   const revision = git('rev-parse', 'HEAD');
   git('remote', 'add', 'origin', repo);
+  const managed = root + '/.local/share/symphony-plus-plus/source';
+  const developerConfig = fs.readFileSync(repo + '/.git/config', 'utf8');
   const state = path.join(root, 'revision'); fs.writeFileSync(state, 'previous');
   let artifactAvailable = true, corrupt = false;
   const server = require('node:http').createServer((request, response) => {
@@ -128,12 +130,15 @@ test('update streams factory phases, installs an exact CI runtime, and builds on
   for (const file of ['sympp-command.js', 'update-sympp-service.sh']) fs.copyFileSync(path.resolve(__dirname, '../../packages/sympp/scripts', file), path.join(bundle, file));
   fs.writeFileSync(path.join(bundle, 'setup-sympp.js'), '');
   const connection = path.join(root, '.local/share/sympp/connection.json'); fs.mkdirSync(path.dirname(connection), { recursive: true });
-  const env = { ...process.env, HOME: root, PATH: bin + path.delimiter + process.env.PATH, XDG_RUNTIME_DIR: root, XDG_CONFIG_HOME: root + '/config', SYMPP_RUNTIME_RELEASE_URL: `http://127.0.0.1:${port}`, SERVICE_ENV: environment, UNIT: config, LISTENER_PID: String(process.pid), PORT: port, STATE: state, REVISION: revision, BUILD_RECEIPT: root + '/builds' };
+  const env = { ...process.env, HOME: root, XDG_DATA_HOME: root + '/.local/share',
+    GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'url.' + repo + '.insteadOf', GIT_CONFIG_VALUE_0: 'https://github.com/JJLiebig/sympp.git',
+    PATH: bin + path.delimiter + process.env.PATH, XDG_RUNTIME_DIR: root, XDG_CONFIG_HOME: root + '/config', SYMPP_RUNTIME_RELEASE_URL: `http://127.0.0.1:${port}`, SERVICE_ENV: environment, UNIT: config, LISTENER_PID: String(process.pid), PORT: port, STATE: state, REVISION: revision, BUILD_RECEIPT: root + '/builds' };
   for (const mode of ['artifact', 'missing', 'corrupt', 'incompatible', 'dirty', 'local']) {
     artifactAvailable = mode !== 'missing'; corrupt = mode === 'corrupt'; fs.writeFileSync(state, 'previous');
     fs.rmSync(root + '/builds', { force: true });
     fs.rmSync(repo + '/local-change', { force: true });
-    if (mode === 'dirty') fs.writeFileSync(repo + '/local-change', 'uncommitted runtime changes');
+    if (mode === 'dirty' || mode === 'artifact') fs.writeFileSync(repo + '/local-change', 'uncommitted runtime changes');
+    const developerStatus = git('status', '--porcelain');
     env.PROBE_FAILURE = mode === 'incompatible' ? '1' : '0';
     fs.writeFileSync(connection, JSON.stringify({ env: {}, setup: { server: mode === 'local' ? `http://127.0.0.1:${port}` : 'scratch', hosts: 'codex', cwd: root, remote: { SYMPP_REMOTE_SERVICE: 'qa' } } }));
     const started = performance.now(); let output = '', errors = '', finished = false, sawFetching = false;
@@ -150,7 +155,14 @@ test('update streams factory phases, installs an exact CI runtime, and builds on
       child.on('error', reject);
     });
     const code = await new Promise(resolve => child.on('close', code => { finished = true; resolve(code); }));
-    assert.equal(code, 0, output + errors); assert.match(output, /factory: ready \(\d+s\)/);
+    assert.equal(code, 0, output + errors);
+    assert.equal(git('symbolic-ref', '--short', 'HEAD'), 'main');
+    assert.equal(git('rev-parse', 'HEAD'), revision);
+    assert.equal(git('status', '--porcelain'), developerStatus);
+    assert.equal(fs.readFileSync(repo + '/.git/config', 'utf8'), developerConfig);
+    assert.equal(spawnSync('git', ['-C', managed, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).stdout.trim(), revision);
+    assert.ok(fs.readFileSync(config, 'utf8').includes('SYMPP_SERVICE_SOURCE=' + managed));
+    assert.match(output, /factory: ready \(\d+s\)/);
     const builds = fs.existsSync(root + '/builds');
     assert.equal(builds, ['missing', 'corrupt', 'incompatible', 'dirty'].includes(mode));
     assert.match(output, builds ? /factory: building \(no usable CI runtime/ : /factory: installing runtime/);
