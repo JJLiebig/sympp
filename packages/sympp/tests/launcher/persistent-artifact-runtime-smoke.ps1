@@ -514,7 +514,7 @@ try {
     if ($SkillsInstall) {
       if ($trace -match "prepared_runtime_start") { throw "Floating channel incorrectly reused a stopped prepared release." }
       $afterIdentity = Get-ChildItem -LiteralPath (Join-Path $environment.SYMPP_HOME 'runtime/launcher-validation') -Filter *.json | Get-Content -Raw | ConvertFrom-Json
-      if ($afterIdentity.revision -ne $candidateManifest.source_revision -or $afterIdentity.generation_key -ne $beforeIdentity.generation_key) { throw "Cold refresh did not preserve content identity and adopt candidate runtime provenance." }
+      if ($afterIdentity.revision -ne $candidateManifest.source_revision -or $afterIdentity.generation_key -ne $beforeIdentity.generation_key) { throw "Cold refresh did not preserve the install generation and adopt candidate runtime provenance." }
       if (-not (Get-ChildItem -LiteralPath (Join-Path $environment.SYMPP_HOME 'runtime/launcher-cleanup') -Directory | Where-Object Name -Like "$($candidateManifest.source_revision)-*")) { throw "Cleanup snapshot did not adopt candidate runtime identity." }
     } elseif (-not ($trace -match "prepared_runtime_start")) { throw "Second wave did not exercise prepared release restart." }
     if (-not ($trace -match "backend_recovery_leader")) { throw "Second wave did not exercise backend recovery." }
@@ -569,7 +569,7 @@ try {
   $revision = "b" * 40
   New-Item -ItemType Directory -Path (Join-Path $sourceRoot "elixir/priv/symphony_plus_plus") -Force | Out-Null
   "[]" | Set-Content -LiteralPath (Join-Path $sourceRoot "elixir/mix.exs") -NoNewline
-  @{ schema_version = 1; distribution = "skills"; name = "symphony-plus-plus-mcp"; version = "0.2.0"; contract_fingerprint = $contract; payload_sha256 = "e" * 64 } | ConvertTo-Json | Set-Content (Join-Path $installedRoot ".sympp-install.json")
+  @{ schema_version = 1; distribution = "skills"; name = "symphony-plus-plus-mcp"; version = "0.2.0"; contract_fingerprint = $contract } | ConvertTo-Json | Set-Content (Join-Path $installedRoot ".sympp-install.json")
   @{ mcp_contract_fingerprint = $contract } | ConvertTo-Json -Compress | Set-Content -LiteralPath (Join-Path $sourceRoot "elixir/priv/symphony_plus_plus/mcp_contract.json")
   $artifactPayload = Join-Path $tempRoot "artifact-payload"
   $artifactArchive = Join-Path $tempRoot "artifact.zip"
@@ -604,7 +604,7 @@ server.listen(port,"127.0.0.1");
         dashboard = @{ asset_root = "dashboard"; fingerprint = $dashboardFingerprint } })
   } | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $installedRoot "assets/sympp-runtime-artifacts.json")
   $installedPath = [System.IO.Path]::GetFullPath($installedRoot).ToLowerInvariant()
-  $generationKey = Get-Sha256 "$installedPath`nstable`n$contract`n$('e' * 64)"
+  $generationKey = Get-Sha256 "$installedPath`nstable`n$contract"
   $validationFile = Join-Path $sourceEnvironment.SYMPP_HOME ("runtime/launcher-validation/" + (Get-Sha256 $installedPath).Substring(0, 12) + ".json")
   New-Item -ItemType Directory -Path (Split-Path -Parent $validationFile) -Force | Out-Null
   @{ schema_version = 1; plugin_root = $installedRoot; source_root = $sourceRoot; generation_key = $generationKey; revision = $revision; contract_fingerprint = $contract } |

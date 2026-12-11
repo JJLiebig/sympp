@@ -3,6 +3,5 @@
   "distribution": "skills",
   "name": "symphony-plus-plus-mcp",
   "version": "0.2.0",
-  "contract_fingerprint": "327c9ced0d77f6631d73ada4fe955c22e0056032008041a908e92844104eb121",
-  "payload_sha256": "639978c6b6a0105ad2a446357de7b8115dddc12f35a433fd8ba13f011b517b5a"
+  "contract_fingerprint": "327c9ced0d77f6631d73ada4fe955c22e0056032008041a908e92844104eb121"
 }

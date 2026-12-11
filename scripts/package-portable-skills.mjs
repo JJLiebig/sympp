@@ -1,7 +1,6 @@
 import { readFile, readdir, mkdir, writeFile } from 'node:fs/promises';
 import { dirname, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createHash } from 'node:crypto';
 
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const source = resolve(repo, 'packages/sympp/skills');
@@ -38,7 +37,6 @@ const plugin = resolve(repo, 'packages/sympp');
 const runtimeFiles = (await readdir(resolve(plugin, 'scripts')))
   .filter(name => /\.(ps1|cmd|js|sh)$/.test(name)).map(name => `scripts/${name}`);
 runtimeFiles.push('assets/sympp-runtime-artifacts.json');
-const payloadHash = createHash('sha256');
 async function panelBody(path) {
   const body = await readFile(path);
   return path.endsWith('.png') ? body : body.toString('utf8').replace(/\r\n/g, '\n');
@@ -59,17 +57,11 @@ for (const name of runtimeFiles.sort()) {
 }
 outputs.set(resolve(bundle, 'scripts/sympp_offline_snapshot.py'),
   (await readFile(resolve(repo, 'scripts/sympp_offline_snapshot.py'), 'utf8')).replace(/\r\n/g, '\n'));
-for (const name of [...outputs.keys()].map(path => portablePath(relative(bundle, path))).sort()) {
-  payloadHash.update(`${name}\n`);
-  payloadHash.update(outputs.get(resolve(bundle, name)));
-  payloadHash.update('\n');
-}
 const manifest = JSON.parse(await readFile(resolve(plugin, 'package.json'), 'utf8'));
 const contract = JSON.parse(await readFile(resolve(repo, 'elixir/priv/symphony_plus_plus/mcp_contract.json'), 'utf8'));
 outputs.set(resolve(bundle, '.sympp-install.json'), JSON.stringify({
   schema_version: 1, distribution: 'skills', name: manifest.name, version: manifest.version,
   contract_fingerprint: contract.mcp_contract_fingerprint,
-  payload_sha256: payloadHash.digest('hex'),
 }, null, 2) + '\n');
 for (const [path, body] of outputs) {
   if (check) {

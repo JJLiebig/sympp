@@ -40,7 +40,7 @@ async function main() {
   fs.cpSync(path.join(pluginRoot, "scripts"), path.join(installedRoot, "scripts"), { recursive: true });
   fs.cpSync(path.join(pluginRoot, "scripts"), path.join(sourcePluginRoot, "scripts"), { recursive: true });
   fs.mkdirSync(path.join(sourceRoot, "elixir", "priv", "symphony_plus_plus"), { recursive: true });
-  fs.writeFileSync(path.join(installedRoot, ".sympp-install.json"), JSON.stringify({ schema_version: 1, distribution: "skills", name: "symphony-plus-plus-mcp", version: "0.2.0", contract_fingerprint: contract, payload_sha256: "e".repeat(64) }));
+  fs.writeFileSync(path.join(installedRoot, ".sympp-install.json"), JSON.stringify({ schema_version: 1, distribution: "skills", name: "symphony-plus-plus-mcp", version: "0.2.0", contract_fingerprint: contract }));
   fs.writeFileSync(path.join(sourceRoot, "elixir", "priv", "symphony_plus_plus", "mcp_contract.json"), JSON.stringify({ mcp_contract_fingerprint: contract }));
 
   server = http.createServer((request, response) => {
@@ -140,7 +140,7 @@ async function main() {
   const backend = `http://127.0.0.1:${server.address().port}`;
   const runtimeKey = `contract=${contract};backend=${backend};dashboard=${backend}`;
   const runtimeFile = path.join(symppHome, "runtime", "codex-plugin.json");
-  const generationKey = sha256(`${installedRoot.toLowerCase()}\nstable\n${contract}\n${"e".repeat(64)}`);
+  const generationKey = sha256(`${installedRoot.toLowerCase()}\nstable\n${contract}`);
   const validationDir = path.join(symppHome, "runtime", "launcher-validation");
   fs.mkdirSync(validationDir, { recursive: true });
   fs.writeFileSync(path.join(validationDir, `${sha256(installedRoot.toLowerCase()).slice(0, 12)}.json`), JSON.stringify({
