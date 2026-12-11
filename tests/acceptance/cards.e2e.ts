@@ -1,10 +1,9 @@
 import { expect } from 'e2e';
-import { once } from 'node:events';
 import { mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { Client } from '../support/factory.js';
 import { head, installReviewSuite, pr, test, type Provider, type Terminal } from '../support/delivery.js';
-import { git, githubCheckout as checkout } from '../support/worktree-git.js';
+import { githubCheckout as checkout } from '../support/worktree-git.js';
 
 // Both boards list cards: the operator's web board and Herdr's native board.
 async function cards(client: Client) {
@@ -24,38 +23,6 @@ async function observe(factory: { tick: (name: 'sweep' | 'terminals') => Promise
 const live = (provider: Provider, terminal: Terminal) => provider.terminal({ ...terminal, state: 'live' });
 const branchPr = (number: number, sha: string, branch: string, patch: object = {}) =>
   pr(number, sha, { headRefName: branch, baseRefName: 'main', ...patch });
-
-test('card discovery caches ineligible directories without logging Git errors', async ({ watched: { factory, provider, root, restart } }) => {
-  const client = await factory.client();
-  const plainDir = join(root, 'checkouts', 'plain');
-  const missingDir = join(root, 'checkouts', 'missing');
-  await mkdir(plainDir, { recursive: true });
-  const nonGitHub = await checkout(root, 'other-host', 'feature/other-host');
-  await git(root, nonGitHub.dir, 'remote', 'set-url', 'origin', 'https://git.example.com/example/service.git');
-  live(provider, { address: 'plain', cwd: plainDir, title: 'Plain directory', labels: { 'sympp.card': '1' } });
-  live(provider, { address: 'other-host', cwd: nonGitHub.dir, title: 'Other host', labels: { 'sympp.card': '1' } });
-  live(provider, { address: 'missing', cwd: missingDir, title: 'Missing directory', labels: { 'sympp.card': '1' } });
-
-  let stderr = '';
-  factory.process.stderr.on('data', (chunk) => { stderr += chunk.toString(); });
-  await observe(factory);
-  expect(Object.keys(await cards(client))).toEqual([]);
-
-  await checkout(root, 'plain', 'feature/plain');
-  await checkout(root, 'missing', 'feature/missing');
-  await git(root, nonGitHub.dir, 'remote', 'set-url', 'origin', 'https://github.com/example/service.git');
-  await observe(factory);
-  expect(Object.keys(await cards(client))).toEqual(['Missing directory']);
-
-  const drained = once(factory.process, 'close');
-  const freshFactory = await restart();
-  await drained;
-  expect(stderr).not.toContain('not a git repository');
-  expect(stderr).not.toContain(missingDir);
-  const freshClient = await freshFactory.client();
-  await observe(freshFactory);
-  expect(Object.keys(await cards(freshClient)).sort()).toEqual(['Missing directory', 'Other host', 'Plain directory']);
-});
 
 test('a terminal working for an orchestrator or chief gets a card that follows its branch, PR, review and merge; workers never do', async ({ watched: { factory, provider, root } }) => {
   const orchestrator = await factory.client();

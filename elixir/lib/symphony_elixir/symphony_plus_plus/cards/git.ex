@@ -1,7 +1,7 @@
 defmodule SymphonyElixir.SymphonyPlusPlus.Cards.Git do
   @moduledoc """
   A card terminal's GitHub repository, base branch and current branch, read
-  with Git in the terminal's cwd on the factory host, where its herdr-core runs
+  with `git -C <cwd>` on the factory host, where the factory's herdr-core runs
   the terminals it lists.
 
   The repository (origin remote) and base branch (`origin/HEAD`) are cached
@@ -37,14 +37,9 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Cards.Git do
         entry
 
       _missing_or_old ->
-        case read_repository(git, cwd) do
-          :unavailable ->
-            :error
-
-          entry ->
-            :persistent_term.put(@cache_key, Map.put(cache, cwd, {entry, now}))
-            entry
-        end
+        entry = read_repository(git, cwd)
+        :persistent_term.put(@cache_key, Map.put(cache, cwd, {entry, now}))
+        entry
     end
   end
 
@@ -53,7 +48,6 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Cards.Git do
          {:ok, {owner, name}} <- RepoIdentity.github_repository(origin) do
       {:ok, {owner <> "/" <> name, base(git, cwd)}}
     else
-      :unavailable -> :unavailable
       _not_github -> :error
     end
   end
@@ -76,37 +70,13 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Cards.Git do
   end
 
   defp run(git, cwd, args) do
-    task = Task.async(fn -> quiet_git(git, cwd, args) end)
+    task = Task.async(fn -> System.cmd(git, ["-C", cwd | args], stderr_to_stdout: true) end)
 
     case Task.yield(task, @timeout_ms) || Task.shutdown(task, :brutal_kill) do
       {:ok, {output, 0}} -> {:ok, String.trim(output)}
-      {:ok, {_output, status}} when status not in [126, 127] -> :error
-      _unavailable -> :unavailable
-    end
-  end
-
-  # Set the cwd before starting Git so a failed chdir is a retryable launch error.
-  defp quiet_git(git, cwd, args) do
-    case :os.type() do
-      {:win32, _} ->
-        script = """
-        try { Set-Location -LiteralPath $env:SYMPP_CARD_CWD -ErrorAction Stop } catch { exit 126 }
-        $gitArgs = ConvertFrom-Json $env:SYMPP_CARD_GIT_ARGS
-        & $env:SYMPP_CARD_GIT @gitArgs 2>$null
-        exit $LASTEXITCODE
-        """
-
-        System.cmd(
-          "pwsh",
-          ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script],
-          env: [{"SYMPP_CARD_CWD", cwd}, {"SYMPP_CARD_GIT", git}, {"SYMPP_CARD_GIT_ARGS", Jason.encode!(args)}],
-          stderr_to_stdout: true
-        )
-
-      _unix ->
-        System.cmd("sh", ["-c", "CDPATH= cd -- \"$1\" 2>/dev/null || exit 126; shift; exec \"$@\" 2>/dev/null", "sympp-git", cwd, git | args], stderr_to_stdout: true)
+      _failed -> :error
     end
   rescue
-    _error -> :unavailable
+    _error -> :error
   end
 end
