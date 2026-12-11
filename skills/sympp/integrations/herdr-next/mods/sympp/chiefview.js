@@ -170,7 +170,7 @@ export class ChiefStart {
       return;
     }
     const target = previous?.resume ?? previous;
-    if (canResume(target)) this.resume(target, cx);
+    if (canResume(target)) this.resume(target, endpoint, cx);
     else {
       this.input.focus();
       cx.timer.after(600, () => this.input.focus());
@@ -398,16 +398,15 @@ export class ChiefStart {
   }
 
   // With no chief terminal, the topic's chief space gets a plain shell as its chief terminal, where
-  // the person starts the agent they want: on the last chief's machine and folder, else the factory's.
+  // the person starts the agent they want: on the last chief's machine, else the factory's, in the
+  // topic's folder.
   shell(previous, endpoint, cx) {
     cx.spawn(async (cx) => {
       try {
         this.factory = (await factoryOf(endpoint)) ?? null;
         this.finding = false;
         const machine = previous?.terminal ? machineOf(previous.terminal) : this.factory;
-        // The folder is there when a program can start in it; a removed one falls back like Start chief.
-        const kept = previous?.cwd && await exec("git", ["--version"], { cwd: previous.cwd, on: machine }).then((r) => r.code === 0, () => false);
-        const folder = kept ? previous.cwd : await this.folderOn(machine, cx);
+        const folder = await this.folderOn(machine, cx);
         // The last conversation stays resumable, apart from the shell, until an agent started there
         // replaces the record.
         const resume = previous?.resume ?? (canResume(previous) ? previous : undefined);
@@ -420,9 +419,9 @@ export class ChiefStart {
     });
   }
 
-  // Resumes the topic's last chief session in its own folder, in place of its finished tab. Shows
-  // nothing unless it fails; then the dialog opens with the reason.
-  resume(last, cx) {
+  // Resumes the topic's last chief session in the topic's folder (wherever the conversation last ran),
+  // in place of its finished tab. Shows nothing unless it fails; then the dialog opens with the reason.
+  resume(last, endpoint, cx) {
     this.phase = "resuming";
     cx.spawn(async (cx) => {
       let made = null;
@@ -430,7 +429,10 @@ export class ChiefStart {
         const machine = machineOf(last.terminal);
         const agent = (await knownAgents({ on: machine })).find((a) => a.key === last.agent && a.installed);
         if (!agent) throw new Error(`${last.agent} isn't installed on ${machine ?? "this computer"}.`);
-        made = await this.place(machine, last.cwd, resumeArgv(agent, last, this.name), { agent: last.agent, session: last.session, cwd: last.cwd }, cx);
+        this.factory = (await factoryOf(endpoint)) ?? null;
+        this.finding = false;
+        const folder = await this.folderOn(machine, cx);
+        made = await this.place(machine, folder, resumeArgv(agent, last, this.name), { agent: last.agent, session: last.session, cwd: folder }, cx);
         if (!(await this.settled(made.terminal, last.agent, cx))) throw new Error("it ended right away.");
         // Close only the finished chief's tab, when it contains just that terminal.
         const pane = panes().find((p) => p.terminal === last.terminal);

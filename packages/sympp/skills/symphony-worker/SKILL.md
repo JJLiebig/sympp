@@ -59,7 +59,9 @@ parts.
   Record exact failures and unrun checks in the evidence.
 - Run checks yourself, with your own containers, ports and databases. Never
   share them or wait on a lock. Run locally while the workstation has headroom,
-  otherwise on CI (wait with `gh run watch`).
+  otherwise on CI. For a PR, wait with `gh pr checks --watch --fail-fast --interval 120`;
+  if CI publishes an `Early failure` check, it carries the first failures while the job still runs.
+  For other runs, use `gh run watch`.
 - If assigned a Review Suite id, run the initial command once with its frozen brief.
   It blocks until it prints numbered findings or `done: accepted <short-sha>`.
 - Verify each finding against the contract and actual deployment. Commit, validate

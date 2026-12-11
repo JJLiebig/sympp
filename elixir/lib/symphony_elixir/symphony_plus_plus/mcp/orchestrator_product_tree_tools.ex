@@ -121,7 +121,9 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorProductTreeTools do
   # Names the failing operation, what state blocked it and what to do next. The
   # whole edit was rolled back.
   defp edit_plan_op_error(index, op, %Ecto.Changeset{} = changeset) do
-    {:error, code, message, data} = changeset_invalid_params_error("edit_plan", "invalid_work_package", changeset)
+    reason = if op == "update_request", do: "invalid_work_request", else: "invalid_work_package"
+    changeset = if op == "update_request", do: %{changeset | errors: Enum.map(changeset.errors, &request_input_error/1)}, else: changeset
+    {:error, code, message, data} = changeset_invalid_params_error("edit_plan", reason, changeset)
     {:error, code, message, Map.merge(data, op_error_fields(index, op, "Fix the listed fields and resend the whole edit."))}
   end
 
@@ -134,6 +136,9 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorProductTreeTools do
   defp op_error_fields(index, op, next_action) do
     %{"op_index" => index, "op" => op, "next_action" => next_action, "applied" => "none: the whole edit was rolled back"}
   end
+
+  defp request_input_error({:human_description, error}), do: {:description, error}
+  defp request_input_error(error), do: error
 
   defp op_error_reason({reason, _detail}) when is_atom(reason), do: Atom.to_string(reason)
   defp op_error_reason({reason, _first, _second}) when is_atom(reason), do: Atom.to_string(reason)

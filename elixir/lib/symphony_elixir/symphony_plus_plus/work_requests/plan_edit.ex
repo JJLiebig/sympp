@@ -6,6 +6,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.PlanEdit do
 
   Operations, each a map with an `"op"` key:
 
+    * `update_request` - changes the WorkRequest title and/or description;
     * `add_package` - a new planned package: its contract, an optional `group`
       path, optional `depends_on` package references and an optional `key` that
       later operations in the same edit can use as a reference;
@@ -29,7 +30,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.PlanEdit do
   alias SymphonyElixir.SymphonyPlusPlus.WorkRequests.Repository
   alias SymphonyElixir.SymphonyPlusPlus.WorkRequests.WorkRequest
 
-  @ops ["add_package", "update_package", "set_dependency", "remove_dependency"]
+  @ops ["update_request", "add_package", "update_package", "set_dependency", "remove_dependency"]
   @required_contract_strings ["title", "goal"]
   @required_contract_lists ["acceptance_criteria", "validation_steps", "stop_conditions"]
   @hard_edge_kinds ["depends_on", "blocks"]
@@ -128,6 +129,20 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.PlanEdit do
 
   defp op_name(%{"op" => op}) when op in @ops, do: op
   defp op_name(_op), do: nil
+
+  defp apply_op(%{"op" => "update_request"} = op, context) do
+    attrs =
+      op
+      |> Map.take(["title", "description"])
+      |> Map.new(fn
+        {"description", value} -> {"human_description", value}
+        entry -> entry
+      end)
+
+    with {:ok, request} <- Repository.update(context.repo, context.work_request_id, attrs) do
+      {:ok, context, %{"op" => "update_request", "work_request_id" => request.id}}
+    end
+  end
 
   defp apply_op(%{"op" => "add_package"} = op, context) do
     contract = Map.drop(op, ["op", "key", "depends_on"])
