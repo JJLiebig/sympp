@@ -188,6 +188,9 @@ try {
     }
   }
   $stagePin = Join-Path $candidateBundle '.sympp-runtime-artifacts.json'
+  if (-not (Test-SymppCheckoutContract $manifest $install.contract_fingerprint)) {
+    throw 'No checkout artifact matches the checkout Skills contract. Build a runtime matching the Skills contract.'
+  }
   Write-InstallJson $stagePin $manifest
   $candidate = Resolve-SymppPreparedArtifactRuntime $candidateBundle $null $install.contract_fingerprint -ValidateOnly
   if ($candidate.status -ne 'artifact_selected') {
@@ -199,7 +202,6 @@ try {
   if ($revision -notmatch '^[0-9a-f]{40}$') { throw 'The checkout artifact has no valid source revision.' }
   $manifest | Add-Member -NotePropertyName factory_plugin_root -NotePropertyValue $pluginRoot -Force
   if (-not $manifest.checkout) { throw 'A checkout manifest must record its revision and dirty state.' }
-  $manifest.checkout | Add-Member -NotePropertyName skills_hash -NotePropertyValue (Get-SymppSkillsBundleHash $candidateBundle) -Force
   $manifest.artifacts[0].path = Join-Path $candidate.cache_root 'artifact.zip'
   $nativeInstaller = Join-Path $repoRoot 'integrations/herdr-next/install.mjs'
   # Finish native-file preflight before interrupting connected clients.
@@ -232,9 +234,11 @@ try {
       dashboard = @{ asset_root = $marker.dashboard_root; fingerprint = $marker.dashboard_fingerprint }
     })
   }
-  if (Test-Path -LiteralPath $pinFile) {
+  if ($original.artifact.checkout) { $rollbackManifest.checkout = $original.artifact.checkout }
+  if (Test-Path -LiteralPath $pinFile -PathType Leaf) {
     $previousPin = Get-Content -LiteralPath $pinFile -Raw | ConvertFrom-Json
-    if ($previousPin.checkout) { $rollbackManifest.checkout = $previousPin.checkout }
+    $servingArtifact = Get-SymppArtifactCandidates $previousPin | Where-Object { (Get-SymppArtifactSha256 $_) -eq $marker.sha256 }
+    if ($previousPin.checkout -and $servingArtifact) { $rollbackManifest.checkout = $previousPin.checkout }
   }
   Write-InstallJson (Join-Path $stage '.sympp-runtime-artifacts.json') $rollbackManifest
   $rollback = Resolve-SymppPreparedArtifactRuntime $stage $null $originalContract -ValidateOnly -PrepareArtifact
@@ -270,11 +274,9 @@ try {
       if (Test-Path -LiteralPath $pluginRoot) { Remove-Item -LiteralPath $pluginRoot -Recurse -Force }
       Move-Item -LiteralPath $bundleBackup -Destination $pluginRoot
     }
-    $rollbackManifest.factory_plugin_root = $pluginRoot
     if (-not $rollbackManifest.checkout) { $rollbackManifest.checkout = [pscustomobject]@{ revision = $original.backend.source_revision } }
-    $rollbackManifest.checkout | Add-Member -NotePropertyName skills_hash -NotePropertyValue (Get-SymppSkillsBundleHash $pluginRoot) -Force
-    Write-InstallJson $pinFile $rollbackManifest
     Write-InstallJson $legacyPin $rollbackManifest
+    if (Test-Path -LiteralPath $pinFile) { Remove-Item -LiteralPath $pinFile -Force }
     Write-InstallJson $runtimeFile $original
     $startupLock.Dispose(); $startupLock = $null
     Start-InstallBackend
