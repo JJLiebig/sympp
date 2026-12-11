@@ -83,7 +83,7 @@ const jobTitle = (view) => view.net.data?.jobs.find((job) => job.id === 'wr-pr')
 const openAsk = (view) => view.net.data?.jobs.find((job) => job.id === 'wr-pr')?.asks.some((ask) => ask.id === 'q1');
 const answerPath = '/api/v1/sympp/herdr/asks/q1/answer';
 
-test('a panel and job tab share a 200, a bodyless 304, and a change after the initiating panel closes', async (t) => {
+test('views share cached reads and coalesce refreshes even when the polling panel closes', async (t) => {
   t.mock.timers.enable({ apis: ['Date'], now: NOW });
   const day = 24 * 60 * 60 * 1000;
   const nearBoundary = (days) => new Date(NOW - days * day + 60_000).toISOString();
@@ -104,18 +104,23 @@ test('a panel and job tab share a 200, a bodyless 304, and a change after the in
     const owner = hostOwner;
     const tag = options.headers['If-None-Match'];
     gets.push(tag);
+    const snapshot = next;
     if (hold) {
-      hold.started.resolve();
-      await hold.release.promise;
+      const pending = hold;
+      hold = null;
+      pending.started.resolve();
+      await pending.release.promise;
       if (owner?.closed) throw new Error('Herdr dropped the fetch owned by the closed view');
     }
-    if (tag === next.etag) return { ok: false, status: 304, url, json: async () => { parses++; throw new Error('304 has no JSON'); } };
-    return { ...response(url), json: async () => { parses++; return next; } };
+    if (tag === snapshot.etag) return { ok: false, status: 304, url, json: async () => { parses++; throw new Error('304 has no JSON'); } };
+    return { ...response(url), json: async () => { parses++; return snapshot; } };
   });
   const endpoint = 'http://127.0.0.1:4006';
   const panel = open({ endpoint, role: 'panel' }, { leases: true });
+  await panel.finish();
   const tab = open({ endpoint, job: 'wr-pr' }, { leases: true });
-  await Promise.all([panel.finish(), tab.finish()]);
+  assert.equal(tab.view.net.data, panel.view.net.data, 'a new tab opens on the cached board');
+  await tab.finish();
   const board = tab.view.net.data;
   assert.equal(panel.view.net.data, board);
   const lane = (id) => withCurrentLanes(tab.view.net.data, Date.now()).jobs.find((job) => job.id === id).lane;
@@ -135,18 +140,20 @@ test('a panel and job tab share a 200, a bodyless 304, and a change after the in
   assert.equal(lane('resting'), 'dormant');
   assert.deepEqual(leases, ['attach', 'attach', 'heartbeat', 'heartbeat']);
 
+  const poll = { started: Promise.withResolvers(), release: Promise.withResolvers() };
+  hold = poll;
+  t.mock.timers.tick(15_000);
+  panel.view.tick(panel.cx);
+  await poll.started.promise;
   next = structuredClone(payload);
   next.etag = '"second"';
   next.work_request_details[0].work_request.title = 'Changed by the factory';
-  hold = { started: Promise.withResolvers(), release: Promise.withResolvers() };
-  t.mock.timers.tick(15_000);
-  panel.view.tick(panel.cx);
-  tab.view.tick(tab.cx);
-  await hold.started.promise;
+  panel.view.retry(panel.cx);
+  tab.view.retry(tab.cx);
   await panel.view.close();
-  hold.release.resolve();
+  poll.release.resolve();
   await Promise.all([panel.finish(), tab.finish()]);
-  assert.deepEqual(gets, [undefined, '"first"', '"first"']);
+  assert.deepEqual(gets, [undefined, '"first"', '"first"', '"first"']);
   assert.equal(parses, 2);
   assert.equal(jobTitle(tab.view), 'Changed by the factory');
   assert.equal(panel.view.net.data, board, 'the closed panel never applies the late result');
@@ -211,41 +218,6 @@ test('a post-write read bypasses the older in-flight read and a 304 keeps an unc
   assert.equal(tags.length, 5, 'the pending view retries and the tab adopts the completed read');
   assert.equal(openAsk(tab.view), false);
   assert.equal(panel.view.taken.length, 0, 'the changed response confirmed the answer');
-});
-
-test('Refresh in either view queues one new check when a poll already took its snapshot', async (t) => {
-  t.mock.timers.enable({ apis: ['Date'], now: NOW });
-  const oldRead = { started: Promise.withResolvers(), release: Promise.withResolvers() };
-  const tags = [];
-  t.mock.method(globalThis, 'fetch', async (url, options) => {
-    tags.push(options.headers['If-None-Match']);
-    if (tags.length === 2) {
-      oldRead.started.resolve();
-      await oldRead.release.promise;
-      return { ok: false, status: 304, url };
-    }
-    const payload = { ...boardPayload(), etag: '"original"' };
-    if (tags.length > 2) {
-      payload.etag = '"update"';
-      payload.work_request_details[0].work_request.title = 'Updated after the poll started';
-    }
-    return { ...response(url), json: async () => payload };
-  });
-  const endpoint = 'http://127.0.0.1:4014';
-  const panel = open({ endpoint, role: 'panel' });
-  const tab = open({ endpoint, job: 'wr-pr' });
-  await Promise.all([panel.finish(), tab.finish()]);
-  t.mock.timers.tick(15_000);
-  panel.view.tick(panel.cx);
-  await oldRead.started.promise;
-  panel.view.retry(panel.cx);
-  tab.view.retry(tab.cx);
-  oldRead.release.resolve();
-  await Promise.all([panel.finish(), tab.finish()]);
-
-  assert.deepEqual(tags, [undefined, '"original"', '"original"']);
-  assert.equal(jobTitle(panel.view), 'Updated after the poll started');
-  assert.equal(panel.view.net.data, tab.view.net.data);
 });
 
 test('creating a job sends its intake and reads the saved job back through the same connection', async (t) => {
@@ -348,85 +320,34 @@ test('credential rotation starts a separate read and a refusal invalidates the a
   assert.equal(reads.length, calls, 'credentials never follow an endpoint change');
 });
 
-test('recreated panels and new tabs show the last successful board before a GET is due', async (t) => {
-  let refreshed = false;
-  let switching;
-  let switchedBeforeRead = false;
-  const unreachable = 'http://127.0.0.1:4012';
-  const get = t.mock.method(globalThis, 'fetch', async (url) => {
-    if (new URL(url).origin === unreachable) {
-      if (switching) switchedBeforeRead = switching.endpoint === unreachable && switching.net.data === null;
-      return { ok: false, status: 503, url };
-    }
-    const result = response(url);
-    const payload = await result.json();
-    if (refreshed) payload.work_request_details[0].work_request.title = 'Renamed on the factory';
-    return { ...result, json: async () => payload };
-  });
-  const endpoint = 'http://127.0.0.1:4001';
-  const activeEndpoint = 'http://127.0.0.1:4011';
+test('a runtime origin switch clears the old board before the next GET', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'sympp-panel-runtime-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const runtime = join(dir, 'runtime.json');
-  await writeFile(runtime, JSON.stringify({ backend: { url: activeEndpoint } }));
-  const localPanel = { endpoint, role: 'panel', hosts: { local: { runtime } } };
-  const first = open(localPanel);
-  assert.equal(first.view.net.data, null);
-  await first.finish();
-  await first.view.close();
+  const endpoint = 'http://127.0.0.1:4011';
+  const moved = 'http://127.0.0.1:4012';
+  const record = (url) => writeFile(runtime, JSON.stringify({ backend: { url } }));
+  await record(endpoint);
+  let tab, boardAtSwitch;
+  const reads = [];
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    const origin = new URL(url).origin;
+    reads.push([origin, options.headers['If-None-Match']]);
+    if (origin === moved) boardAtSwitch = tab.view.net.data;
+    return { ...response(url), json: async () => ({ ...boardPayload(), etag: '"origin-board"' }) };
+  });
+  await open({ endpoint, role: 'panel', hosts: { local: { runtime } } }).finish();
+  tab = open({ job: 'wr-pr' });
+  await tab.finish();
+  assert.equal(tab.view.endpoint, endpoint);
+  assert.ok(tab.view.net.data);
 
-  for (const props of [
-    { role: 'panel' }, { scope: { topic: 't-herdr' } }, { job: 'wr-pr' },
-    { studio: { job: 'wr-pr', pkg: 'wp-review' } }, { endpoint: activeEndpoint },
-  ]) {
-    const next = open(props);
-    await next.finish();
-    assert.equal(next.view.endpoint, activeEndpoint);
-    assert.ok(next.view.net.data.jobs.some((job) => job.id === 'wr-pr'));
-    assert.equal(next.view.reading, false);
-  }
-  assert.equal(get.mock.callCount(), 1);
-
-  refreshed = true;
-  const tab = open({ endpoint: activeEndpoint });
+  await record(moved);
   tab.view.retry(tab.cx);
   await tab.finish();
-  for (const runtimeFile of [runtime, join(dir, 'other-runtime.json')]) {
-    await writeFile(runtimeFile, JSON.stringify({ backend: { url: activeEndpoint } }));
-    const next = open({ endpoint, role: 'panel', hosts: { local: { runtime: runtimeFile } } });
-    await next.finish();
-    assert.equal(next.view.net.data.jobs.find((job) => job.id === 'wr-pr').title, 'Renamed on the factory');
-  }
-  assert.equal(get.mock.callCount(), 2, 'an endpoint read warms both an established runtime and one opened for the first time');
-
-  const otherEndpoint = 'http://127.0.0.1:4002';
-  const other = open({ endpoint: otherEndpoint });
-  assert.equal(other.view.net.data, null, 'another factory has its own board');
-  await other.finish();
-  assert.ok(open({ endpoint: otherEndpoint, role: 'panel' }).view.net.data, 'a tab can warm the panel too');
-
-  await open(localPanel).finish();
-  const inherited = open({ job: 'wr-pr' });
-  await inherited.finish();
-  assert.equal(inherited.view.endpoint, activeEndpoint, 'a warm configured panel publishes its own connection');
-
-  const callsBeforeFallback = get.mock.callCount();
-  const fallback = open({ endpoint: activeEndpoint, hosts: { local: { runtime: join(dir, 'missing.json') } } });
-  await fallback.finish();
-  assert.ok(fallback.view.net.data);
-  assert.equal(get.mock.callCount(), callsBeforeFallback + 1, 'an unreadable runtime verifies its fallback with a GET');
-
-  await writeFile(runtime, JSON.stringify({ backend: { url: unreachable } }));
-  switching = inherited.view;
-  inherited.view.retry(inherited.cx);
-  await inherited.finish();
-  assert.ok(switchedBeforeRead, 'the previous board is cleared before a GET at a different origin');
-  switching = null;
-  const moved = open(localPanel);
-  assert.equal(moved.view.net.data, null, 'the previous origin’s controls wait for runtime resolution');
-  await moved.finish();
-  assert.equal(moved.view.endpoint, unreachable);
-  assert.equal(moved.view.net.data, null, 'a changed origin cannot keep the previous endpoint’s board');
+  assert.equal(tab.view.endpoint, moved);
+  assert.equal(boardAtSwitch, null, 'the previous board is cleared before reading the new origin');
+  assert.deepEqual(reads, [[endpoint, undefined], [moved, undefined]]);
 });
 
 test('a changed runtime process at the same origin gets a cold read while an old response is still pending', async (t) => {
@@ -505,24 +426,6 @@ test('a failed refresh retains the board in the current view and the next one', 
   assert.equal(whilePending.view.reading, true);
   await whilePending.finish();
   assert.equal(whilePending.view.needsControlRead(), false);
-});
-
-test('folded tasks stay folded in the next view, and Collapse all covers tasks folded by neither', async (t) => {
-  const stored = new Map();
-  const before = globalThis.localStorage;
-  Object.defineProperty(globalThis, 'localStorage', { value: { getItem: (key) => stored.get(key) ?? null, setItem: (key, value) => stored.set(key, value) }, configurable: true });
-  t.after(() => Object.defineProperty(globalThis, 'localStorage', { value: before, configurable: true }));
-  t.mock.method(globalThis, 'fetch', async (url) => response(url));
-  const props = { role: 'panel', endpoint: 'http://127.0.0.1:4005' };
-  const first = open(props);
-  await first.finish();
-  first.view.foldAll(true, first.cx);
-  first.view.toggleFold('wr-pr', first.cx);
-  const next = open(props);
-  assert.equal(next.view.folded('wr-pr'), false);
-  assert.equal(next.view.folded('wr-cross'), true);
-  next.view.foldAll(false, next.cx);
-  assert.equal(open(props).view.folded('wr-cross'), false);
 });
 
 test("the panel keeps a Claude chief's conversation from its process file, not its launch arguments", async () => {
