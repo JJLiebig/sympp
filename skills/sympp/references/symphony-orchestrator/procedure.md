@@ -143,9 +143,8 @@ once. If the handoff fails, fix the `error` and retry.
 
 The factory watches each dispatched package's worker, PR, CI, review and merge.
 It moves the package to `ready` and back, and records the merge. Read the board
-and act on each package's `next_action`: `run_launch_line`, `inspect_worker`
-(the worker exited, or sits idle with failures), or `merge_pr` after the diff
-check below.
+and act on actions whose `next_actor` is `orchestrator`, including deadlock,
+convergence and fast-cap decisions. Workers own actions assigned to them.
 
 Pass the PR's `url` to `sync_pr` to attach a PR the factory can't find, such as a
 fork or upstream PR, or to refresh an attached PR on demand.
@@ -181,8 +180,9 @@ Check DEV only when acceptance needs the running feature. Track production
 rollout separately, outside WorkRequest acceptance, blockers and holds.
 
 For escalations, read the worker's output or PR review ledger and verify the
-finding against the affected code and actual deployment. Run caller commands
-with the installed Review Suite on the worker's recorded machine
+finding against the affected code and actual deployment. Choose the smallest
+fix within the contract or record an accepted risk within your authority.
+Run caller commands with the installed Review Suite on the worker's recorded machine
 (`hc exec --on <machine>` when remote). Decide each deadlocked finding:
 `review.py --id <id> --decide <finding-id> accept|reject --reason "<why>" --by orchestrator`
 (choose one disposition). Accept returns it to the worker for a fix. Reject
