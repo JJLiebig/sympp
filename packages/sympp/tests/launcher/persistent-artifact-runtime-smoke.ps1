@@ -153,6 +153,7 @@ function Assert-CodexRuntime([string]$Codex, [hashtable]$Environment, [scriptblo
     if (-not $server.tools.'sympp.health') { throw 'Native Codex failed to initialize the generated registration and discover sympp_health.' }
     $state = Get-Content -LiteralPath $Environment.SYMPP_RUNTIME_FILE -Raw | ConvertFrom-Json
     & $AssertRuntime $state
+    return $state.backend
   } finally {
     $process.StandardInput.Close()
     if (-not $process.WaitForExit(30000)) { $process.Kill($true); $process.WaitForExit() }
@@ -354,7 +355,8 @@ try {
       if ($activeState.plugin_root -ne $installedRoot -or (Test-Path (Join-Path $environment.USERPROFILE ".codex"))) { throw "Portable launch depended on a Codex cache or the source checkout." }
     }
     if (Test-Path -LiteralPath $database) { throw 'Generated registration qualification requires a fresh ledger.' }
-    Assert-CodexRuntime $codex $environment $assertLedger
+    $nativeBackend = Assert-CodexRuntime $codex $environment $assertLedger
+    Wait-ManagedRuntimeStopped $nativeBackend.pid $nativeBackend.port
     $cmd = $claude.command
     $commandArgs = @($claude.args)
     foreach ($property in $claude.env.PSObject.Properties) { $environment[$property.Name] = [string]$property.Value }
@@ -370,7 +372,7 @@ try {
       $foreign.SYMPP_DASHBOARD_PORT = $foreign.SYMPP_BACKEND_PORT
       $isolated = $foreign.Clone()
       $isolated.SYMPP_BACKEND_PORT = "0"
-      $isolated.SYMPP_DASHBOARD_PORT = "0"
+      $isolated.Remove("SYMPP_DASHBOARD_PORT")
       $isolated.SYMPP_DATABASE = Join-Path $tempRoot "database/second ledger.sqlite3"
       $independent = Invoke-McpBridge $cmd $commandArgs $isolated
       Wait-ManagedRuntimeStopped $independent.backend_pid $independent.backend_port
