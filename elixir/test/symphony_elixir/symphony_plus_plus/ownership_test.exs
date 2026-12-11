@@ -65,15 +65,21 @@ defmodule SymphonyElixir.SymphonyPlusPlus.OwnershipTest do
 
     handler = {__MODULE__, make_ref()}
     event = repo.config()[:telemetry_prefix] ++ [:query]
+    begins = :atomics.new(1, [])
 
-    assert :ok = :telemetry.attach(handler, event, &advance_writer/4, {winner.pid, cache})
+    assert :ok = :telemetry.attach(handler, event, &advance_writer/4, {winner.pid, cache, begins})
 
     try do
       assert {:error, {:owned_by_other_terminal, %{"address" => ^winner_address}}} =
                Ownership.gated(repo, request_id, test_terminal("loser"), losing_write)
 
-      assert_received {:busy_begin, ^busy_message}
-      if cache == "shared", do: assert_received(:locked_owner_lookup)
+      assert_received {:busy_begin, ^busy_message, 1}
+
+      if cache == "shared" do
+        assert_received :locked_owner_lookup
+        assert_received {:busy_begin, ^busy_message, 2}
+      end
+
       assert {:ok, %{id: owner_id}} = Task.await(winner)
       assert [%WorkedOn{id: ^owner_id}] = live_owner_rows(repo, request_id)
     after
@@ -81,16 +87,20 @@ defmodule SymphonyElixir.SymphonyPlusPlus.OwnershipTest do
     end
   end
 
-  defp advance_writer(_, _, %{result: {:error, %Error{statement: @immediate_begin, message: message}}}, {writer, cache}) do
-    send(self(), {:busy_begin, message})
-    send(writer, :insert_owner)
-    receive do: (:owner_pending -> :ok)
-    if cache == "private", do: commit_writer(writer)
+  defp advance_writer(_, _, %{result: {:error, %Error{statement: @immediate_begin, message: message}}}, {writer, cache, begins}) do
+    attempt = :atomics.add_get(begins, 1, 1)
+    send(self(), {:busy_begin, message, attempt})
+
+    if attempt == 1 do
+      send(writer, :insert_owner)
+      receive do: (:owner_pending -> :ok)
+    end
+
+    if cache == "private" or attempt == 2, do: commit_writer(writer)
   end
 
-  defp advance_writer(_, _, %{source: "sympp_worked_on", result: {:error, %Error{}}}, {writer, "shared"}) do
+  defp advance_writer(_, _, %{source: "sympp_worked_on", result: {:error, %Error{}}}, {_writer, "shared", _begins}) do
     send(self(), :locked_owner_lookup)
-    commit_writer(writer)
   end
 
   defp advance_writer(_, _, _, _), do: :ok

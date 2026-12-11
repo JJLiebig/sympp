@@ -28,6 +28,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Ownership do
   alias SymphonyElixir.SymphonyPlusPlus.WorkRequests.WorkRequest
 
   @subject "work_request"
+  @acquisition_retry_delay_ms 20
 
   @type repo :: module()
   @type owner :: %{required(String.t()) => term()}
@@ -122,6 +123,8 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Ownership do
         {:error, {:owned_by_other_terminal, refusal(row)}}
 
       _owner when retry? ->
+        # A shared-cache lock can bypass SQLite's busy timeout.
+        Process.sleep(@acquisition_retry_delay_ms)
         acquire_with_lock(repo, work_request_id, terminal, finished_owner_id, false)
 
       _owner ->
