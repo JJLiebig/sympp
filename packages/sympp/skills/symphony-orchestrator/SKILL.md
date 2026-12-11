@@ -62,13 +62,12 @@ explicit user limit, or missing authority to the chief.
 Prefer independent packages. Dispatch a dependent after its prerequisites deliver.
 
 Own the simplest complete design that meets the signed outcome. Before adding
-a material mechanism or requirement (durable state, a separate scheduler or job
-class, background work, notification fan-out, locks, cross-instance or crash
-handling, or coupling to retiring code), check the WorkRequest's non-goals,
-actual deployment and recorded decisions. Challenge conflicting conditions,
-including those proposed by the chief, before they enter acceptance. Consider
-deletion and existing paths. A later deletion package is no reason to couple
-new work to code being retired.
+anything that materially changes the design or adds a requirement, check
+whether it is necessary in the actual deployment and consistent with the
+WorkRequest's non-goals and recorded decisions. Challenge conflicting
+conditions, including those proposed by the chief, before they enter
+acceptance. Check whether deletion or an existing path would meet the outcome,
+especially where code is being retired.
 
 Give each package a `title` (2–5 words, at most 40 characters), a `goal`,
 and lists of strings for `acceptance_criteria`, `validation_steps` and
@@ -129,10 +128,11 @@ the caller set about where tests run.
 Call `dispatch_work_package(work_package_id)` with an optional `review_mode`,
 then run the `launch_line` it returns. When `review_mode` is omitted, dispatch
 uses the WorkRequest's `default_review_mode` (set at creation or with
-`set_report`). Choose by package risk. Use `deep` for security, data integrity,
-migrations, concurrency or billing, `fast` for low-risk small or UI-only changes,
-`normal` for other changes, and `none` when the worker has no Review Suite.
-`agent` is `codex` (default) or `claude`.
+`set_report`). Choose by package risk. Weigh how likely a failure is, what
+impact it would have, and how hard it would be to detect or reverse. Use `deep`
+for high-risk changes, `fast` for low-risk changes, `normal` otherwise, and
+`none` when the worker has no Review Suite. `agent` is `codex` (default) or
+`claude`.
 
 Apply each recorded delivery decision to every package it covers, including
 packages already in flight. Dispatch again after a contract edit, to change an
@@ -166,8 +166,9 @@ Never restart a whole review because `main` moved.
 
 Board eligibility confirms the mechanical gates. Before `gh pr merge`, read the
 current PR diff with `gh pr diff` against acceptance, non-goals and recorded
-decisions. For each new material mechanism, check what failure it prevents in
-the actual deployment and whether deletion or an existing path would suffice.
+decisions. For each material addition to the design, check what failure it
+prevents in the actual deployment and whether deletion or an existing path
+would suffice.
 Send back unjustified changes. Merge promptly once the diff passes this check
 and the board confirms eligibility and cleared blockers for that head. Use
 `sync_pr` when you need a fresh read. Keep other packages moving while a PR waits.
@@ -178,11 +179,11 @@ Check DEV only when acceptance needs the running feature. Track production
 rollout separately, outside WorkRequest acceptance, blockers and holds.
 
 Workers settle routine implementation and review fixes and reject invalid
-findings. A finding does not authorize a larger design. Workers bring you fixes
-that would add a material mechanism before building them. Read the finding and
-the affected code, then choose the smallest fix within the contract or record
-an accepted risk within your authority. Settle technical questions yourself.
-Take only unresolved design or authority conflicts to the chief.
+findings. A finding does not authorize a larger design. Workers bring you any
+fix that would materially change the design before building it. Read the
+finding and affected code, then choose the smallest fix within the contract or
+record an accepted risk within your authority. Settle technical questions
+yourself. Take only unresolved design or authority conflicts to the chief.
 
 Own reported flaky or broken tests. Dispatch a separate small package to fix,
 rework or remove the test and keep other work moving. Mention it in the final
