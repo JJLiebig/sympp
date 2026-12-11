@@ -1,7 +1,7 @@
 defmodule SymphonyElixir.SymphonyPlusPlus.Cards.Git do
   @moduledoc """
   A card terminal's GitHub repository, base branch and current branch, read
-  with `git -C <cwd>` on the factory host, where the factory's herdr-core runs
+  with Git in the terminal's cwd on the factory host, where its herdr-core runs
   the terminals it lists.
 
   The repository (origin remote) and base branch (`origin/HEAD`) are cached
@@ -76,7 +76,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Cards.Git do
   end
 
   defp run(git, cwd, args) do
-    task = Task.async(fn -> quiet_git(git, ["-C", cwd | args]) end)
+    task = Task.async(fn -> quiet_git(git, cwd, args) end)
 
     case Task.yield(task, @timeout_ms) || Task.shutdown(task, :brutal_kill) do
       {:ok, {output, 0}} -> {:ok, String.trim(output)}
@@ -85,19 +85,26 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Cards.Git do
     end
   end
 
-  # Pass Git arguments as data so stderr can be discarded without mixing it into refs.
-  defp quiet_git(git, args) do
+  # Set the cwd before starting Git so a failed chdir is a retryable launch error.
+  defp quiet_git(git, cwd, args) do
     case :os.type() do
       {:win32, _} ->
+        script = """
+        try { Set-Location -LiteralPath $env:SYMPP_CARD_CWD -ErrorAction Stop } catch { exit 126 }
+        $gitArgs = ConvertFrom-Json $env:SYMPP_CARD_GIT_ARGS
+        & $env:SYMPP_CARD_GIT @gitArgs 2>$null
+        exit $LASTEXITCODE
+        """
+
         System.cmd(
           "pwsh",
-          ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "$gitArgs = ConvertFrom-Json $env:SYMPP_CARD_GIT_ARGS; & $env:SYMPP_CARD_GIT @gitArgs 2>$null; exit $LASTEXITCODE"],
-          env: [{"SYMPP_CARD_GIT", git}, {"SYMPP_CARD_GIT_ARGS", Jason.encode!(args)}],
+          ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script],
+          env: [{"SYMPP_CARD_CWD", cwd}, {"SYMPP_CARD_GIT", git}, {"SYMPP_CARD_GIT_ARGS", Jason.encode!(args)}],
           stderr_to_stdout: true
         )
 
       _unix ->
-        System.cmd("sh", ["-c", "exec \"$@\" 2>/dev/null", "sympp-git", git | args], stderr_to_stdout: true)
+        System.cmd("sh", ["-c", "CDPATH= cd -- \"$1\" 2>/dev/null || exit 126; shift; exec \"$@\" 2>/dev/null", "sympp-git", cwd, git | args], stderr_to_stdout: true)
     end
   rescue
     _error -> :unavailable
