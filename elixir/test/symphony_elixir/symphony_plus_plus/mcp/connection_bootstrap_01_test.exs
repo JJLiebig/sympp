@@ -3,6 +3,12 @@ Code.require_file("../../../support/symphony_plus_plus/mcp_case.exs", __DIR__)
 defmodule SymphonyElixir.SymphonyPlusPlus.MCP.ConnectionBootstrap01Test do
   use SymphonyElixir.SymphonyPlusPlus.MCPCase
 
+  alias Ecto.Adapters.SQL
+
+  defmodule FailingHealthRepo do
+    def query(_sql, _params, _opts), do: {:error, %RuntimeError{message: "C:/secret/path.sqlite"}}
+  end
+
   test "health redacts credential-bearing ledger identity values", %{repo: repo} do
     sqlite_secret = "sqlite_password_that_must_not_echo"
     sqlite_uri = sqlite_file_uri(current_main_database_path(repo), "password=#{sqlite_secret}&cache=shared")
@@ -73,5 +79,14 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.ConnectionBootstrap01Test do
     refute inspect(dsn_response) =~ dsn_secret
     refute inspect(dsn_response) =~ "Password="
     refute inspect(dsn_response) =~ "Server="
+  end
+
+  defp current_main_database_path(repo) do
+    assert {:ok, %{rows: rows}} = SQL.query(repo, "PRAGMA database_list", [], log: false)
+
+    case Enum.find(rows, &match?([_seq, "main", _path], &1)) do
+      [_seq, "main", path] when is_binary(path) and path != "" -> path
+      row -> flunk("expected file-backed test ledger for external MCP bootstrap, got: #{inspect(row)}")
+    end
   end
 end

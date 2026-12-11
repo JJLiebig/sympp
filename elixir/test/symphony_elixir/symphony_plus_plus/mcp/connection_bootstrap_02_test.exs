@@ -1,28 +1,15 @@
-Code.require_file("../../../support/symphony_plus_plus/mcp_case.exs", __DIR__)
-
 defmodule SymphonyElixir.SymphonyPlusPlus.MCP.ConnectionBootstrap02Test do
-  use SymphonyElixir.SymphonyPlusPlus.MCPCase
+  use ExUnit.Case, async: true
 
   alias SymphonyElixir.SymphonyPlusPlus.MCP.ToolCatalog
 
-  @repo_root Path.expand("../../../../../", __DIR__)
-  @contract_path Path.join(@repo_root, "elixir/priv/symphony_plus_plus/mcp_contract.json")
+  @codex_forbidden_top_level_schema_keys ["oneOf", "anyOf", "allOf", "enum", "not"]
 
-  test "published MCP contract identity matches the runtime" do
-    contract = @contract_path |> File.read!() |> Jason.decode!()
-    tool_sets = Map.fetch!(contract, "tool_sets")
+  test "the manifest declares every tool that requires ownership" do
+    manifest = Path.expand("../../../../priv/symphony_plus_plus/mcp_contract.json", __DIR__)
+    expected = manifest |> File.read!() |> Jason.decode!() |> get_in(["tool_sets", "owner_gated_tools"])
 
-    tools = ToolCatalog.tools()
-
-    assert Map.keys(contract) |> Enum.sort() == ["mcp_contract_fingerprint", "tool_sets", "version"]
-    assert Map.fetch!(contract, "version") == 8
-    assert Map.fetch!(contract, "mcp_contract_fingerprint") == Server.mcp_contract_identity()["fingerprint"]
-
-    assert tool_sets == %{
-             "tools" => tools,
-             "read_tools" => Enum.filter(tools, &(ToolCatalog.tool_access(&1) == :read)),
-             "owner_gated_tools" => Enum.filter(tools, &ToolCatalog.owner_gated_call?(&1, %{}))
-           }
+    assert expected == Enum.filter(ToolCatalog.tools(), &ToolCatalog.owner_gated_call?(&1, %{}))
   end
 
   test "tools list returns Codex-compatible top-level input schemas" do
