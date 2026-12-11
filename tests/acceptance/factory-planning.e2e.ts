@@ -1,8 +1,10 @@
 import { expect } from 'e2e';
 import { execFile } from 'node:child_process';
+import { createServer } from 'node:http';
+import { once } from 'node:events';
 import { join, delimiter } from 'node:path';
 import { promisify } from 'node:util';
-import { writeFile } from 'node:fs/promises';
+import { unlink, writeFile } from 'node:fs/promises';
 import { readFile } from 'node:fs/promises';
 import { contract, test, unknownRequest } from '../support/factory.js';
 import { head, pr, prUrl, test as deliveryTest } from '../support/delivery.js';
@@ -331,14 +333,49 @@ deliveryTest('the launch assignment opens with what the request builds and where
 
   // A contract edit while dispatched does not move the recorded worktree off its branch.
   await orchestrator.call('edit_plan', { ops: [{ op: 'update_package', work_package_id: reviewed, expected_revision: 1, patch: { branch_pattern: 'feat/renamed' } }] });
-  const replay = await orchestrator.call('dispatch_work_package', args);
+  // Hold the real dispatch just before assignment publication while the chief edits again.
+  const reached = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  const gate = createServer(async (_request, response) => {
+    reached.resolve();
+    await resume.promise;
+    response.end();
+  });
+  gate.listen(0, '127.0.0.1');
+  await once(gate, 'listening');
+  const gitPath = (await promisify(execFile)('which', ['git'])).stdout.trim();
+  const gitWrapper = join(root, 'provider-bin', 'git');
+  const gateUrl = `http://127.0.0.1:${(gate.address() as { port: number }).port}`;
+  await writeFile(gitWrapper, `#!/usr/bin/env node
+const { spawnSync } = require('node:child_process');
+const args = process.argv.slice(2);
+(async () => {
+  if (args.includes('--absolute-git-dir')) await fetch(${JSON.stringify(gateUrl)});
+  process.exit(spawnSync(${JSON.stringify(gitPath)}, args, { stdio: 'inherit' }).status ?? 1);
+})().catch(error => { console.error(error); process.exit(1); });
+`, { mode: 0o755 });
+  const replaying = orchestrator.call('dispatch_work_package', args);
+  const latestDescription = 'Operators confirm revised requests.\n\nKeep all saved drafts.';
+  let replay;
+  try {
+    await Promise.race([reached.promise, replaying.then(() => { throw new Error('Dispatch did not reach the publication gate'); })]);
+    await chief.call('edit_plan', editRequest({ description: latestDescription }));
+    resume.resolve();
+    replay = await replaying;
+  } finally {
+    resume.resolve();
+    await replaying.catch(() => {});
+    gate.close();
+    await unlink(gitWrapper);
+  }
   expect([replay.replay, replay.worktree.path, replay.worktree.branch, replay.launch_line]).toEqual([true, launched.worktree.path, 'feat/reviewed', launched.launch_line]);
   expect(await git(root, launched.worktree.path, 'branch', '--show-current')).toBe('feat/reviewed');
   expect(replay.next_action).toContain('message it to re-read assignment_file; do not launch another');
   expect(replay.next_action).toContain('Otherwise: Run launch_line');
   const replayedAssignment = await readFile(replay.assignment_file, 'utf8');
-  expect(replayedAssignment).toContain('**Clarified WorkRequest intake.** Operators submit revised requests.');
+  expect(replayedAssignment).toContain('**Clarified WorkRequest intake.** Operators confirm revised requests.');
   expect(replayedAssignment).not.toContain('Operators file requests in one place.');
+  expect(replayedAssignment).not.toContain('Operators submit revised requests.');
   expect(replayedAssignment).not.toContain('This edit must roll back.');
   // A host-local command retains the selected agent and labels without a remote self-hop.
   const none = await orchestrator.call('dispatch_work_package', { work_package_id: unreviewed, review_mode: 'none', agent: 'claude', target_repo_root: repo.checkout });
@@ -353,7 +390,7 @@ deliveryTest('the launch assignment opens with what the request builds and where
   expect(localArgs).not.toContain('--on');
   expect(localArgs.slice(-3)).toEqual(['--', 'claude', `Read ${none.assignment_file}`]);
   expect(plain).not.toContain('review.py');
-  expect(plain).toContain('**Clarified WorkRequest intake.** Operators submit revised requests.');
+  expect(plain).toContain('**Clarified WorkRequest intake.** Operators confirm revised requests.');
   expect(plain).toContain('Keep the package-specific draft rules.');
   const progress = (await orchestrator.inspect(`/api/v1/sympp/operator/work-packages/${reviewed}`)).progress;
   expect(JSON.stringify(progress)).not.toContain(repo.checkout);
