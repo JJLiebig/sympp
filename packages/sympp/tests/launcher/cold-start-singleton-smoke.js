@@ -499,7 +499,7 @@ async function runCase(clientCount, shell, mode = "normal") {
     fs.mkdirSync(path.join(installedRoot, "assets"), { recursive: true });
     fs.mkdirSync(path.join(sourceRoot, "elixir", "priv", "symphony_plus_plus"), { recursive: true });
     fs.writeFileSync(path.join(sourceRoot, "elixir", "mix.exs"), "[]");
-    fs.writeFileSync(path.join(installedRoot, ".sympp-install.json"), JSON.stringify({ schema_version: 1, distribution: "skills", name: "symphony-plus-plus-mcp", version: "0.2.0", contract_fingerprint: contract, payload_sha256: "e".repeat(64) }));
+    fs.writeFileSync(path.join(installedRoot, ".sympp-install.json"), JSON.stringify({ schema_version: 1, distribution: "skills", name: "symphony-plus-plus-mcp", version: "0.2.0", contract_fingerprint: contract }));
     writeJson(path.join(sourceRoot, "elixir", "priv", "symphony_plus_plus", "mcp_contract.json"), { mcp_contract_fingerprint: contract });
     if (prepared || mode !== "backend_death") fs.writeFileSync(releaseFile, "ready");
     if (prepared || mode !== "backend_prebind_death") fs.writeFileSync(bindReleaseFile, "ready");
@@ -736,7 +736,7 @@ async function runCase(clientCount, shell, mode = "normal") {
       await terminate(firstBackend.pid);
       clients[0].child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 3000, method: "tools/list", params: {} })}\n`);
       await waitFor(() => traceCount(traceDir, "replacement_lease_attached") === 1, "Replacement lease was not attached before the generation change.");
-      fs.writeFileSync(path.join(installedRoot, ".sympp-install.json"), JSON.stringify({ schema_version: 1, distribution: "skills", name: "symphony-plus-plus-mcp", version: "0.2.0", contract_fingerprint: contract, payload_sha256: "d".repeat(64) }));
+      fs.writeFileSync(path.join(installedRoot, ".sympp-install.json"), JSON.stringify({ schema_version: 1, distribution: "skills", name: "symphony-plus-plus-mcp", version: "0.2.0", contract_fingerprint: "d".repeat(64) }));
       const failed = await clients[0].result;
       assert.notEqual(failed.code, 0);
       assert.match(failed.stderr, /generation changed during backend recovery/i);

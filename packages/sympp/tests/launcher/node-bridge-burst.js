@@ -153,9 +153,9 @@ async function main() {
       fs.mkdirSync(destination, { recursive: true });
       fs.cpSync(path.join(repoPluginRoot, "scripts"), path.join(destination, "scripts"), { recursive: true });
     }
-    fs.writeFileSync(path.join(installedRoot, ".sympp-install.json"), JSON.stringify({ schema_version: 1, distribution: "skills", name: "symphony-plus-plus-mcp", version: "0.2.0", contract_fingerprint: contract, payload_sha256: "e".repeat(64) }));
+    fs.writeFileSync(path.join(installedRoot, ".sympp-install.json"), JSON.stringify({ schema_version: 1, distribution: "skills", name: "symphony-plus-plus-mcp", version: "0.2.0", contract_fingerprint: contract }));
     writeJson(path.join(sourceRoot, "elixir", "priv", "symphony_plus_plus", "mcp_contract.json"), { mcp_contract_fingerprint: contract });
-    const generationKey = sha256(`${installedRoot.toLowerCase()}\nstable\n${contract}\n${"e".repeat(64)}`);
+    const generationKey = sha256(`${installedRoot.toLowerCase()}\nstable\n${contract}`);
     const validationCache = path.join(symppHome, "runtime", "launcher-validation", `${sha256(installedRoot.toLowerCase()).slice(0, 12)}.json`);
     writeJson(validationCache, { schema_version: 1, plugin_root: installedRoot, source_root: sourceRoot, generation_key: generationKey, revision, contract_fingerprint: contract });
     writeJson(runtimeFile, {

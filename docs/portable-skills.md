@@ -89,9 +89,8 @@ data and credentials, so keep it local.
 ## Runtime identity, sharing, and conflicts
 
 Main selects the floating `stable` runtime channel.
-Setup always selects stable for a local factory and prints its payload digest. The payload hash and MCP contract identify
-the installed bundle; the verified artifact manifest and health response identify
-the actual runtime SHA.
+Setup always selects stable for a local factory. The verified artifact manifest
+and health response identify the actual runtime SHA.
 
 Branch pushes publish automatically after hosted platform builds. On cold start,
 the factory resolves the latest successfully published manifest, reusing verified
@@ -132,7 +131,7 @@ remove host configuration.
 
 Canonical procedures and launcher files remain under
 `packages/sympp`. `node scripts/package-portable-skills.mjs`
-mirrors them and generates content identity; `--check` detects drift. The stable
+mirrors them; `--check` detects drift. The stable
 manifest URL ships in the payload; runtime source SHA comes from the selected
 verified artifact. The bundle
 contains procedures, setup/launcher support and metadata; first startup
@@ -143,7 +142,7 @@ preservation/repair, and exercises real old and current-candidate artifacts with
 shared attachment, shutdown, restart and conflicting owners. GitHub's elevated Windows desktop uses
 a test-only process creation fixture with unchanged installed launcher files
 and real verified backend releases. Cold refresh proves changed runtime SHA
-with unchanged content identity; warm clients keep their current backend. Desktop user/token/job behavior, authenticated
+with the same MCP contract; warm clients keep their current backend. Desktop user/token/job behavior, authenticated
 host sessions, focus, workstation behavior and populated factory migration
 remain manual qualification.
 
