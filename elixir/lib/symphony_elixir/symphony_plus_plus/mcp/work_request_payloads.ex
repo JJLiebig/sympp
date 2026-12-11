@@ -52,7 +52,8 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkRequestPayloads do
        |> Map.put("parent_work_request", %{
          "id" => work_request.id,
          "title" => Redactor.redact_text(work_request.title),
-         "goal" => Redactor.redact_text(work_request.human_description)
+         "goal" => Redactor.redact_text(work_request.human_description),
+         "constraints" => Redactor.redact_output(work_request.constraints || %{})
        })
        |> Map.put("direct_dependencies", direct_dependencies)
        |> Map.put("dependency_selections", Enum.filter(execution_graph.effective_edges, &(&1.dependent_work_package_id == context_anchor.id)))
