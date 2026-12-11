@@ -8,6 +8,7 @@ assert.equal(run.status, 'passed');
 assert.equal(run.exitCode, 0);
 assert.ok(run.summary.discovered > 0, 'No acceptance cases discovered');
 assert.equal(run.summary.selected, run.summary.discovered);
+assert.equal(run.summary.skipped, 0);
 assert.equal(run.summary.passed, run.summary.selected);
 assert.equal(run.summary.executed, run.summary.selected);
 assert.equal(run.usage.maxModelCallsInStep, 0);

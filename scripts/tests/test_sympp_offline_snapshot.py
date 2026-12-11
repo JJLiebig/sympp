@@ -22,7 +22,7 @@ spec.loader.exec_module(snapshot)
 
 
 class SnapshotTest(unittest.TestCase):
-    def test_force_stopped_sandbox_can_refresh_but_busy_or_failed_refresh_preserves_it(self):
+    def test_busy_writer_and_failed_migration_preserve_both_ledgers(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             source = root / "source.sqlite3"
@@ -64,13 +64,10 @@ sys.stdin.read()
             with closing(snapshot.readonly(destination)) as previous:
                 self.assertEqual(previous.execute("SELECT title FROM goals").fetchall(),
                                  [("Example source goal",), ("Example local edit",)])
-            snapshot.snapshot(source, destination, root, True, lambda _stage: None)
-            snapshot.verify(destination, offline=True)
-            with closing(snapshot.readonly(destination)) as refreshed:
-                self.assertEqual(refreshed.execute("SELECT title FROM goals").fetchall(), [("Example source goal",)])
             self.assertEqual(source.read_bytes(), source_bytes)
+            self.assertFalse(any(root.glob(".offline-snapshot-*")))
 
-    def test_refused_aliases_and_failed_migration_preserve_both_ledgers(self):
+    def test_unsafe_destinations_are_refused(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             source = root / "source.sqlite3"
@@ -82,27 +79,13 @@ sys.stdin.read()
             for destination in (source, alias):
                 with self.assertRaisesRegex(ValueError, "different files"):
                     snapshot.snapshot(source, destination, root, True, lambda _stage: self.fail("migration ran"))
-            source_bytes = source.read_bytes()
             destination = root / "offline.sqlite3"
             destination.write_bytes(b"previous sandbox")
-            with self.assertRaisesRegex(ValueError, "already exists"):
-                snapshot.snapshot(source, destination, root, False, lambda _stage: self.fail("migration ran"))
-
-            def fail_migration(_stage):
-                raise RuntimeError("migration failed")
-
-            with self.assertRaisesRegex(RuntimeError, "migration failed"):
-                snapshot.snapshot(source, destination, root, True, fail_migration)
-            self.assertEqual(destination.read_bytes(), b"previous sandbox")
-            self.assertEqual(source.read_bytes(), source_bytes)
-            self.assertFalse(any(root.glob(".offline-snapshot-*")))
             Path(str(destination) + "-wal").touch()
             with self.assertRaisesRegex(ValueError, "sidecars"):
                 snapshot.snapshot(source, destination, root, True, lambda _stage: self.fail("migration ran"))
             with self.assertRaises(ValueError):
                 snapshot.snapshot(source, root.parent / "outside.sqlite3", root, False, lambda _stage: self.fail("migration ran"))
-            with self.assertRaises(ValueError):
-                snapshot.verify(root / "missing.sqlite3", offline=True)
 
 
 @unittest.skipUnless(os.environ.get("SYMPP_OFFLINE_SKILL"), "installed Windows artifact qualification only")

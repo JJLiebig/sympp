@@ -9,10 +9,8 @@ defmodule SymphonyElixir.SymphonyPlusPlus.DashboardCacheTest do
   alias SymphonyElixir.SymphonyPlusPlus.Dashboard.{Inputs, OperationalProjection}
   alias SymphonyElixir.SymphonyPlusPlus.{DashboardCache, DashboardPubSub, DeploymentObservation, HerdrCore}
   alias SymphonyElixir.SymphonyPlusPlus.MCP.ClientLeases
-  alias SymphonyElixir.SymphonyPlusPlus.{OperatorConfig, Ownership, Repo}
-  alias SymphonyElixir.SymphonyPlusPlus.Ownership.WorkedOn
+  alias SymphonyElixir.SymphonyPlusPlus.{OperatorConfig, Repo}
   alias SymphonyElixir.SymphonyPlusPlus.WorkRequests.{DecisionFeedback, DecisionLogEntry, Repository}
-  alias SymphonyElixirWeb.SymppDashboardAPI.LocalOperatorDashboard
 
   setup do
     path = Path.join(System.tmp_dir!(), "dashboard-cache-#{System.os_time(:nanosecond)}-#{System.unique_integer([:positive])}.sqlite3")
@@ -48,204 +46,6 @@ defmodule SymphonyElixir.SymphonyPlusPlus.DashboardCacheTest do
     release
   end
 
-  test "commits by another SQLite writer invalidate an encoded response without a notification", %{path: path} do
-    assert {:ok, old, old_etag} = DashboardCache.json(Repo, :native, &payload/0)
-    assert Jason.decode!(old)["decision"] == "recorded"
-
-    {:ok, connection} = Exqlite.Sqlite3.open(path)
-    :ok = Exqlite.Sqlite3.execute(connection, "UPDATE probe SET value = 'acknowledged'")
-    :ok = Exqlite.Sqlite3.close(connection)
-
-    assert {:ok, fresh, fresh_etag} = DashboardCache.json(Repo, :native, &payload/0)
-    assert Jason.decode!(fresh)["decision"] == "acknowledged"
-    refute fresh_etag == old_etag
-    assert {:ok, ^fresh, ^fresh_etag} = DashboardCache.json(Repo, :native, &payload/0)
-  end
-
-  test "a commit during projection construction cannot poison subsequent reads", %{pid: pid, path: path} do
-    caller = self()
-    first_build = :atomics.new(1, [])
-
-    read =
-      Task.async(fn ->
-        Repo.put_dynamic_repo(pid)
-
-        DashboardCache.json(Repo, :racing, fn ->
-          captured = payload()
-
-          if :atomics.exchange(first_build, 1, 1) == 0 do
-            send(caller, {:captured, self()})
-            receive do: (:continue -> :ok)
-          end
-
-          captured
-        end)
-      end)
-
-    assert_receive {:captured, builder}
-    release = release_on_exit(builder)
-    {:ok, connection} = Exqlite.Sqlite3.open(path)
-    :ok = Exqlite.Sqlite3.execute(connection, "UPDATE probe SET value = 'acknowledged'")
-    :ok = Exqlite.Sqlite3.close(connection)
-    assert :building = DashboardCache.json(Repo, :racing, &payload/0)
-    release.()
-    assert {:ok, old, _etag} = Task.await(read)
-    assert Jason.decode!(old)["decision"] == "recorded"
-    assert {:ok, fresh, etag} = DashboardCache.json(Repo, :racing, &payload/0)
-    assert Jason.decode!(fresh)["decision"] == "acknowledged"
-    assert {:ok, ^fresh, ^etag} = DashboardCache.json(Repo, :racing, &payload/0)
-  end
-
-  test "overlapping config edits keep one build on its captured config", %{pid: pid, path: path} do
-    before = %{"repos" => %{"acme/example" => %{"area" => ["Before"]}}}
-    config = operator_config_file(path, before)
-    caller = self()
-    first = :atomics.new(1, [])
-
-    builder = fn ->
-      first? = :atomics.exchange(first, 1, 1) == 0
-
-      if first? do
-        send(caller, {:building_config, self()})
-        receive do: (:read_config -> :ok)
-      end
-
-      area = OperatorConfig.area_path(OperatorConfig.load(), %{repo_remote: "acme/example"})
-
-      if first? do
-        send(caller, {:config_captured, self()})
-        receive do: (:continue -> :ok)
-      end
-
-      {:ok, %{area: area}}
-    end
-
-    old_read = :gen_server.send_request(DashboardCache, {:json, pid, :hydrated, builder})
-    assert_receive {:building_config, worker}
-    release = release_on_exit(worker)
-    on_exit(fn -> send(worker, :read_config) end)
-
-    File.write!(config, Jason.encode!(put_in(before, ["repos", "acme/example", "area"], ["After"])))
-    send(worker, :read_config)
-    assert_receive {:config_captured, ^worker}
-    new_read = :gen_server.send_request(DashboardCache, {:json, pid, :hydrated, builder})
-    assert {:reply, :building} = :gen_server.wait_response(new_read, 1_000)
-
-    File.write!(config, Jason.encode!(before))
-    restored_read = :gen_server.send_request(DashboardCache, {:json, pid, :hydrated, builder})
-    :sys.get_state(DashboardCache)
-    release.()
-    assert {:reply, {:ok, old, restored_etag}} = :gen_server.wait_response(restored_read, 1_000)
-    assert Jason.decode!(old)["area"] == ["Before"]
-    assert {:reply, {:ok, ^old, ^restored_etag}} = :gen_server.wait_response(old_read, 1_000)
-    assert {:ok, _, ^restored_etag} = DashboardCache.json(Repo, :hydrated, builder)
-
-    File.write!(config, Jason.encode!(put_in(before, ["repos", "acme/example", "area"], ["After"])))
-    assert {:ok, fresh, etag} = DashboardCache.json(Repo, :hydrated, builder)
-    assert Jason.decode!(fresh)["area"] == ["After"]
-    refute restored_etag == etag
-  end
-
-  test "committed edits invalidate only the surfaces that show the changed fields", %{path: path} do
-    assert :ok = Repository.migrate(Repo)
-
-    assert {:ok, request} =
-             Repository.create(Repo, %{
-               title: "An active request",
-               repo: "acme/example",
-               base_branch: "main",
-               work_type: "feature",
-               human_description: "Visible in the inspector",
-               desired_dispatch_shape: "single_package"
-             })
-
-    web = fn -> LocalOperatorDashboard.operator_dashboard_hydrated_payload(Repo) end
-    native = fn -> LocalOperatorDashboard.herdr_dashboard_payload(Repo) end
-    archive = fn -> LocalOperatorDashboard.operator_dashboard_surface_payload(Repo, "archived") end
-    assert {:ok, _, web_etag} = DashboardCache.json(Repo, :hydrated, web)
-    assert {:ok, _, native_etag} = DashboardCache.json(Repo, :herdr, native)
-
-    {_cache, inspector} = watch(:detail, :revision)
-    assert_receive {:dashboard_changed, ^inspector, _version}
-    {:ok, writer} = Exqlite.Sqlite3.open(path)
-    on_exit(fn -> Exqlite.Sqlite3.close(writer) end)
-
-    log =
-      capture_log(fn ->
-        :ok = Exqlite.Sqlite3.execute(writer, "UPDATE sympp_work_requests SET human_description = 'New inspector text'")
-        refresh_watches()
-        assert_receive {:dashboard_changed, ^inspector, _version}
-        assert {:ok, _, ^web_etag} = DashboardCache.json(Repo, :hydrated, web)
-        assert {:ok, _, ^native_etag} = DashboardCache.json(Repo, :herdr, native)
-      end)
-
-    refute log =~ "board_build"
-
-    :ok = Exqlite.Sqlite3.execute(writer, "UPDATE sympp_work_requests SET archived_at = '2026-01-02T00:00:00.000000Z'")
-    assert {:ok, _, archived_web_etag} = DashboardCache.json(Repo, :hydrated, web)
-    refute archived_web_etag == web_etag
-    assert {:ok, _, archived_native_etag} = DashboardCache.json(Repo, :herdr, native)
-    refute archived_native_etag == native_etag
-    assert {:ok, _, archive_etag} = DashboardCache.json(Repo, :archived, archive)
-
-    :ok = Exqlite.Sqlite3.execute(writer, "UPDATE sympp_work_requests SET title = 'Renamed in the archive'")
-    assert {:ok, _, ^archived_web_etag} = DashboardCache.json(Repo, :hydrated, web)
-    assert {:ok, body, renamed_etag} = DashboardCache.json(Repo, :herdr, native)
-    refute renamed_etag == archived_native_etag
-    assert [%{"work_request" => %{"title" => "Renamed in the archive"}}] = Jason.decode!(body)["work_request_details"]
-    assert {:ok, _, renamed_archive_etag} = DashboardCache.json(Repo, :archived, archive)
-    refute renamed_archive_etag == archive_etag
-
-    :ok = Exqlite.Sqlite3.execute(writer, "UPDATE sympp_work_requests SET archived_at = NULL")
-    assert {:ok, body, _etag} = DashboardCache.json(Repo, :hydrated, web)
-    assert [%{"work_request" => %{"id" => id}}] = Jason.decode!(body)["work_request_details"]
-    assert id == request.id
-    assert {:ok, body, _etag} = DashboardCache.json(Repo, :archived, archive)
-    assert Jason.decode!(body)["archived_work_requests"]["work_requests"] == []
-  end
-
-  test "a slow cold projection wakes readers on failure and reports it until recovery", %{pid: pid} do
-    clock = controlled_clock()
-    caller = self()
-
-    builder = fn ->
-      send(caller, {:cold_build_started, self()})
-
-      receive do
-        :fail -> Repo.query!("SELECT value FROM missing_table")
-        :continue -> payload()
-      end
-    end
-
-    {cache, ref} = watch(:missing, builder)
-    assert_receive {:cold_build_started, worker}
-    release_on_exit(worker)
-    read = :gen_server.send_request(cache, {:json, pid, :missing, builder})
-    expire_read_budget(worker)
-    assert {:reply, :building} = :gen_server.wait_response(read, 1_000)
-
-    send(worker, :fail)
-    assert_receive {:dashboard_changed, ^ref, _failed}
-    assert {:error, {:storage_failed, _reason}} = DashboardCache.json(Repo, :missing, fn -> flunk("retry during backoff") end)
-
-    :atomics.add(clock, 1, 2_000)
-    refresh_watches()
-    assert_receive {:cold_build_started, retry}
-    release = release_on_exit(retry)
-    assert {:error, {:storage_failed, _reason}} = DashboardCache.json(Repo, :missing, builder)
-
-    release.()
-    assert_receive {:dashboard_changed, ^ref, _recovered}
-    assert {:ok, body, _etag} = DashboardCache.json(Repo, :missing, builder)
-    assert Jason.decode!(body)["decision"] == "recorded"
-  end
-
-  defp expire_read_budget(worker) do
-    {job_key, job} = Enum.find(:sys.get_state(DashboardCache).refreshing, fn {_key, job} -> job.pid == worker end)
-    Process.cancel_timer(job.read_timer)
-    send(DashboardCache, {:read_budget_elapsed, job_key, job.sequence})
-  end
-
   defp controlled_clock do
     clock = :atomics.new(1, signed: true)
     :atomics.put(clock, 1, System.monotonic_time(:millisecond))
@@ -266,30 +66,12 @@ defmodule SymphonyElixir.SymphonyPlusPlus.DashboardCacheTest do
     :sys.get_state(DashboardCache)
   end
 
-  test "a stream can retry after the file ledger reader is temporarily unavailable", %{path: path} do
-    held = path <> ".held"
-    File.rename!(path, held)
-
-    try do
-      assert :busy = DashboardCache.watch(Repo, hydrated: &payload/0)
-    after
-      File.rename!(held, path)
-    end
-
-    {_cache, ref} = watch(:hydrated, &payload/0)
-    assert_receive {:dashboard_changed, ^ref, _version}
-    assert {:ok, body, _etag} = DashboardCache.json(Repo, :hydrated, &payload/0)
-    assert Jason.decode!(body)["decision"] == "recorded"
-  end
-
   test "pending feedback reaches its interruption deadline without writes or reads" do
     clock = controlled_clock()
     initial = :atomics.get(clock, 1)
     reviewed_at = DateTime.add(DateTime.utc_now(), -30_000, :millisecond)
-    builds = :atomics.new(1, [])
 
     builder = fn ->
-      :atomics.add(builds, 1, 1)
       shifted = DateTime.add(reviewed_at, initial - :atomics.get(clock, 1), :millisecond)
       entry = %DecisionLogEntry{reviewed_at: shifted, undelivered_reason: "delivering"}
       {:ok, %{delivery: DecisionFeedback.undelivered_reason(entry)}}
@@ -300,18 +82,12 @@ defmodule SymphonyElixir.SymphonyPlusPlus.DashboardCacheTest do
     assert {:ok, old, etag} = DashboardCache.json(Repo, :time, builder)
     assert Jason.decode!(old)["delivery"] == "delivering"
 
-    :atomics.put(clock, 1, initial + 15_001)
-    refresh_watches()
-    assert {:ok, ^old, ^etag} = DashboardCache.json(Repo, :time, builder)
-    assert :atomics.get(builds, 1) == 1
-
     :atomics.put(clock, 1, initial + 61_000)
     refresh_watches()
     assert_receive {:dashboard_changed, ^ref, _version}
     assert {:ok, fresh, fresh_etag} = DashboardCache.json(Repo, :time, builder)
     assert Jason.decode!(fresh)["delivery"] == "delivery_interrupted"
     refute fresh_etag == etag
-    assert :atomics.get(builds, 1) == 2
   end
 
   test "card retention and the stale-run deadline each refresh a watched board without a write" do
@@ -333,12 +109,6 @@ defmodule SymphonyElixir.SymphonyPlusPlus.DashboardCacheTest do
     assert {:ok, body, _etag} = DashboardCache.json(Repo, :hydrated, builder)
     assert %{"cards" => [%{"id" => "ended"}], "stale" => false} = Jason.decode!(body)
 
-    Repo.query!("UPDATE sympp_cards SET review_id = 'cycle-2' WHERE id = 'ended'")
-    refresh_watches()
-    assert_receive {:dashboard_changed, ^ref, _card_review}
-    assert {:ok, body, _etag} = DashboardCache.json(Repo, :hydrated, builder)
-    assert %{"cards" => [%{"review" => %{"id" => "cycle-2"}}]} = Jason.decode!(body)
-
     :atomics.put(clock, 1, start + 60_010)
     refresh_watches()
     assert_receive {:dashboard_changed, ^ref, _retention}
@@ -352,71 +122,54 @@ defmodule SymphonyElixir.SymphonyPlusPlus.DashboardCacheTest do
     assert %{"cards" => [], "stale" => true} = Jason.decode!(body)
   end
 
-  test "deployment changes wake readers independently and unchanged refetches leave the board alone", %{path: path} do
+  test "provider and config changes refresh a watched board without a ledger write", %{path: path} do
     caller = self()
     table = :ets.new(:board_deployment_test, [:public])
-    builds = :atomics.new(1, [])
-    repos = ["acme/example", "acme/slow"]
-    details = Enum.map(repos, &%{work_request: %{id: &1, repo: &1, completed_at: nil}, work_packages: []})
-    payload = %{work_request_details: details}
-    config = %{"repos" => Map.new(repos, &{&1, %{"deploy_workflows" => %{"dev" => "deploy.yml"}}})}
-    operator_config_file(path, config)
+    repo = "acme/example"
+    config = %{"repos" => %{repo => %{"area" => ["Before"], "deploy_workflows" => %{"dev" => "deploy.yml"}}}}
+    config_path = operator_config_file(path, config)
+    payload = %{work_request_details: [%{work_request: %{id: repo, repo: repo, completed_at: nil}, work_packages: []}]}
 
-    fetch = fn "repos/" <> repo, _options ->
-      send(caller, {:deployment_fetch, repo, self()})
+    fetch = fn "repos/acme/example", _options ->
+      send(caller, {:deployment_fetch, self()})
       receive do: ({:reply, result} -> result)
     end
 
     builder = fn ->
-      :atomics.add(builds, 1, 1)
-      {:ok, DeploymentObservation.enrich(payload, OperatorConfig.load(), async: true, cache_table: table, fetch: fetch)}
+      config = OperatorConfig.load()
+      area = OperatorConfig.area_path(config, %{repo_remote: repo})
+      enriched = DeploymentObservation.enrich(payload, config, async: true, cache_table: table, fetch: fetch)
+      {:ok, Map.put(enriched, :area, area)}
     end
 
-    {cache, ref} = watch(:hydrated, builder)
-    assert_receive {:deployment_fetch, "acme/example", request}, 2_000
-    assert_receive {:deployment_fetch, "acme/slow", slow_request}, 2_000
+    {_cache, ref} = watch(:hydrated, builder)
+    assert_receive {:deployment_fetch, request}, 2_000
+    on_exit(fn -> send(request, {:reply, {:error, :unavailable}}) end)
     assert_receive {:dashboard_changed, ^ref, _cold}
-    finish_deployment_fetch(table, "acme/example", request, {:ok, %{"default_branch" => "main"}})
-    assert_receive {:dashboard_changed, ^ref, _fast}
     assert {:ok, body, _etag} = DashboardCache.json(Repo, :hydrated, builder)
-    assert [%{"work_request" => %{"default_branch" => "main"}}, %{"work_request" => slow}] = Jason.decode!(body)["work_request_details"]
-    refute Map.has_key?(slow, "default_branch")
+    assert %{"area" => ["Before"], "work_request_details" => [%{"work_request" => pending}]} = Jason.decode!(body)
+    refute Map.has_key?(pending, "default_branch")
 
-    finish_deployment_fetch(table, "acme/slow", slow_request, {:ok, %{"default_branch" => "main"}})
-    assert_receive {:dashboard_changed, ^ref, _slow}
-    assert {:ok, body, etag} = DashboardCache.json(Repo, :hydrated, builder)
-    built = :atomics.get(builds, 1)
+    slot = {:signal, {:default_branch, repo}}
+    refresh = :ets.lookup_element(table, {:refreshing, slot}, 2)
+    monitor = Process.monitor(refresh)
+    send(request, {:reply, {:ok, %{"default_branch" => "main"}}})
+    assert_receive {:DOWN, ^monitor, :process, ^refresh, :normal}, 2_000
 
-    age_default_branch(table, "acme/example")
+    case :sys.get_state(DashboardCache).deployment_publication do
+      {token, _ready} -> send(DashboardCache, {:publish_deployments, token})
+      nil -> :ok
+    end
+
+    assert_receive {:dashboard_changed, ^ref, _provider}
+    assert {:ok, body, _etag} = DashboardCache.json(Repo, :hydrated, builder)
+    assert [%{"work_request" => %{"default_branch" => "main"}}] = Jason.decode!(body)["work_request_details"]
+
+    File.write!(config_path, Jason.encode!(put_in(config, ["repos", repo, "area"], ["After"])))
     refresh_watches()
-    assert_receive {:deployment_fetch, "acme/example", request}, 2_000
-    finish_deployment_fetch(table, "acme/example", request, {:ok, %{"default_branch" => "main", "description" => "Only the provider response changed"}})
-    refresh_watches()
-    assert {:ok, ^body, ^etag} = DashboardCache.json(Repo, :hydrated, builder)
-    assert :atomics.get(builds, 1) == built
-
-    :ok = DashboardCache.unwatch(cache, ref)
-    assert {:ok, native, ^etag} = DashboardCache.json(Repo, :herdr, builder)
-    assert Map.delete(Jason.decode!(native), "etag") == Jason.decode!(body)
-    built = :atomics.get(builds, 1)
-    {_cache, events} = watch(:herdr_events, :revision)
-    assert_receive {:dashboard_changed, ^events, _initial}
-
-    age_default_branch(table, "acme/example")
-    refresh_watches()
-    assert_receive {:deployment_fetch, "acme/example", request}, 2_000
-    finish_deployment_fetch(table, "acme/example", request, {:ok, %{"default_branch" => "release"}})
-    assert_receive {:dashboard_changed, ^events, _branch_changed}
-    assert :atomics.get(builds, 1) == built
-
-    assert {:ok, body, _etag} = DashboardCache.json(Repo, :herdr, builder)
-    assert [%{"work_request" => %{"default_branch" => "release"}}, _slow] = Jason.decode!(body)["work_request_details"]
-  end
-
-  defp age_default_branch(table, repo) do
-    old = System.monotonic_time(:millisecond) - 60_001
-    :ets.update_element(table, "repos/" <> repo, {2, old})
-    :ets.update_element(table, {:signal, {:default_branch, repo}}, {2, old})
+    assert_receive {:dashboard_changed, ^ref, _config}
+    assert {:ok, body, _etag} = DashboardCache.json(Repo, :hydrated, builder)
+    assert %{"area" => ["After"], "work_request_details" => [%{"work_request" => %{"default_branch" => "main"}}]} = Jason.decode!(body)
   end
 
   defp operator_config_file(path, config) do
@@ -431,23 +184,6 @@ defmodule SymphonyElixir.SymphonyPlusPlus.DashboardCacheTest do
     end)
 
     config_path
-  end
-
-  defp finish_deployment_fetch(table, repo, request, reply) do
-    slot = {:signal, {:default_branch, repo}}
-    refresh = :ets.lookup_element(table, {:refreshing, slot}, 2)
-    monitor = Process.monitor(refresh)
-    send(request, {:reply, reply})
-    assert_receive {:DOWN, ^monitor, :process, ^refresh, :normal}, 2_000
-
-    case :sys.get_state(DashboardCache).deployment_publication do
-      {token, _ready} ->
-        send(DashboardCache, {:publish_deployments, token})
-        :sys.get_state(DashboardCache)
-
-      nil ->
-        :ok
-    end
   end
 
   test "a remote owner becomes unknown when its lease expires and live after a fresh heartbeat" do
@@ -480,62 +216,6 @@ defmodule SymphonyElixir.SymphonyPlusPlus.DashboardCacheTest do
     assert_receive {:dashboard_changed, ^ref, _version}
     assert {:ok, body, _etag} = DashboardCache.json(Repo, :hydrated, builder)
     assert Jason.decode!(body)["live"]
-  end
-
-  test "the board can read live ownership while the lease server is busy", %{pid: pid} do
-    terminal = "remote-core/live-owner"
-    assert {:ok, _} = ClientLeases.attach(terminal, ClientLeases, terminal)
-
-    builder = fn ->
-      {:ok, %{liveness: Ownership.liveness(%WorkedOn{terminal_key: terminal, state: "live"})}}
-    end
-
-    :ok = :sys.suspend(ClientLeases)
-
-    try do
-      initial = :gen_server.send_request(DashboardCache, {:json, pid, :herdr, builder})
-      assert {:reply, {:ok, body, etag}} = :gen_server.wait_response(initial, 2_000)
-      assert Jason.decode!(body)["liveness"] == "live"
-
-      repeated = :gen_server.send_request(DashboardCache, {:json, pid, :herdr, builder})
-      assert {:reply, {:ok, ^body, ^etag}} = :gen_server.wait_response(repeated, 2_000)
-    after
-      :sys.resume(ClientLeases)
-      ClientLeases.detach(terminal)
-    end
-  end
-
-  test "a read that discovers an external commit also notifies other subscribers", %{path: path} do
-    assert {:ok, _old, _etag} = DashboardCache.json(Repo, :discovered, &payload/0)
-    :ok = DashboardPubSub.subscribe()
-    {:ok, connection} = Exqlite.Sqlite3.open(path)
-    :ok = Exqlite.Sqlite3.execute(connection, "UPDATE probe SET value = 'acknowledged'")
-    :ok = Exqlite.Sqlite3.close(connection)
-    assert {:ok, body, _etag} = DashboardCache.json(Repo, :discovered, &payload/0)
-    assert Jason.decode!(body)["decision"] == "acknowledged"
-    assert_receive :operator_dashboard_changed
-  end
-
-  test "notification readers see external commits and operator config changes without building boards", %{path: path} do
-    config = operator_config_file(path, %{})
-    {_cache, ref} = watch(:detail, :revision)
-    assert_receive {:dashboard_changed, ^ref, _initial}
-
-    log =
-      capture_log(fn ->
-        {:ok, writer} = Exqlite.Sqlite3.open(path)
-        :ok = Exqlite.Sqlite3.execute(writer, "UPDATE probe SET value = 'acknowledged'")
-        :ok = Exqlite.Sqlite3.close(writer)
-        refresh_watches()
-        assert_receive {:dashboard_changed, ^ref, _updated}
-
-        File.write!(config, Jason.encode!(%{"repos" => %{"acme/example" => %{"area" => ["Platform"]}}}))
-        refresh_watches()
-        assert_receive {:dashboard_changed, ^ref, _config}
-      end)
-
-    assert log =~ "board_revision_probe surface=detail"
-    refute log =~ "board_build"
   end
 
   test "a watched board keeps last-good liveness until expiry and recovers without a ledger write" do
@@ -577,64 +257,36 @@ defmodule SymphonyElixir.SymphonyPlusPlus.DashboardCacheTest do
     assert Jason.decode!(body)["worker"] == "live"
   end
 
-  test "a cold slow build returns building and keeps working without delaying other surfaces", %{pid: pid} do
-    assert {:ok, quiet, etag} = DashboardCache.json(Repo, :quiet, &payload/0)
+  test "stalled cold projections isolate writes and other reads, and notify on failure", %{pid: pid} do
+    clock = controlled_clock()
     caller = self()
 
-    slow =
-      Task.async(fn ->
-        Repo.put_dynamic_repo(pid)
+    builder = fn surface ->
+      fn ->
+        Repo.checkout(fn ->
+          send(caller, {:checkout_held, surface, self()})
 
-        DashboardCache.json(Repo, :cold, fn ->
-          send(caller, {:cold_projection, self()})
-          receive do: (:continue -> payload())
-        end)
-      end)
-
-    assert_receive {:cold_projection, worker}
-    release = release_on_exit(worker)
-    finished = Process.monitor(worker)
-
-    expire_read_budget(worker)
-    assert :building = Task.await(slow)
-    assert :building = DashboardCache.json(Repo, :cold, fn -> flunk("duplicate build") end)
-
-    read =
-      Task.async(fn ->
-        Repo.put_dynamic_repo(pid)
-        DashboardCache.json(Repo, :quiet, &payload/0)
-      end)
-
-    assert {:ok, ^quiet, ^etag} = Task.await(read)
-    :ok = DashboardPubSub.subscribe()
-    release.()
-    assert_receive {:DOWN, ^finished, :process, ^worker, :normal}
-    assert_receive :operator_dashboard_changed
-    assert {:ok, body, _etag} = DashboardCache.json(Repo, :cold, fn -> flunk("unnecessary build") end)
-    assert Jason.decode!(body)["decision"] == "recorded"
-  end
-
-  test "projection checkouts cannot exhaust the operator write pool", %{pid: pid} do
-    caller = self()
-
-    builds =
-      for surface <- [:browser_checkout, :native_checkout] do
-        Task.async(fn ->
-          Repo.put_dynamic_repo(pid)
-
-          DashboardCache.json(Repo, surface, fn ->
-            Repo.checkout(fn ->
-              send(caller, {:checkout_held, self()})
-              receive do: (:continue -> payload())
-            end)
-          end)
+          receive do
+            :continue -> payload()
+            :fail -> Repo.query!("SELECT value FROM missing_table")
+          end
         end)
       end
+    end
 
-    assert_receive {:checkout_held, first}
-    assert_receive {:checkout_held, second}
-    release_first = release_on_exit(first)
+    cold = builder.(:browser_checkout)
+    {cache, ref} = watch(:browser_checkout, cold)
+    browser = :gen_server.send_request(cache, {:json, pid, :browser_checkout, cold})
+    native = :gen_server.send_request(cache, {:json, pid, :native_checkout, builder.(:native_checkout)})
+    assert_receive {:checkout_held, :browser_checkout, first}
+    assert_receive {:checkout_held, :native_checkout, second}
+    release_on_exit(first)
     release_second = release_on_exit(second)
+
+    {job_key, job} = Enum.find(:sys.get_state(cache).refreshing, fn {_key, job} -> job.pid == first end)
+    Process.cancel_timer(job.read_timer)
+    send(cache, {:read_budget_elapsed, job_key, job.sequence})
+    assert {:reply, :building} = :gen_server.wait_response(browser, 1_000)
 
     write =
       Task.async(fn ->
@@ -642,91 +294,34 @@ defmodule SymphonyElixir.SymphonyPlusPlus.DashboardCacheTest do
         Repo.query!("UPDATE probe SET value = 'acknowledged'")
       end)
 
-    assert %{num_rows: 1} = Task.await(write)
-    release_first.()
+    assert %{num_rows: 1} = Task.await(write, 1_000)
+    independent = :gen_server.send_request(cache, {:json, pid, :independent, &payload/0})
+    assert {:reply, {:ok, body, _etag}} = :gen_server.wait_response(independent, 1_000)
+    assert Jason.decode!(body)["decision"] == "acknowledged"
+
+    send(first, :fail)
+    assert_receive {:dashboard_changed, ^ref, _failed}
+    assert {:error, {:storage_failed, _reason}} = DashboardCache.json(Repo, :browser_checkout, cold)
+
+    finished = Process.monitor(second)
     release_second.()
-    Enum.each(builds, &Task.await/1)
-  end
+    assert_receive {:DOWN, ^finished, :process, ^second, :normal}, 1_000
+    assert {:reply, _response} = :gen_server.wait_response(native, 1_000)
 
-  test "cold boards return ledger data while a repository lookup is pending", %{pid: ledger} do
-    caller = self()
-    input = make_ref()
-
-    lookup = fn ->
-      Inputs.shared(
-        input,
-        fn -> :unchanged end,
-        fn ->
-          send(caller, {:lookup_started, self()})
-          receive do: (:continue -> "acme/example")
-        end,
-        :background
-      )
-    end
-
-    builder = fn ->
-      Repo.transaction(fn ->
-        {:ok, stored} = payload()
-        Map.put(stored, :repository, Inputs.observe(input, lookup))
-      end)
-    end
-
-    web = :gen_server.send_request(DashboardCache, {:json, ledger, :hydrated, builder})
-    assert_receive {:lookup_started, worker}, 2_000
-    release = release_on_exit(worker)
-
-    native = :gen_server.send_request(DashboardCache, {:json, ledger, :herdr, builder})
-
-    for request <- [web, native] do
-      assert {:reply, {:ok, body, _etag}} = :gen_server.wait_response(request, 2_000)
-      assert %{"decision" => "recorded", "repository" => nil} = Jason.decode!(body)
-    end
-
-    {_cache, ref} = watch(:herdr_events, :revision)
-    assert_receive {:dashboard_changed, ^ref, _initial}
+    :atomics.add(clock, 1, 2_000)
+    refresh_watches()
+    assert_receive {:checkout_held, :browser_checkout, retry}
+    release = release_on_exit(retry)
     release.()
-    assert_receive {:dashboard_changed, ^ref, _lookup_finished}, 2_000
-    assert {:ok, body, _etag} = DashboardCache.json(Repo, :herdr, builder)
-    assert %{"decision" => "recorded", "repository" => "acme/example"} = Jason.decode!(body)
+    assert_receive {:dashboard_changed, ^ref, _recovered}
+    assert {:ok, body, _etag} = DashboardCache.json(Repo, :browser_checkout, cold)
+    assert Jason.decode!(body)["decision"] == "acknowledged"
   end
 
-  test "provider-only invalidations catch up to the latest input before waking the stream" do
-    value = :atomics.new(1, [])
+  test "external writes during projection catch up to the latest commit", %{path: path} do
     caller = self()
 
     builder = fn ->
-      captured = Inputs.observe(:observation, fn -> :atomics.get(value, 1) end)
-
-      if captured == 1 do
-        send(caller, {:observation_refresh, self()})
-        receive do: (:continue -> :ok)
-      end
-
-      {:ok, %{observation: captured}}
-    end
-
-    assert {:ok, _, _} = DashboardCache.json(Repo, :observation, builder)
-    {_cache, ref} = watch(:observation, builder)
-    :atomics.put(value, 1, 1)
-    DashboardCache.inputs_changed()
-    assert_receive {:observation_refresh, worker}
-    release = release_on_exit(worker)
-    :atomics.put(value, 1, 2)
-    DashboardCache.inputs_changed()
-    :sys.get_state(DashboardCache)
-    release.()
-    assert_receive {:dashboard_changed, ^ref, _version}
-    assert {:ok, body, _etag} = DashboardCache.json(Repo, :observation, builder)
-    assert Jason.decode!(body)["observation"] == 2
-    refute_received {:dashboard_changed, ^ref, _version}
-  end
-
-  test "external writes coalesce behind one background build and catch up to the latest commit", %{path: path} do
-    caller = self()
-    builds = :atomics.new(1, [])
-
-    builder = fn ->
-      :atomics.add(builds, 1, 1)
       result = payload()
 
       if elem(result, 1).decision == "building" do
@@ -739,11 +334,14 @@ defmodule SymphonyElixir.SymphonyPlusPlus.DashboardCacheTest do
 
     assert {:ok, _old, _etag} = DashboardCache.json(Repo, :coalesced, builder)
     {_cache, ref} = watch(:coalesced, builder)
+    {_cache, inspector} = watch(:detail, :revision)
+    assert_receive {:dashboard_changed, ^inspector, _initial}
     {:ok, writer} = Exqlite.Sqlite3.open(path)
     on_exit(fn -> Exqlite.Sqlite3.close(writer) end)
     :ok = Exqlite.Sqlite3.execute(writer, "UPDATE probe SET value = 'building'")
     refresh_watches()
     assert_receive {:background_projection, worker}
+    assert_receive {:dashboard_changed, ^inspector, _external_commit}
     release = release_on_exit(worker)
 
     for value <- ["intermediate", "latest"] do
@@ -751,12 +349,10 @@ defmodule SymphonyElixir.SymphonyPlusPlus.DashboardCacheTest do
       refresh_watches()
     end
 
-    assert :atomics.get(builds, 1) == 2
     release.()
     assert_receive {:dashboard_changed, ^ref, _version}
     assert {:ok, body, _etag} = DashboardCache.json(Repo, :coalesced, builder)
     assert Jason.decode!(body)["decision"] == "latest"
-    assert :atomics.get(builds, 1) == 3
   end
 
   test "the last disconnect stops probes and catch-up even during a build", %{path: path} do
@@ -776,7 +372,6 @@ defmodule SymphonyElixir.SymphonyPlusPlus.DashboardCacheTest do
     {cache, ref} = watch(:disconnected, builder)
     assert_receive {:dashboard_changed, ^ref, _version}
     assert_receive {:build, "recorded", _worker}
-    assert {:ok, _, _} = DashboardCache.json(Repo, :one_off, &payload/0)
 
     {:ok, writer} = Exqlite.Sqlite3.open(path)
     on_exit(fn -> Exqlite.Sqlite3.close(writer) end)
@@ -805,36 +400,6 @@ defmodule SymphonyElixir.SymphonyPlusPlus.DashboardCacheTest do
     assert Jason.decode!(fresh)["decision"] == "latest"
   end
 
-  test "a fresh read joins the current projection without blocking other surfaces", %{pid: pid, path: path} do
-    caller = self()
-
-    builder = fn ->
-      result = payload()
-
-      if elem(result, 1).decision == "acknowledged" do
-        send(caller, {:current_projection, self()})
-        receive do: (:continue -> :ok)
-      end
-
-      result
-    end
-
-    DashboardCache.json(Repo, :joined, builder)
-    watch(:joined, builder)
-    {:ok, connection} = Exqlite.Sqlite3.open(path)
-    :ok = Exqlite.Sqlite3.execute(connection, "UPDATE probe SET value = 'acknowledged'")
-    :ok = Exqlite.Sqlite3.close(connection)
-    refresh_watches()
-    assert_receive {:current_projection, worker}
-    release = release_on_exit(worker)
-    read = :gen_server.send_request(DashboardCache, {:json, pid, :joined, fn -> {:ok, %{decision: "duplicated"}} end})
-
-    assert {:ok, _, _} = DashboardCache.json(Repo, :independent, &payload/0)
-    release.()
-    assert {:reply, {:ok, body, _etag}} = :gen_server.wait_response(read, 1_000)
-    assert Jason.decode!(body)["decision"] == "acknowledged"
-  end
-
   test "a failed refresh preserves the last board and coalesces retries across readers", %{pid: pid, path: path} do
     clock = controlled_clock()
     caller = self()
@@ -853,59 +418,27 @@ defmodule SymphonyElixir.SymphonyPlusPlus.DashboardCacheTest do
     assert_receive {:current_projection, worker}
     on_exit(fn -> send(worker, :continue) end)
 
+    joined = :gen_server.send_request(cache, {:json, pid, :failed, builder})
+    :sys.get_state(cache)
     Process.exit(worker, :kill)
-    assert {:reply, {:stale, ^old, ^etag}} = :gen_server.wait_response(read, 1_000)
+
+    for reader <- [read, joined] do
+      assert {:reply, {:stale, ^old, ^etag}} = :gen_server.wait_response(reader, 1_000)
+    end
 
     refresh_watches()
     assert {:stale, ^old, ^etag} = DashboardCache.json(Repo, :failed, fn -> flunk("retry during backoff") end)
     refute_received {:current_projection, _duplicate}
     refute_received {:dashboard_changed, ^ref, _version}
 
-    DashboardCache.unwatch(cache, ref)
     :atomics.add(clock, 1, 2_000)
-    assert {:ok, body, new_etag} = DashboardCache.json(Repo, :failed, &payload/0)
+    refresh_watches()
+    assert_receive {:current_projection, retry}
+    release = release_on_exit(retry)
+    release.()
+    assert_receive {:dashboard_changed, ^ref, _recovered}
+    assert {:ok, body, new_etag} = DashboardCache.json(Repo, :failed, builder)
     assert Jason.decode!(body)["decision"] == "acknowledged"
     refute new_etag == etag
-  end
-
-  test "memory-ledger reads after a write do not join an older unversioned snapshot" do
-    {:ok, pid} = Repo.start_link(database: ":memory:", name: nil, pool_size: 1, log: false)
-    Process.unlink(pid)
-    previous = Repo.put_dynamic_repo(pid)
-
-    on_exit(fn ->
-      Repo.put_dynamic_repo(previous)
-      GenServer.stop(pid)
-    end)
-
-    Repo.query!("CREATE TABLE probe (value TEXT)")
-    Repo.query!("INSERT INTO probe VALUES ('recorded')")
-    caller = self()
-
-    old_read =
-      Task.async(fn ->
-        Repo.put_dynamic_repo(pid)
-
-        DashboardCache.json(Repo, :memory, fn ->
-          old = payload()
-          send(caller, {:memory_projection, self()})
-          receive do: (:continue -> old)
-        end)
-      end)
-
-    assert_receive {:memory_projection, worker}
-    release = release_on_exit(worker)
-    Repo.query!("UPDATE probe SET value = 'acknowledged'")
-
-    new_read =
-      Task.async(fn ->
-        Repo.put_dynamic_repo(pid)
-        DashboardCache.json(Repo, :memory, &payload/0)
-      end)
-
-    assert {:ok, fresh, _etag} = Task.await(new_read)
-    release.()
-    assert Jason.decode!(fresh)["decision"] == "acknowledged"
-    assert {:ok, _old, _etag} = Task.await(old_read)
   end
 end

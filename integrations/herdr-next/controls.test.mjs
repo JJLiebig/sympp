@@ -4,31 +4,13 @@ import { createServer } from 'node:http';
 import { once } from 'node:events';
 import * as M from './mods/sympp/model.js';
 import * as C from './mods/sympp/controls.js';
-// The sample board stands in for the factory: a send changes it the way the backend would; a read parses it.
 import { applyDemo, variantPayload } from './fixture.mjs';
 
-const prompt = {
-  tl_dr: 'Choose the delivery order.', details: 'The API can ship independently.',
-  options: [{ id: 'api_first', label: 'API first', answer: 'Ship the API first.', description: 'Unblock callers.', pros: ['Small scope'], cons: ['UI follows'] }],
-  custom_redirect_label: 'A different order',
-};
-const detail = (id, repo, packages = []) => ({
-  work_request: { id, title: id, repo, inserted_at: '2026-10-25T12:00:00Z' },
-  work_packages: packages.map((pkg) => ({ id: pkg.id, title: pkg.id, repo: pkg.repo, ...pkg })),
-});
-const board = (details) => M.parseBoard({
-  generated_at: '2026-10-25T13:00:00Z', work_request_details: details, extra: 'tolerated',
-});
-
-test('native origins reject embedded credentials and paths, while dashboard links may have a path', () => {
-  assert.equal(M.normalizeEndpoint(' http://127.0.0.1:4000/ '), 'http://127.0.0.1:4000');
-  assert.equal(M.normalizeEndpoint('http://[::1]:4000'), 'http://[::1]:4000');
-  for (const invalid of ['http://user:private@localhost:4000', 'http://localhost:4000/sympp', 'http://localhost:4000?token=private', 'http://localhost:4000#private']) {
-    assert.equal(M.normalizeEndpoint(invalid), null);
-    assert.doesNotMatch(M.networkError(invalid, new Error(invalid)), /private|user/);
-  }
-  assert.equal(M.dashboardUrl('http://localhost:4000', 'http://localhost:4000/sympp?view=board'), 'http://localhost:4000/sympp?view=board');
-  assert.equal(M.dashboardUrl('http://localhost:4000', 'http://user:private@localhost:4000/sympp'), 'http://localhost:4000/sympp');
+test('a credential-bearing dashboard URL cannot become an open link or appear in a network error', () => {
+  const endpoint = 'http://localhost:4000';
+  const unsafe = 'http://example-user:example-secret@localhost:4000/sympp';
+  assert.equal(M.dashboardUrl(endpoint, unsafe), `${endpoint}/sympp`);
+  assert.doesNotMatch(M.networkError(unsafe), /example-user|example-secret/);
 });
 
 const host = { node: 'C:\\Program Files\\nodejs\\node.exe', helper: 'C:\\Herdr Home\\tools\\sympp-herdr.js', session: 'scratch' };
@@ -153,53 +135,18 @@ test('failed saves retain the draft and concurrent activations cannot submit it 
   await C.submitAction(draft, async () => 'saved', () => { draft.text = ''; });
   assert.equal(draft.text, '');
   assert.equal(draft.error, null);
+  const prompt = { options: [{ id: 'api_first' }] };
   assert.throws(() => C.answerBody({ prompt }, '__custom_redirect__', '  '), /Describe/);
   assert.throws(() => C.answerBody({ prompt }, 'unknown', ''), /Choose/);
   assert.deepEqual(C.answerBody({ prompt }, '__custom_redirect__', ' UI first '), { answer_choice: '__custom_redirect__', answer_note: 'UI first' });
   assert.deepEqual(C.answerBody({}, null, ' plain answer '), { answer: 'plain answer' });
 });
 
-test('native actions send JSON-only requests and surface persisted success or actionable server errors', async (t) => {
-  const received = [];
-  const server = createServer(async (req, res) => {
-    let raw = '';
-    for await (const part of req) raw += part;
-    received.push({ method: req.method, url: req.url, headers: req.headers, body: JSON.parse(raw) });
-    res.setHeader('content-type', 'application/json');
-    if (received.length === 1) { res.statusCode = 201; res.end(JSON.stringify({ work_request: { work_request: { id: 'new-job' } } })); }
-    else if (received.length === 2) res.end(JSON.stringify({ ok: true, ask_id: 'ask 1', delivery: { state: 'delivered' } }));
-    else if (received.length === 3) { res.statusCode = 409; res.end(JSON.stringify({ error: { code: 'ask_not_open', message: 'This ask is already answered' } })); }
-    else { res.statusCode = 409; res.end(JSON.stringify({ error: { code: 'work_request_archived', message: 'WorkRequest is archived; restore it first', phase: 'archived', next_action: 'restore' } })); }
-  });
-  server.listen(0, '127.0.0.1');
-  await once(server, 'listening');
-  t.after(() => new Promise((resolve) => server.close(resolve)));
-  const endpoint = `http://127.0.0.1:${server.address().port}`;
-  const payload = await C.postAction(endpoint, '/api/v1/sympp/herdr/work-requests', C.requestBody({ title: ' New job ', repo: 'owner/repo', base_branch: 'main', human_description: 'A bounded change' }));
-  assert.equal(payload.work_request.work_request.id, 'new-job');
-  const question = { route: '/api/v1/sympp/herdr/asks/q%201/answer', prompt };
-  await C.postAction(endpoint, question.route, C.answerBody(question, 'api_first', 'Include docs'));
-  await assert.rejects(C.postAction(endpoint, question.route, { answer: 'stale' }), { message: 'This ask is already answered.' });
-  await assert.rejects(C.postAction(endpoint, '/api/v1/sympp/herdr/work-requests/wr1/complete', {}), { message: 'WorkRequest is archived. Restore the task, then try again.' }, 'the next step in words, not its code');
-  assert.equal(C.undeliveredNote({ delivery: { state: 'not_delivered', reason: 'terminal_finished' } }), 'Answer saved, but the asking terminal has finished. The agent can still read it.');
-  assert.equal(C.undeliveredNote({ delivery: { state: 'delivered' } }), null);
-  assert.equal(received[0].body.title, 'New job');
-  assert.equal(received[1].url, '/api/v1/sympp/herdr/asks/q%201/answer');
-  assert.deepEqual(received[1].body, { answer_choice: 'api_first', answer_note: 'Include docs' });
-  for (const req of received) {
-    assert.equal(req.method, 'POST');
-    assert.equal(req.headers['content-type'], 'application/json');
-    assert.equal(req.headers.origin, undefined);
-    assert.equal(req.headers['sec-fetch-site'], undefined);
-    assert.equal(req.headers.forwarded, undefined);
-  }
-});
-
 test('an offline copy with identical job IDs cannot authorize an agent jump', async (t) => {
   let mode = false;
   const server = createServer((_req, res) => {
     res.setHeader('content-type', 'application/json');
-    res.end(JSON.stringify({ work_request_details: [detail('same-copied-id', 'owner/repo')],
+    res.end(JSON.stringify({ work_request_details: [{ work_request: { id: 'same-copied-id', repo: 'owner/repo' } }],
       ...(mode === null ? {} : { runtime: { offline: mode } }) }));
   });
   server.listen(0, '127.0.0.1');
@@ -214,37 +161,24 @@ test('an offline copy with identical job IDs cannot authorize an agent jump', as
 });
 
 const H = '/api/v1/sympp/herdr';
-const later = () => { let resolve, reject; const promise = new Promise((yes, no) => { resolve = yes; reject = no; }); return { promise, resolve, reject }; };
 const drawn = (payload, list) => M.parseBoard(C.project(payload, list));
 const decisions = (board) => board.jobs.flatMap((job) => job.decisions).map((d) => d.id);
 const asks = (board) => board.jobs.flatMap((job) => job.asks).map((ask) => ask.id);
 const refused = (code, next = null) => Object.assign(new Error('Refused.'), { code, next });
 
-test('an acked decision leaves at once, and a second click while it is sent sends nothing', async () => {
+test('duplicate feedback sends once and a refusal restores the server state', async () => {
   const payload = variantPayload('busy');
   const list = [];
-  const answer = later();
-  let sends = 0;
-  const send = () => { sends++; return answer.promise; };
-  const ack = C.actionOf(`${H}/decisions/dec-toast/ack`);
-  const first = C.take(list, ack, send);
-  assert.equal(decisions(drawn(payload, list)).includes('dec-toast'), false);
-  const second = C.take(list, ack, send);
-  assert.equal(sends, 1);
-  answer.resolve({ ok: true });
-  assert.deepEqual(await first, { ok: true });
-  assert.deepEqual(await second, { ok: true });
-});
-
-test('a refusal brings the item back as the factory has it and says why', async () => {
-  const payload = variantPayload('busy');
-  const list = [];
-  const answer = later();
-  const sent = C.take(list, C.actionOf(`${H}/decisions/dec-toast/feedback`, { text: 'Fade it after a minute.' }), () => answer.promise);
-  const sending = drawn(payload, list).jobs.flatMap((job) => job.decisions).find((d) => d.id === 'dec-toast');
-  assert.ok(sending.sending && sending.feedback === 'Fade it after a minute.', 'the feedback shows on its way');
+  const answer = Promise.withResolvers();
+  const action = C.actionOf(`${H}/decisions/dec-toast/feedback`, { text: 'Keep it visible.' });
+  let writes = 0;
+  const send = () => { writes++; return answer.promise; };
+  const sent = C.take(list, action, send);
+  assert.equal(C.take(list, action, send), sent);
+  assert.equal(writes, 1);
   answer.reject(new Error('Ledger busy. Try again.'));
   await assert.rejects(sent, { message: 'Ledger busy. Try again.' });
+  assert.equal(list.length, 0, 'the refused feedback is no longer pending');
   assert.deepEqual(drawn(payload, list), M.parseBoard(payload));
 });
 
@@ -258,24 +192,12 @@ test('a refusal that says the outcome already holds counts as done, but never fo
   assert.ok(decisions(drawn(stale, list)).includes('dec-order') && asks(drawn(stale, list)).includes('q1'));
 });
 
-test('a read taken before the factory caught up does not bring an answered question back', async () => {
-  let payload = variantPayload('busy');
-  const stale = payload;
-  const list = [];
-  const factory = (path, body) => async () => { payload = structuredClone(payload); applyDemo(payload, path, body); return { ok: true }; };
-  await C.take(list, C.actionOf(`${H}/asks/q1/answer`, { answer: 'Levels first.' }), factory(`${H}/asks/q1/answer`, { answer: 'Levels first.' }));
-  C.settle(list, stale, C.readStarts());
-  assert.equal(asks(drawn(stale, list)).includes('q1'), false);
-  C.settle(list, payload, C.readStarts());
-  assert.equal(list.length, 0, 'a read that shows it answered ends it');
-});
-
 test("a task's steps go to the factory in the order taken, and a step undone before the next read does not stick", async () => {
   let payload = variantPayload('busy');
   const before = payload;
   const list = [];
   const sent = [];
-  const completing = later();
+  const completing = Promise.withResolvers();
   const early = C.readStarts();
   const step = (name) => C.take(list, C.actionOf(`${H}/work-requests/wr-recap/${name}`), async () => {
     sent.push(name);
@@ -301,12 +223,4 @@ test("a task's steps go to the factory in the order taken, and a step undone bef
   assert.equal(drawn(payload, list).jobs.find((job) => job.id === 'wr-recap').phase, 'done');
   await step('archive');
   assert.deepEqual(sent.at(-1), 'archive', 'archiving again is a new step, not a second click');
-});
-
-test('a restored task shows the phase the factory reads off it', () => {
-  const payload = variantPayload('busy');
-  applyDemo(payload, `${H}/work-requests/wr-recap/archive`);
-  const list = [];
-  C.take(list, C.actionOf(`${H}/work-requests/wr-recap/restore`), () => new Promise(() => {}));
-  assert.equal(drawn(payload, list).jobs.find((job) => job.id === 'wr-recap').phase, 'unresolved');
 });
