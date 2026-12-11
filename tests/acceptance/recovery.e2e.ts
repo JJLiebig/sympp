@@ -134,6 +134,11 @@ test('HTTP client leases preserve local request boundaries and a clean detach en
   const terminal = { core_id: 'acceptance-core', terminal_id: owner.terminal };
   const leaseFor = async (action: string) => (await client.raw({ client_id: 'owner-bridge', action, terminal }, {}, 'POST', '/mcp/client-lease')).status;
   expect(await leaseFor('attach')).toBe(200);
+  const refusedDetach = await client.raw({ client_id: 'owner-bridge', action: 'detach', terminal }, {
+    origin: 'https://example.invalid',
+  }, 'POST', '/mcp/client-lease');
+  expect(refusedDetach.status).toBe(403);
+  expect(refusedDetach.body.error.data.reason).toBe('origin_not_allowed');
   expect(await leaseFor('heartbeat')).toBe(200);
   // A second bridge in the same terminal (another agent session) keeps it attached.
   const second = await client.raw({ client_id: 'owner-second-bridge', action: 'attach', terminal }, {}, 'POST', '/mcp/client-lease');

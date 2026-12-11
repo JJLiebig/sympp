@@ -8,7 +8,11 @@ test('ownership lets every terminal read any request but refuses writes to anoth
   const factory = processes.factory();
   const chief = await factory.client(undefined, { 'sympp.role': 'chief' });
   const orchestrator = await factory.client();
-  const own = await orchestrator.request('Owned request');
+  const own = (await orchestrator.call('create_work_request', {
+    title: 'Owned request', repo: 'example/service', base_branch: 'beta', work_type: 'feature',
+    description: 'Do not disclose Bearer synthetic-request-credential.',
+  })).work_request.id;
+  orchestrator.workRequest = own;
   const [ownWp] = await packages(orchestrator, ['Owned package']);
   const peer = await factory.client();
   const other = await peer.request('Other request');
@@ -80,7 +84,11 @@ test('ownership lets every terminal read any request but refuses writes to anoth
   expect((await secondary.call('sympp.health')).caller.owns).toEqual([]);
 
   const outside = await factory.client(null);
-  expect((await outside.call('read_work_request', { work_request_id: own })).work_request.id).toBe(own);
+  const publicRequest = (await outside.tool('read_work_request', { work_request_id: own, view: 'request' })).result;
+  expect(publicRequest.structuredContent.work_request).toMatchObject({
+    id: own, human_description: expect.stringContaining('[REDACTED]'),
+  });
+  expect(JSON.stringify(publicRequest)).not.toContain('synthetic-request-credential');
   await outside.reject('set_report', { work_request_id: own, brief: 'Outside' }, 'read_only_outside_herdr');
   await outside.reject('create_work_request', {
     title: 'Outside goal', description: 'Must remain unwritten.', repo: 'example/service', base_branch: 'beta', work_type: 'feature',
@@ -224,6 +232,14 @@ test('asks and decisions preserve provenance and redact their responses', async 
   const first = asked.ask.id;
   expect(asked.ask.asked_by).toBe(chief.address);
   expect(JSON.stringify(asked)).not.toContain('raw_secret_synthetic');
+  await orchestrator.call('set_report', { parking: { targets: [{ kind: 'ask', id: first }] } });
+  const readReport = async () => (await orchestrator.call('read_work_request', { work_request_id: request })).work_request.operator_report;
+  const before = await readReport();
+  expect(before.parking.targets).toContainEqual(expect.objectContaining({ kind: 'ask', id: first }));
+  await orchestrator.call('set_report', { eta: 'After the scope decision' });
+  expect(await readReport()).toMatchObject({
+    brief: before.brief, parking: before.parking, eta: { text: 'After the scope decision' },
+  });
   await orchestrator.reject('resolve_ask', { ask_id: first, to: 'closed' }, 'invalid_to');
   await orchestrator.reject('resolve_ask', { ask_id: first, to: 'answered' }, 'missing_answer');
   const answered = await orchestrator.call('resolve_ask', { ask_id: first, to: 'answered', answer: 'Use https://example.invalid/evidence?sig=raw_secret_synthetic' });
@@ -257,6 +273,7 @@ test('native destructive actions require local authority, are repeat-safe and au
   const remove = `work-requests/${request}/delete`;
 
   await orchestrator.reject('close_work_package', { work_package_id: wp, outcome: 'finished' }, 'invalid_outcome');
+  expect((await native.raw({}, {}, 'POST', `/api/v1/sympp/operator/${remove}`)).status).toBe(401);
   expect((await act(finish, { origin: new URL(await factory.endpoint).origin })).status).toBe(401);
   expect((await act(remove, { 'x-forwarded-for': '127.0.0.1' })).status).toBe(401);
   expect((await act(remove, { 'sec-fetch-site': 'same-origin' })).status).toBe(401);
