@@ -233,9 +233,10 @@ test('asks and decisions preserve provenance and redact their responses', async 
   expect(asked.ask.asked_by).toBe(chief.address);
   expect(JSON.stringify(asked)).not.toContain('raw_secret_synthetic');
   await orchestrator.call('set_report', { parking: { targets: [{ kind: 'ask', id: first }] } });
-  const readReport = async () => (await orchestrator.call('read_work_request', { work_request_id: request })).work_request.operator_report;
+  const readReport = async () => (await orchestrator.inspect('/api/v1/sympp/operator/dashboard/hydrated'))
+    .work_request_details.find((detail: any) => detail.work_request.id === request).work_request.operator_report;
   const before = await readReport();
-  expect(before.parking.targets).toContainEqual(expect.objectContaining({ kind: 'ask', id: first }));
+  expect(before.parking.targets).toEqual([expect.objectContaining({ kind: 'ask', id: first })]);
   await orchestrator.call('set_report', { eta: 'After the scope decision' });
   expect(await readReport()).toMatchObject({
     brief: before.brief, parking: before.parking, eta: { text: 'After the scope decision' },
