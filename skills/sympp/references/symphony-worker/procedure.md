@@ -55,7 +55,7 @@ parts.
 - Run checks yourself, with your own containers, ports and databases. Never
   share them or wait on a lock. Run locally while the workstation has headroom,
   otherwise on CI. For a PR, wait with `gh pr checks --watch --fail-fast --interval 120`;
-  an `Early failure` check carries the first failures while the job still runs.
+  if CI publishes an `Early failure` check, it carries the first failures while the job still runs.
   For other runs, use `gh run watch`.
 - When the assignment gives a Review Suite id and mode, run
   `review.py --id <id> --mode <mode> --cd <worktree>` once and wait for it.
