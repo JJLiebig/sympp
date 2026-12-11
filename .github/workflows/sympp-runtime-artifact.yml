@@ -50,11 +50,23 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@9f698171ed81b15d1823a05fc7211befd50c8ae0 # v6.0.3
+        with:
+          fetch-depth: ${{ github.event_name == 'pull_request' && '0' || '1' }}
+
+      - name: Select PR qualifications
+        if: github.event_name == 'pull_request'
+        id: paths
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: node scripts/ci/windows-paths.mjs
 
       - name: Check retry decisions
+        if: steps.paths.outputs.docs_only != 'true'
         run: python3 scripts/tests/runtime-artifact-workflow.test.py
 
       - name: Select required builds or missing macOS
+        if: steps.paths.outputs.docs_only != 'true'
         id: plan
         shell: bash
         run: |

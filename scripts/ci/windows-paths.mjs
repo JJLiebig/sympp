@@ -29,17 +29,38 @@ export function windowsJobs(event, paths = []) {
   return { runtime, frontend };
 }
 
+function documentationPath(path) {
+  return /^(?:(?:docs|elixir\/docs|packages\/sympp\/skills|skills\/sympp\/references|\.codex\/skills)\/.+\.md|skills\/sympp\/(?:SKILL|connection)\.md)$/.test(path)
+    || ['AGENTS.md', 'DESIGN.md', 'PRODUCT.md', 'README.md', 'SPEC.md',
+      'elixir/AGENTS.md', 'elixir/README.md', 'integrations/herdr-next/README.md',
+      'packages/sympp/README.md', '.github/pull_request_template.md'].includes(path);
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const event = process.env.GITHUB_EVENT_NAME;
-  // Compare the PR merge base with its head, not the synthetic merge commit.
-  // Disabling rename detection includes both paths, without an API file limit.
-  const paths = event === 'pull_request'
-    ? execFileSync('git', ['diff', '--name-only', '-z', '--no-renames',
-      `${process.env.PR_BASE_SHA}...${process.env.PR_HEAD_SHA}`], { encoding: 'utf8' }).split('\0').filter(Boolean)
+  let range;
+  if (event === 'pull_request') {
+    range = `${process.env.PR_BASE_SHA}...${process.env.PR_HEAD_SHA}`;
+  } else if (event === 'push' && process.env.PUSH_BEFORE_SHA && !/^0+$/.test(process.env.PUSH_BEFORE_SHA)) {
+    range = `${process.env.PUSH_BEFORE_SHA}..${process.env.GITHUB_SHA}`;
+  }
+  // Raw entries carry both modes. With renames disabled each entry has one
+  // path, so a rename out of a runtime directory includes its old path too.
+  const entries = range
+    ? execFileSync('git', ['diff', '--raw', '-z', '--no-renames', range, '--'], { encoding: 'utf8' }).split('\0')
     : [];
-  const result = windowsJobs(event, paths);
+  const paths = [];
+  let docsOnly = entries.length > 1;
+  for (let index = 0; index < entries.length - 1; index += 2) {
+    const modes = entries[index].slice(1).split(' ', 2);
+    const path = entries[index + 1];
+    paths.push(path);
+    docsOnly &&= modes.every(mode => mode === '100644' || mode === '000000') && documentationPath(path);
+  }
+  const windows = docsOnly ? { runtime: false, frontend: false } : windowsJobs(event, paths);
+  const result = { ...windows, docs_only: docsOnly };
   for (const [job, needed] of Object.entries(result)) {
     appendFileSync(process.env.GITHUB_OUTPUT, `${job}=${needed}\n`);
   }
-  console.log(`runtime=${result.runtime} frontend=${result.frontend}`);
+  console.log(`runtime=${result.runtime} frontend=${result.frontend} docs_only=${result.docs_only}`);
 }
