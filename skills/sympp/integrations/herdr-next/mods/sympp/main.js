@@ -48,7 +48,7 @@ import * as O from "./overview.js";
 import * as Lv from "./scopeview.js";
 import { studioView } from "./studioview.js";
 import { ChiefStart, ChiefMenu } from "./chiefview.js";
-import { CHIEF_SESSIONS, CHIEF_SPACES, canResumeAgent, chiefSession, claudeSessionOf, machineOf, recordedChief } from "./chief.js";
+import { CHIEF_SESSIONS, CHIEF_SPACES, canResumeAgent, chiefSession, chiefSpaceName, claudeSessionOf, machineOf, recordedChief } from "./chief.js";
 
 const TICK = 5000;
 const REPAINT = 30000;
@@ -750,8 +750,16 @@ export default class Lens extends View {
     if (JSON.stringify(shared(CHIEFS) ?? {}) !== JSON.stringify(out)) setShared(CHIEFS, out);
     // A chief alone in a space in no topic makes it the topic's chief space, and a chief space that
     // fell out of its topic goes back, where the desk keeps it unlisted.
-    const strays = L.strayChiefSpaces(chiefs, this.spaceList(), this.deskTopics(), shared(CHIEF_SPACES));
-    if (strays) setShared(CHIEF_SPACES, strays);
+    const made = shared(CHIEF_SPACES) ?? {}, strays = L.strayChiefSpaces(chiefs, this.spaceList(), this.deskTopics(), made);
+    if (strays) {
+      setShared(CHIEF_SPACES, strays);
+      // Named like a chief space Start chief makes, unless the person named it.
+      for (const { topic } of chiefs) for (const space of this.spaceList()) {
+        if (strays[space.id] !== topic.id || space.id in made) continue;
+        if (!space.named) run("space.rename", { id: space.id, name: chiefSpaceName(topic.name) });
+        if (!space.tabs[0].named) run("tab.rename", { id: space.tabs[0].id, name: "chief" });
+      }
+    }
     const home = L.homeChiefSpaces(this.deskTopics(), shared(CHIEF_SPACES), this.spaceList().map((s) => s.id));
     if (home) setShared("desk.topics", home);
   }
