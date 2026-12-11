@@ -3,7 +3,7 @@ set -euo pipefail
 
 [[ "$(uname -s)" == Linux ]] || { echo 'This installer requires Linux.' >&2; exit 1; }
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-export SYMPP_SERVICE_SOURCE="$repo_root"
+export SYMPP_SERVICE_SOURCE="${XDG_DATA_HOME:-$HOME/.local/share}/symphony-plus-plus/source"
 service_revision="$(git -C "$repo_root" rev-parse HEAD)"
 service_ref="${SYMPP_SERVICE_REF:-$(git -C "$repo_root" symbolic-ref --short -q HEAD || true)}"
 if [[ -z "$service_ref" && "$(git -C "$repo_root" config --get sympp.serviceRevision || true)" == "$service_revision" ]]; then
@@ -36,7 +36,7 @@ trap 'echo "factory: failed during $phase; inspect $build_log" >&2' ERR
 release="$SYMPP_HOME/service/releases/$(date -u +%Y%m%dT%H%M%S)-$$"
 mkdir -p "$release" "$SYMPP_SERVICE_CONFIG"
 printf 'factory: checking CI runtime %s\n' "${service_revision:0:12}"
-if [[ -z "$(git -C "$repo_root" status --porcelain)" ]] &&
+if [[ -z "$(git --no-optional-locks -C "$repo_root" status --porcelain)" ]] &&
    python3 "$repo_root/scripts/install-sympp-linux-runtime.py" "$service_revision" "$release" >"$build_log" 2>&1; then
   printf 'factory: installing runtime %s\n' "${service_revision:0:12}"
 else
@@ -63,8 +63,10 @@ fi
 cd "$repo_root/elixir"
 export SYMPP_SOURCE_REVISION="$service_revision"
 
-git -C "$repo_root" config sympp.serviceRef "$SYMPP_SERVICE_REF"
-git -C "$repo_root" config sympp.serviceRevision "$service_revision"
+if [[ "$repo_root" -ef "$SYMPP_SERVICE_SOURCE" ]]; then
+  git -C "$repo_root" config sympp.serviceRef "$SYMPP_SERVICE_REF"
+  git -C "$repo_root" config sympp.serviceRevision "$service_revision"
+fi
 
 previous_release="$(readlink -f "$SYMPP_HOME/service/current" || true)"
 previous_unit="$release/previous.service"
