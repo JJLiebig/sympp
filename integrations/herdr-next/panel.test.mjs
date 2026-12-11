@@ -336,7 +336,10 @@ test('a runtime origin switch clears the old board before the next GET', async (
     if (origin === moved) boardAtSwitch = tab.view.net.data;
     return { ...response(url), json: async () => ({ ...boardPayload(), etag: '"origin-board"' }) };
   });
-  await open({ endpoint, role: 'panel', hosts: { local: { runtime } } }).finish();
+  const props = { endpoint, role: 'panel', hosts: { local: { runtime } } };
+  const panel = open(props);
+  await panel.finish();
+  await panel.view.close();
   tab = open({ job: 'wr-pr' });
   await tab.finish();
   assert.equal(tab.view.endpoint, endpoint);
@@ -348,6 +351,10 @@ test('a runtime origin switch clears the old board before the next GET', async (
   assert.equal(tab.view.endpoint, moved);
   assert.equal(boardAtSwitch, null, 'the previous board is cleared before reading the new origin');
   assert.deepEqual(reads, [[endpoint, undefined], [moved, undefined]]);
+  const reopened = open(props);
+  assert.equal(reopened.view.net.data, null, 'the old origin cannot supply controls during runtime resolution');
+  await reopened.finish();
+  assert.equal(reopened.view.endpoint, moved);
 });
 
 test('a changed runtime process at the same origin gets a cold read while an old response is still pending', async (t) => {
@@ -428,21 +435,40 @@ test('a failed refresh retains the board in the current view and the next one', 
   assert.equal(whilePending.view.needsControlRead(), false);
 });
 
-test("the panel keeps a Claude chief's conversation from its process file, not its launch arguments", async () => {
+test("the panel keeps a Claude chief's process-file conversation only for that process", async (t) => {
   const launched = '11111111-1111-4111-8111-111111111111';
   const current = '22222222-2222-4222-8222-222222222222';
   const chief = { address: 'jj/t5', state: 'live', program: { key: 'claude', agent: true },
     foreground: { pid: 40, cwd: '/work', argv: ['claude', '--resume', launched] } };
   const reads = [];
+  const topic = 'kraken';
+  const sessions = 'sympp.chief.sessions';
+  const record = () => shared(sessions)[topic];
+  setShared('desk.topics', { groups: [{ id: topic, name: 'Kraken' }] });
+  setShared(sessions, { [topic]: { terminal: 'jj/t5', agent: 'claude', session: launched, cwd: '/work', pid: 40 } });
+  t.after(() => {
+    useHost({});
+    setShared(sessions, null);
+    setShared('desk.topics', null);
+  });
   useHost({ terminals: [chief], async exec(command, args, options) {
     reads.push([command, args.at(-1), options.on]);
     return { code: 0, stdout: JSON.stringify({ pid: 40, sessionId: current }) };
   } });
-  setShared('sympp.chief.sessions', { kraken: { terminal: 'jj/t5', agent: 'claude', session: launched, cwd: '/work', pid: 40 } });
-  new BoardView().readSession('kraken', shared('sympp.chief.sessions').kraken, Date.now());
+  const view = new BoardView();
+  view.role = 'panel';
+  view.net = { data: null };
+  const now = Date.now();
+  view.shareChiefs(now);
   await new Promise((resolve) => setImmediate(resolve));
-  assert.deepEqual(reads, [['sh', 'sessions/40.json', 'jj']]);
-  assert.equal(shared('sympp.chief.sessions').kraken.session, current);
-  useHost({});
-  setShared('sympp.chief.sessions', null);
+  assert.equal(record().session, current);
+  view.shareChiefs(now);
+  assert.equal(record().session, current, 'another snapshot still has the old launch arguments');
+
+  chief.foreground = { ...chief.foreground, pid: 41, argv: ['claude'] };
+  view.shareChiefs(now);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(record().pid, 41);
+  assert.equal(record().session, null, 'the replacement inherits neither the saved session nor the stale file');
+  assert.deepEqual(reads, [['sh', 'sessions/40.json', 'jj'], ['sh', 'sessions/41.json', 'jj']]);
 });
