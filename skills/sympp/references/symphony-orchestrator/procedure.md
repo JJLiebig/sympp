@@ -174,21 +174,20 @@ Unresolved.
 Check DEV only when acceptance needs the running feature. Track production
 rollout separately, outside WorkRequest acceptance, blockers and holds.
 
-Workers verify findings, make the smallest in-scope fixes and reply with their
-evidence. A finding does not authorize a larger design. Run caller review
-commands with the installed Review Suite on the worker's recorded machine
-(`hc exec --on <machine>` when remote). For escalated findings or a deadlock,
-read `review.py findings list --id <id>` and the affected code;
-verify reachability and the worker's evidence. Decide each deadlocked finding:
+For escalations, read the worker's output or PR review ledger and verify the
+finding against the affected code and actual deployment. Run caller commands
+with the installed Review Suite on the worker's recorded machine
+(`hc exec --on <machine>` when remote). Decide each deadlocked finding:
 `review.py --id <id> --decide <finding-id> accept|reject --reason "<why>" --by orchestrator`
-(choose one disposition). Accept returns it to the worker for a fix; reject
-closes it. Do not reopen a decision without new evidence.
+(choose one disposition). Accept returns it to the worker for a fix. Reject
+closes it and review advances when ready. Reopen only on new evidence.
 
 Follow the emitted Action at the fast-mode cap; escalate to normal if real
 issues remain. At a convergence pause, challenge the approach and record
 `review.py --id <id> --convergence-decision continue|replan|reslice`
 (choose one). Continue is a one-time allowance; replan or reslice when the
-approach needs to change. Direct the worker to resume or stop accordingly.
+approach needs to change. Follow the emitted next step and use the installed
+Review Suite recovery procedure if needed.
 Settle technical questions yourself. Take material design changes outside the
 contract or authority conflicts to the chief before approving work.
 
