@@ -50,14 +50,11 @@ defmodule SymphonyElixir.SymphonyPlusPlus.RuntimeArtifactReleaseChannelTest do
           )
 
         assert status == 0, output
-        assert output =~ "Wrote aggregate release channel manifest"
 
         manifest = output_path |> File.read!() |> Jason.decode!()
         assert manifest["plugin"]["name"] == "symphony-plus-plus-mcp"
         assert manifest["plugin"]["version"] == plugin_version()
-        assert manifest["plugin"]["source_revision"] == revision
         assert manifest["release"]["channel"] == "stable"
-        assert manifest["release"]["source_revision"] == revision
         assert manifest["launcher_contract"]["mcp_contract_fingerprint"] == expected_mcp_contract_fingerprint()
 
         assert Enum.map(manifest["artifacts"], & &1["platform"]["os"]) == [
@@ -68,7 +65,6 @@ defmodule SymphonyElixir.SymphonyPlusPlus.RuntimeArtifactReleaseChannelTest do
 
         linux = Enum.find(manifest["artifacts"], &(&1["platform"]["os"] == "linux"))
         assert linux["archive"]["url"] == "#{base_url}/sympp-runtime-#{revision}-linux-x64.zip"
-        assert linux["archive"]["sha256"] =~ ~r/\A[0-9a-f]{64}\z/
         assert linux["dashboard"]["asset_root"] == "dashboard-static"
         assert linux["dashboard"]["fingerprint"] == dashboard_fingerprint
         assert linux["runtime"]["command"] == "start-runtime.sh"

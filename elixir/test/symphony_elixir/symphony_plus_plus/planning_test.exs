@@ -2,13 +2,10 @@ defmodule SymphonyElixir.SymphonyPlusPlus.PlanningTest do
   use ExUnit.Case, async: false
 
   alias SymphonyElixir.SymphonyPlusPlus.Planning.Artifact
-  alias SymphonyElixir.SymphonyPlusPlus.Planning.PlanNode
-  alias SymphonyElixir.SymphonyPlusPlus.Planning.ProgressEvent
   alias SymphonyElixir.SymphonyPlusPlus.Planning.Repository
   alias SymphonyElixir.SymphonyPlusPlus.Planning.Service
   alias SymphonyElixir.SymphonyPlusPlus.Repo
   alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.Repository, as: WorkPackageRepository
-  alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorkPackage
   alias SymphonyElixir.WorkPackageFactory
 
   setup_all do
@@ -22,16 +19,8 @@ defmodule SymphonyElixir.SymphonyPlusPlus.PlanningTest do
     {:ok, repo: Repo}
   end
 
-  setup %{repo: repo} do
-    repo.delete_all(Artifact)
-    repo.delete_all(ProgressEvent)
-    repo.delete_all(PlanNode)
-    repo.delete_all(WorkPackage)
-    :ok
-  end
-
   test "allocates append sequence uniquely during concurrent artifacts", %{repo: repo} do
-    assert {:ok, work_package} = create_work_package(repo)
+    assert {:ok, work_package} = WorkPackageRepository.create(repo, WorkPackageFactory.attrs(id: "SYMPP-P1-004", kind: "mcp"))
 
     results =
       1..8
@@ -56,13 +45,5 @@ defmodule SymphonyElixir.SymphonyPlusPlus.PlanningTest do
       |> Enum.sort()
 
     assert sequences == Enum.to_list(1..8)
-  end
-
-  defp create_work_package(repo, overrides \\ []) do
-    attrs =
-      Keyword.merge([id: "SYMPP-P1-004", kind: "mcp"], overrides)
-      |> WorkPackageFactory.attrs()
-
-    WorkPackageRepository.create(repo, attrs)
   end
 end

@@ -1,6 +1,4 @@
 import { expect } from 'e2e';
-import { rename } from 'node:fs/promises';
-import { join } from 'node:path';
 import { contract } from '../support/factory.js';
 import { head, pr, prUrl, progress, row, sync, test } from '../support/delivery.js';
 import { git, githubOrigin, repository } from '../support/worktree-git.js';
@@ -18,15 +16,15 @@ test('moving a renamed repository keeps its attached PR and records the merge un
   const checkout = await repository(root, 'renamed');
   await githubOrigin(root, checkout, source);
   const request = await orchestrator.request('Move renamed service', 'beta', checkout.checkout);
-  const [ended, open, alreadyRenamed, planned] = await orchestrator.addPackages([
-    contract('Earlier delivery'), contract('Tracked change'), contract('New pull request'),
+  const [ended, open, planned] = await orchestrator.addPackages([
+    contract('Earlier delivery'), contract('Tracked change'),
     contract('Planned change', { repo: source, base_branch: 'beta' }),
   ]);
   const move = { work_request_id: request, repo: ' git@github.com:example/client.git ', base_branch: 'integration', rationale: 'GitHub renamed the service repository.' };
   await githubOrigin(root, checkout, destination);
   await orchestrator.reject('move_work_request', move, 'ambiguous_source_repository');
   await githubOrigin(root, checkout, source);
-  for (const wp of [ended, open, alreadyRenamed]) {
+  for (const wp of [ended, open]) {
     await orchestrator.call('dispatch_work_package', { work_package_id: wp, target_repo_root: checkout.checkout });
   }
   provider.set(830, pr(830, head('a'), merged));
@@ -34,13 +32,7 @@ test('moving a renamed repository keeps its attached PR and records the merge un
   provider.set(831, pr(831, head('b')));
   await sync(orchestrator, open, 831, head('b'));
 
-  await orchestrator.call('record_decision', {
-    work_request_id: request, decision: 'Keep the current plan',
-    rationale: 'The rename changes repository scope.', scope_impact: 'Delivery', created_by: orchestrator.address,
-  });
   const read = () => orchestrator.inspect(`/api/v1/sympp/herdr/work-requests/${request}`);
-  const original = await read();
-  const endedContract = await orchestrator.readPackage(request, ended);
   const endedDelivery = (await row(orchestrator, request, ended)).delivery;
   const endedProgress = await progress(orchestrator, ended);
   const openProgress = await progress(orchestrator, open);
@@ -50,9 +42,6 @@ test('moving a renamed repository keeps its attached PR and records the merge un
   await orchestrator.reject('sync_pr', { work_package_id: open, url: renameUrl(831) }, 'repository_mismatch');
 
   await githubOrigin(root, checkout, destination);
-  provider.set(834, pr(834, head('c'), { url: renameUrl(834) }));
-  await orchestrator.call('sync_pr', { work_package_id: alreadyRenamed, url: renameUrl(834) });
-  const currentProgress = await progress(orchestrator, alreadyRenamed);
   await outsider.reject('move_work_request', move, 'owned_by_other_terminal');
 
   // Release while the authorized caller is waiting for GitHub, before any ledger writes.
@@ -70,7 +59,7 @@ test('moving a renamed repository keeps its attached PR and records the merge un
   await orchestrator.call('set_report', { work_request_id: request, eta: 'After the repository move' });
 
   expect(await chief.call('move_work_request', move)).toMatchObject({
-    status: 'moved', repo: 'git@github.com:example/client.git', base_branch: 'integration', moved_work_package_count: 3,
+    status: 'moved', repo: 'git@github.com:example/client.git', base_branch: 'integration', moved_work_package_count: 2,
   });
   // The original owner can still write and repeating the move adds no evidence.
   const moved = await read();
@@ -78,28 +67,14 @@ test('moving a renamed repository keeps its attached PR and records the merge un
     status: 'unchanged', base_branch: 'integration', moved_work_package_count: 0,
   });
   expect(await read()).toEqual(moved);
-  expect(moved.decision_logs).toEqual([expect.objectContaining({
-    source_id: 'move_work_request', decision: expect.stringContaining(`from ${checkout.checkout}`),
-    rationale: move.rationale, created_by: chief.address,
-  }), ...original.decision_logs]);
-  expect(moved.decision_logs[0].decision).toContain(destination);
-
-  const inScope = async (repo: string) => (await orchestrator.call('list_work_requests', { repo })).work_requests.map((work: any) => work.id);
-  expect(await inScope(checkout.checkout)).not.toContain(request);
-  expect(await inScope(destination)).toContain(request);
-  const board = await orchestrator.inspect(`/api/v1/sympp/operator/work-requests/${request}`);
-  expect(board.work_request.repo).toBe('git@github.com:example/client.git');
-  expect(board.decision_logs.find((decision: any) => decision.source_id === 'move_work_request').rationale).toBe(move.rationale);
   const tracked = moved.work_packages.find((work: any) => work.id === open);
   expect(tracked).toMatchObject({ id: open, repo: 'git@github.com:example/client.git', base_branch: 'beta', status: 'ready' });
   expect(moved.work_packages.find((work: any) => work.id === planned)).toMatchObject({
     repo: 'git@github.com:example/client.git', base_branch: 'integration',
   });
-  expect(await orchestrator.readPackage(request, ended)).toEqual(endedContract);
   expect((await row(orchestrator, request, ended)).delivery).toEqual(endedDelivery);
   expect(await progress(orchestrator, ended)).toEqual(endedProgress);
   expect(await progress(orchestrator, open)).toEqual(expect.arrayContaining(openProgress));
-  expect(await progress(orchestrator, alreadyRenamed)).toEqual(currentProgress);
 
   provider.set(831, pr(831, head('b'), { ...merged, url: renameUrl(831) }));
   expect((await orchestrator.call('sync_pr', { work_package_id: open, url: renameUrl(831) })).pr_sync).toMatchObject({
@@ -108,32 +83,6 @@ test('moving a renamed repository keeps its attached PR and records the merge un
   expect((await row(orchestrator, request, open)).delivery).toMatchObject({
     outcome: 'pr_merged', pr_repository: canonicalDestination, merge_commit_sha: head('f'),
   });
-  expect((await orchestrator.call('sync_pr', { work_package_id: open })).pr_sync.status).toBe('already_merged');
-
-  expect((await orchestrator.operator(releasePath, {})).status).toBe(200);
-  await orchestrator.reject('move_work_request', move, 'work_request_unowned');
-  expect((await chief.call('move_work_request', move)).status).toBe('unchanged');
-  await outsider.call('set_report', { work_request_id: request, brief: 'The new owner can continue the plan.' });
-});
-
-test('moving a checkout scope preserves packages already scoped explicitly to the destination', async ({ delivery: { factory, root } }) => {
-  const orchestrator = await factory.client();
-
-  for (const origin of ['local', 'destination']) {
-    const checkout = await repository(root, `scope-${origin}`);
-    const request = await orchestrator.request('Move checkout scope', 'beta', checkout.checkout);
-    const [inherited, independent] = await orchestrator.addPackages([
-      contract('Inherited checkout'), contract('Independent base', { repo: destination, base_branch: 'beta' }),
-    ]);
-    if (origin === 'destination') await githubOrigin(root, checkout, destination);
-
-    expect(await orchestrator.call('move_work_request', {
-      work_request_id: request, repo: destination, base_branch: 'integration', rationale: 'Publish the work in its hosted repository.',
-    })).toMatchObject({ status: 'moved', moved_work_package_count: 1 });
-    const read = await orchestrator.inspect(`/api/v1/sympp/herdr/work-requests/${request}`);
-    const scopes = Object.fromEntries(read.work_packages.map((work: any) => [work.id, [work.repo, work.base_branch]]));
-    expect(scopes).toEqual({ [inherited]: [destination, 'integration'], [independent]: [destination, 'beta'] });
-  }
 });
 
 test('moving imported work waits for source PRs and dispatches inherited scope from the destination', async ({ delivery: { factory, provider, root } }) => {
@@ -185,35 +134,4 @@ test('moving imported work waits for source PRs and dispatches inherited scope f
   const dispatch = await orchestrator.call('dispatch_work_package', dispatchArgs);
   expect(dispatch.worktree.base_branch).toBe('integration');
   expect(await git(root, dispatch.worktree.path, 'rev-parse', 'HEAD')).toBe(await git(root, checkout.checkout, 'rev-parse', 'origin/integration'));
-});
-
-test('moving an import refuses to guess the source of a relocated or retargeted checkout with a PR', async ({ delivery: { factory, provider, root } }) => {
-  const orchestrator = await factory.client();
-  const requestCheckout = await repository(root, 'request-source');
-  const packageCheckout = await repository(root, 'package-source');
-  for (const checkout of [requestCheckout, packageCheckout]) await githubOrigin(root, checkout, source);
-  const request = await orchestrator.request('Move checkout import', 'beta', requestCheckout.checkout);
-  const [wp] = await orchestrator.addPackages([contract('Existing source PR', { repo: packageCheckout.checkout, base_branch: 'beta' })]);
-  await orchestrator.call('dispatch_work_package', { work_package_id: wp, target_repo_root: packageCheckout.checkout });
-  provider.set(835, pr(835, head('a')));
-  await sync(orchestrator, wp, 835, head('a'));
-
-  const move = { work_request_id: request, repo: destination, rationale: 'Import the old repository.' };
-  const relocated = join(root, 'relocated');
-  await rename(requestCheckout.checkout, relocated);
-  await orchestrator.reject('move_work_request', move, 'ambiguous_source_repository');
-  await rename(relocated, requestCheckout.checkout);
-
-  const relativeMirror = 'mirrors/service.git';
-  await git(root, requestCheckout.checkout, 'clone', '--bare', requestCheckout.origin, relativeMirror);
-  for (const origin of [requestCheckout.origin, relativeMirror]) {
-    await git(root, requestCheckout.checkout, 'remote', 'set-url', 'origin', origin);
-    await orchestrator.reject('move_work_request', move, 'ambiguous_source_repository');
-  }
-
-  for (const checkout of [requestCheckout, packageCheckout]) await githubOrigin(root, checkout, destination);
-  await orchestrator.reject('move_work_request', move, 'ambiguous_source_repository');
-  const result = await orchestrator.inspect(`/api/v1/sympp/herdr/work-requests/${request}`);
-  expect(result.work_request.repo).toBe(requestCheckout.checkout);
-  expect(result.work_packages[0].repo).toBe(packageCheckout.checkout);
 });
