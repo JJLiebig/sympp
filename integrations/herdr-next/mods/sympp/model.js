@@ -342,7 +342,7 @@ function buildPackage(slice, jobRepo) {
       state: REVIEW_STATE[review.status] ?? null,
       round: roundOf(review),
       status: review.status ?? null,
-      nextActor: slice.activity_signal?.next_actor ?? null,
+      nextActor: slice.activity_signal?.waiting_reason === review.status ? slice.activity_signal?.next_actor ?? null : null,
       providerStatus: review.provider_status ?? null,
       nextAction: review.next_action ?? null,
       step: review.step ?? null,
@@ -424,13 +424,14 @@ function blockerLine(blocker) {
 export function waitsOn(pkg, needsYou) {
   if (needsYou) return wait("you", "Waits on you", "you");
   if (pkg.statusLabel) return null;
-  if (["awaiting_reply", "deadlock", "convergence_pause"].includes(pkg.review.status) && pkg.review.nextActor === "orchestrator") {
-    return wait("orchestrator", "Waits on its orchestrator");
-  }
+  // Only an actual conversation action assigns a wait; cached review statuses can outlive it.
+  const conversation = ["awaiting_reply", "deadlock", "convergence_pause"].includes(pkg.review.status);
+  if (conversation && pkg.review.nextActor === "orchestrator") return wait("orchestrator", "Waits on its orchestrator");
+  if (conversation && pkg.review.nextActor === "worker") return WORKER.live;
   if (pkg.stage === "launching") return wait("starting", "Its worker is starting");
   if (pkg.finishable) return wait(shortRepo(pkg.pr.repo), `Waiting for ${pkg.pr.repo} to merge this`);
   if (pkg.stage === "ready") return wait("merge", "Ready to merge");
-  if (pkg.stage === "review_ci" && !pkg.failed && pkg.review.state !== "findings") {
+  if (pkg.stage === "review_ci" && !pkg.failed && (pkg.review.state !== "findings" || conversation)) {
     if (pkg.review.state === "running") return wait("review", "Waits on its review");
     if (pkg.pr.checks === "unavailable") return wait("checks", "Its checks can't be read", "warn");
     const ci = ciOf(pkg);
