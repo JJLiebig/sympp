@@ -86,8 +86,10 @@ defmodule SymphonyElixir.SymphonyPlusPlus.ObserverTest do
       previous_core = Application.get_env(:symphony_elixir, :sympp_herdr_core)
       on_exit(fn -> Application.put_env(:symphony_elixir, :sympp_herdr_core, previous_core) end)
 
-      for pr_status <- ["none", "open"], worker_status <- ["working", "idle", "finished"] do
-        package = package!(repo, "WP-OBS-REVIEW-#{pr_status}-#{worker_status}", review_mode: "fast", review_id: "review-conversation-#{pr_status}-#{worker_status}")
+      for pr_status <- ["none", "open"],
+          {worker_status, ledger_state} <- [{"working", "live"}, {"idle", "live"}, {"finished", "finished"}, {"finished", "live"}] do
+        id = "#{pr_status}-#{worker_status}-#{ledger_state}"
+        package = package!(repo, "WP-REV-#{id}", review_mode: "fast", review_id: "review-conversation-#{id}")
         if pr_status == "open", do: attach!(repo, package, 937)
 
         terminal = %{
@@ -99,7 +101,9 @@ defmodule SymphonyElixir.SymphonyPlusPlus.ObserverTest do
         terminals = %{"t1" => terminal}
         core = %{core_id: "core-review", terminals: terminals}
         Application.put_env(:symphony_elixir, :sympp_herdr_core, fn -> {:ok, core} end)
-        :ok = Ownership.observe_core(repo, core.core_id, nil, terminals, [package.id], DateTime.utc_now(:microsecond))
+        # A core refresh can publish the worker's exit before the ledger reconciles it.
+        ledger_terminals = %{"t1" => Map.put(terminal, "state", ledger_state)}
+        :ok = Ownership.observe_core(repo, core.core_id, nil, ledger_terminals, [package.id], DateTime.utc_now(:microsecond))
 
         observation = repo.insert!(%Observation{work_package_id: package.id, pr_absent: pr_status == "none", observed_at: DateTime.utc_now(:microsecond)})
         {reply_actor, reply_action} = if worker_status == "working", do: {"worker", "reply_to_review"}, else: {"orchestrator", "inspect_worker"}
@@ -112,7 +116,8 @@ defmodule SymphonyElixir.SymphonyPlusPlus.ObserverTest do
           repo.update!(Ecto.Changeset.change(observation, review: %{"status" => status}))
 
           assert {:ok, %{work_packages: [slice]}} = DeliveryBoard.project(repo, package.work_request_id)
-          assert %{pr_signal: %{status: ^pr_status}, worker_terminal: %{status: ^worker_status}} = slice.work_package
+          assert %{status: ^pr_status} = slice.work_package.pr_signal
+          assert %{status: ^worker_status, state: ^ledger_state} = slice.work_package.worker_terminal
           assert %{"waiting_reason" => ^status, "next_actor" => ^actor, "next_action" => ^action} = slice.operational_state.activity_signal
         end
 

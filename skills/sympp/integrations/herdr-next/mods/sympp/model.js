@@ -342,6 +342,7 @@ function buildPackage(slice, jobRepo) {
       state: REVIEW_STATE[review.status] ?? null,
       round: roundOf(review),
       status: review.status ?? null,
+      nextActor: slice.activity_signal?.next_actor ?? null,
       providerStatus: review.provider_status ?? null,
       nextAction: review.next_action ?? null,
       step: review.step ?? null,
@@ -423,6 +424,9 @@ function blockerLine(blocker) {
 export function waitsOn(pkg, needsYou) {
   if (needsYou) return wait("you", "Waits on you", "you");
   if (pkg.statusLabel) return null;
+  if (["awaiting_reply", "deadlock", "convergence_pause"].includes(pkg.review.status) && pkg.review.nextActor === "orchestrator") {
+    return wait("orchestrator", "Waits on its orchestrator");
+  }
   if (pkg.stage === "launching") return wait("starting", "Its worker is starting");
   if (pkg.finishable) return wait(shortRepo(pkg.pr.repo), `Waiting for ${pkg.pr.repo} to merge this`);
   if (pkg.stage === "ready") return wait("merge", "Ready to merge");

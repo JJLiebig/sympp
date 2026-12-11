@@ -434,7 +434,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.DeliveryBoard.Signals do
   defp review_activity(_summary, _review), do: nil
 
   # A worker that is idle or has exited can't act on failing CI or findings.
-  defp worker_idle?(terminal), do: match?(%{status: "idle"}, terminal) or match?(%{state: "finished"}, terminal)
+  defp worker_idle?(terminal), do: match?(%{status: status} when status in ["idle", "finished"], terminal) or match?(%{state: "finished"}, terminal)
 
   defp package_activity(work_package, summary, review, worker) do
     dependency = map_value(summary, "dependency_signal") || %{}
