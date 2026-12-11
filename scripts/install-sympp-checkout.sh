@@ -3,7 +3,8 @@ set -euo pipefail
 
 [[ "$(uname -s)" == Linux ]] || { echo 'This installer requires Linux.' >&2; exit 1; }
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-export SYMPP_SERVICE_SOURCE="${XDG_DATA_HOME:-$HOME/.local/share}/symphony-plus-plus/source"
+export XDG_DATA_HOME="$(realpath -ms "${XDG_DATA_HOME:-$HOME/.local/share}")"
+export SYMPP_SERVICE_SOURCE="$XDG_DATA_HOME/symphony-plus-plus/source"
 service_revision="$(git -C "$repo_root" rev-parse HEAD)"
 service_ref="${SYMPP_SERVICE_REF:-$(git -C "$repo_root" symbolic-ref --short -q HEAD || true)}"
 if [[ -z "$service_ref" && "$(git -C "$repo_root" config --get sympp.serviceRevision || true)" == "$service_revision" ]]; then
@@ -63,10 +64,18 @@ fi
 cd "$repo_root/elixir"
 export SYMPP_SOURCE_REVISION="$service_revision"
 
-if [[ "$repo_root" == "$SYMPP_SERVICE_SOURCE" ]]; then
-  git -C "$repo_root" config sympp.serviceRef "$SYMPP_SERVICE_REF"
-  git -C "$repo_root" config sympp.serviceRevision "$service_revision"
+# Seed the managed repository's origin even when installing from a developer
+# checkout. No checkout or configuration changes are needed in that repository.
+if [[ "$repo_root" != "$SYMPP_SERVICE_SOURCE" ]]; then
+  origin="$(git -C "$repo_root" config --get remote.origin.url || true)"
+  if [[ ! -d "$SYMPP_SERVICE_SOURCE/.git" ]]; then
+    git init --quiet "$SYMPP_SERVICE_SOURCE"
+  fi
+  git -C "$SYMPP_SERVICE_SOURCE" config remote.origin.fetch "+refs/heads/*:refs/remotes/origin/*"
+  git -C "$SYMPP_SERVICE_SOURCE" config remote.origin.url "${origin:-https://github.com/JJLiebig/sympp.git}"
 fi
+git -C "$SYMPP_SERVICE_SOURCE" config sympp.serviceRef "$SYMPP_SERVICE_REF"
+git -C "$SYMPP_SERVICE_SOURCE" config sympp.serviceRevision "$service_revision"
 
 previous_release="$(readlink -f "$SYMPP_HOME/service/current" || true)"
 previous_unit="$release/previous.service"
@@ -86,6 +95,7 @@ env = {
     'HOME': os.environ['HOME'],
     'PATH': os.environ['PATH'],
     'SYMPP_HOME': home,
+    'XDG_DATA_HOME': os.environ['XDG_DATA_HOME'],
     'SYMPP_SERVICE_SOURCE': os.environ['SYMPP_SERVICE_SOURCE'],
     'SYMPP_SERVICE_REF': os.environ['SYMPP_SERVICE_REF'],
     'SYMPP_DATABASE': os.environ['SYMPP_DATABASE'],

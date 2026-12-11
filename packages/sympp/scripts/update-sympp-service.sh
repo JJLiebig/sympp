@@ -25,14 +25,17 @@ if not values.get('SYMPP_HOME') or not values.get('SYMPP_SERVICE_HOST'):
     raise SystemExit('Factory service is not installed. Run its installer first.')
 if len(sys.argv) > 2 and sys.argv[2] != values.get('SYMPP_BACKEND_PORT', '19998'):
     raise SystemExit('Selected factory service does not match the saved server port. Rerun setup with its service name.')
-allowed = ['PATH', 'SYMPP_HOME', 'SYMPP_DATABASE', 'SYMPP_REPOS_ROOT', 'SYMPP_BACKEND_PORT', 'SYMPP_SERVICE_HOST', 'SYMPP_WORKFLOW_FILE', 'ERL_FLAGS', 'SYMPP_SERVICE_REF']
+allowed = ['PATH', 'XDG_DATA_HOME', 'SYMPP_HOME', 'SYMPP_DATABASE', 'SYMPP_REPOS_ROOT', 'SYMPP_BACKEND_PORT', 'SYMPP_SERVICE_HOST', 'SYMPP_WORKFLOW_FILE', 'ERL_FLAGS', 'SYMPP_SERVICE_REF']
 env = dict(os.environ, **{key: values[key] for key in allowed if key in values})
 env['SYMPP_SERVICE_NAME'] = sys.argv[1]
 fragment = subprocess.check_output(['systemctl', '--user', 'show', unit, '-p', 'FragmentPath', '--value'], text=True).strip()
 env['XDG_CONFIG_HOME'] = str(Path(fragment).resolve().parents[2])
 # Always update the managed source, never the checkout saved by older installers.
-source = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share") / "symphony-plus-plus/source"
-migrating = values.get("SYMPP_SERVICE_SOURCE") != str(source)
+data_home = os.path.abspath(env.get('XDG_DATA_HOME') or Path.home() / '.local/share')
+env['XDG_DATA_HOME'] = data_home
+source = Path(data_home) / 'symphony-plus-plus/source'
+saved_source = values.get('SYMPP_SERVICE_SOURCE')
+migrating = not saved_source or Path(saved_source) != source
 ref = values.get('SYMPP_SERVICE_REF', 'main')
 lock_path = Path(os.environ.get('XDG_RUNTIME_DIR', '/run/user/' + str(os.getuid()))) / 'sympp-factory-update.lock'
 lock_path.parent.mkdir(parents=True, exist_ok=True)
@@ -42,9 +45,15 @@ try:
 except BlockingIOError:
     raise SystemExit('Another factory update is running. Retry later.')
 env['SYMPP_UPDATE_LOCK_FD'] = str(lock.fileno())
-if not source.exists():
+if not (source / '.git').is_dir():
     subprocess.run(['git', 'init', '--quiet', str(source)], check=True)
     subprocess.run(['git', '-C', str(source), 'remote', 'add', 'origin', 'https://github.com/JJLiebig/sympp.git'], check=True)
+if migrating and saved_source and Path(saved_source).is_dir():
+    # Read the legacy checkout's origin without fetching or modifying it.
+    origin = subprocess.run(['git', '-C', saved_source, 'config', '--get', 'remote.origin.url'],
+                            capture_output=True, text=True)
+    if origin.returncode == 0:
+        subprocess.run(['git', '-C', str(source), 'remote', 'set-url', 'origin', origin.stdout.strip()], check=True)
 if subprocess.check_output(['git', '-C', str(source), 'status', '--porcelain'], text=True).strip():
     raise SystemExit('Factory checkout has local changes. Commit or remove them before updating.')
 phase = 'fetching'

@@ -2,7 +2,8 @@
 set -euo pipefail
 
 # Skills contains procedures, not a compiler/release. Build an official checkout.
-source_root="${XDG_DATA_HOME:-$HOME/.local/share}/symphony-plus-plus/source"
+export XDG_DATA_HOME="$(realpath -ms "${XDG_DATA_HOME:-$HOME/.local/share}")"
+source_root="$XDG_DATA_HOME/symphony-plus-plus/source"
 ref="${SYMPP_SERVICE_REF:-main}"
 export SYMPP_HOME="${SYMPP_HOME:-$HOME/.agents/splusplus}"
 mkdir -p "$SYMPP_HOME/service"

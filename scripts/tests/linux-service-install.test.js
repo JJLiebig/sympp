@@ -61,7 +61,7 @@ test('failed activation restores the previous release, unit and readiness settin
   fs.writeFileSync(path.join(bin, 'mise'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
   fs.writeFileSync(path.join(bin, 'systemctl'), '#!/bin/sh\ncase "$*" in *link*) exit 42;; *MainPID*) printf "%s\\n" "$LISTENER_PID";; *) exit 0;; esac\n', { mode: 0o755 });
   fs.writeFileSync(path.join(bin, 'ss'), '#!/bin/sh\nprintf "LISTEN 0 128 127.0.0.1:%s *:* users:(pid=%s,fd=1)\\n" "$OLD_PORT" "$LISTENER_PID"\n', { mode: 0o755 });
-  const env = { ...process.env, PATH: bin + path.delimiter + process.env.PATH, XDG_RUNTIME_DIR: root, XDG_CONFIG_HOME: path.join(root, 'config'), SYMPP_HOME: home, SYMPP_REPOS_ROOT: root, SYMPP_SERVICE_NAME: 'qa', SYMPP_SERVICE_HOST: '192.0.2.1', SYMPP_BACKEND_PORT: '1', LISTENER_PID: String(process.pid), OLD_PORT: String(server.address().port) };
+  const env = { ...process.env, HOME: root, XDG_DATA_HOME: root + '/data', PATH: bin + path.delimiter + process.env.PATH, XDG_RUNTIME_DIR: root, XDG_CONFIG_HOME: path.join(root, 'config'), SYMPP_HOME: home, SYMPP_REPOS_ROOT: root, SYMPP_SERVICE_NAME: 'qa', SYMPP_SERVICE_HOST: '192.0.2.1', SYMPP_BACKEND_PORT: '1', LISTENER_PID: String(process.pid), OLD_PORT: String(server.address().port) };
   const exec = require('node:util').promisify(require('node:child_process').execFile);
   await assert.rejects(exec('bash', [path.join(repo, 'scripts/install-sympp-checkout.sh')], { env }), error => {
     assert.equal(error.code, 1); assert.match(error.stderr, /previous release restored and ready/); return true;
@@ -129,26 +129,29 @@ test('update streams factory phases, installs an exact CI runtime, and builds on
   fs.writeFileSync(path.join(bundle, 'setup-sympp.js'), '');
   const connection = path.join(root, '.local/share/sympp/connection.json'); fs.mkdirSync(path.dirname(connection), { recursive: true });
   const managed = root + '/data/symphony-plus-plus/source';
-  const env = { ...process.env, HOME: root, XDG_DATA_HOME: root + '/data', GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'url.' + repo + '.insteadOf', GIT_CONFIG_VALUE_0: 'https://github.com/JJLiebig/sympp.git', PATH: bin + path.delimiter + process.env.PATH, XDG_RUNTIME_DIR: root, XDG_CONFIG_HOME: root + '/config', SYMPP_RUNTIME_RELEASE_URL: `http://127.0.0.1:${port}`, SERVICE_ENV: environment, UNIT: config, LISTENER_PID: String(process.pid), PORT: port, STATE: state, REVISION: revision, BUILD_RECEIPT: root + '/builds' };
-  for (const mode of ['migration', 'artifact', 'missing', 'corrupt', 'incompatible', 'dirty', 'local', 'setup']) {
-    artifactAvailable = mode !== 'missing'; corrupt = mode === 'corrupt'; fs.writeFileSync(state, mode === 'migration' ? revision : 'previous');
+  const env = { ...process.env, HOME: root, XDG_DATA_HOME: root + '/data/', GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'url.' + root + '/wrong-origin.insteadOf', GIT_CONFIG_VALUE_0: 'https://github.com/JJLiebig/sympp.git', PATH: bin + path.delimiter + process.env.PATH, XDG_RUNTIME_DIR: root, XDG_CONFIG_HOME: root + '/config', SYMPP_RUNTIME_RELEASE_URL: `http://127.0.0.1:${port}`, SERVICE_ENV: environment, UNIT: config, LISTENER_PID: String(process.pid), PORT: port, STATE: state, REVISION: revision, BUILD_RECEIPT: root + '/builds' };
+  for (const mode of ['migration', 'current', 'artifact', 'missing', 'corrupt', 'incompatible', 'dirty', 'local', 'setup']) {
+    artifactAvailable = mode !== 'missing'; corrupt = mode === 'corrupt'; fs.writeFileSync(state, ['migration', 'current'].includes(mode) ? revision : 'previous');
     fs.rmSync(root + '/builds', { force: true });
     fs.rmSync(repo + '/local-change', { force: true });
     if (mode === 'dirty' || mode === 'migration' || mode === 'setup') fs.writeFileSync(repo + '/local-change', 'uncommitted runtime changes');
-    if (mode === 'setup') fs.rmSync(managed, { recursive: true });
+    if (mode === 'setup') {
+      fs.rmSync(managed, { recursive: true });
+      env.GIT_CONFIG_KEY_0 = 'url.' + repo + '.insteadOf';
+    }
     env.PROBE_FAILURE = mode === 'incompatible' ? '1' : '0';
     fs.writeFileSync(connection, JSON.stringify({ env: {}, setup: { server: mode === 'local' ? `http://127.0.0.1:${port}` : 'scratch', hosts: 'codex', cwd: root, remote: { SYMPP_REMOTE_SERVICE: 'qa' } } }));
     const started = performance.now(); let output = '', errors = '', finished = false, sawFetching = false;
     const before = git('status', '--porcelain');
     const child = mode === 'setup'
-      ? spawn('bash', [path.resolve(__dirname, '../../packages/sympp/scripts/setup-sympp-service.sh')], { env: { ...env, ...settings, SYMPP_SERVICE_NAME: 'qa' } })
+      ? spawn('bash', [path.resolve(__dirname, '../../packages/sympp/scripts/setup-sympp-service.sh')], { env: { ...env, ...settings, XDG_DATA_HOME: root + '/data/', SYMPP_SERVICE_NAME: 'qa' } })
       : mode === 'dirty'
-      ? spawn('bash', [repo + '/scripts/install-sympp-checkout.sh'], { env: { ...env, ...settings, SYMPP_SERVICE_NAME: 'qa' } })
+      ? spawn('bash', [repo + '/scripts/install-sympp-checkout.sh'], { env: { ...env, ...settings, XDG_DATA_HOME: root + '/data/', SYMPP_SERVICE_NAME: 'qa' } })
       : spawn(process.execPath, [bundle + '/sympp-command.js', 'update'], { env });
     child.stdout.on('data', data => { output += data; if (output.includes('factory: fetching main')) { assert.equal(finished, false); sawFetching = true; } });
     child.stderr.on('data', data => { errors += data; });
     // The update must expose fetching before the delayed artifact/build finishes.
-    if (mode !== 'dirty' && mode !== 'setup') await new Promise((resolve, reject) => {
+    if (mode !== 'dirty' && mode !== 'setup' && mode !== 'current') await new Promise((resolve, reject) => {
       const timer = setTimeout(() => { child.kill(); reject(new Error('No live fetching progress: ' + output + errors)); }, 10000);
       const observe = () => { if (sawFetching) { clearTimeout(timer); child.stdout.off('data', observe); assert.equal(output.includes('factory: ready'), false); resolve(); } };
       child.stdout.on('data', observe);
@@ -161,8 +164,16 @@ test('update streams factory phases, installs an exact CI runtime, and builds on
     assert.equal(git('status', '--porcelain'), before);
     assert.ok(fs.readFileSync(config, 'utf8').includes('SYMPP_SERVICE_SOURCE=' + managed));
     assert.equal(spawnSync('git', ['-C', managed, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).stdout.trim(), revision);
-    env.SERVICE_ENV = environment.replace('SYMPP_SERVICE_SOURCE=' + repo, 'SYMPP_SERVICE_SOURCE=' + managed);
+    assert.ok(fs.readFileSync(config, 'utf8').includes('XDG_DATA_HOME=' + root + '/data"'));
+    env.SERVICE_ENV = environment.replace('SYMPP_SERVICE_SOURCE=' + repo, 'SYMPP_SERVICE_SOURCE=' + managed) + ' XDG_DATA_HOME=' + root + '/data';
+    delete env.XDG_DATA_HOME; // Noninteractive SSH need not inherit the install environment.
     assert.match(output, /factory: ready \(\d+s\)/);
+    if (mode === 'current') {
+      assert.match(output, /factory: already current/);
+      assert.doesNotMatch(output, /factory: restarting/);
+      assert.equal(fs.existsSync(root + '/builds'), false);
+      continue;
+    }
     const builds = fs.existsSync(root + '/builds');
     assert.equal(builds, ['missing', 'corrupt', 'incompatible', 'dirty'].includes(mode));
     assert.match(output, builds ? /factory: building \(no usable CI runtime/ : /factory: installing runtime/);
