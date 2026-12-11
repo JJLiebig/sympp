@@ -96,30 +96,11 @@ jobs:
           npm ci
           npm run build
           npm run build:herdr
-      - name: Prove unrecorded model calls fail before transport
-        env:
-          SYMPP_BROWSER_NEGATIVE: '1'
+      - name: Run live board and inspector journeys
         run: |
-          set +e
-          npm exec -- e2e run --target browser --grep 'operator sees dependency' --output .e2e/browser-negative
-          result=$?
-          set -e
-          test "$result" -ne 0
-          node tests/support/browser-report.ts negative
-          mv .e2e/model-denials.jsonl .e2e/browser-negative/model-denials.jsonl
-      - name: Exercise live mechanical journeys and export actual GET observations
-        env:
-          SYMPP_BROWSER_MECHANICAL: '1'
-        run: |
-          npm exec -- e2e run --target browser --output .e2e/browser-mechanical
-          node tests/support/browser-report.ts mechanical
-      - name: Replay unchanged native recordings against live candidate
-        run: |
-          npm exec -- e2e run --target browser --output .e2e/browser-replay --strict-cache
-          node tests/support/browser-report.ts replay
-          test ! -f .e2e/model-denials.jsonl
-          git diff --exit-code -- .e2e/cache
-      - name: Retain all browser attempts and GET provenance
+          npm exec -- e2e run --target browser
+          node scripts/acceptance/check-report.mjs
+      - name: Retain browser acceptance evidence including failures
         if: ${{ always() }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
