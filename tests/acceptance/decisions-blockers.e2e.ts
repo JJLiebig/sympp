@@ -6,6 +6,7 @@ import { age, test } from '../support/herdr-core.js';
 test('choices refuse invalid input, commit attributed decisions once and survive uncertain delivery and package closeout', async ({ core }) => {
   let owner = await core.client();
   const id = await owner.request('Ship "EU" &\n<US>');
+  await owner.call('set_report', { brief: 'Reviewing the scope.' });
   const chief = await core.client({ 'sympp.role': 'chief' });
   await owner.reject('ask', { work_request_id: id, question: 'Expand scope?' }, 'chief_only');
   const prompt = { tl_dr: 'Choose scope', details: 'Pricing differs by region.',
