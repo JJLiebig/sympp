@@ -10,7 +10,7 @@ export default {
   targets: browser
     ? [{ name: 'browser', engine: web({ viewport: { width: 1440, height: 1000 } }), app: { url: 'http://127.0.0.1:20373' } }]
     : [{ name: 'api', platform: 'api' }],
-  workers: 1,
+  workers: browser ? 1 : 2,
   retries: 0,
   cache: { mode: 'read-only', strict: true },
   timeout: 120_000,
