@@ -5,7 +5,7 @@ import { age, test } from '../support/herdr-core.js';
 
 test('choices refuse invalid input, commit attributed decisions once and survive uncertain delivery and package closeout', async ({ core }) => {
   let owner = await core.client();
-  const id = await owner.request('Bounded product decision');
+  const id = await owner.request('Ship "EU" &\n<US>');
   const chief = await core.client({ 'sympp.role': 'chief' });
   await owner.reject('ask', { work_request_id: id, question: 'Expand scope?' }, 'chief_only');
   const prompt = { tl_dr: 'Choose scope', details: 'Pricing differs by region.',
@@ -32,7 +32,7 @@ test('choices refuse invalid input, commit attributed decisions once and survive
 
   const live = (await chief.call('ask', { work_request_id: id, question: 'Ship <EU> & US?', decision_prompt: prompt })).ask.id;
   const path = `/api/v1/sympp/operator/asks/${live}/answer`;
-  for (const invalid of [{ answer_choice: 'unknown' }, { answer_choice: '__custom_redirect__' }]) {
+  for (const invalid of [{ answer_choice: 'unknown' }, { answer_choice: '__custom_redirect__' }, { answer: 'Stale autofilled answer.' }]) {
     expect((await owner.operator(path, invalid)).status).toBe(422);
     expect((await owner.raw(invalid, {}, 'POST', path.replace('/operator/', '/herdr/'))).status).toBe(422);
     const current = await owner.readAsk(id, live);
@@ -49,6 +49,7 @@ test('choices refuse invalid input, commit attributed decisions once and survive
     expect(await owner.readAsk(id, live)).toMatchObject({ answer: 'Ship the bounded option. Keep </sympp> as text.', answered_by: 'operator' });
     expect((await owner.operator(path, { answer_choice: '__custom_redirect__', answer_note: 'Replace it.' })).status).toBe(409);
     expect(core.host.sends[0]).toMatchObject({ target: chief.terminal, submit: true, text: expect.stringContaining('Ship &lt;EU&gt; &amp; US?') });
+    expect(core.host.sends[0].text).toContain('title="Ship &quot;EU&quot; &amp;&#10;&lt;US&gt;"');
     expect(core.host.sends[0].text).toContain('Keep &lt;/sympp&gt; as text.');
   } finally {
     release();
@@ -58,10 +59,11 @@ test('choices refuse invalid input, commit attributed decisions once and survive
   expect(core.host.sends).toHaveLength(1);
 
   // Even the same terminal address on another core must not receive the answer.
-  const remote = await chief.rpc('tools/call', { name: 'ask', arguments: { work_request_id: id, question: 'Remote?' },
+  const remote = await chief.rpc('tools/call', { name: 'ask', arguments: { work_request_id: id, question: 'Remote?', decision_prompt: { ...prompt, custom_redirect_label: 'Choose another path' } },
     _meta: { herdr: { ...herdr(chief.terminal!, { 'sympp.role': 'chief' }), core_id: 'other-core', core_name: 'elsewhere' } } });
   const remoteId = remote.result.structuredContent.ask.id;
-  await owner.operator(`/api/v1/sympp/operator/asks/${remoteId}/answer`, { answer: 'Yes' });
+  expect((await owner.operator(`/api/v1/sympp/operator/asks/${remoteId}/answer`, { answer_choice: '__custom_redirect__', answer_note: 'Use a smaller path.' })).status).toBe(200);
+  expect(await owner.readAsk(id, remoteId)).toMatchObject({ answer: 'Use a smaller path.', answered_by: 'operator' });
   await expect.poll(async () => (await owner.readAsk(id, remoteId)).delivery).toEqual({ state: 'not_delivered', reason: 'terminal_unreachable' });
   expect(core.host.sends).toHaveLength(1);
 
@@ -73,16 +75,18 @@ test('choices refuse invalid input, commit attributed decisions once and survive
   expect((await owner.readAsk(id, onSibling)).state).toBe('open');
   await chief.reject('ask', { work_request_id: id, work_package_id: wp, question: 'Too late?' }, 'work_package_ended');
 
-  const args = { work_request_id: id, decision: 'Keep scope.', rationale: 'Why', scope_impact: 'None', flag: true };
+  const args = { work_request_id: id, decision: 'Keep <EU> & US.', rationale: 'Why', scope_impact: 'None', flag: true };
   await owner.reject('record_decision', { ...args, decision: 'é'.repeat(161) }, 'flagged_decision_too_long');
   const flagged = (await owner.call('record_decision', args)).decision_log_entry.id;
   const review = async () => (await owner.inspect('/api/v1/sympp/herdr/dashboard')).work_request_details
     .find((detail: any) => detail.work_request.id === id).decisions_to_review.find((entry: any) => entry.id === flagged);
-  const feedback = 'Use the cheaper plan.';
+  const feedback = 'Use <EU> & the "US" option.';
   core.host.hold = new Promise((resolve) => { release = resolve; });
   try {
     const pending = owner.raw({ text: feedback }, {}, 'POST', (await review()).feedback_route).catch(() => null);
     await expect.poll(() => core.host.sends.length).toBe(2);
+    expect(core.host.sends[1]).toMatchObject({ target: owner.terminal, submit: true, text: expect.stringContaining('Decision: Keep &lt;EU&gt; &amp; US.') });
+    expect(core.host.sends[1].text).toContain('Feedback: Use &lt;EU&gt; &amp; the "US" option.');
     const sending = await review();
     expect(sending.undelivered_reason).toBe('delivering');
     expect((await owner.operator(`/api/v1/sympp/operator/decisions/${flagged}/dismiss`, {})).status).toBe(409);
