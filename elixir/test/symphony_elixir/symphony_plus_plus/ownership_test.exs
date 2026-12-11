@@ -31,12 +31,14 @@ defmodule SymphonyElixir.SymphonyPlusPlus.OwnershipTest do
     assert %{rows: [[1]]} = repo.query!("SELECT 1")
     parent = self()
     request_id = work_request.id
+    winner_terminal = test_terminal("winner")
+    winner_address = winner_terminal.display_address
 
     winner =
       Task.async(fn ->
         repo.transaction(
           fn ->
-            assert {:ok, row, :acquired} = Ownership.acquire(repo, request_id, test_terminal("winner"))
+            assert {:ok, row, :acquired} = Ownership.acquire(repo, request_id, winner_terminal)
             send(parent, :owner_pending)
             assert_receive :commit_owner, 5_000
             row
@@ -55,11 +57,11 @@ defmodule SymphonyElixir.SymphonyPlusPlus.OwnershipTest do
     assert :ok = :telemetry.attach(handler, event, &commit_on_busy_begin/4, winner.pid)
 
     try do
-      assert {:error, {:owned_by_other_terminal, %{"address" => "winner"}}} =
+      assert {:error, {:owned_by_other_terminal, %{"address" => ^winner_address}}} =
                Ownership.gated(repo, request_id, test_terminal("loser"), losing_write)
 
-      assert {:ok, row} = Task.await(winner)
-      assert [^row] = live_owner_rows(repo, request_id)
+      assert {:ok, %{id: owner_id}} = Task.await(winner)
+      assert [%WorkedOn{id: ^owner_id}] = live_owner_rows(repo, request_id)
     after
       :telemetry.detach(handler)
     end
