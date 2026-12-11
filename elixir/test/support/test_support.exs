@@ -5,9 +5,7 @@ defmodule SymphonyElixir.TestSupport do
     quote do
       use ExUnit.Case
 
-      alias SymphonyElixir.AgentRunner
       alias SymphonyElixir.Codex.AppServer
-      alias SymphonyElixir.Linear.Client
       alias SymphonyElixir.Linear.Issue
       alias SymphonyElixir.StatusDashboard
       alias SymphonyElixir.Workflow
@@ -157,30 +155,16 @@ defmodule SymphonyElixir.TestSupport do
 
   defp workflow_content(overrides) do
     config = %{
-      tracker: %{
-        kind: "linear",
-        api_key: Keyword.get(overrides, :tracker_api_token, "token"),
-        project_slug: Keyword.get(overrides, :tracker_project_slug, "project"),
-        active_states: Keyword.get(overrides, :tracker_active_states, ["Todo", "In Progress"]),
-        terminal_states: Keyword.get(overrides, :tracker_terminal_states, ["Closed", "Cancelled", "Canceled", "Duplicate", "Done"])
-      },
+      tracker: %{kind: "memory"},
       workspace: %{root: Keyword.get(overrides, :workspace_root, Path.join(System.tmp_dir!(), "symphony_workspaces"))},
-      worker: %{ssh_hosts: Keyword.get(overrides, :worker_ssh_hosts, [])},
-      codex: %{
-        command: Keyword.get(overrides, :codex_command, "codex app-server"),
-        approval_policy: Keyword.get(overrides, :codex_approval_policy, %{reject: %{sandbox_approval: true, rules: true, mcp_elicitations: true}}),
-        turn_timeout_ms: Keyword.get(overrides, :codex_turn_timeout_ms, 3_600_000),
-        stall_timeout_ms: Keyword.get(overrides, :codex_stall_timeout_ms, 300_000)
-      },
       hooks: %{
         after_create: Keyword.get(overrides, :hook_after_create),
         before_remove: Keyword.get(overrides, :hook_before_remove),
         timeout_ms: Keyword.get(overrides, :hook_timeout_ms, 60_000)
-      },
-      observability: %{dashboard_enabled: Keyword.get(overrides, :observability_enabled, true)}
+      }
     }
 
-    "---\n#{Jason.encode!(config)}\n---\n#{Keyword.get(overrides, :prompt, @workflow_prompt)}\n"
+    "---\n#{Jason.encode!(config)}\n---\n#{@workflow_prompt}\n"
   end
 
   defp windows_bash_path(<<drive::binary-size(1), ":", rest::binary>>) do
