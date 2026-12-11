@@ -154,6 +154,14 @@ export class ChiefStart {
         });
         return;
       }
+      // While the last chief's machine is out of reach its terminals aren't listed, so it may still run
+      // there: nothing starts until Herdr sees that machine again.
+      const away = machineOf(previous?.terminal ?? "");
+      if (away && machines().find((m) => m.name === away)?.layout !== "ready") {
+        notify({ title: `Can't reach ${away}`, body: `The ${this.name} chief may still be running there, so nothing new was started. Try again once ${away} reconnects.`, level: "warning" });
+        this.close();
+        return;
+      }
     }
     // The mark's click: a plain shell as the chief terminal. Resume chief asks for the last conversation.
     if (!own.fresh && !own.resume) {
