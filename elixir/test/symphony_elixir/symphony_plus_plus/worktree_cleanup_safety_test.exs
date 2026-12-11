@@ -54,36 +54,21 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorktreeCleanupSafetyTest do
     assert {:error, :invalid_worktree_path} = WorktreeLifecycle.cleanup(repo, package.id, codex_home: codex_home)
     assert File.read!(Path.join(path, "unrelated.txt")) == "Not disposable Git content\n"
 
-    File.rm!(Path.join(path, "unrelated.txt"))
+    File.rm_rf!(path)
+    File.write!(path, "Not a directory\n")
+    assert {:error, :invalid_worktree_path} = WorktreeLifecycle.cleanup(repo, package.id, codex_home: codex_home)
+    assert File.read!(path) == "Not a directory\n"
+
+    File.rm!(path)
+    File.mkdir_p!(path)
+    File.write!(Path.join(path, ".git"), "gitdir: missing-git-dir\n")
     assert {:ok, %{status: "stale_record_cleared"}} = WorktreeLifecycle.cleanup(repo, package.id, codex_home: codex_home)
     refute File.exists?(path)
-
-    {_package, second} = prepared!(repo, fixture, codex_home, package.id, "feat/metadata")
-    File.rm_rf!(second)
-    File.mkdir_p!(second)
-    File.write!(Path.join(second, ".git"), "gitdir: missing-git-dir\n")
-    assert {:ok, %{status: "stale_record_cleared"}} = WorktreeLifecycle.cleanup(repo, package.id, codex_home: codex_home)
-
-    {_package, third} = prepared!(repo, fixture, codex_home, package.id, "feat/metadata")
-    File.rm_rf!(third)
-    File.write!(third, "Not a directory\n")
-    assert {:error, :invalid_worktree_path} = WorktreeLifecycle.cleanup(repo, package.id, codex_home: codex_home)
-    assert File.read!(third) == "Not a directory\n"
-
-    File.rm!(third)
-    assert {:ok, %{status: "stale_record_cleared"}} = WorktreeLifecycle.cleanup(repo, package.id, codex_home: codex_home)
   end
 
   defp prepared!(repo, fixture, codex_home, id, branch) do
-    package =
-      case Repository.get(repo, id) do
-        {:ok, package} ->
-          package
-
-        {:error, :not_found} ->
-          {:ok, package} = Repository.create(repo, WorkPackageFactory.attrs(id: id, kind: "mcp", base_branch: "main"))
-          package
-      end
+    assert {:ok, package} =
+             Repository.create(repo, WorkPackageFactory.attrs(id: id, kind: "mcp", base_branch: "main"))
 
     assert {:ok, prepared} =
              WorktreeLifecycle.prepare(

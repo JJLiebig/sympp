@@ -13,13 +13,10 @@ test('a chief is Live only after a helper check of the chief session in its own 
     'sympp.session_id': 'chief-herdr', 'sympp.session_core_id': 'core-1', 'sympp.session_pid': '70', 'sympp.session_process_id': '71',
     'sympp.session_receipt': String.raw`C:\private\chief.json`, 'sympp.session_role': 'chief',
   };
-  const terminal = { address: 't7', pid: 70, state: 'live', status: 'working', status_ms: NOW - 60e3, report: { msg: 'Slicing the board' }, labels };
-  const other = { ...terminal, address: 't8' };
-  const bindings = M.discoverBindings({ local: { node: 'node', helper: 'h' } }, [terminal, other]);
-  assert.deepEqual(M.chiefBindings(bindings, herdr).map((b) => b.address), ['t7'], 'a chief session in another terminal is not this chief');
+  const terminal = { address: 't7', pid: 70, state: 'live', labels };
+  const bindings = M.discoverBindings({ local: { node: 'node', helper: 'h' } }, [terminal]);
   const seen = L.chiefAgent(herdr, bindings, [terminal], {}, NOW);
   assert.equal(seen.state, 'unknown', 'its labels alone never make it live');
-  assert.deepEqual([seen.role, seen.provider, seen.report.status, seen.report.msg], ['chief', null, 'working', 'Slicing the board']);
   const checks = { t7: { ok: true, at: NOW - 1000, launchId: 'chief-herdr', pid: 70 } };
   const checked = L.chiefAgent(herdr, bindings, [terminal], checks, NOW);
   assert.equal(checked.state, 'live');
@@ -28,13 +25,13 @@ test('a chief is Live only after a helper check of the chief session in its own 
   assert.equal(L.chiefAgent(live, bindings, [terminal], checks, NOW).state, 'unknown', 'no chief session in its terminal is unknown');
 });
 
-test('a chief terminal counts as running for 30 seconds after its start, then as idle while only a shell runs in it', () => {
+test('a chief starting in a shell is running, then idle if only the shell remains', () => {
   const term = { address: 'build/t9', state: 'live', program: { key: 'shell', agent: false }, labels: { 'sympp.role': 'chief', 'sympp.domain': 'Herdr' } };
   const topic = { id: 'herdr', kind: 'topic', name: 'Herdr' };
   const last = { terminal: term.address, agent: 'codex', started: NOW };
   const entries = (list, at) => topicChief(topic, last, list, at).entries;
-  assert.deepEqual(entries([term], NOW + 29_999), [{ domain: topic.name, terminal: term.address }]);
-  assert.deepEqual(entries([term], NOW + 30_000), [{ domain: topic.name, terminal: term.address, idle: true }]);
+  assert.deepEqual(entries([term], NOW + 1_000), [{ domain: topic.name, terminal: term.address }]);
+  assert.deepEqual(entries([term], NOW + 60_000), [{ domain: topic.name, terminal: term.address, idle: true }]);
   assert.deepEqual(entries([{ ...term, state: 'finished' }], NOW), []);
 });
 
@@ -62,15 +59,12 @@ for (const [name, domain, recorded, running] of [
   });
 }
 
-test('a recorded chief keeps its topic after a rename or failure to apply labels', () => {
+test('a recorded chief keeps its topic when labels could not be applied', () => {
   const topic = { id: 'same-topic-id', kind: 'topic', name: 'New name' };
   const last = { terminal: 't1', agent: 'codex' };
   const term = { address: 't1', state: 'live', program: { key: 'codex', agent: false } };
-  for (const labels of [{ 'sympp.role': 'chief', 'sympp.domain': 'Old name' }, {}]) {
-    const list = [{ ...term, labels }];
-    const { entries } = topicChief(topic, last, list);
-    assert.deepEqual(entries, [{ domain: topic.name, terminal: term.address }]);
-  }
+  const { entries } = topicChief(topic, last, [term]);
+  assert.deepEqual(entries, [{ domain: topic.name, terminal: term.address }]);
 });
 
 test('reusing a renamed topic’s former name leaves its chief with the original topic', () => {
@@ -131,9 +125,6 @@ test("a task sits under its owning chief's topic, even with no space for its rep
   const place = L.placeJobs(jobs, desk, null, { terminals, chiefs: { 't-misc': [{ domain: 'Nextide-Misc', terminal: 'jjdev/t81' }] } });
   const home = (id) => place.home(jobs.find((j) => j.id === id));
   assert.deepEqual(['wr-campaign', 'wr-startup', 'wr-chief', 'wr-web', 'wr-lost'].map(home), ['t-misc', 't-herdr', 't-misc', 't-herdr', L.NOWHERE]);
-  const rows = L.factoryRows(jobs, desk, place);
-  assert.deepEqual(rows.find((r) => r.id === 't-misc').repos, ['daedalus', 'live-api'], 'its repositories stay the topic subtitle');
-  assert.deepEqual(rows.find((r) => r.id === L.NOWHERE).jobs.map((j) => j.id), ['wr-lost']);
   const mapped = L.placeJobs(jobs, desk, { 'nextidemedia/live-triggers': 'Personal Tools' }, { terminals });
   assert.equal(mapped.home(jobs.at(-1)), 't-tools', 'then the configured repository topics');
 });

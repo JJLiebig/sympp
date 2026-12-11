@@ -34,6 +34,9 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorktreeCleanupQueueTest do
     codex_home = use_codex_home!(fixture.root)
     package = prepared_package!(repo, fixture.repo_root, codex_home, "WP-CLEANUP-RETRY", "fix/cleanup-retry")
 
+    assert :ok = WorktreeCleanupQueue.enqueue_terminal(repo, package, codex_home: codex_home)
+    assert repo.all(Entry) == []
+
     ended = repo.update!(Ecto.Changeset.change(package, status: "ended"))
     assert :ok = Lifecycle.apply_terminal_effects(repo, ended)
     assert [%Entry{attempts: 0}] = repo.all(Entry)
@@ -42,11 +45,11 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorktreeCleanupQueueTest do
     File.rename!(fixture.repo_root, unavailable_root)
 
     assert :ok = WorktreeCleanupQueue.reconcile(repo, codex_home: codex_home, base_backoff_ms: 1, max_backoff_ms: 1)
-    assert [%Entry{attempts: 1}] = repo.all(Entry)
+    assert [%Entry{attempts: 1, next_attempt_at: %DateTime{}} = entry] = repo.all(Entry)
     assert File.dir?(package.worktree_path)
 
     File.rename!(unavailable_root, fixture.repo_root)
-    Process.sleep(5)
+    repo.update!(Ecto.Changeset.change(entry, next_attempt_at: ~U[2000-01-01 00:00:00.000000Z]))
 
     assert :ok = WorktreeCleanupQueue.reconcile(repo, codex_home: codex_home, base_backoff_ms: 1, max_backoff_ms: 1)
     assert repo.all(Entry) == []
@@ -74,12 +77,12 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorktreeCleanupQueueTest do
     reconciler_opts =
       [repo: repo, name: name, cleanup_opts: [codex_home: codex_home], base_backoff_ms: 1]
 
-    start_supervised!({WorktreeCleanupQueue, reconciler_opts})
+    reconciler = start_supervised!({WorktreeCleanupQueue, reconciler_opts})
+    # The startup continuation finishes before the server answers a system message.
+    :sys.get_state(reconciler)
 
-    assert_eventually(fn ->
-      assert repo.all(Entry) == []
-      refute File.exists?(package.worktree_path)
-    end)
+    assert repo.all(Entry) == []
+    refute File.exists?(package.worktree_path)
   end
 
   test "request deletion keeps cleanup after the owning rows are gone", %{repo: repo} do
@@ -120,17 +123,6 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorktreeCleanupQueueTest do
 
     assert {:ok, restored} = WorkRequestService.restore(repo, id)
     assert restored.archived_at == nil
-    assert repo.all(Entry) == []
-    assert File.dir?(package.worktree_path)
-  end
-
-  test "active packages do not create cleanup obligations", %{repo: repo} do
-    fixture = TestSupport.git_repo_fixture!("main", prefix: "sympp-cleanup-queue-active")
-    codex_home = use_codex_home!(fixture.root)
-    package = prepared_package!(repo, fixture.repo_root, codex_home, "WP-CLEANUP-ACTIVE", "fix/cleanup-active")
-    active = repo.update!(Ecto.Changeset.change(package, status: "dispatched"))
-
-    assert :ok = WorktreeCleanupQueue.enqueue_terminal(repo, active, codex_home: codex_home)
     assert repo.all(Entry) == []
     assert File.dir?(package.worktree_path)
   end
@@ -201,16 +193,5 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorktreeCleanupQueueTest do
     System.put_env("CODEX_HOME", codex_home)
     on_exit(fn -> if(previous, do: System.put_env("CODEX_HOME", previous), else: System.delete_env("CODEX_HOME")) end)
     codex_home
-  end
-
-  defp assert_eventually(assertion, attempts \\ 80)
-  defp assert_eventually(_assertion, 0), do: flunk("condition was not met before timeout")
-
-  defp assert_eventually(assertion, attempts) do
-    assertion.()
-  rescue
-    ExUnit.AssertionError ->
-      Process.sleep(25)
-      assert_eventually(assertion, attempts - 1)
   end
 end

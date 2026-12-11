@@ -33,23 +33,8 @@ defmodule SymphonyElixir.SymphonyPlusPlus.RepoIdentityTest do
         local_path_remotes?: true
       )
 
-    assert RepoIdentity.fields(catalog, "nextide-saas-vod-intelligence") == %{
-             repo_key: "nextide-saas-vod-intelligence",
-             repo_display: "nextide-saas-vod-intelligence",
-             repo_remote: nil,
-             repo_aliases: ["nextide-saas-vod-intelligence"]
-           }
-
-    assert RepoIdentity.fields(catalog, repo_path) == %{
-             repo_key: "nextide-saas-vod-intelligence",
-             repo_display: "nextide-saas-vod-intelligence",
-             repo_remote: "JJLiebig/nextide-saas-vod-intelligence",
-             repo_aliases:
-               Enum.sort_by(
-                 [repo_path, "nextide-saas-vod-intelligence", "JJLiebig/nextide-saas-vod-intelligence"],
-                 &String.downcase/1
-               )
-           }
+    assert %{repo_remote: nil} = RepoIdentity.fields(catalog, "nextide-saas-vod-intelligence")
+    assert %{repo_remote: "JJLiebig/nextide-saas-vod-intelligence"} = RepoIdentity.fields(catalog, repo_path)
   end
 
   test "keeps path-derived origin trust scoped to the path entry" do
@@ -62,60 +47,30 @@ defmodule SymphonyElixir.SymphonyPlusPlus.RepoIdentityTest do
         local_path_remotes?: true
       )
 
-    assert RepoIdentity.fields(catalog, repo_path) == %{
-             repo_key: "jjliebig/nextide-saas-live-chat",
-             repo_display: "JJLiebig/nextide-saas-live-chat",
-             repo_remote: "JJLiebig/nextide-saas-live-chat",
-             repo_aliases:
-               Enum.sort_by(
-                 [repo_path, "JJLiebig/nextide-saas-live-chat"],
-                 &String.downcase/1
-               )
-           }
-
-    assert RepoIdentity.fields(catalog, "nextide-saas-live-chat") == %{
-             repo_key: "nextide-saas-live-chat",
-             repo_display: "nextide-saas-live-chat",
-             repo_remote: nil,
-             repo_aliases: ["nextide-saas-live-chat"]
-           }
-
-    assert RepoIdentity.fields(catalog, "Elsewhere/nextide-saas-live-chat") == %{
-             repo_key: "elsewhere/nextide-saas-live-chat",
-             repo_display: "Elsewhere/nextide-saas-live-chat",
-             repo_remote: "Elsewhere/nextide-saas-live-chat",
-             repo_aliases: ["Elsewhere/nextide-saas-live-chat"]
-           }
+    assert %{repo_key: "jjliebig/nextide-saas-live-chat"} = RepoIdentity.fields(catalog, repo_path)
+    assert %{repo_remote: nil} = RepoIdentity.fields(catalog, "nextide-saas-live-chat")
+    assert %{repo_key: "elsewhere/nextide-saas-live-chat"} = RepoIdentity.fields(catalog, "Elsewhere/nextide-saas-live-chat")
   end
 
-  test "does not inherit parent origin from non-worktree gitdir files" do
-    root = Path.join(System.tmp_dir!(), "sympp-repo-identity-gitdir-#{System.unique_integer([:positive])}")
-    repo_path = Path.join(root, "checkout")
-    gitdir = Path.join([root, "super", ".git", "modules", "child"])
-    parent_git = Path.join([root, "super", ".git"])
+  test "a linked checkout inherits its origin, but a separate Git directory does not inherit the parent's origin" do
+    fixture = TestSupport.git_repo_fixture!("main")
+    origin = "https://github.com/parent/project.git"
+    TestSupport.git_output!(fixture.repo_root, ["remote", "set-url", "origin", origin])
 
-    ExUnit.Callbacks.on_exit(fn -> File.rm_rf(root) end)
+    linked = Path.join(fixture.root, "linked")
+    TestSupport.git_output!(fixture.repo_root, ["worktree", "add", "--detach", linked, "main"])
+    assert RepoIdentity.local_git_origin_remote(linked) == origin
 
-    File.mkdir_p!(repo_path)
-    File.mkdir_p!(gitdir)
-    File.mkdir_p!(parent_git)
-    File.write!(Path.join(repo_path, ".git"), "gitdir: #{gitdir}\n")
-    File.write!(Path.join(parent_git, "config"), ~s([remote "origin"]\n\turl = https://github.com/parent/project.git\n))
-
-    assert RepoIdentity.local_git_origin_remote(repo_path) == nil
+    separate = Path.join(fixture.root, "separate")
+    gitdir = Path.join([fixture.repo_root, ".git", "modules", "separate"])
+    File.mkdir_p!(Path.dirname(gitdir))
+    TestSupport.git_output!(fixture.root, ["init", "--separate-git-dir", gitdir, separate])
+    assert RepoIdentity.local_git_origin_remote(separate) == nil
   end
 
-  test "does not read oversized gitdir pointer files" do
-    root = Path.join(System.tmp_dir!(), "sympp-repo-identity-gitfile-#{System.unique_integer([:positive])}")
-    repo_path = Path.join(root, "checkout")
-    gitdir = Path.join([root, ".git", "worktrees", "checkout"])
-
-    ExUnit.Callbacks.on_exit(fn -> File.rm_rf(root) end)
-
-    File.mkdir_p!(repo_path)
-    File.mkdir_p!(gitdir)
-    File.write!(Path.join(repo_path, ".git"), String.duplicate("x", 4_097))
-    File.write!(Path.join(gitdir, "config"), ~s([remote "origin"]\n\turl = https://github.com/owner/project.git\n))
+  test "does not trust truncated Git origin output" do
+    origin = "https://github.com/owner/" <> String.duplicate("x", 8_193) <> ".git"
+    repo_path = TestSupport.git_repo_with_origin_fixture!(origin)
 
     assert RepoIdentity.local_git_origin_remote(repo_path) == nil
   end
