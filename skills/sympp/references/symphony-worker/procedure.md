@@ -58,20 +58,28 @@ parts.
   if CI publishes an `Early failure` check, it carries the first failures while the job still runs.
   For other runs, use `gh run watch`.
 - If assigned a Review Suite id, run the initial command once with its frozen brief.
-  It blocks until it prints numbered findings or `done: accepted <short-sha>`.
+  Wait for numbered findings or the next action. Use only the initial command
+  and emitted reply or validation actions in the routine loop, not status, help,
+  list or continue probes.
+  `done: accepted <short-sha>` is sufficient review evidence for handoff.
 - Verify each finding against the contract and actual deployment. Commit, validate
   and push the smallest in-scope fixes. Give a reason for each rejection.
+  In deep mode, wait for both reviewers and follow the emitted Arena action.
   Reply to every outstanding finding in one call:
   `review.py reply --id <id> '[[[1,3],"fixed","abc1234","how"],[2,"rejected","why"]]'`.
   Use an integer for one finding or group IDs that share the same reply. Use
   seven-character SHAs. Review Suite resumes reviewers and runs any required
   fresh round, deslop and sign-off before returning the next result.
 - Include applicable `--focused-validation`, `--full-suite` and `--ci` flags
-  in the final reply for the current head, with `--validation-note` for a waiver.
+  in the final reply for the current head. Use `--validation-note` only in the
+  same reply as a caller-approved `--full-suite waived` or `--ci waived`, with
+  the reason; omit it for replies reporting passes only.
   Use `review.py reply --id <id> '[]'` with those flags if the review is clean
   or validation finishes later.
-- Follow the emitted GitHub review handoff when required and record the result
-  on the same review before delivery.
+  For local tasks without a PR or remote, ask your parent for any required
+  waivers. Neither a missing remote nor a provider error authorizes a waiver.
+- Follow the installed Review Suite GitHub procedure for any emitted GitHub
+  handoff and record the result on the same review before delivery.
 - Send deadlock lines, fast-mode cap or convergence pauses to your parent with
   evidence and a recommendation. Your parent owns those decisions. Follow the
   recorded decision or the installed Review Suite recovery procedure as applicable.
@@ -97,7 +105,7 @@ Send one message per PR to your parent (the `parent` in
 
 ```text
 WorkPackage: <id, or none>
-PR: <url, or none>   Head: <exact sha>
+PR: <url, or none>   Head: <seven-character short sha>
 What changed:
 Acceptance: <evidence per criterion>
 Checks: <commands, results, tested head, anything not run>
