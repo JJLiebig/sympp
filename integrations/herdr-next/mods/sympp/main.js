@@ -733,7 +733,8 @@ export default class Lens extends View {
     const next = { ...sessions };
     let changed = false;
     this.chiefWatch = [];
-    for (const { topic, entries, terminal, matches } of L.chiefEntries(desk, sessions, list, this.repoTopics, now)) {
+    const chiefs = L.chiefEntries(desk, sessions, list, this.repoTopics, now);
+    for (const { topic, entries, terminal, matches } of chiefs) {
       const last = sessions[topic.id];
       this.chiefWatch.push(...matches.flatMap((chief) => M.chiefBindings(bindings, chief)));
       if (entries.length) out[topic.id] = entries;
@@ -747,7 +748,10 @@ export default class Lens extends View {
     }
     if (changed) setShared(CHIEF_SESSIONS, next);
     if (JSON.stringify(shared(CHIEFS) ?? {}) !== JSON.stringify(out)) setShared(CHIEFS, out);
-    // A chief space that fell out of its topic goes back, where the desk keeps it unlisted.
+    // A chief alone in a space in no topic makes it the topic's chief space, and a chief space that
+    // fell out of its topic goes back, where the desk keeps it unlisted.
+    const strays = L.strayChiefSpaces(chiefs, this.spaceList(), this.deskTopics(), shared(CHIEF_SPACES));
+    if (strays) setShared(CHIEF_SPACES, strays);
     const home = L.homeChiefSpaces(this.deskTopics(), shared(CHIEF_SPACES), this.spaceList().map((s) => s.id));
     if (home) setShared("desk.topics", home);
   }

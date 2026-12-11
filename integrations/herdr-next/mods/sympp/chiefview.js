@@ -12,7 +12,7 @@ import { h_flex, v_flex, InputState, Input, Button } from "gpui-base";
 import { theme, props, closeOverlay, openOverlay, knownAgents, machines, spaces, terminals, panes, shared, setShared, exec, hc, home, layout, notify, run, settings } from "herdr";
 import { chiefBrief, chiefArgv, chiefLabelArgs, chiefSpaceName, chiefTerminalName, factoryMachine, chiefCheckouts, chiefFolders, intoTopic, isChiefSpace, CHIEF_SPACES, chiefMenu,
   CHIEF_SESSIONS, canResume, chiefSession, machineOf, namedChief, resumeArgv, idleChiefNameHolder } from "./chief.js";
-import { chiefEntries, deskOf } from "./levels.js";
+import { chiefEntries, deskOf, strayedSpace } from "./levels.js";
 
 const W = 560;
 const H = 46;
@@ -326,14 +326,11 @@ export class ChiefStart {
     }
   }
 
-  // A chief started or restored outside Start chief can sit alone in a space in no topic: the id of
-  // that space, which opening the mark makes the topic's chief space, or null.
+  // A recorded chief alone in a space in no topic: that space, which opening the mark names as the
+  // topic's chief space (the panel files it there on its own), or null.
   strayed(term) {
-    const id = onMachine(term.labels?.["herdr.space"], machineOf(term.address));
-    const space = spaces().find((s) => s.id === id);
-    const sorted = (shared("desk.topics")?.groups ?? []).some((g) => (g.spaces ?? []).includes(id));
-    const alone = space?.tabs.length === 1 && space.tabs[0].panes === 1;
-    return alone && !sorted && shared(CHIEF_SPACES)?.[id] !== this.topic ? id : null;
+    const id = strayedSpace(term, spaces(), shared("desk.topics"));
+    return id && shared(CHIEF_SPACES)?.[id] !== this.topic ? id : null;
   }
 
   // Takes back a chief that runs under the chief name; its space becomes the topic's chief space

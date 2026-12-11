@@ -186,3 +186,16 @@ test("a tab's task binding holds only while the tab shows that task: never a chi
   assert.deepEqual(focus('tab-x', 'core/t81'), { topic: 't-herdr', space: null, job: null }, 'so is the chief itself, wherever it shows');
   assert.equal(focus('tab-job').job, 'wr-open');
 });
+
+test("a running chief alone in a space in no topic becomes its topic's chief space without a click", () => {
+  const chief = { address: 'jj/t7', labels: { 'herdr.space': 'sp9' } };
+  const alone = { id: 'jj/sp9', tabs: [{ panes: 1 }] };
+  const desk = { groups: [{ id: 'kraken', name: 'Kraken', spaces: ['sp1'] }] };
+  const chiefs = [{ topic: { id: 'kraken' }, terminal: chief }];
+  const made = L.strayChiefSpaces(chiefs, [alone], desk, { 'jj/sp0': 'kraken' });
+  assert.deepEqual(made, { 'jj/sp0': 'kraken', 'jj/sp9': 'kraken' });
+  assert.deepEqual(L.homeChiefSpaces(desk, made, ['jj/sp9']).groups[0].spaces.includes('jj/sp9'), true);
+  assert.equal(L.strayChiefSpaces(chiefs, [alone], { groups: [{ id: 'x', spaces: ['jj/sp9'] }] }, {}), null, 'a sorted space stays where the person put it');
+  assert.equal(L.strayChiefSpaces(chiefs, [{ ...alone, tabs: [{ panes: 2 }] }], desk, {}), null, 'a space shared with other work is left alone');
+  assert.equal(L.strayChiefSpaces(chiefs, [alone], desk, { 'jj/sp9': 'other' }), null, "another topic's chief space stays theirs");
+});
