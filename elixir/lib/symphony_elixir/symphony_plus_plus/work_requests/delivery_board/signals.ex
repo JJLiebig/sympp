@@ -421,20 +421,12 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.DeliveryBoard.Signals do
 
   defp review_activity(%{pr_signal: %{status: pr_status}} = summary, review) when pr_status in ["none", "open"] do
     unless "review" in (summary[:observation_stale] || []) do
-      case review[:status] do
-        "awaiting_reply" ->
-          if worker_idle?(summary[:worker_terminal]),
-            do: {"awaiting_reply", "orchestrator", "inspect_worker"},
-            else: {"awaiting_reply", "worker", "reply_to_review"}
-
-        "deadlock" ->
-          {"deadlock", "orchestrator", "resolve_review_deadlock"}
-
-        "convergence_pause" ->
-          {"convergence_pause", "orchestrator", "resolve_review_convergence"}
-
-        _other ->
-          nil
+      case {review[:status], worker_idle?(summary[:worker_terminal])} do
+        {"awaiting_reply", true} -> {"awaiting_reply", "orchestrator", "inspect_worker"}
+        {"awaiting_reply", false} -> {"awaiting_reply", "worker", "reply_to_review"}
+        {"deadlock", _idle} -> {"deadlock", "orchestrator", "resolve_review_deadlock"}
+        {"convergence_pause", _idle} -> {"convergence_pause", "orchestrator", "resolve_review_convergence"}
+        _other -> nil
       end
     end
   end

@@ -87,7 +87,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.ObserverTest do
       on_exit(fn -> Application.put_env(:symphony_elixir, :sympp_herdr_core, previous_core) end)
 
       for pr_status <- ["none", "open"], worker_status <- ["working", "idle", "finished"] do
-        package = package!(repo, "WP-OBS-CONVERSATION-#{pr_status}-#{worker_status}", review_mode: "fast", review_id: "review-conversation")
+        package = package!(repo, "WP-OBS-REVIEW-#{pr_status}-#{worker_status}", review_mode: "fast", review_id: "review-conversation-#{pr_status}-#{worker_status}")
         if pr_status == "open", do: attach!(repo, package, 937)
 
         terminal = %{
@@ -101,7 +101,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.ObserverTest do
         Application.put_env(:symphony_elixir, :sympp_herdr_core, fn -> {:ok, core} end)
         :ok = Ownership.observe_core(repo, core.core_id, nil, terminals, [package.id], DateTime.utc_now(:microsecond))
 
-        observation = repo.insert!(%Observation{work_package_id: package.id, pr_absent: pr_status == "none"})
+        observation = repo.insert!(%Observation{work_package_id: package.id, pr_absent: pr_status == "none", observed_at: DateTime.utc_now(:microsecond)})
         {reply_actor, reply_action} = if worker_status == "working", do: {"worker", "reply_to_review"}, else: {"orchestrator", "inspect_worker"}
 
         for {status, actor, action} <- [
