@@ -36,7 +36,7 @@ trap 'echo "factory: failed during $phase; inspect $build_log" >&2' ERR
 release="$SYMPP_HOME/service/releases/$(date -u +%Y%m%dT%H%M%S)-$$"
 mkdir -p "$release" "$SYMPP_SERVICE_CONFIG"
 printf 'factory: checking CI runtime %s\n' "${service_revision:0:12}"
-if [[ -z "$(git -C "$repo_root" status --porcelain)" ]] &&
+if [[ -z "$(git --no-optional-locks -C "$repo_root" status --porcelain)" ]] &&
    python3 "$repo_root/scripts/install-sympp-linux-runtime.py" "$service_revision" "$release" >"$build_log" 2>&1; then
   printf 'factory: installing runtime %s\n' "${service_revision:0:12}"
 else
@@ -63,7 +63,7 @@ fi
 cd "$repo_root/elixir"
 export SYMPP_SOURCE_REVISION="$service_revision"
 
-if [[ "$repo_root" == "$SYMPP_SERVICE_SOURCE" ]]; then
+if [[ "$repo_root" -ef "$SYMPP_SERVICE_SOURCE" ]]; then
   git -C "$repo_root" config sympp.serviceRef "$SYMPP_SERVICE_REF"
   git -C "$repo_root" config sympp.serviceRevision "$service_revision"
 fi
