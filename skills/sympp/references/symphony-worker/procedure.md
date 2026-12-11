@@ -56,11 +56,20 @@ parts.
   share them or wait on a lock. Run locally while the workstation has headroom,
   otherwise on CI (wait with `gh run watch`).
 - When the assignment gives a Review Suite id and mode, run
-  `review.py --id <id> --mode <mode> --cd <worktree>` once and wait for it.
-  Resume with the same command. Run one review at a time. You are the first
-  filter for findings: fix those that show a real failure of the approved
-  contract in the actual deployment, and reject the rest yourself with a
-  one-line reason. A finding never authorizes a larger design.
+  its initial command once. Wait for both reviewers when there are two,
+  then follow the emitted Action. Run one review at a time.
+- When findings await a reply, run `review.py findings list --id <id>`.
+  Check each trigger for reachability in the actual deployment. Make the
+  smallest fix for a real failure of the approved contract, validate and push
+  it; reject invalid findings with a reason. A finding never authorizes a
+  larger design.
+- Reply to all outstanding findings in one call, for example:
+  `review.py findings reply --id <id> '[[1,"fixed","<sha>","how"],[2,"rejected","why"]]'`.
+  Resume only as directed by the emitted Action, including fast-mode escalation
+  to normal after two rounds if required.
+- For deadlock or convergence pause, give your parent the findings, evidence
+  and recommendation. Never decide your own deadlock or convergence pause.
+  Follow your parent's recorded decision to resume or stop.
 - `main` moving never blocks work. Leave a ready branch alone until merge;
   merge `main` in or rebase only to fix a conflict. If the PR's own diff is
   unchanged after that, its review still counts. If it changed, review only

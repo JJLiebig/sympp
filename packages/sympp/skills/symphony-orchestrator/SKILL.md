@@ -179,12 +179,21 @@ Unresolved.
 Check DEV only when acceptance needs the running feature. Track production
 rollout separately, outside WorkRequest acceptance, blockers and holds.
 
-Workers settle routine implementation and review fixes and reject invalid
-findings. A finding does not authorize a larger design. Workers bring you any
-fix that would materially change the design before building it. Read the
-finding and affected code, then choose the smallest fix within the contract or
-record an accepted risk within your authority. Settle technical questions
-yourself. Take only unresolved design or authority conflicts to the chief.
+Workers verify findings, make the smallest in-scope fixes and reply with their
+evidence. A finding does not authorize a larger design. For escalated findings
+or a deadlock, read `review.py findings list --id <id>` and the affected code;
+verify reachability and the worker's evidence. Decide each deadlocked finding:
+`review.py --id <id> --decide <finding-id> accept|reject --reason "<why>" --by orchestrator`
+(choose one disposition). Accept returns it to the worker for a fix; reject
+closes it. Do not reopen a decision without new evidence.
+
+Follow the emitted Action at the fast-mode cap; escalate to normal if real
+issues remain. At a convergence pause, challenge the approach and record
+`review.py --id <id> --convergence-decision continue|replan|reslice`
+(choose one). Continue is a one-time allowance; replan or reslice when the
+approach needs to change. Direct the worker to resume or stop accordingly.
+Settle technical questions yourself. Take material design changes outside the
+contract or authority conflicts to the chief before approving work.
 
 Own reported flaky or broken tests. Dispatch a separate small package to fix,
 rework or remove the test and keep other work moving. Mention it in the final

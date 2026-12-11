@@ -258,7 +258,11 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkPackageLaunch do
       review.py --id #{review_id} --mode #{mode} --cd #{shell_arg(worktree_path)} --review-brief=#{shell_arg(WorkerContext.encode_tool_payload(assignment))}
       ```
 
-      Wait for it to finish; never start it again while it runs. Resume an existing cycle with
+      Wait for both reviewers when there are two; never start it again while it runs.
+      Follow the emitted Action and worker procedure. List findings with
+      `review.py findings list --id #{review_id}` and reply in one call with
+      `review.py findings reply --id #{review_id}` and the reply array.
+      Escalate deadlock and convergence pauses to your parent. Resume as directed with
       `review.py --id #{review_id} --cd #{shell_arg(worktree_path)}` without creation flags.
       A refreshed assignment does not replace an existing frozen brief; follow the installed review
       procedure for contract changes.\
