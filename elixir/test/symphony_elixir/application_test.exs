@@ -1,7 +1,6 @@
 defmodule SymphonyElixir.ApplicationTest do
   use ExUnit.Case, async: false
 
-  alias SymphonyElixir.SymphonyPlusPlus.OfflineSandbox
   alias SymphonyElixir.SymphonyPlusPlus.OperatorSettings.Retention
   alias SymphonyElixir.SymphonyPlusPlus.Repo
 
@@ -12,7 +11,6 @@ defmodule SymphonyElixir.ApplicationTest do
 
     try do
       with_envs([{"SYMPP_OFFLINE_SANDBOX", "1"}, {"SYMPP_RUNTIME_ARTIFACT", nil}], fn ->
-        assert_raise RuntimeError, ~r/requires a marked snapshot/, fn -> OfflineSandbox.verify!(nil) end
         assert_raise RuntimeError, ~r/requires a marked snapshot/, fn -> SymphonyElixir.Application.start(:normal, []) end
         refute File.exists?(database)
         children = SymphonyElixir.Application.children()

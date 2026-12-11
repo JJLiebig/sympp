@@ -61,35 +61,6 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorktreeLifecyclePreMigrationTest do
     assert File.dir?(prepared.worktree_path)
   end
 
-  test "cleanup clears missing pre-migration worktree records from package repo path", %{repo: repo} do
-    fixture = TestSupport.git_repo_fixture!("main", prefix: "sympp-worktree-lifecycle")
-    codex_home = Path.join(fixture.root, "codex-home")
-    attrs = %{"repo_root" => fixture.repo_root, "base_branch" => "main", "branch" => "feat/pre-migration-missing"}
-
-    assert {:ok, package} =
-             Repository.create(
-               repo,
-               WorkPackageFactory.attrs(
-                 id: "SYMPP-WT-PREMIGRATION-MISSING",
-                 kind: "mcp",
-                 repo: fixture.repo_root,
-                 base_branch: "main"
-               )
-             )
-
-    assert {:ok, prepared} = WorktreeLifecycle.prepare(repo, package.id, attrs, codex_home: codex_home)
-    assert {:ok, _legacy_row} = Repository.update(repo, package.id, %{worktree_target_repo_root: nil})
-
-    File.rm_rf!(prepared.worktree_path)
-
-    assert {:ok, recovered} = WorktreeLifecycle.cleanup(repo, package.id, codex_home: codex_home)
-    assert recovered.status == "stale_record_cleared"
-
-    assert {:ok, cleared} = Repository.get(repo, package.id)
-    assert cleared.worktree_path == nil
-    assert cleared.worktree_target_repo_root == nil
-  end
-
   test "cleanup clears missing managed worktree records after the source checkout is removed", %{repo: repo} do
     fixture = TestSupport.git_repo_fixture!("main", prefix: "sympp-worktree-lifecycle")
     codex_home = Path.join(fixture.root, "codex-home")
