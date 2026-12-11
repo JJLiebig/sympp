@@ -114,9 +114,32 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkRequestReadPage do
 
   defp bounded_result(payload, max_bytes) do
     if byte_size(Jason.encode!(payload)) <= max_bytes do
-      text = Toon.encode_json(payload)
+      text = payload |> board_text_payload() |> Toon.encode_json()
       if byte_size(text) <= max_bytes, do: ToolResult.read_tool_result(payload, text)
     end
+  end
+
+  defp board_text_payload(%{"delivery_board" => %{"work_packages" => rows}} = payload) do
+    put_in(payload, ~w(delivery_board work_packages), Enum.map(rows, &board_text_row/1))
+  end
+
+  defp board_text_payload(payload), do: payload
+
+  defp board_text_row(row) do
+    Map.new(row, fn
+      {"review", review} when is_map(review) -> {"review", shorten_shas(review, ~w(accepted_head reviewed_head current_head))}
+      field -> field
+    end)
+    |> shorten_shas(~w(head_sha current_head_sha))
+  end
+
+  defp shorten_shas(fields, keys) do
+    Enum.reduce(keys, fields, fn key, fields ->
+      case fields do
+        %{^key => sha} when is_binary(sha) -> %{fields | key => String.slice(sha, 0, 7)}
+        _other -> fields
+      end
+    end)
   end
 
   defp utf8_prefix(binary) do

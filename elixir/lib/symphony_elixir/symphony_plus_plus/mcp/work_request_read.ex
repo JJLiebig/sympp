@@ -489,7 +489,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkRequestRead do
   end
 
   defp review(%{review_signal: %{} = review}) do
-    Map.take(review, [:status, :evidence_id, :accepted_head, :reviewed_head, :current_head, :round, :provider_status])
+    Map.take(review, [:status, :evidence_id, :accepted_head, :reviewed_head, :current_head, :round, :provider_status, :next_action, :comments, :conformance, :deslop_comments])
   end
 
   defp review(_summary), do: nil

@@ -1,6 +1,7 @@
 import type { ExecutionGraphWorkPackageRef, ExecutionGraphWorkPackageSignals } from "./execution-graph/model";
 import { describe, expect, it } from "vitest";
 
+import { executionFrontierProjection } from "./execution-graph/frontier";
 import { renderInspector, stripAnsi, terminalCellWidth } from "./render";
 import type { InspectorState } from "./types";
 
@@ -14,6 +15,14 @@ describe("execution inspector rendering", () => {
     expect(output).not.toContain("\n\u001b]");
     expect(output).not.toContain("\u0007");
     expect(Math.max(...output.split("\n").map(terminalCellWidth))).toBeLessThanOrEqual(28);
+  });
+
+  it.each(["awaiting_reply", "deadlock", "convergence_pause", "fast_cap"] as const)("keeps a review in %s on the active frontier", (status) => {
+    const unrelated = pkg("wp-a", "Unrelated work", "dispatched");
+    const reviewing = { ...pkg("wp-b", "Review in progress", "dispatched"), review_signal: { status } };
+    const graph = state([unrelated, reviewing]).detail!.execution_graph!;
+
+    expect(executionFrontierProjection(graph).seedIds).toEqual(["wp-b"]);
   });
 });
 

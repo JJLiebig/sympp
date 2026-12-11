@@ -143,9 +143,8 @@ once. If the handoff fails, fix the `error` and retry.
 
 The factory watches each dispatched package's worker, PR, CI, review and merge.
 It moves the package to `ready` and back, and records the merge. Read the board
-and act on each package's `next_action`: `run_launch_line`, `inspect_worker`
-(the worker exited, or sits idle with failures), or `merge_pr` after the diff
-check below.
+and act on actions whose `next_actor` is `orchestrator`, including deadlock,
+convergence and fast-cap decisions. Workers own actions assigned to them.
 
 Pass the PR's `url` to `sync_pr` to attach a PR the factory can't find, such as a
 fork or upstream PR, or to refresh an attached PR on demand.
@@ -164,8 +163,10 @@ doesn't qualify.
 after that, its review still counts. If it changed, review only what changed.
 Never restart a whole review because `main` moved.
 
-Board eligibility confirms the mechanical gates. Before `gh pr merge`, read the
-current PR diff with `gh pr diff` against acceptance, non-goals and recorded
+Board eligibility uses the accepted local Review Suite result for the current
+PR head when review is required, along with the required CI checks.
+Before `gh pr merge`, read the current PR diff with `gh pr diff` against
+acceptance, non-goals and recorded
 decisions. For each material addition to the design, check what failure it
 prevents in the actual deployment and whether deletion or an existing path
 would suffice.
@@ -178,12 +179,23 @@ Unresolved.
 Check DEV only when acceptance needs the running feature. Track production
 rollout separately, outside WorkRequest acceptance, blockers and holds.
 
-Workers settle routine implementation and review fixes and reject invalid
-findings. A finding does not authorize a larger design. Workers bring you any
-fix that would materially change the design before building it. Read the
-finding and affected code, then choose the smallest fix within the contract or
-record an accepted risk within your authority. Settle technical questions
-yourself. Take only unresolved design or authority conflicts to the chief.
+For escalations, read the worker's output or PR review ledger and verify the
+finding against the affected code and actual deployment. Choose the smallest
+fix within the contract or record an accepted risk within your authority.
+Run caller commands with the installed Review Suite on the worker's recorded machine
+(`hc exec --on <machine>` when remote). Decide each deadlocked finding:
+`review.py --id <id> --decide <finding-id> accept|reject --reason "<why>" --by orchestrator`
+(choose one disposition). Accept returns it to the worker for a fix. Reject
+closes it and review advances when ready. Reopen only on new evidence.
+
+Follow the emitted Action at the fast-mode cap; escalate to normal if real
+issues remain. At a convergence pause, challenge the approach and record
+`review.py --id <id> --convergence-decision continue|replan|reslice`
+(choose one). Continue is a one-time allowance; replan or reslice when the
+approach needs to change. Follow the emitted next step and use the installed
+Review Suite recovery procedure if needed.
+Settle technical questions yourself. Take material design changes outside the
+contract or authority conflicts to the chief before approving work.
 
 Own reported flaky or broken tests. Dispatch a separate small package to fix,
 rework or remove the test and keep other work moving. Mention it in the final

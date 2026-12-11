@@ -28,6 +28,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.ReviewStatus do
   @plugin_glob "plugins/cache/review-suite/review-suite/*/scripts/review.py"
   @list_limit 20
   @string_limit 240
+  @comment_states ~w(open replied not_addressed deadlock addressed withdrawn decided_reject)
 
   @type result :: {:ok, map()} | :not_started | :unknown
 
@@ -175,6 +176,9 @@ defmodule SymphonyElixir.SymphonyPlusPlus.ReviewStatus do
       "step" => text(payload["current"]),
       "steps" => list(payload["steps"], ~w(index name state)),
       "round_history" => list(payload["round_history"], ~w(number lane step status outcome findings started_at finished_at)),
+      "comments" => comment_counts(payload["comments"]),
+      "conformance" => text(payload["conformance"]),
+      "deslop_comments" => comment_counts(payload["deslop_comments"]),
       "started_at" => text(payload["started_at"]),
       "round_started_at" => text(payload["round_started_at"]),
       "validation" => validation(payload["validation"]),
@@ -193,6 +197,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.ReviewStatus do
       {_done, "head_changed_after_review"} -> "inspection_needed"
       {true, _status} when base_check? -> "inspection_needed"
       {_done, status} when status in ["stale", "fix-pending", "failed", "invalidated"] -> "failed"
+      {_done, status} when status in ["awaiting_reply", "deadlock", "convergence_pause", "fast_cap"] -> status
       {_done, "done"} -> "passed"
       {true, _status} -> "passed"
       _active -> "in_progress"
@@ -210,6 +215,14 @@ defmodule SymphonyElixir.SymphonyPlusPlus.ReviewStatus do
 
   defp validation(%{} = value), do: value |> Map.take(~w(focused full_suite ci review_green note)) |> Map.new(fn {key, val} -> {key, text(val)} end)
   defp validation(_value), do: nil
+
+  defp comment_counts(%{} = counts) do
+    counts
+    |> Map.take(@comment_states)
+    |> Map.filter(fn {_state, count} -> is_integer(count) and count >= 0 end)
+  end
+
+  defp comment_counts(_value), do: nil
 
   defp list(values, keys) when is_list(values) do
     values

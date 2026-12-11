@@ -57,12 +57,30 @@ parts.
   otherwise on CI. For a PR, wait with `gh pr checks --watch --fail-fast --interval 120`;
   if CI publishes an `Early failure` check, it carries the first failures while the job still runs.
   For other runs, use `gh run watch`.
-- When the assignment gives a Review Suite id and mode, run
-  `review.py --id <id> --mode <mode> --cd <worktree>` once and wait for it.
-  Resume with the same command. Run one review at a time. You are the first
-  filter for findings: fix those that show a real failure of the approved
-  contract in the actual deployment, and reject the rest yourself with a
-  one-line reason. A finding never authorizes a larger design.
+- Run one review at a time. If assigned a Review Suite id, start it once with its frozen brief.
+  To resume an interrupted cycle, run `review.py --id <id> --cd <worktree>`.
+  Wait for numbered findings or the next action. Follow the emitted local review
+  action. Skip unsolicited status, help, list or continue probes.
+  `done: accepted <short-sha>` is sufficient review evidence for handoff.
+- You are the first filter for findings: fix those that show a real failure of the approved contract in the actual deployment, and reject the rest yourself with a one-line reason. A finding never authorizes a larger design.
+  Commit and validate the smallest in-scope fixes. Push only when the task has a remote.
+  In deep mode, wait for both reviewers and follow the emitted Arena action.
+  Reply to every outstanding finding in one call:
+  `review.py reply --id <id> '[[[1,3],"fixed","abc1234","how"],[2,"rejected","why"]]'`.
+  Use an integer for one finding or group IDs that share the same reply. Use
+  seven-character SHAs. Review Suite resumes reviewers and runs any required
+  fresh round, deslop and sign-off before returning the next result.
+- Include applicable `--focused-validation`, `--full-suite` and `--ci` flags
+  in the final reply for the current head. Use `--validation-note` only in the
+  same reply as a caller-approved `--full-suite waived` or `--ci waived`, with
+  the reason; omit it for replies reporting passes only.
+  Use `review.py reply --id <id> '[]'` with those flags if the review is clean
+  or validation finishes later.
+  For local tasks without a PR or remote, ask your parent for any required
+  waivers. Neither a missing remote nor a provider error authorizes a waiver.
+- Send deadlock lines, fast-mode cap or convergence pauses to your parent with
+  evidence and a recommendation. Your parent owns those decisions. Follow the
+  recorded decision or the installed Review Suite recovery procedure as applicable.
 - `main` moving never blocks work. Leave a ready branch alone until merge;
   merge `main` in or rebase only to fix a conflict. If the PR's own diff is
   unchanged after that, its review still counts. If it changed, review only
@@ -85,7 +103,7 @@ Send one message per PR to your parent (the `parent` in
 
 ```text
 WorkPackage: <id, or none>
-PR: <url, or none>   Head: <exact sha>
+PR: <url, or none>   Head: <seven-character short sha>
 What changed:
 Acceptance: <evidence per criterion>
 Checks: <commands, results, tested head, anything not run>

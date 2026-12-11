@@ -17,6 +17,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.DeliveryBoard.Signals do
 
   @request_chunk_size 400
   @string_limit 240
+  @active_review_statuses ~w(in_progress awaiting_reply deadlock convergence_pause fast_cap)
 
   @spec execution_graphs(module(), [WorkRequest.t()], map(), map(), keyword()) :: {:ok, map()} | {:error, term()}
   def execution_graphs(_repo, [], _work_packages_by_request, _deliveries_by_slice_id, _opts), do: {:ok, %{}}
@@ -171,6 +172,9 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.DeliveryBoard.Signals do
       round: observation |> map_value("round") |> integer_value(),
       steps: map_value(observation, "steps"),
       round_history: map_value(observation, "round_history"),
+      comments: map_value(observation, "comments"),
+      conformance: map_value(observation, "conformance"),
+      deslop_comments: map_value(observation, "deslop_comments"),
       started_at: map_value(observation, "started_at"),
       round_started_at: map_value(observation, "round_started_at"),
       observed_at: map_value(observation, "observed_at"),
@@ -276,7 +280,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.DeliveryBoard.Signals do
   defp board_stage(_package, %{status: "merged"} = pr, _review, _delivery),
     do: {"done", pr[:merged_at], pr[:source] || "recorded_pr"}
 
-  defp board_stage(_package, _pr, %{status: "in_progress"} = review, _delivery),
+  defp board_stage(_package, _pr, %{status: status} = review, _delivery) when status in @active_review_statuses,
     do: {"review", review[:round_started_at] || review[:started_at], "provider"}
 
   defp board_stage(%{status: "ready"}, _pr, _review, _delivery), do: {"merge", nil, "recorded_status"}
@@ -365,7 +369,10 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.DeliveryBoard.Signals do
   defp accountable_owner(id), do: %{id: id, source: "work_package"}
 
   defp activity_stage(_work_package, %{key: "pr_closed"}, _review), do: "pr_closed"
-  defp activity_stage(%{status: status}, _operational_state, %{status: "in_progress"}) when status != "ended", do: "reviewing"
+
+  defp activity_stage(%{status: status}, _operational_state, %{status: review_status}) when status != "ended" and review_status in @active_review_statuses,
+    do: "reviewing"
+
   defp activity_stage(%{status: "ready"}, _operational_state, _review), do: "ready"
 
   defp activity_stage(_work_package, operational_state, _review), do: operational_state.key
@@ -395,7 +402,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.DeliveryBoard.Signals do
     do: {"pr_closed", "orchestrator", "close_work_package"}
 
   defp next_activity(work_package, summary, review, worker) do
-    activity = package_activity(work_package, summary, review, worker)
+    activity = review_activity(summary, review) || package_activity(work_package, summary, review, worker)
     blockers = Enum.reject(Map.get(summary, :blockers, []), &(&1.next_action == "wait" and match?(%{"kind" => "work_package"}, &1.target)))
 
     case {blocker_action(blockers), activity} do
@@ -412,21 +419,36 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.DeliveryBoard.Signals do
     Enum.find(~w(replan reclassify wait), fn action -> Enum.any?(blockers, &(&1.next_action == action)) end)
   end
 
+  defp review_activity(%{pr_signal: %{status: pr_status}} = summary, review) when pr_status in ["none", "open"] do
+    unless "review" in (summary[:observation_stale] || []) do
+      case {review[:status], worker_idle?(summary[:worker_terminal])} do
+        {"awaiting_reply", true} -> {"awaiting_reply", "orchestrator", "inspect_worker"}
+        {"awaiting_reply", false} -> {"awaiting_reply", "worker", "reply_to_review"}
+        {"deadlock", _idle} -> {"deadlock", "orchestrator", "resolve_review_deadlock"}
+        {"convergence_pause", _idle} -> {"convergence_pause", "orchestrator", "resolve_review_convergence"}
+        {"fast_cap", _idle} -> {"fast_cap", "orchestrator", "restart_mode"}
+        _other -> nil
+      end
+    end
+  end
+
+  defp review_activity(_summary, _review), do: nil
+
+  # A worker that is idle or has exited can't act on failing CI or findings.
+  defp worker_idle?(terminal), do: match?(%{status: status} when status in ["idle", "finished"], terminal) or match?(%{state: "finished"}, terminal)
+
   defp package_activity(work_package, summary, review, worker) do
     dependency = map_value(summary, "dependency_signal") || %{}
     eligibility = Map.get(summary, :merge_eligibility, %{})
     unmet = Map.get(dependency, :unmet_work_package_ids, [])
     checks_failing? = get_in(summary, [:pr_signal, :checks, :status]) == "failing"
 
-    terminal = Map.get(summary, :worker_terminal)
-
     facts = %{
       dependencies_met?: unmet == [],
       stacked_on: Map.get(summary, :stacked_on, []),
       progress: progress(summary),
       attention?: checks_failing? or review[:status] in ["inspection_needed", "failed"],
-      # A worker that is idle or has exited can't act on failing CI or findings.
-      worker_idle?: match?(%{status: "idle"}, terminal) or match?(%{state: "finished"}, terminal)
+      worker_idle?: worker_idle?(summary[:worker_terminal])
     }
 
     %{action: action, actor: actor} = Lifecycle.next_action(work_package, facts)

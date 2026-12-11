@@ -184,9 +184,9 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkPackageLaunch do
       fix a conflict. If the PR's own diff is unchanged after that, its review still counts. If it changed, review
       only what changed. Never restart a whole review because `main` moved.
     #{review_step(work_package, worktree.worktree_path, assignment)}
-    - Make no sympp MCP calls. Message only your parent terminal: one final handoff with the PR URL, the
-      exact head, check and review results, and remaining risks, plus questions or blockers. Never message
-      any other chief or orchestrator, and never send status or acknowledgements. Keep messages short.
+    - Make no sympp MCP calls. Message only your parent terminal: one final handoff with the PR URL,
+      seven-character head SHA, check and review results, and remaining risks, plus questions or blockers.
+      Never message any other chief or orchestrator, and never send status or acknowledgements. Keep messages short.
     - Follow the worker procedure's decision and escalation rules. Never print or store secrets.
 
     #{delivery_decisions(work_package, decisions)}
@@ -258,10 +258,12 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkPackageLaunch do
       review.py --id #{review_id} --mode #{mode} --cd #{shell_arg(worktree_path)} --review-brief=#{shell_arg(WorkerContext.encode_tool_payload(assignment))}
       ```
 
-      Wait for it to finish; never start it again while it runs. Resume an existing cycle with
-      `review.py --id #{review_id} --cd #{shell_arg(worktree_path)}` without creation flags.
-      A refreshed assignment does not replace an existing frozen brief; follow the installed review
-      procedure for contract changes.\
+      Wait for numbered findings or the next local review action. Never start it again while it runs.
+      `done: accepted <short-sha>` for the current head completes the local review.
+      After committing fixes, reply to all findings in one call:
+      `review.py reply --id #{review_id} '[[[1,3],"fixed","abc1234","how"],[2,"rejected","why"]]'`.
+      Follow the worker procedure for validation flags and caller decisions. For a
+      contract change, follow the installed review procedure to update the frozen brief.\
     """
   end
 
