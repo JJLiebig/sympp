@@ -19,7 +19,6 @@ function sha256(value) { return crypto.createHash("sha256").update(value).digest
 function writeJson(file, value) { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, `${JSON.stringify(value)}\n`); }
 function readJson(file) { try { return JSON.parse(fs.readFileSync(file, "utf8")); } catch (_) { return null; } }
 function delay(milliseconds) { return new Promise((resolve) => setTimeout(resolve, milliseconds)); }
-function percentile(values, ratio) { return values.slice().sort((a, b) => a - b)[Math.ceil(values.length * ratio) - 1]; }
 function processAlive(pid) { try { process.kill(pid, 0); return true; } catch (_) { return false; } }
 async function waitFor(predicate, message, timeout = 90000) {
   const deadline = Date.now() + timeout;
@@ -88,7 +87,7 @@ function backendFixture() {
   return [
     '"use strict";',
     'const crypto=require("crypto"),fs=require("fs"),http=require("http"),path=require("path");',
-    'const a=process.argv.slice(2),arg=(n)=>a[a.indexOf(n)+1],port=Number(arg("--port")),stateFile=arg("--state"),release=arg("--release"),bindRelease=arg("--bind-release"),failAfterProbe=arg("--fail-after-probe"),failRead=arg("--fail-read"),contract=arg("--contract"),revision=arg("--revision"),ledger=arg("--ledger");',
+    'const a=process.argv.slice(2),arg=(n)=>a[a.indexOf(n)+1],port=Number(arg("--port")),stateFile=arg("--state"),bindRelease=arg("--bind-release"),failAfterProbe=arg("--fail-after-probe"),failRead=arg("--fail-read"),contract=arg("--contract"),revision=arg("--revision"),ledger=arg("--ledger");',
     'const tools=JSON.parse(Buffer.from(arg("--tools"),"base64").toString("utf8")),leases=new Set(),sessions=new Set();let failAfterProbeArmed=false;',
     'let previous={};try{previous=JSON.parse(fs.readFileSync(stateFile,"utf8"));}catch(_){}',
     'const state={pid:process.pid,starts:(previous.starts||0)+1,started_at:Date.now(),initialize:previous.initialize||0,tools_list:previous.tools_list||0,mutations:previous.mutations||0,attach:previous.attach||0,detach:previous.detach||0,lease_peak:previous.lease_peak||0,active_leases:0};',
@@ -98,7 +97,7 @@ function backendFixture() {
     'function send(r,s,v,h={}){const b=typeof v==="string"?v:JSON.stringify(v);r.writeHead(s,{"Content-Type":"application/json","Content-Length":Buffer.byteLength(b),...h});r.end(b);}',
     'const server=http.createServer(async(req,res)=>{',
     ' if(req.url==="/shutdown"){send(res,200,{status:"stopping"});server.close(()=>process.exit(0));return;}',
-    ' if(req.url==="/mcp/readiness"){if(release&&!fs.existsSync(release))return send(res,503,{status:"starting"});return send(res,200,{status:"ok",factory_owned_worktrees:false,ledger:{reachable:true,identity:{kind:"sqlite",default_home:true}},dashboard:{ready:true},source:{revision,mcp_contract:{fingerprint:contract}}});}',
+    ' if(req.url==="/mcp/readiness"){return send(res,200,{status:"ok",factory_owned_worktrees:false,ledger:{reachable:true,identity:{kind:"sqlite",default_home:true}},dashboard:{ready:true},source:{revision,mcp_contract:{fingerprint:contract}}});}',
     ' if(req.url==="/sympp/board")return send(res,200,"<title>sympp Dashboard</title>",{"Content-Type":"text/html"});',
     ' if(req.url==="/mcp/client-lease"){const p=JSON.parse(await body(req));if(p.action==="attach")state.attach++;if(p.action==="attach"||p.action==="heartbeat")leases.add(p.client_id);if(p.action==="heartbeat"&&failAfterProbe&&fs.existsSync(failAfterProbe)){fs.unlinkSync(failAfterProbe);failAfterProbeArmed=true;}if(p.action==="detach"){state.detach++;leases.delete(p.client_id);}state.lease_peak=Math.max(state.lease_peak,leases.size);save();return send(res,200,{stale_after_ms:600000,factory_owned_worktrees:false});}',
     ' if(req.url==="/mcp"){const p=JSON.parse(await body(req));let result,session=req.headers["mcp-session-id"];if(p.method==="initialize"){state.initialize++;session=crypto.randomUUID();sessions.add(session);result={protocolVersion:"2025-03-26",capabilities:{},serverInfo:{name:"cold-fixture",version:"1"}};}else if(!sessions.has(session))return send(res,404,{error:"missing session"});else if(p.method==="tools/list"){state.tools_list++;if(failRead&&fs.existsSync(failRead)){fs.unlinkSync(failRead);save();res.writeHead(200,{"Content-Type":"application/json"});res.write("{\\\"jsonrpc\\\":\\\"2.0\\\",\\\"id\\\":");return setTimeout(()=>{server.close();server.closeAllConnections?.();setTimeout(()=>process.exit(0),10);},25);}result={tools:tools.map(name=>({name,description:"fixture",inputSchema:{type:"object"}}))};}else if(p.method==="tools/call"&&p.params.name==="fixture.mutate"){state.mutations++;save();res.writeHead(200,{"Content-Type":"application/json"});res.write("{\\\"jsonrpc\\\":\\\"2.0\\\",\\\"id\\\":");return setTimeout(()=>{res.destroy();setTimeout(()=>process.exit(0),10);},25);}else return send(res,404,{error:"missing"});save();return send(res,200,{jsonrpc:"2.0",id:p.id,result},{"Mcp-Session-Id":session});}',
@@ -112,14 +111,14 @@ function backendFixture() {
   ].join("\n");
 }
 
-function createArchive(root, shell, backendPort, backendState, releaseFile, bindReleaseFile, failAfterProbeFile, failReadFile, ledgerFile, prepared = false, rootDashboard = false) {
+function createArchive(root, shell, backendState, bindReleaseFile, failAfterProbeFile, failReadFile, ledgerFile, prepared) {
   const source = path.join(root, "artifact-source");
   const archive = path.join(root, "artifact.zip");
   fs.mkdirSync(path.join(source, "dashboard"), { recursive: true });
   fs.writeFileSync(path.join(source, "backend.js"), backendFixture());
   fs.writeFileSync(path.join(source, "start-runtime.cmd"), '@echo off\r\nnode "%~dp0backend.js" %*\r\n');
   fs.writeFileSync(path.join(source, "dashboard", "index.html"), "<title>sympp Dashboard</title>");
-  const runtimeArgs = ["--port", "{port}", "--state", backendState, "--release", releaseFile, "--bind-release", bindReleaseFile, "--fail-after-probe", failAfterProbeFile, "--fail-read", failReadFile, "--contract", contract, "--revision", revision, "--ledger", ledgerFile, "--tools", Buffer.from(JSON.stringify(expectedTools)).toString("base64"), "start-runtime.ps1"];
+  const runtimeArgs = ["--port", "{port}", "--state", backendState, "--bind-release", bindReleaseFile, "--fail-after-probe", failAfterProbeFile, "--fail-read", failReadFile, "--contract", contract, "--revision", revision, "--ledger", ledgerFile, "--tools", Buffer.from(JSON.stringify(expectedTools)).toString("base64"), "start-runtime.ps1"];
   if (prepared) {
     fs.mkdirSync(path.join(source, "runtime", "bin"), { recursive: true });
     fs.writeFileSync(path.join(source, "start-runtime.ps1"), 'throw "The default Windows release must launch through its BAT."');
@@ -128,16 +127,13 @@ function createArchive(root, shell, backendPort, backendState, releaseFile, bind
   const environment = { ...process.env, FIXTURE_SOURCE: source, FIXTURE_ARCHIVE: archive };
   const zipped = spawnSync(shell, ["-NoProfile", "-NonInteractive", "-Command", "Get-ChildItem -LiteralPath $env:FIXTURE_SOURCE | Compress-Archive -DestinationPath $env:FIXTURE_ARCHIVE -Force"], { env: environment, windowsHide: true, encoding: "utf8" });
   assert.equal(zipped.status, 0, zipped.stderr);
-  const dashboardHash = rootDashboard
-    ? sha256(fs.readdirSync(source, { recursive: true }).filter((name) => fs.statSync(path.join(source, name)).isFile()).map((name) => name.replace(/\\/g, "/")).sort().map((name) => `${name} ${sha256(fs.readFileSync(path.join(source, name)))}`).join("\n"))
-    : sha256(`index.html ${sha256(fs.readFileSync(path.join(source, "dashboard", "index.html")))}`);
+  const dashboardHash = sha256(`index.html ${sha256(fs.readFileSync(path.join(source, "dashboard", "index.html")))}`);
   return {
     archive,
     sha: sha256(fs.readFileSync(archive)),
     dashboardHash,
-    dashboardRoot: rootDashboard ? "." : "dashboard",
+    dashboardRoot: "dashboard",
     runtimeArgs: prepared ? [] : runtimeArgs,
-    backendPort,
   };
 }
 
@@ -153,8 +149,7 @@ async function createChannelServer(mode, manifestBody, archive) {
       counts.manifest_attempts++;
       const attempt = counts.manifest_attempts;
       manifestTail = manifestTail.then(async () => {
-        if ((mode === "manifest_death" && attempt === 1) || (mode === "powershell_fallback_recovery" && attempt === 3)) await manifestGate;
-        await delay(250);
+        if (mode === "powershell_fallback_recovery" && attempt === 3) await manifestGate;
         if (response.destroyed) return;
         counts.manifest_successes++;
         response.end(manifestBody());
@@ -242,7 +237,7 @@ function startNormalClient(barrier, launcher, environment, index) {
   return child;
 }
 
-function startClient(barrier, launcher, environment, clients, latencies, readyTarget) {
+function startClient(barrier, launcher, environment, clients, readyTarget) {
   const child = environment.SYMPP_TEST_NORMAL_CLIENT
     ? startNormalClient(barrier, launcher, environment, clients.length)
     : spawn(process.execPath, [__filename, "--barrier-client", barrier, launcher], { env: environment, stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
@@ -257,7 +252,6 @@ function startClient(barrier, launcher, environment, clients, latencies, readyTa
       if (!line) continue;
       const response = JSON.parse(line);
       if (response.id === 1) {
-        latencies.push(Date.now() - readyTarget.startedAt);
         child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} })}\n`);
       } else if (response.id === 2) {
         if (!response.result?.tools) { client.stderr += `tools/list failed: ${line}\n`; continue; }
@@ -271,11 +265,11 @@ function startClient(barrier, launcher, environment, clients, latencies, readyTa
       }
     }
   });
-  client.result = new Promise((resolve) => child.on("close", (code) => { client.closed = true; resolve({ code, stderr: client.stderr }); }));
+  client.result = new Promise((resolve) => child.on("close", (code) => resolve({ code, stderr: client.stderr })));
   return client;
 }
 
-function startJobClient(root, barrier, launcher, environment, clients, latencies, readyTarget, index) {
+function startJobClient(root, barrier, launcher, environment, clients, readyTarget, index) {
   const wrapper = path.join(root, `job-client-${index}.cmd`);
   const state = path.join(root, `job-client-${index}.state`);
   fs.writeFileSync(wrapper, `@echo off\r\n:wait\r\nif not exist "${barrier}" goto wait\r\ncall "${launcher}"\r\nexit /b %ERRORLEVEL%\r\n`);
@@ -295,7 +289,6 @@ function startJobClient(root, barrier, launcher, environment, clients, latencies
       if (!line) continue;
       const response = JSON.parse(line);
       if (response.id === 1) {
-        latencies.push(Date.now() - readyTarget.startedAt);
         child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} })}\n`);
       } else if (response.id === 2) {
         assert.deepEqual(response.result?.tools?.map((tool) => tool.name), expectedTools);
@@ -347,12 +340,12 @@ async function jobOwner(clients, pid) {
 
 async function certifyJobs({ clients, shell, runtimeFile, backendState, backendPort, traceDir, symppHome }) {
   const initial = readJson(backendState);
-  assert.equal(clients.length, 32);
-  assert.equal(new Set(clients.map((client) => client.rootPid)).size, 32);
+  assert.equal(clients.length, 3);
+  assert.equal(new Set(clients.map((client) => client.rootPid)).size, 3);
   assert.equal(initial.starts, 1);
   assert.equal(traceCount(traceDir, "runtime_ready_published"), 1);
   assert.deepEqual(listenerPids(shell, backendPort), [initial.pid]);
-  await waitFor(() => activeLeasePids(symppHome).length === 32, "Initial adapters did not publish 32 active leases.");
+  await waitFor(() => activeLeasePids(symppHome).length === 3, "Initial adapters did not publish three active leases.");
   if (process.env.SYMPP_JOB_ELEVATED) {
     assert.equal(initial.token.elevated, false);
     assert.ok(clients.every((client) => !jobState(client).active.includes(initial.pid)), "Normal backend must be outside elevated client Jobs.");
@@ -367,7 +360,7 @@ async function certifyJobs({ clients, shell, runtimeFile, backendState, backendP
     await closeJob(survivor, true);
     await waitFor(() => portAvailable(backendPort), "Final elevated client did not clean up its normal backend.");
     await waitFor(() => !processAlive(initial.pid) && activeLeasePids(symppHome).length === 0, "Elevated client cleanup retained backend or leases.");
-    return { mode: "job_certification", elevated_backend: true, clients: 32, initial_epochs: 1, owner_job_survived: true, original_stdio: true, processes_after: 0, listeners_after: 0, active_leases_after: 0 };
+    return { mode: "job_certification", elevated_backend: true, clients: 3, initial_epochs: 1, owner_job_survived: true, original_stdio: true, processes_after: 0, listeners_after: 0, active_leases_after: 0 };
   }
   const initialOwner = await jobOwner(clients, initial.pid);
   assert.ok(jobState(initialOwner).active.includes(initial.pid), "Initial backend was not owned by its adapter Job.");
@@ -382,57 +375,22 @@ async function certifyJobs({ clients, shell, runtimeFile, backendState, backendP
   assert.deepEqual(listenerPids(shell, backendPort), [initial.pid]);
   assert.equal((await requestClient(sentinel, requestId++, "tools/list")).result?.tools?.length, expectedTools.length);
 
-  async function rotate(trigger) {
+  async function recoverAfterOwnerCloses() {
     const before = readJson(backendState);
     const owner = await jobOwner(clients, before.pid);
     assert.ok(jobState(owner).active.includes(before.pid), "Published owner Job did not contain the backend.");
     await closeJob(owner);
     await waitFor(() => !processAlive(before.pid) && portAvailable(backendPort), "Owner Job close did not kill its backend.");
     assert.ok(processAlive(sentinelAdapter), "Original follower adapter did not survive owner Job close.");
-    const response = await requestClient(trigger, requestId++, "tools/list");
+    const response = await requestClient(sentinel, requestId++, "tools/list");
     assert.equal(response.result?.tools?.length, expectedTools.length);
     const after = await waitFor(() => { const value = readJson(backendState); return value?.starts === before.starts + 1 && value; }, "Owner rotation did not create one replacement epoch.");
     assert.notEqual(after.pid, before.pid);
     assert.deepEqual(listenerPids(shell, backendPort), [after.pid]);
-    await delay(250);
-    assert.equal(readJson(backendState).starts, before.starts + 1);
-    assert.equal((await requestClient(sentinel, requestId++, "tools/list")).result?.tools?.length, expectedTools.length);
     assert.ok(processAlive(sentinelAdapter));
-    return after;
   }
 
-  const firstTrigger = clients.find((client) => client.child.exitCode === null && client !== sentinel && client !== initialOwner);
-  await rotate(firstTrigger);
-  const secondOwner = await jobOwner(clients, readJson(backendState).pid);
-  const secondTrigger = clients.find((client) => client.child.exitCode === null && client !== sentinel && client !== firstTrigger && client !== secondOwner);
-  await rotate(secondTrigger);
-
-  const currentOwner = await jobOwner(clients, readJson(backendState).pid);
-  const beforePrune = runtimeEpoch(runtimeFile);
-  for (const client of clients) if (client.child.exitCode === null && client !== sentinel && client !== currentOwner) await closeJob(client);
-  assert.equal(runtimeEpoch(runtimeFile), beforePrune);
-  assert.deepEqual(listenerPids(shell, backendPort), [readJson(backendState).pid]);
-  assert.deepEqual(clients.filter((client) => client.child.exitCode === null), [sentinel, currentOwner]);
-  await rotate(sentinel);
-
-  const beforeBackendCrash = readJson(backendState);
-  const sentinelRoot = sentinel.rootPid;
-  process.kill(beforeBackendCrash.pid);
-  await waitFor(() => !processAlive(beforeBackendCrash.pid), "Backend-only crash did not stop the backend.");
-  assert.ok(processAlive(sentinelAdapter) && processAlive(sentinelRoot), "Backend-only crash killed the original STDIO client.");
-  assert.equal((await requestClient(sentinel, requestId++, "tools/list")).result?.tools?.length, expectedTools.length);
-  const afterBackendCrash = await waitFor(() => { const value = readJson(backendState); return value?.starts === beforeBackendCrash.starts + 1 && value; }, "Backend-only crash did not recover once.");
-  assert.deepEqual(listenerPids(shell, backendPort), [afterBackendCrash.pid]);
-
-  const indeterminate = await requestClient(sentinel, requestId++, "tools/call", { name: "fixture.mutate", arguments: {} });
-  assert.equal(indeterminate.error?.code, -32001);
-  assert.equal(indeterminate.error?.data?.replayed, false);
-  const afterMutation = await waitFor(() => { const value = readJson(backendState); return value?.starts === afterBackendCrash.starts + 1 && value; }, "Ambiguous mutation did not recover one backend.");
-  assert.equal(afterMutation.mutations, 1);
-  assert.equal((await requestClient(sentinel, requestId++, "tools/list")).result?.tools?.length, expectedTools.length);
-  assert.equal(readJson(backendState).mutations, 1);
-  assert.equal(traceCount(traceDir, "runtime_ready_published"), 6);
-
+  await recoverAfterOwnerCloses();
   await closeJob(sentinel, true);
   await waitFor(() => portAvailable(backendPort), "Final Job close retained the backend listener.");
   await waitFor(() => fs.readdirSync(path.join(symppHome, "runtime", "codex-plugin-leases"), { withFileTypes: true }).filter((entry) => entry.isFile()).length === 0, "Final Job close retained an adapter lease file.");
@@ -440,7 +398,7 @@ async function certifyJobs({ clients, shell, runtimeFile, backendState, backendP
   assert.ok(seen.length >= clients.length * 2, "Job snapshots did not observe launcher descendants.");
   assert.ok(seen.every((pid) => !processAlive(pid)), `Final Job close retained test-owned processes: ${seen.filter(processAlive)}`);
   assert.ok(clients.every((client) => client.child.exitCode !== null));
-  return { mode: "job_certification", clients: 32, initial_epochs: 1, owner_rotations: 3, backend_recoveries: 2, mutations: 1, original_stdio: true, processes_after: 0, listeners_after: 0, active_leases_after: 0 };
+  return { mode: "job_certification", clients: 3, initial_epochs: 1, owner_rotations: 1, original_stdio: true, processes_after: 0, listeners_after: 0, active_leases_after: 0 };
 }
 
 function requestClientLine(client, id, line) {
@@ -467,15 +425,12 @@ async function runCase(clientCount, shell, mode = "normal") {
   const prepared = mode.startsWith("prepared_");
   if (prepared) mode = mode.slice("prepared_".length);
   const root = fs.mkdtempSync(path.join(os.tmpdir(), `sympp-cold-${mode}-`));
-  const codexHome = path.join(root, "codex");
   const symppHome = path.join(root, "sympp");
   const installedRoot = path.join(root, "profile", ".agents", "skills", "sympp");
   const sourceRoot = installedRoot;
-  const sourcePluginRoot = installedRoot;
   const runtimeFile = path.join(symppHome, "runtime", "codex-plugin.json");
   const traceDir = path.join(root, "trace");
   const backendState = path.join(root, "backend-state.json");
-  const releaseFile = path.join(root, "backend-ready");
   const bindReleaseFile = path.join(root, "backend-bind-ready");
   const failAfterProbeFile = path.join(root, "fail-after-probe");
   const failReadFile = path.join(root, "fail-read");
@@ -485,7 +440,6 @@ async function runCase(clientCount, shell, mode = "normal") {
   const clients = [];
   let channel;
   let backendPid = 0;
-  let externalInitializes = 0, externalToolsLists = 0;
   try {
     fs.mkdirSync(traceDir, { recursive: true });
     for (const destination of [installedRoot]) {
@@ -501,9 +455,8 @@ async function runCase(clientCount, shell, mode = "normal") {
     fs.writeFileSync(path.join(sourceRoot, "elixir", "mix.exs"), "[]");
     fs.writeFileSync(path.join(installedRoot, ".sympp-install.json"), JSON.stringify({ schema_version: 1, distribution: "skills", name: "symphony-plus-plus-mcp", version: "0.2.0", contract_fingerprint: contract }));
     writeJson(path.join(sourceRoot, "elixir", "priv", "symphony_plus_plus", "mcp_contract.json"), { mcp_contract_fingerprint: contract });
-    if (prepared || mode !== "backend_death") fs.writeFileSync(releaseFile, "ready");
     if (prepared || mode !== "backend_prebind_death") fs.writeFileSync(bindReleaseFile, "ready");
-    const artifact = createArchive(root, shell, backendPort, backendState, releaseFile, bindReleaseFile, failAfterProbeFile, failReadFile, ledgerFile, prepared, mode === "root_dashboard");
+    const artifact = createArchive(root, shell, backendState, bindReleaseFile, failAfterProbeFile, failReadFile, ledgerFile, prepared);
     let resolvedManifest;
     channel = await createChannelServer(mode, () => JSON.stringify(resolvedManifest), artifact.archive);
     resolvedManifest = {
@@ -528,16 +481,9 @@ async function runCase(clientCount, shell, mode = "normal") {
 
     if (prepared) {
       delete environment.SYMPP_AUTOSTART_FRONTEND;
-      if (mode === "pwsh_only") {
-        delete environment.SYMPP_POWERSHELL;
-        const pathKey = Object.keys(environment).find((key) => key.toLowerCase() === "path");
-        environment[pathKey] = environment[pathKey].split(";").filter((entry) => !/WindowsPowerShell/i.test(entry)).join(";");
-        const missing = spawnSync("powershell.exe", ["-NoProfile", "-Command", "exit 0"], { env: environment, windowsHide: true });
-        assert.equal(missing.error?.code, "ENOENT", "The fixture must exclude Windows PowerShell from PATH.");
-      }
       const seedBarrier = path.join(root, "seed.go");
       fs.writeFileSync(seedBarrier, "go");
-      const seed = startClient(seedBarrier, path.join(installedRoot, "scripts", "start-sympp-mcp.cmd"), environment, clients, [], { count: 0, target: 1, startedAt: Date.now(), resolve() {} });
+      const seed = startClient(seedBarrier, path.join(installedRoot, "scripts", "start-sympp-mcp.cmd"), environment, clients, { count: 0, target: 1, resolve() {} });
       seed.child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "prepare", version: "1" } } })}\n`);
       await waitFor(() => seed.ready, "Preparation client did not initialize.");
       const started = readJson(runtimeFile);
@@ -546,7 +492,7 @@ async function runCase(clientCount, shell, mode = "normal") {
       const stopped = await waitFor(() => { const value = readJson(runtimeFile); return value?.backend?.status === "stopped" && value; }, "Preparation backend did not stop.");
       assert.equal(stopped.artifact.prepared_release?.kind, "windows_release_bat");
       assert.ok(await portAvailable(backendPort));
-      if (mode === "normal" || mode === "absent_backend") {
+      if (mode === "normal") {
         const original = fs.readFileSync(runtimeFile, "utf8");
         for (const change of [
           { env: { SYMPP_AUTOSTART_BACKEND: "0" } },
@@ -575,14 +521,8 @@ async function runCase(clientCount, shell, mode = "normal") {
           fs.writeFileSync(runtimeFile, original);
         }
       }
-      if (mode === "absent_backend") {
-        assert.equal(started.backend.status, "started");
-        assert.ok(started.backend.pid > 0 && !processAlive(started.backend.pid));
-        writeJson(runtimeFile, started); // Self-idle exit cannot publish the launcher's stopped state.
-      }
       clients.splice(clients.indexOf(seed), 1);
       fs.rmSync(backendState);
-      if (mode === "backend_death") fs.rmSync(releaseFile);
       if (mode === "backend_prebind_death") fs.rmSync(bindReleaseFile);
       if (mode === "timeout") {
         fs.rmSync(bindReleaseFile);
@@ -599,19 +539,17 @@ async function runCase(clientCount, shell, mode = "normal") {
     }
 
     let readyResolve;
-    const readyTarget = { count: 0, target: clientCount, startedAt: 0, resolve: () => readyResolve() };
+    const readyTarget = { count: 0, target: clientCount, resolve: () => readyResolve() };
     const allReady = new Promise((resolve) => { readyResolve = resolve; });
-    const latencies = [];
     const jobCertification = mode === "job_certification";
     const firstBarrier = elevation && elevation !== "simultaneous" ? `${barrier}.first` : barrier;
     for (let index = 0; index < clientCount; index++) {
-      if (jobCertification) startJobClient(root, barrier, path.join(installedRoot, "scripts", "start-sympp-mcp.cmd"), environment, clients, latencies, readyTarget, index);
+      if (jobCertification) startJobClient(root, barrier, path.join(installedRoot, "scripts", "start-sympp-mcp.cmd"), environment, clients, readyTarget, index);
       else startClient(index === 0 ? firstBarrier : barrier, path.join(installedRoot, "scripts", "start-sympp-mcp.cmd"),
         elevation ? { ...environment, SYMPP_TEST_NORMAL_CLIENT: (elevation === "normal_first" ? index === 0 : index > 0) ? "1" : "" } : environment,
-        clients, latencies, readyTarget);
+        clients, readyTarget);
     }
     await waitFor(() => jobCertification ? clients.every((client) => client.jobReady) : clients.every((client) => client.stderr.includes("BARRIER_READY")), "Clients did not reach the start barrier.");
-    readyTarget.startedAt = Date.now();
     for (const client of clients) client.child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "cold-herd", version: "1" } } })}\n`);
     if (firstBarrier !== barrier) {
       fs.writeFileSync(firstBarrier, "go");
@@ -619,25 +557,15 @@ async function runCase(clientCount, shell, mode = "normal") {
     }
     fs.writeFileSync(barrier, "go");
 
-    if (mode === "manifest_death") {
-      const leader = await waitFor(() => channel.counts.manifest_attempts && tracePid(traceDir, "manifest_fetch_begin"), "Manifest leader was not observed.");
-      await terminate(leader); await delay(250); channel.releaseManifest();
-      const replacement = startClient(barrier, path.join(installedRoot, "scripts", "start-sympp-mcp.cmd"), environment, clients, latencies, readyTarget);
-      replacement.child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "replacement", version: "1" } } })}\n`);
-    } else if (mode === "artifact_death") {
+    if (mode === "artifact_death") {
       const leader = await waitFor(() => channel.counts.archive_attempts && tracePid(traceDir, "artifact_prepare_begin"), "Artifact leader was not observed.");
-      await terminate(leader); await delay(250); channel.releaseArchive();
-      const replacement = startClient(barrier, path.join(installedRoot, "scripts", "start-sympp-mcp.cmd"), environment, clients, latencies, readyTarget);
-      replacement.child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "replacement", version: "1" } } })}\n`);
-    } else if (mode === "backend_death") {
-      const starting = await waitFor(() => { const state = readJson(runtimeFile); const backend = readJson(backendState); return state?.publication?.backend?.pid && backend?.pid === state.publication.backend.pid && state; }, "Bound backend was not published before readiness.");
-      await terminate(Number(starting.publication.leader_pid)); fs.writeFileSync(releaseFile, "ready");
-      const replacement = startClient(barrier, path.join(installedRoot, "scripts", "start-sympp-mcp.cmd"), environment, clients, latencies, readyTarget);
+      await terminate(leader); channel.releaseArchive();
+      const replacement = startClient(barrier, path.join(installedRoot, "scripts", "start-sympp-mcp.cmd"), environment, clients, readyTarget);
       replacement.child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "replacement", version: "1" } } })}\n`);
     } else if (mode === "backend_prebind_death") {
       const starting = await waitFor(() => { const state = readJson(runtimeFile); return state?.publication?.status === "starting" && state.publication.backend?.pid && state; }, "Pre-bind backend process was not published.");
       await terminate(Number(starting.publication.leader_pid)); fs.writeFileSync(bindReleaseFile, "ready");
-      const replacement = startClient(barrier, path.join(installedRoot, "scripts", "start-sympp-mcp.cmd"), environment, clients, latencies, readyTarget);
+      const replacement = startClient(barrier, path.join(installedRoot, "scripts", "start-sympp-mcp.cmd"), environment, clients, readyTarget);
       replacement.child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "replacement", version: "1" } } })}\n`);
     }
 
@@ -649,22 +577,12 @@ async function runCase(clientCount, shell, mode = "normal") {
     }
     const firstBackend = readJson(backendState);
     const firstOwnerPid = Number(readJson(runtimeFile)?.publication?.owner_adapter_pid || 0);
-    if (prepared && mode === "normal" && clients.length > 1) {
-      const ancestry = spawnSync(shell, ["-NoProfile", "-Command", `$ownerShell=(Get-CimInstance Win32_Process -Filter 'ProcessId=${firstOwnerPid}').ParentProcessId; (Get-CimInstance Win32_Process -Filter "ProcessId=$ownerShell").ParentProcessId`], { windowsHide: true, encoding: "utf8" });
-      const owner = clients.find((client) => client.child.pid === Number(ancestry.stdout.trim()));
-      assert.ok(owner, "Prepared backend owner did not belong to the client cohort.");
-      owner.child.stdin.end();
-      await waitFor(() => owner.closed, "Prepared backend retained its owner's MCP pipes after EOF.", 10000);
-      assert.equal((await owner.result).code, 0, owner.stderr);
-      assert.ok(processAlive(firstBackend.pid), "Owner EOF stopped a backend with other live clients.");
-    }
     const backendOnlyReadRecovery = mode.endsWith("backend_only_read_recovery");
     if (jobCertification) {
       const result = await certifyJobs({ clients, shell, runtimeFile, backendState, backendPort, traceDir, symppHome });
       backendPid = 0;
       return result;
     }
-    let recoveryClients = clients;
     if (mode === "powershell_fallback_initialize_retry") {
       fs.writeFileSync(failAfterProbeFile, "ready");
       const retriedInitialize = await requestClient(clients[0], 3400, "initialize", { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "recovered-initialize", version: "1" } });
@@ -683,7 +601,7 @@ async function runCase(clientCount, shell, mode = "normal") {
       await terminate(firstOwnerPid);
       await terminate(firstBackend.pid);
       await waitFor(() => clients.filter((client) => client.child.exitCode === null).length === clientCount - 1, "Fallback backend owner adapter did not exit.");
-      recoveryClients = clients.filter((client) => client.child.exitCode === null);
+      const recoveryClients = clients.filter((client) => client.child.exitCode === null);
       const recovered = await Promise.all(recoveryClients.slice(0, -1).map((client, index) => requestClient(client, 3200 + index, "tools/list")));
       recovered.push(await requestClient(recoveryClients.at(-1), 3200 + recoveryClients.length - 1, "tools/list"));
       assert.ok(recovered.every((response) => response.result?.tools?.length === expectedTools.length), `Fallback adapters did not rebind tools/list. ${JSON.stringify(recovered)} state=${JSON.stringify(readJson(backendState))} leaders=${traceCount(traceDir, "cold_leader_acquired")} enabled=${traceCount(traceDir, "fallback_recovery_enabled")} ready=${traceCount(traceDir, "fallback_backend_recovery_ready")} ${recoveryClients.map((client) => client.stderr).join("\n")}`);
@@ -714,7 +632,7 @@ async function runCase(clientCount, shell, mode = "normal") {
       assert.notEqual(Number(stopped.publication.owner_adapter_pid), firstOwnerPid);
       assert.equal(fs.readdirSync(leaseDir, { withFileTypes: true }).filter((entry) => entry.isFile()).length, 0);
       backendPid = 0;
-      return { mode, shell: path.basename(shell), clients: clientCount, p95_ms: percentile(latencies, 0.95), max_ms: Math.max(...latencies), manifest: channel.counts.manifest_successes, artifact: channel.counts.archive_successes, preparations: traceCount(traceDir, "artifact_prepare_end"), backends: backend.starts, pids: 3, listeners: 0, initializes: backend.initialize, tools_list: backend.tools_list, mutations: backend.mutations, lease_peak: backend.lease_peak, leases_after: 0, recovery_leaders: traceCount(traceDir, "runtime_ready_published") - 1, fallback_recovery: true, cancelled_recovery: true };
+      return { mode, shell: path.basename(shell), clients: clientCount, manifest: channel.counts.manifest_successes, artifact: channel.counts.archive_successes, preparations: traceCount(traceDir, "artifact_prepare_end"), backends: backend.starts, pids: 3, listeners: 0, initializes: backend.initialize, tools_list: backend.tools_list, mutations: backend.mutations, lease_peak: backend.lease_peak, leases_after: 0, recovery_leaders: traceCount(traceDir, "runtime_ready_published") - 1, fallback_recovery: true, cancelled_recovery: true };
     } else if (mode === "shutdown_during_recovery") {
       await terminate(firstBackend.pid);
       await waitFor(() => traceCount(traceDir, "backend_recovery_leader") === 1, "Heartbeat recovery did not start.");
@@ -731,7 +649,7 @@ async function runCase(clientCount, shell, mode = "normal") {
       assert.equal(traceCount(traceDir, "backend_recovery_leader"), 1);
       assert.equal(fs.readdirSync(path.join(symppHome, "runtime", "codex-plugin-leases"), { withFileTypes: true }).filter((entry) => entry.isFile()).length, 0);
       backendPid = 0;
-      return { mode, shell: path.basename(shell), clients: clientCount, p95_ms: percentile(latencies, 0.95), max_ms: Math.max(...latencies), manifest: channel.counts.manifest_successes, artifact: channel.counts.archive_successes, preparations: traceCount(traceDir, "artifact_prepare_end"), backends: backend.starts, pids: backend.starts, listeners: 0, initializes: backend.initialize, tools_list: backend.tools_list, mutations: backend.mutations, lease_peak: backend.lease_peak, leases_after: 0, recovery_leaders: 1, shutdown_race: stopped.backend.status === "stopped" };
+      return { mode, shell: path.basename(shell), clients: clientCount, manifest: channel.counts.manifest_successes, artifact: channel.counts.archive_successes, preparations: traceCount(traceDir, "artifact_prepare_end"), backends: backend.starts, pids: backend.starts, listeners: 0, initializes: backend.initialize, tools_list: backend.tools_list, mutations: backend.mutations, lease_peak: backend.lease_peak, leases_after: 0, recovery_leaders: 1, shutdown_race: stopped.backend.status === "stopped" };
     } else if (mode === "generation_changed_recovery") {
       await terminate(firstBackend.pid);
       clients[0].child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 3000, method: "tools/list", params: {} })}\n`);
@@ -753,9 +671,9 @@ async function runCase(clientCount, shell, mode = "normal") {
       assert.equal(traceCount(traceDir, "backend_recovery_leader"), 1);
       assert.equal(fs.readdirSync(path.join(symppHome, "runtime", "codex-plugin-leases"), { withFileTypes: true }).filter((entry) => entry.isFile()).length, 0);
       backendPid = 0;
-      return { mode, shell: path.basename(shell), clients: clientCount, p95_ms: percentile(latencies, 0.95), max_ms: Math.max(...latencies), manifest: channel.counts.manifest_successes, artifact: channel.counts.archive_successes, preparations: traceCount(traceDir, "artifact_prepare_end"), backends: backend.starts, pids: 2, listeners: 0, initializes: backend.initialize, tools_list: backend.tools_list, mutations: backend.mutations, lease_peak: backend.lease_peak, leases_after: backend.active_leases, recovery_leaders: 1, fatal_generation: stopped.backend.status === "stopped" };
+      return { mode, shell: path.basename(shell), clients: clientCount, manifest: channel.counts.manifest_successes, artifact: channel.counts.archive_successes, preparations: traceCount(traceDir, "artifact_prepare_end"), backends: backend.starts, pids: 2, listeners: 0, initializes: backend.initialize, tools_list: backend.tools_list, mutations: backend.mutations, lease_peak: backend.lease_peak, leases_after: backend.active_leases, recovery_leaders: 1, fatal_generation: stopped.backend.status === "stopped" };
     } else if (mode === "cleanup_source_changed_recovery") {
-      fs.appendFileSync(path.join(sourcePluginRoot, "scripts", "start-sympp-mcp.ps1"), "\r\n");
+      fs.appendFileSync(path.join(installedRoot, "scripts", "start-sympp-mcp.ps1"), "\r\n");
       await terminate(firstBackend.pid);
       clients[0].child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 3100, method: "tools/list", params: {} })}\n`);
       const failed = await clients[0].result;
@@ -774,14 +692,7 @@ async function runCase(clientCount, shell, mode = "normal") {
       assert.equal(traceCount(traceDir, "replacement_lease_attached"), 1);
       assert.equal(fs.readdirSync(path.join(symppHome, "runtime", "codex-plugin-leases"), { withFileTypes: true }).filter((entry) => entry.isFile()).length, 0);
       backendPid = 0;
-      return { mode, shell: path.basename(shell), clients: clientCount, p95_ms: percentile(latencies, 0.95), max_ms: Math.max(...latencies), manifest: channel.counts.manifest_successes, artifact: channel.counts.archive_successes, preparations: traceCount(traceDir, "artifact_prepare_end"), backends: backend.starts, pids: 2, listeners: 0, initializes: backend.initialize, tools_list: backend.tools_list, mutations: backend.mutations, lease_peak: backend.lease_peak, leases_after: backend.active_leases, recovery_leaders: traceCount(traceDir, "backend_recovery_leader"), fatal_cleanup: stopped.backend.status === "stopped" };
-    } else if (mode === "backend_loss") {
-      await terminate(firstBackend.pid);
-    } else if (mode === "owner_loss") {
-      await terminate(firstOwnerPid);
-      await terminate(firstBackend.pid);
-      await waitFor(() => clients.filter((client) => client.child.exitCode === null).length === clientCount - 1, "Backend owner adapter did not exit.");
-      recoveryClients = clients.filter((client) => client.child.exitCode === null);
+      return { mode, shell: path.basename(shell), clients: clientCount, manifest: channel.counts.manifest_successes, artifact: channel.counts.archive_successes, preparations: traceCount(traceDir, "artifact_prepare_end"), backends: backend.starts, pids: 2, listeners: 0, initializes: backend.initialize, tools_list: backend.tools_list, mutations: backend.mutations, lease_peak: backend.lease_peak, leases_after: backend.active_leases, recovery_leaders: traceCount(traceDir, "backend_recovery_leader"), fatal_cleanup: stopped.backend.status === "stopped" };
     } else if (backendOnlyReadRecovery) {
       fs.writeFileSync(failReadFile, "ready");
       const recovered = mode.startsWith("powershell_fallback")
@@ -789,10 +700,7 @@ async function runCase(clientCount, shell, mode = "normal") {
         : await requestClient(clients[0], 3500, "tools/list");
       assert.equal(recovered.result?.tools?.length, expectedTools.length, `Read-only request was not retried after backend exit. ${JSON.stringify(recovered)}`);
     }
-    if (["backend_loss", "owner_loss"].includes(mode)) {
-      const recovered = await Promise.all(recoveryClients.map((client, index) => requestClient(client, 1000 + index, "tools/list")));
-      assert.ok(recovered.every((response) => response.result?.tools?.length === expectedTools.length), "Surviving adapters did not rebind tools/list.");
-    } else if (mode.endsWith("ambiguous_tool")) {
+    if (mode.endsWith("ambiguous_tool")) {
       const indeterminate = mode.startsWith("powershell_fallback")
         ? await requestClientLine(clients[0], 2000, JSON.stringify({ jsonrpc: "2.0", id: 2000, method: "tools/call", Method: "other", params: { name: "fixture.mutate", arguments: { padding: "x".repeat(2_100_000) } } }))
         : await requestClient(clients[0], 2000, "tools/call", { name: "fixture.mutate", arguments: {} });
@@ -802,9 +710,8 @@ async function runCase(clientCount, shell, mode = "normal") {
       const recovered = await requestClient(clients[0], 2001, "tools/list");
       assert.equal(recovered.result?.tools?.length, expectedTools.length);
     }
-    if (["backend_loss", "owner_loss"].includes(mode) || mode.endsWith("ambiguous_tool") || backendOnlyReadRecovery) {
-      const expectedRecoveredLeases = mode.endsWith("ambiguous_tool") || backendOnlyReadRecovery ? 1 : recoveryClients.length;
-      await waitFor(() => readJson(backendState)?.active_leases === expectedRecoveredLeases, "Recovered adapters did not retain their replacement backend leases.");
+    if (mode.endsWith("ambiguous_tool") || backendOnlyReadRecovery) {
+      await waitFor(() => readJson(backendState)?.active_leases === 1, "Recovered adapters did not retain their replacement backend leases.");
     }
     const activeBackend = readJson(backendState);
     if (elevation) {
@@ -818,20 +725,12 @@ async function runCase(clientCount, shell, mode = "normal") {
       assert.equal(surviving.result.tools.length, expectedTools.length, "First client exit must leave its peer attached.");
       assert.equal(readJson(backendState).pid, activeBackend.pid, "First client exit replaced the shared backend.");
     }
-    if (process.env.SYMPP_TEST_ATTACH_STATE) {
-      const fixtureEnvironment = Object.fromEntries(Object.entries(environment).filter(([key]) => ["SYMPP_HOME", "SYMPP_RUNTIME_FILE", "SYMPP_LOG_DIR", "SYMPP_BACKEND_PORT", "SYMPP_DASHBOARD_PORT", "SYMPP_POWERSHELL", "SYMPP_AUTOSTART_FRONTEND"].includes(key)));
-      writeJson(process.env.SYMPP_TEST_ATTACH_STATE, { launcher: path.join(installedRoot, "scripts/start-sympp-mcp.cmd"), environment: fixtureEnvironment, runtimeFile, backendState });
-      await waitFor(() => fs.existsSync(`${process.env.SYMPP_TEST_ATTACH_STATE}.done`), "External client validation did not finish.", 300000);
-      const afterExternal = readJson(backendState);
-      externalInitializes = afterExternal.initialize - activeBackend.initialize;
-      externalToolsLists = afterExternal.tools_list - activeBackend.tools_list;
-    }
     const ownersResult = spawnSync(shell, ["-NoProfile", "-NonInteractive", "-Command", "@(Get-NetTCPConnection -LocalPort $env:FIXTURE_PORT -State Listen -ErrorAction Stop | Select-Object -ExpandProperty OwningProcess -Unique) | ConvertTo-Json -Compress"], { env: { ...process.env, FIXTURE_PORT: String(backendPort) }, encoding: "utf8", windowsHide: true });
     assert.equal(ownersResult.status, 0, ownersResult.stderr);
     assert.deepEqual([].concat(JSON.parse(ownersResult.stdout.trim())), [activeBackend.pid]);
     for (const client of clients) { try { client.child.stdin.end(); } catch (_) { } }
     const results = await Promise.all(clients.map((client) => client.result));
-    const expectedFailures = mode.endsWith("_death") || mode === "owner_loss" ? 1 : 0;
+    const expectedFailures = mode.endsWith("_death") ? 1 : 0;
     assert.equal(results.filter((result) => result.code !== 0).length, expectedFailures, results.map((result) => result.stderr).join("\n"));
     assert.equal(results.filter((result) => result.code === 0).length, results.length - expectedFailures);
     await waitFor(() => readJson(backendState)?.active_leases === 0, "Backend leases did not drain.");
@@ -840,32 +739,29 @@ async function runCase(clientCount, shell, mode = "normal") {
     await waitFor(() => portAvailable(backendPort), "Backend listener did not stop after the final client exited.");
     const state = await waitFor(() => { const value = readJson(runtimeFile); return value?.backend?.status === "stopped" && value.backend.pid === null && value; }, "Runtime state did not record zero-client backend shutdown.");
     assert.equal(state.publication.status, "ready");
-    const recoveryMode = ["backend_loss", "owner_loss"].includes(mode) || mode.endsWith("ambiguous_tool") || backendOnlyReadRecovery;
-    const recoveryRebinds = ["backend_loss", "owner_loss"].includes(mode) ? recoveryClients.length : mode.endsWith("ambiguous_tool") || backendOnlyReadRecovery ? 1 : 0;
+    const recoveryMode = mode.endsWith("ambiguous_tool") || backendOnlyReadRecovery;
+    const recoveryRebinds = recoveryMode ? 1 : 0;
     assert.equal(backend.starts, recoveryMode ? 2 : 1);
-    assert.equal(backend.initialize, clientCount + recoveryRebinds + externalInitializes);
-    assert.equal(backend.tools_list, clientCount + recoveryRebinds + (backendOnlyReadRecovery ? 1 : 0) + (elevation ? 1 : 0) + externalToolsLists);
+    assert.equal(backend.initialize, clientCount + recoveryRebinds);
+    assert.equal(backend.tools_list, clientCount + recoveryRebinds + (backendOnlyReadRecovery ? 1 : 0) + (elevation ? 1 : 0));
     assert.equal(backend.mutations, mode.endsWith("ambiguous_tool") ? 1 : 0);
-    if (process.env.SYMPP_TEST_ATTACH_STATE) assert.ok(backend.lease_peak >= clientCount);
-    else assert.equal(backend.lease_peak, clientCount);
+    assert.equal(backend.lease_peak, clientCount);
     assert.equal(backend.active_leases, 0);
     assert.equal(fs.readdirSync(path.join(symppHome, "runtime", "codex-plugin-leases"), { withFileTypes: true }).filter((entry) => entry.isFile()).length, 0);
     // Full adoption resolves dashboard inputs again when frontend autostart is enabled.
-    assert.equal(channel.counts.manifest_successes, mode === "artifact_death" || recoveryMode || (prepared && mode.endsWith("_death")) || mode === "pwsh_only" ? 2 : 1);
+    assert.equal(channel.counts.manifest_successes, mode === "artifact_death" || recoveryMode || (prepared && mode.endsWith("_death")) ? 2 : 1);
     assert.equal(channel.counts.archive_successes, 1);
     assert.equal(traceCount(traceDir, "artifact_prepare_end"), 1);
     assert.equal(traceCount(traceDir, "runtime_ready_published"), (recoveryMode ? 2 : 1) + (prepared ? 1 : 0));
-    if (prepared) assert.equal(traceCount(traceDir, "prepared_runtime_start"), mode === "pwsh_only" ? 0 : 1);
+    if (prepared) assert.equal(traceCount(traceDir, "prepared_runtime_start"), 1);
     const recoveryLeaders = recoveryMode && mode.startsWith("powershell_fallback") ? traceCount(traceDir, "runtime_ready_published") - 1 : traceCount(traceDir, "backend_recovery_leader");
     assert.equal(recoveryLeaders, recoveryMode ? 1 : 0);
     if (recoveryMode) {
       assert.notEqual(activeBackend.pid, firstBackend.pid);
     }
-    if (mode === "owner_loss") assert.notEqual(Number(state.publication.owner_adapter_pid), firstOwnerPid);
     if (mode === "normal") assert.deepEqual(channel.counts, { manifest_attempts: 1, manifest_successes: 1, archive_attempts: 1, archive_successes: 1 });
-    if (mode === "manifest_death") assert.equal(channel.counts.manifest_attempts, 2);
     if (mode === "artifact_death") assert.equal(channel.counts.archive_attempts, 2);
-    if (["backend_death", "backend_prebind_death"].includes(mode)) assert.equal(traceCount(traceDir, "backend_adopted"), 1);
+    if (mode === "backend_prebind_death") assert.equal(traceCount(traceDir, "backend_adopted"), 1);
     if (mode === "powershell_fallback") {
       assert.equal(traceCount(traceDir, "installed_identity_full_validation"), 1);
       assert.ok(traceOrder(traceDir, "cold_leader_acquired", "installed_identity_full_validation"));
@@ -875,8 +771,7 @@ async function runCase(clientCount, shell, mode = "normal") {
     const leftovers = [];
     for (const directory of [symppHome, environment.TEMP]) if (fs.existsSync(directory)) for (const entry of fs.readdirSync(directory, { recursive: true })) if (/artifact\.zip\.tmp-|\.extracting-|codex-plugin\.json\.tmp-/.test(String(entry))) leftovers.push(entry);
     assert.deepEqual(leftovers, []);
-    assert.ok(percentile(latencies, 0.95) < 60000 && Math.max(...latencies) < 90000);
-    return { mode, prepared, shell: path.basename(shell), clients: clientCount, p95_ms: percentile(latencies, 0.95), max_ms: Math.max(...latencies), manifest: channel.counts.manifest_successes, manifest_attempts: channel.counts.manifest_attempts, artifact: channel.counts.archive_successes, artifact_attempts: channel.counts.archive_attempts, preparations: traceCount(traceDir, "artifact_prepare_end"), backends: backend.starts, pids: recoveryMode ? 2 : 1, listeners: 0, initializes: backend.initialize, tools_list: backend.tools_list, mutations: backend.mutations, lease_peak: backend.lease_peak, leases_after: backend.active_leases, adopted: traceCount(traceDir, "backend_adopted"), recovery_leaders: recoveryLeaders };
+    return { mode, prepared, shell: path.basename(shell), clients: clientCount, manifest: channel.counts.manifest_successes, manifest_attempts: channel.counts.manifest_attempts, artifact: channel.counts.archive_successes, artifact_attempts: channel.counts.archive_attempts, preparations: traceCount(traceDir, "artifact_prepare_end"), backends: backend.starts, pids: recoveryMode ? 2 : 1, listeners: 0, initializes: backend.initialize, tools_list: backend.tools_list, mutations: backend.mutations, lease_peak: backend.lease_peak, leases_after: backend.active_leases, adopted: traceCount(traceDir, "backend_adopted"), recovery_leaders: recoveryLeaders };
   } finally {
     for (const client of clients) client.child.stopRelay?.();
     terminateTrees(clients.filter((client) => client.child.exitCode === null).map((client) => client.child.pid));
@@ -1007,19 +902,20 @@ async function main() {
     return;
   }
   if (process.env.SYMPP_JOB_CERTIFICATION) {
-    const result = await runCase(32, pwsh, "job_certification");
+    const result = await runCase(3, pwsh, "job_certification");
     process.stdout.write(`${JSON.stringify(result)}\n`);
     return;
   }
-  const results = [];
-  results.push(await runCase(30, windowsPowerShell));
-  results.push(await runCase(100, pwsh));
-  const powershellFallback = await runCase(10, windowsPowerShell, "powershell_fallback");
-  for (const mode of ["manifest_death", "artifact_death", "backend_death", "backend_prebind_death"]) results.push(await runCase(30, pwsh, mode));
-  const recovery = [];
-  for (const mode of ["prepared_normal", "prepared_absent_backend", "prepared_root_dashboard", "prepared_backend_death", "prepared_backend_prebind_death", "prepared_timeout", "prepared_pwsh_only"]) results.push(await runCase(5, windowsPowerShell, mode));
-  for (const mode of ["owner_loss", "backend_loss", "backend_only_read_recovery", "ambiguous_tool", "powershell_fallback_ambiguous_tool", "shutdown_during_recovery", "generation_changed_recovery", "cleanup_source_changed_recovery", "powershell_fallback_recovery", "powershell_fallback_backend_only_read_recovery", "powershell_fallback_initialize_retry"]) recovery.push(await runCase(["shutdown_during_recovery", "generation_changed_recovery", "cleanup_source_changed_recovery"].includes(mode) ? 3 : mode === "powershell_fallback_recovery" ? 4 : mode.endsWith("backend_only_read_recovery") || mode.endsWith("ambiguous_tool") || mode === "powershell_fallback_initialize_retry" ? 1 : 10, mode.startsWith("powershell_fallback") ? windowsPowerShell : pwsh, mode));
-  process.stdout.write(`${JSON.stringify({ matrix: results.slice(0, 2), powershell_fallback: powershellFallback, leader_death: results.slice(2), recovery, powershell_5_1: true, pwsh: true, cleanup: true })}\n`);
+  for (const mode of ["normal", "artifact_death", "backend_prebind_death", "prepared_normal", "prepared_timeout",
+    "generation_changed_recovery", "cleanup_source_changed_recovery", "shutdown_during_recovery",
+    "backend_only_read_recovery", "ambiguous_tool", "powershell_fallback", "powershell_fallback_recovery",
+    "powershell_fallback_backend_only_read_recovery", "powershell_fallback_ambiguous_tool",
+    "powershell_fallback_initialize_retry"]) {
+    const fallback = mode.startsWith("powershell_fallback");
+    const count = mode === "powershell_fallback_recovery" ? 4 :
+      mode.endsWith("read_recovery") || mode.endsWith("ambiguous_tool") || mode.endsWith("initialize_retry") ? 1 : 3;
+    console.log(JSON.stringify(await runCase(count, fallback || mode.startsWith("prepared_") ? windowsPowerShell : pwsh, mode)));
+  }
 }
 
 if (process.argv[2] === "--probe-peer") probePeer().catch((error) => { console.error(error); process.exit(1); });

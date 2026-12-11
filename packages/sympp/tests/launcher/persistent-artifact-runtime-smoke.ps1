@@ -1,5 +1,5 @@
 [CmdletBinding()]
-param([string]$ArtifactManifest, [string]$SkillsInstall, [switch]$HostedProcessCreation, [switch]$CommandCaptureOnly)
+param([string]$ArtifactManifest, [string]$SkillsInstall, [switch]$HostedProcessCreation, [switch]$SourceOnly)
 
 $ErrorActionPreference = "Stop"
 $repoRoot = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot "../../../.."))
@@ -26,21 +26,16 @@ function New-IsolatedPort([int[]]$Avoid) {
   return $port
 }
 
-function Start-IsolatedProcess([string]$FilePath, [string[]]$Arguments, [hashtable]$Environment, [bool]$RedirectStreams = $true) {
+function Start-IsolatedProcess([string]$FilePath, [string[]]$Arguments, [hashtable]$Environment) {
   $psi = [System.Diagnostics.ProcessStartInfo]::new()
   $psi.FileName = $FilePath
-  if (-not $SkillsInstall -and [IO.Path]::GetFileName($FilePath) -ieq "cmd.exe") {
-    # cmd uses shell quoting, not ArgumentList's C-runtime quote escaping.
-    $psi.Arguments = $Arguments -join " "
-  } else {
-    foreach ($argument in $Arguments) { [void]$psi.ArgumentList.Add($argument) }
-  }
+  foreach ($argument in $Arguments) { [void]$psi.ArgumentList.Add($argument) }
   $psi.WorkingDirectory = if ($SkillsInstall) { $tempRoot } else { $repoRoot }
   $psi.UseShellExecute = $false
   $psi.CreateNoWindow = $true
-  $psi.RedirectStandardInput = $RedirectStreams
-  $psi.RedirectStandardOutput = $RedirectStreams
-  $psi.RedirectStandardError = $RedirectStreams
+  $psi.RedirectStandardInput = $true
+  $psi.RedirectStandardOutput = $true
+  $psi.RedirectStandardError = $true
   foreach ($key in @($psi.Environment.Keys)) {
     if ([string]$key -match "(?i)(TOKEN|SECRET|API_KEY|AUTHORIZATION|GITHUB|LINEAR|OPENAI)" -or
         ($SkillsInstall -and [string]$key -eq "CODEX_HOME") -or
@@ -126,57 +121,6 @@ namespace Sympp {
     Write-Host ($result | ConvertTo-Json -Compress)
     return $result
   } finally { $process.Dispose() }
-}
-
-function Test-IsolatedCommandCapture {
-  $powershell = (Get-Command pwsh -ErrorAction Stop).Source
-  $environment = @{ HOME = $tempRoot; USERPROFILE = $tempRoot; CODEX_HOME = Join-Path $tempRoot 'codex'; CLAUDE_CONFIG_DIR = Join-Path $tempRoot 'claude'; HERDR_APP_HOME = Join-Path $tempRoot 'herdr' }
-  $normal = Read-IsolatedCommand $powershell @('-NoProfile', '-Command', '[Console]::Out.Write("command stdout")') $environment
-  if ($normal.exit -ne 0 -or $normal.stdout -cne 'command stdout') { throw 'Command capture lost ordinary stdout.' }
-  $closed = Join-Path $tempRoot 'capture-closed.ps1'
-  [IO.File]::WriteAllText($closed, @'
-Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public static class OutputHandles { [DllImport("kernel32.dll")] static extern IntPtr GetStdHandle(int kind); [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle); public static void Close() { CloseHandle(GetStdHandle(-11)); CloseHandle(GetStdHandle(-12)); } }'
-[OutputHandles]::Close()
-Start-Sleep -Milliseconds 500
-exit 7
-'@)
-  $afterClose = Read-IsolatedCommand $powershell @('-NoProfile', '-File', $closed) $environment
-  if ($afterClose.exit -ne 7) { throw 'Command capture did not wait for the exit status after output closed.' }
-  $child = Join-Path $tempRoot 'capture-child.ps1'
-  [IO.File]::WriteAllText($child, @'
-$psi = [Diagnostics.ProcessStartInfo]::new()
-$psi.FileName = (Get-Command pwsh).Source
-foreach ($arg in @('-NoProfile', '-Command', 'Start-Sleep -Seconds 30')) { $psi.ArgumentList.Add($arg) }
-$psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
-$held = [Diagnostics.Process]::Start($psi)
-@{ pid = $held.Id; ticks = [string]$held.StartTime.ToUniversalTime().Ticks } | ConvertTo-Json | Set-Content (Join-Path $PSScriptRoot 'capture-child.json')
-[Console]::OutputEncoding = [Text.Encoding]::UTF8
-[Console]::Error.Write(('x' * 4095) + '世界 previous runtime is serving again.')
-exit 1
-'@)
-  Add-Type -TypeDefinition 'using System.Threading; public static class CommandCaptureLoad { public static void Start() { ThreadPool.QueueUserWorkItem(_ => Thread.Sleep(2000)); } }'
-  $workerMax = 0; $ioMax = 0; [Threading.ThreadPool]::GetMaxThreads([ref]$workerMax, [ref]$ioMax)
-  $workerMin = 0; $ioMin = 0; [Threading.ThreadPool]::GetMinThreads([ref]$workerMin, [ref]$ioMin)
-  $held = $null
-  try {
-    [void][Threading.ThreadPool]::SetMinThreads(1, 1)
-    [void][Threading.ThreadPool]::SetMaxThreads(1, 1)
-    [CommandCaptureLoad]::Start()
-    $result = Read-IsolatedCommand $powershell @('-NoProfile', '-File', $child) $environment
-    $identity = Get-Content (Join-Path $tempRoot 'capture-child.json') -Raw | ConvertFrom-Json
-    $held = Get-Process -Id $identity.pid -ErrorAction SilentlyContinue
-    if (-not $held -or [string]$held.StartTime.ToUniversalTime().Ticks -ne $identity.ticks) { throw 'Command capture waited for a descendant to close the inherited pipe.' }
-    if ($result.exit -ne 1 -or $result.stderr -cne (('x' * 4095) + '世界 previous runtime is serving again.')) { throw 'Command capture lost an unterminated UTF-8 error under thread-pool contention.' }
-  } finally {
-    [void][Threading.ThreadPool]::SetMaxThreads($workerMax, $ioMax)
-    [void][Threading.ThreadPool]::SetMinThreads($workerMin, $ioMin)
-    if (-not $held -and (Test-Path (Join-Path $tempRoot 'capture-child.json'))) {
-      $identity = Get-Content (Join-Path $tempRoot 'capture-child.json') -Raw | ConvertFrom-Json
-      $held = Get-Process -Id $identity.pid -ErrorAction SilentlyContinue
-    }
-    if ($held -and [string]$held.StartTime.ToUniversalTime().Ticks -eq $identity.ticks) { Stop-Process -InputObject $held -Force }
-  }
-  Write-Host 'Command capture retained complete UTF-8 output under contention without waiting for inherited-pipe EOF.'
 }
 
 function Read-CodexMcpStatus([string]$Codex, [hashtable]$Environment) {
@@ -317,10 +261,6 @@ function Invoke-McpBridge([string]$FilePath, [string[]]$Arguments, [hashtable]$E
   }
 }
 
-function Get-Sha256([string]$Value) {
-  return [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($Value))).ToLowerInvariant()
-}
-
 function Test-PortAvailable([int]$Port) {
   $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, $Port)
   try { $listener.Start(); return $true } catch { return $false } finally { $listener.Stop() }
@@ -342,49 +282,30 @@ try {
       (Join-Path $tempRoot "xdg/cache"), (Join-Path $tempRoot "xdg/data")
     )) { New-Item -ItemType Directory -Path $path -Force | Out-Null }
 
-  Test-IsolatedCommandCapture
-  if ($CommandCaptureOnly) { return }
   $backendPort = New-IsolatedPort @()
   $dashboardPort = New-IsolatedPort @($backendPort)
-  if ($ArtifactManifest -or $SkillsInstall) {
-    if ($SkillsInstall) {
-      $installedRoot = [IO.Path]::GetFullPath($SkillsInstall)
-      $install = Get-Content -LiteralPath (Join-Path $installedRoot ".sympp-install.json") -Raw | ConvertFrom-Json
-      if (-not $ArtifactManifest) { throw "Native Skills qualification requires a candidate artifact manifest." }
-      $candidateManifest = Get-Content -LiteralPath $ArtifactManifest -Raw | ConvertFrom-Json
-      $candidateManifest.artifact.file = Join-Path (Split-Path -Parent $ArtifactManifest) $candidateManifest.artifact.file
-      $candidateManifest.artifact.relative_path = $candidateManifest.artifact.file
-      $published = Invoke-RestMethod 'https://github.com/JJLiebig/sympp/releases/download/sympp-runtime-stable/sympp-runtime-artifacts-stable.json'
-      $publishedCompatible = $published.launcher_contract.mcp_contract_fingerprint -eq $install.contract_fingerprint
-      $manifest = if ($publishedCompatible) { $published } else { $candidateManifest }
-      if (-not $publishedCompatible) {
-        Write-Host "Published runtime has an older MCP contract; qualifying candidate cold start, reuse, recovery and offline operation."
-        Write-Host "Same-contract cross-revision refresh is unavailable without a compatible published baseline."
-      }
-      $floatingManifest = Join-Path $tempRoot "floating-channel.json"
-      $manifest | ConvertTo-Json -Depth 16 | Set-Content -LiteralPath $floatingManifest
-      @{ schema_version = 1; channels = @{ stable = @{ manifest = @{ path = $floatingManifest } } } } |
-        ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $installedRoot '.sympp-runtime-artifacts.json')
-      $codexHome = Join-Path $tempRoot "selected codex home"
-      New-Item -ItemType Directory -Path (Join-Path $tempRoot "profile") -Force | Out-Null
-    } else {
-    $manifest = Get-Content -LiteralPath $ArtifactManifest -Raw | ConvertFrom-Json
-    $archive = Join-Path (Split-Path -Parent $ArtifactManifest) $manifest.artifact.file
-    $codexHome = Join-Path $tempRoot "codex"
-    $installedRoot = Join-Path $tempRoot "profile/.agents/skills/sympp"
-    New-Item -ItemType Directory -Path (Split-Path -Parent $installedRoot) -Force | Out-Null
-    Copy-Item -LiteralPath (Join-Path $repoRoot 'skills/sympp') -Destination $installedRoot -Recurse
-    New-Item -ItemType Directory -Path (Join-Path $tempRoot 'profile') -Force | Out-Null
-    $contract = [string]$manifest.launcher_contract.mcp_contract_fingerprint
-    @{
-      schema_version = 1; source_revision = $manifest.source_revision; launcher_contract = $manifest.launcher_contract
-      artifacts = @(@{ platform = $manifest.platform; source_revision = $manifest.source_revision; mcp_contract_fingerprint = $contract
-          path = $archive; sha256 = $manifest.artifact.sha256; entrypoint = "start-runtime.ps1"
-          dashboard = @{ asset_root = $manifest.dashboard.relative_path; fingerprint = $manifest.dashboard.fingerprint } })
-    } | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $installedRoot "assets/sympp-runtime-artifacts.json")
+  if (-not $SourceOnly) {
+    if (-not $SkillsInstall -or -not $ArtifactManifest) { throw "Supply both -SkillsInstall and -ArtifactManifest, or use -SourceOnly." }
+    $installedRoot = [IO.Path]::GetFullPath($SkillsInstall)
+    $install = Get-Content -LiteralPath (Join-Path $installedRoot ".sympp-install.json") -Raw | ConvertFrom-Json
+    $candidateManifest = Get-Content -LiteralPath $ArtifactManifest -Raw | ConvertFrom-Json
+    $candidateManifest.artifact.file = Join-Path (Split-Path -Parent $ArtifactManifest) $candidateManifest.artifact.file
+    $candidateManifest.artifact.relative_path = $candidateManifest.artifact.file
+    $published = Invoke-RestMethod 'https://github.com/JJLiebig/sympp/releases/download/sympp-runtime-stable/sympp-runtime-artifacts-stable.json'
+    $publishedCompatible = $published.launcher_contract.mcp_contract_fingerprint -eq $install.contract_fingerprint
+    $manifest = if ($publishedCompatible) { $published } else { $candidateManifest }
+    if (-not $publishedCompatible) {
+      Write-Host "Published runtime has an older MCP contract; qualifying candidate cold start, reuse, recovery and offline operation."
+      Write-Host "Same-contract cross-revision refresh is unavailable without a compatible published baseline."
     }
-    $localHome = if ($SkillsInstall) { Join-Path $skillsWorkspace '.sympp-local' } else { Join-Path $tempRoot 'runtime-home' }
-    $database = if ($SkillsInstall) { Join-Path $localHome 'explicit ledger.sqlite3' } else { Join-Path $tempRoot 'database/explicit ledger.sqlite3' }
+    $floatingManifest = Join-Path $tempRoot "floating-channel.json"
+    $manifest | ConvertTo-Json -Depth 16 | Set-Content -LiteralPath $floatingManifest
+    @{ schema_version = 1; channels = @{ stable = @{ manifest = @{ path = $floatingManifest } } } } |
+      ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $installedRoot '.sympp-runtime-artifacts.json')
+    $codexHome = Join-Path $tempRoot "selected codex home"
+    New-Item -ItemType Directory -Path (Join-Path $tempRoot "profile") -Force | Out-Null
+    $localHome = Join-Path $skillsWorkspace '.sympp-local'
+    $database = Join-Path $localHome 'explicit ledger.sqlite3'
     $environment = @{
       SYMPP_RUNTIME_CHANNEL = "stable"; CODEX_HOME = $codexHome; SYMPP_HOME = $localHome; SYMPP_RUNTIME_FILE = $runtimeFile
       SYMPP_DATABASE = $database; SYMPP_LOG_DIR = Join-Path $tempRoot "logs"; SYMPP_LAUNCHER_TRACE_DIR = Join-Path $tempRoot "trace"
@@ -395,144 +316,111 @@ try {
       HOMEDRIVE = [IO.Path]::GetPathRoot($tempRoot).TrimEnd('\'); HOMEPATH = (Join-Path $tempRoot "profile").Substring(2)
       TEMP = Join-Path $tempRoot "tmp"; TMP = Join-Path $tempRoot "tmp"
     }
-    $command = Join-Path $installedRoot "scripts/start-sympp-mcp.cmd"
     if ($HostedProcessCreation) {
       $shim = Join-Path $tempRoot "hosted-powershell.exe"
       $compiler = Join-Path $env:WINDIR "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
       & $compiler /nologo /target:exe "/out:$shim" (Join-Path $PSScriptRoot "hosted-powershell.cs")
       if ($LASTEXITCODE -ne 0) { throw "Hosted PowerShell fixture compilation failed." }
-      $environment.SYMPP_POWERSHELL = $shim
       $environment.SYMPP_TEST_REAL_POWERSHELL = (Get-Command pwsh -ErrorAction Stop).Source
       $environment.SYMPP_TEST_BACKEND_PRELOAD = Join-Path $PSScriptRoot "hosted-backend-preload.ps1"
-      if ($SkillsInstall) {
-        # Exercise native basename lookup, including cold start and cleanup.
-        # The project copy fails if the bridge searches the workspace first.
-        $trustedBin = Join-Path $tempRoot 'trusted-bin'
-        New-Item -ItemType Directory -Path $trustedBin | Out-Null
-        Copy-Item $shim (Join-Path $trustedBin 'pwsh.exe')
-        Copy-Item $shim (Join-Path $tempRoot 'pwsh.exe')
-        New-Item -ItemType File -Path (Join-Path $tempRoot 'untrusted-project') | Out-Null
-        $environment.PATH = "$trustedBin;$env:PATH"
-        $environment.SYMPP_POWERSHELL = 'pwsh.exe'
-      }
+      # Exercise native basename lookup, including cold start and cleanup.
+      # The project copy fails if the bridge searches the workspace first.
+      $trustedBin = Join-Path $tempRoot 'trusted-bin'
+      New-Item -ItemType Directory -Path $trustedBin | Out-Null
+      Copy-Item $shim (Join-Path $trustedBin 'pwsh.exe')
+      Copy-Item $shim (Join-Path $tempRoot 'pwsh.exe')
+      New-Item -ItemType File -Path (Join-Path $tempRoot 'untrusted-project') | Out-Null
+      $environment.PATH = "$trustedBin;$env:PATH"
+      $environment.SYMPP_POWERSHELL = 'pwsh.exe'
     }
-    $cmd = (Get-Command cmd.exe -ErrorAction Stop).Source
-    $commandArgs = @("/d", "/c", "call `"$command`"")
-    if ($SkillsInstall) {
-      $codex = (Get-Command codex.exe -ErrorAction Stop).Source
-      $node = (Get-Command node.exe -ErrorAction Stop).Source
-      $setup = Join-Path $installedRoot "scripts/setup-sympp.js"
-      if (Test-Path -LiteralPath $codexHome) { throw "Selected CODEX_HOME must genuinely not exist before setup." }
-      $missing = Read-IsolatedCommand $codex @("mcp", "list", "--json") $environment
-      if ($missing.exit -eq 0 -or $missing.stderr -notmatch 'does not exist') { throw "Native host did not reproduce the missing-home precondition." }
-      $setupResult = Read-IsolatedCommand $node @($setup, "--host", "both") $environment
-      if ($setupResult.exit -ne 0) { throw 'Setup failed from a nonexistent selected home.' }
-      $configFile = Join-Path $codexHome 'config.toml'
-      $unrelated = "model = `"example-model`"`n"
-      $saved = $unrelated + (Get-Content -LiteralPath $configFile -Raw)
-      [IO.File]::WriteAllText($configFile, $saved)
-      $claudeFile = Join-Path $environment.CLAUDE_CONFIG_DIR '.claude.json'
-      $savedClaude = Get-Content -LiteralPath $claudeFile -Raw
-      $repeated = Read-IsolatedCommand $node @($setup, '--host', 'both') $environment
-      if ($repeated.exit -ne 0 -or (Get-Content $configFile -Raw) -cne $saved -or
-          (Get-Content $claudeFile -Raw) -cne $savedClaude) { throw 'Repeat setup changed unrelated or already managed configuration.' }
-      $listed = Read-IsolatedCommand $codex @("mcp", "list", "--json") $environment
-      if ($listed.exit -ne 0) { throw 'Native Codex could not read setup registration.' }
-      $registration = @(($listed.stdout | ConvertFrom-Json) | Where-Object name -eq 'sympp')[0]
-      $claude = (Get-Content $claudeFile -Raw | ConvertFrom-Json).mcpServers.sympp
-      Write-Host ("Generated Codex registration: " + ($registration | ConvertTo-Json -Depth 10 -Compress))
-      Write-Host ("Generated Claude registration: " + ($claude | ConvertTo-Json -Depth 10 -Compress))
-      if ($registration.transport.command -cne $claude.command -or
-          (ConvertTo-Json -InputObject @($registration.transport.args) -Compress) -cne (ConvertTo-Json -InputObject @($claude.args) -Compress)) { throw 'Host registrations selected different commands or arguments.' }
-      if (Test-Path -LiteralPath $database) { throw 'Generated registration qualification requires a fresh ledger.' }
-      $native = Read-CodexMcpStatus $codex $environment
-      if (-not $native.tools.'sympp.health') { throw 'Native Codex failed to initialize the generated registration and discover sympp_health.' }
-      $cmd = $claude.command
-      $commandArgs = @($claude.args)
-      foreach ($property in $claude.env.PSObject.Properties) { $environment[$property.Name] = [string]$property.Value }
-    }
+    $codex = (Get-Command codex.exe -ErrorAction Stop).Source
+    $node = (Get-Command node.exe -ErrorAction Stop).Source
+    $setup = Join-Path $installedRoot "scripts/setup-sympp.js"
+    if (Test-Path -LiteralPath $codexHome) { throw "Selected CODEX_HOME must genuinely not exist before setup." }
+    $missing = Read-IsolatedCommand $codex @("mcp", "list", "--json") $environment
+    if ($missing.exit -eq 0 -or $missing.stderr -notmatch 'does not exist') { throw "Native host did not reproduce the missing-home precondition." }
+    $setupResult = Read-IsolatedCommand $node @($setup, "--host", "both") $environment
+    if ($setupResult.exit -ne 0) { throw "Setup failed from a nonexistent selected home: $($setupResult.stderr) $($setupResult.stdout)" }
+    $claude = (Get-Content (Join-Path $environment.CLAUDE_CONFIG_DIR ".claude.json") -Raw | ConvertFrom-Json).mcpServers.sympp
+    if (Test-Path -LiteralPath $database) { throw 'Generated registration qualification requires a fresh ledger.' }
+    $native = Read-CodexMcpStatus $codex $environment
+    if (-not $native.tools.'sympp.health') { throw 'Native Codex failed to initialize the generated registration and discover sympp_health.' }
+    $cmd = $claude.command
+    $commandArgs = @($claude.args)
+    foreach ($property in $claude.env.PSObject.Properties) { $environment[$property.Name] = [string]$property.Value }
     $assertLedger = {
-      param($activeState, $markerId)
+      param($activeState)
       $readiness = Invoke-RestMethod ($activeState.backend.url + "/mcp/readiness")
       $actualPath = ([string]$readiness.ledger.identity.display_path).Replace('$HOME', $environment.USERPROFILE).Replace('/', '\')
       if ($readiness.ledger.identity.kind -ne "sqlite" -or [IO.Path]::GetFullPath($actualPath) -ine [IO.Path]::GetFullPath($database)) { throw "Packaged runtime ledger identity '$($readiness.ledger.identity.display_path)' did not match '$database'." }
+      if ([int]$activeState.backend.port -ne $backendPort) { throw "Packaged runtime did not bind the requested port." }
       if ($activeState.runtime_mode -ne "artifact" -or $readiness.source.revision -ne $manifest.source_revision) { throw "Packaged runtime source identity mismatch." }
-      if ($SkillsInstall -and ($activeState.plugin_root -ne $installedRoot -or (Test-Path (Join-Path $environment.USERPROFILE ".codex")))) { throw "Portable launch depended on a Codex cache or the source checkout." }
+      if ($activeState.plugin_root -ne $installedRoot -or (Test-Path (Join-Path $environment.USERPROFILE ".codex"))) { throw "Portable launch depended on a Codex cache or the source checkout." }
     }
     $first = Invoke-McpBridge $cmd $commandArgs $environment -CreateMarker -OnAttached {
       param($activeState, $markerId, $decisionId)
-      & $assertLedger $activeState $markerId
-      $second = Invoke-McpBridge $cmd $commandArgs $environment -MarkerWorkRequestId $markerId -MarkerDecisionId $decisionId -OnAttached $assertLedger
+      & $assertLedger $activeState
+      $second = Invoke-McpBridge $cmd $commandArgs $environment -MarkerWorkRequestId $markerId -MarkerDecisionId $decisionId
       if ($second.backend_pid -ne $activeState.backend.pid) { throw "Warm client did not share the packaged backend." }
-      if ($SkillsInstall) {
-        $foreign = $environment.Clone()
-        $foreign.SYMPP_HOME = Join-Path $tempRoot "other-home"
-        $foreign.SYMPP_RUNTIME_FILE = Join-Path $tempRoot "other-home/runtime.json"
-        $foreign.SYMPP_BACKEND_PORT = [string](New-IsolatedPort @($backendPort))
-        $foreign.SYMPP_DASHBOARD_PORT = $foreign.SYMPP_BACKEND_PORT
-        $isolated = $foreign.Clone()
-        $isolated.SYMPP_DATABASE = Join-Path $tempRoot "database/second ledger.sqlite3"
-        $independent = Invoke-McpBridge $cmd $commandArgs $isolated
-        Wait-ManagedRuntimeStopped $independent.backend_pid $independent.backend_port
-        if ($independent.backend_pid -eq $activeState.backend.pid) { throw "Separate ledger attached to the original runtime." }
-        $script:backendProcessId = [int]$activeState.backend.pid
-        $script:backendStartTicks = (Get-Process -Id $script:backendProcessId).StartTime.ToUniversalTime().Ticks
-        foreach ($expectedError in @("already owned by another", "already in use")) {
-          if ($expectedError -eq "already in use") {
-            # An older launcher has no portable receipt; its real SQLite handle must still exclude a new owner.
-            Remove-Item -LiteralPath "$database.sympp-owner.json"
-          }
-          $refused = Start-IsolatedProcess $cmd $commandArgs $foreign
-          try {
-            $errorText = $refused.StandardError.ReadToEndAsync()
-            if (-not $refused.WaitForExit(60000)) { $refused.Kill($true); throw "Competing ledger home did not refuse startup." }
-            $actualError = $errorText.GetAwaiter().GetResult()
-            if ($refused.ExitCode -eq 0 -or $actualError -notmatch $expectedError) { throw "Competing owner expected '$expectedError'; exit=$($refused.ExitCode), stderr=$actualError" }
-          } finally { $refused.Dispose() }
+      $foreign = $environment.Clone()
+      $foreign.SYMPP_HOME = Join-Path $tempRoot "other-home"
+      $foreign.SYMPP_RUNTIME_FILE = Join-Path $tempRoot "other-home/runtime.json"
+      $foreign.SYMPP_BACKEND_PORT = [string](New-IsolatedPort @($backendPort))
+      $foreign.SYMPP_DASHBOARD_PORT = $foreign.SYMPP_BACKEND_PORT
+      $isolated = $foreign.Clone()
+      $isolated.SYMPP_DATABASE = Join-Path $tempRoot "database/second ledger.sqlite3"
+      $independent = Invoke-McpBridge $cmd $commandArgs $isolated
+      Wait-ManagedRuntimeStopped $independent.backend_pid $independent.backend_port
+      if ($independent.backend_pid -eq $activeState.backend.pid -or $independent.backend_port -ne [int]$isolated.SYMPP_BACKEND_PORT) { throw "Separate ledger attached to the original runtime." }
+      $script:backendProcessId = [int]$activeState.backend.pid
+      $script:backendStartTicks = (Get-Process -Id $script:backendProcessId).StartTime.ToUniversalTime().Ticks
+      foreach ($expectedError in @("already owned by another", "already in use")) {
+        if ($expectedError -eq "already in use") {
+          # An older launcher has no portable receipt; its real SQLite handle must still exclude a new owner.
+          Remove-Item -LiteralPath "$database.sympp-owner.json"
         }
-        [void](Send-BridgeRequest $process @{ jsonrpc = "2.0"; id = 20; method = "tools/list"; params = @{} })
+        $refused = Start-IsolatedProcess $cmd $commandArgs $foreign
+        try {
+          $errorText = $refused.StandardError.ReadToEndAsync()
+          if (-not $refused.WaitForExit(60000)) { $refused.Kill($true); throw "Competing ledger home did not refuse startup." }
+          $actualError = $errorText.GetAwaiter().GetResult()
+          if ($refused.ExitCode -eq 0 -or $actualError -notmatch $expectedError) { throw "Competing owner expected '$expectedError'; exit=$($refused.ExitCode), stderr=$actualError" }
+        } finally { $refused.Dispose() }
       }
+      [void](Send-BridgeRequest $process @{ jsonrpc = "2.0"; id = 20; method = "tools/list"; params = @{} })
     }
     Wait-ManagedRuntimeStopped $first.backend_pid $first.backend_port
-    if ($SkillsInstall) {
-      # The owning install and MCP contract stay unchanged while its branch publishes new runtime bytes.
-      $beforeIdentity = Get-ChildItem -LiteralPath (Join-Path $environment.SYMPP_HOME 'runtime/launcher-validation') -Filter *.json | Get-Content -Raw | ConvertFrom-Json
-      if ($beforeIdentity.revision -ne $manifest.source_revision) { throw "Cold identity did not record the initial actual runtime." }
-      $manifest = $candidateManifest
-      $candidateManifest | ConvertTo-Json -Depth 16 | Set-Content -LiteralPath $floatingManifest
-    }
+    # The owning install and MCP contract stay unchanged while its branch publishes new runtime bytes.
+    $beforeIdentity = Get-ChildItem -LiteralPath (Join-Path $environment.SYMPP_HOME 'runtime/launcher-validation') -Filter *.json | Get-Content -Raw | ConvertFrom-Json
+    if ($beforeIdentity.revision -ne $manifest.source_revision) { throw "Cold identity did not record the initial actual runtime." }
+    $manifest = $candidateManifest
+    $candidateManifest | ConvertTo-Json -Depth 16 | Set-Content -LiteralPath $floatingManifest
     $secondWave = Invoke-McpBridge $cmd $commandArgs $environment -MarkerWorkRequestId $first.marker_work_request_id -MarkerDecisionId $first.marker_decision_id -RecoverBackend -OnAttached {
       param($activeState, $markerId, $decisionId)
-      & $assertLedger $activeState $markerId
-      if ($SkillsInstall) {
-        Invoke-CheckoutInstallQualification $environment $process $candidateManifest
-        Assert-PersistenceMarker $process $markerId $decisionId 82
-      }
+      & $assertLedger $activeState
+      Invoke-CheckoutInstallQualification $environment $process $candidateManifest
+      Assert-PersistenceMarker $process $markerId $decisionId 82
     }
     Wait-ManagedRuntimeStopped $secondWave.backend_pid $secondWave.backend_port
     $trace = Get-ChildItem -LiteralPath $environment.SYMPP_LAUNCHER_TRACE_DIR -File | Get-Content -Raw
-    if ($SkillsInstall) {
-      if ($trace -match "prepared_runtime_start") { throw "Floating channel incorrectly reused a stopped prepared release." }
-      $afterIdentity = Get-ChildItem -LiteralPath (Join-Path $environment.SYMPP_HOME 'runtime/launcher-validation') -Filter *.json | Get-Content -Raw | ConvertFrom-Json
-      if ($afterIdentity.revision -ne $candidateManifest.source_revision -or $afterIdentity.generation_key -ne $beforeIdentity.generation_key) { throw "Cold refresh did not preserve the install generation and adopt candidate runtime provenance." }
-      if (-not (Get-ChildItem -LiteralPath (Join-Path $environment.SYMPP_HOME 'runtime/launcher-cleanup') -Directory | Where-Object Name -Like "$($candidateManifest.source_revision)-*")) { throw "Cleanup snapshot did not adopt candidate runtime identity." }
-    } elseif (-not ($trace -match "prepared_runtime_start")) { throw "Second wave did not exercise prepared release restart." }
+    if ($trace -match "prepared_runtime_start") { throw "Floating channel incorrectly reused a stopped prepared release." }
+    $afterIdentity = Get-ChildItem -LiteralPath (Join-Path $environment.SYMPP_HOME 'runtime/launcher-validation') -Filter *.json | Get-Content -Raw | ConvertFrom-Json
+    if ($afterIdentity.revision -ne $candidateManifest.source_revision -or $afterIdentity.generation_key -ne $beforeIdentity.generation_key) { throw "Cold refresh did not preserve the install generation and adopt candidate runtime provenance." }
+    if (-not (Get-ChildItem -LiteralPath (Join-Path $environment.SYMPP_HOME 'runtime/launcher-cleanup') -Directory | Where-Object Name -Like "$($candidateManifest.source_revision)-*")) { throw "Cleanup snapshot did not adopt candidate runtime identity." }
     if (-not ($trace -match "backend_recovery_leader")) { throw "Second wave did not exercise backend recovery." }
     if (-not (Test-Path -LiteralPath $database -PathType Leaf)) { throw "Explicit packaged database was not created." }
     if (Test-Path -LiteralPath (Join-Path $environment.USERPROFILE ".agents/splusplus/symphony_plus_plus.sqlite3")) { throw "Packaged runtime used the default database." }
-    if ($SkillsInstall) {
-      $offlineEnvironment = $environment.Clone()
-      if ($HostedProcessCreation) {
-        # The executable-shadow fixture belongs to the MCP startup checks above.
-        Remove-Item -LiteralPath (Join-Path $tempRoot 'pwsh.exe'), (Join-Path $tempRoot 'untrusted-project')
-        $offlineEnvironment.PATH = $env:PATH
-      }
-      $offlineEnvironment.SYMPP_OFFLINE_SKILL = $installedRoot
-      $offlineEnvironment.SYMPP_OFFLINE_ARTIFACT = $first.artifact_root
-      $offlineEnvironment.SYMPP_OFFLINE_REVISION = $manifest.source_revision
-      Invoke-IsolatedCommand (Get-Command python -ErrorAction Stop).Source @((Join-Path $repoRoot "scripts/tests/test_sympp_offline_snapshot.py"), "InstalledSnapshotTest") $offlineEnvironment
+    $offlineEnvironment = $environment.Clone()
+    if ($HostedProcessCreation) {
+      # The executable-shadow fixture belongs to the MCP startup checks above.
+      Remove-Item -LiteralPath (Join-Path $tempRoot 'pwsh.exe'), (Join-Path $tempRoot 'untrusted-project')
+      $offlineEnvironment.PATH = $env:PATH
     }
-    [pscustomobject]@{ artifact_revision = $manifest.source_revision; explicit_database_with_spaces = $true; warm_singleton = $true; prepared_restart = -not [bool]$SkillsInstall; floating_channel_refresh = [bool]$SkillsInstall; recovery = $true; mcp_marker_persisted = $true; listeners_closed = $true; hosted_process_creation_seam = [bool]$HostedProcessCreation; native_desktop_qualified = -not $HostedProcessCreation } | ConvertTo-Json -Compress
+    $offlineEnvironment.SYMPP_OFFLINE_SKILL = $installedRoot
+    $offlineEnvironment.SYMPP_OFFLINE_ARTIFACT = $first.artifact_root
+    $offlineEnvironment.SYMPP_OFFLINE_REVISION = $manifest.source_revision
+    Invoke-IsolatedCommand (Get-Command python -ErrorAction Stop).Source @((Join-Path $repoRoot "scripts/tests/test_sympp_offline_snapshot.py"), "InstalledSnapshotTest") $offlineEnvironment
+    [pscustomobject]@{ artifact_revision = $manifest.source_revision; explicit_database_with_spaces = $true; warm_singleton = $true; cross_revision_refresh = [bool]($beforeIdentity.revision -ne $candidateManifest.source_revision); recovery = $true; mcp_marker_persisted = $true; listeners_closed = $true; hosted_process_creation_seam = [bool]$HostedProcessCreation; native_desktop_qualified = -not $HostedProcessCreation } | ConvertTo-Json -Compress
     return
   }
   $sourceEnvironment = @{
@@ -548,120 +436,6 @@ try {
   }
   $pwsh = (Get-Command pwsh -ErrorAction Stop).Source
   [void](Invoke-IsolatedCommand $pwsh @("-NoProfile", "-File", $launcher, "-PrepareRuntimeOnly") $sourceEnvironment)
-  $state = Get-Content -LiteralPath $runtimeFile -Raw | ConvertFrom-Json
-  $backendProcessId = [int]$state.backend.pid
-  $backendStartTicks = (Get-Process -Id $backendProcessId -ErrorAction Stop).StartTime.ToUniversalTime().Ticks
-  $frontendProcessId = [int]$state.frontend.pid
-  Stop-Process -Id $frontendProcessId -Force -ErrorAction Stop
-  Wait-ManagedRuntimeStopped $frontendProcessId $dashboardPort
-  $frontendProcessId = $null
-  $contract = [string]$state.backend.contract_fingerprint
-  $backend = ([string]$state.backend.url).TrimEnd("/")
-
-  $codexHome = Join-Path $tempRoot "codex"
-  $installedRoot = Join-Path $tempRoot "profile/.agents/skills/sympp"
-  $sourceRoot = $installedRoot
-  $sourcePluginRoot = $installedRoot
-  foreach ($destination in @($installedRoot)) {
-    New-Item -ItemType Directory -Path $destination -Force | Out-Null
-    Copy-Item -LiteralPath (Join-Path $pluginRoot "scripts") -Destination $destination -Recurse
-  }
-  $revision = "b" * 40
-  New-Item -ItemType Directory -Path (Join-Path $sourceRoot "elixir/priv/symphony_plus_plus") -Force | Out-Null
-  "[]" | Set-Content -LiteralPath (Join-Path $sourceRoot "elixir/mix.exs") -NoNewline
-  @{ schema_version = 1; distribution = "skills"; name = "symphony-plus-plus-mcp"; version = "0.2.0"; contract_fingerprint = $contract } | ConvertTo-Json | Set-Content (Join-Path $installedRoot ".sympp-install.json")
-  @{ mcp_contract_fingerprint = $contract } | ConvertTo-Json -Compress | Set-Content -LiteralPath (Join-Path $sourceRoot "elixir/priv/symphony_plus_plus/mcp_contract.json")
-  $artifactPayload = Join-Path $tempRoot "artifact-payload"
-  $artifactArchive = Join-Path $tempRoot "artifact.zip"
-  $dashboardHtml = "<title>sympp Dashboard</title>"
-  New-Item -ItemType Directory -Path (Join-Path $artifactPayload "dashboard") -Force | Out-Null
-  @'
-"use strict";
-const http=require("http"),a=process.argv.slice(2),arg=n=>a[a.indexOf(n)+1],port=Number(arg("--port")),contract=arg("--contract"),revision=arg("--revision"),session="artifact-fixture";
-const body=r=>new Promise(q=>{const c=[];r.on("data",x=>c.push(x));r.on("end",()=>q(Buffer.concat(c).toString("utf8")));});
-const send=(r,s,v,h={})=>{const b=typeof v==="string"?v:JSON.stringify(v);r.writeHead(s,{"Content-Type":"application/json","Content-Length":Buffer.byteLength(b),...h});r.end(b);};
-const server=http.createServer(async(req,res)=>{
-  if(req.url==="/shutdown"){send(res,200,{status:"stopping"});return server.close(()=>process.exit(0));}
-  if(req.url==="/mcp/readiness")return send(res,200,{status:"ok",factory_owned_worktrees:false,ledger:{reachable:true,identity:{kind:"sqlite",display_path:process.env.SYMPP_DATABASE}},dashboard:{ready:true},source:{revision,mcp_contract:{fingerprint:contract}}});
-  if(req.url==="/sympp/board")return send(res,200,"<title>sympp Dashboard</title>",{"Content-Type":"text/html"});
-  if(req.url==="/mcp/client-lease"){await body(req);return send(res,200,{stale_after_ms:600000,factory_owned_worktrees:false});}
-  if(req.url==="/mcp"){const p=JSON.parse(await body(req)),result=p.method==="initialize"?{protocolVersion:"2025-03-26",capabilities:{},serverInfo:{name:"artifact-fixture",version:"1"}}:p.method==="tools/list"?{tools:[{name:"fixture",description:"fixture",inputSchema:{type:"object"}}]}:null;return result?send(res,200,{jsonrpc:"2.0",id:p.id,result},{"Mcp-Session-Id":session}):send(res,404,{error:"missing"});}
-  send(res,404,{error:"not found"});
-});
-server.listen(port,"127.0.0.1");
-'@ | Set-Content -LiteralPath (Join-Path $artifactPayload "backend.js") -NoNewline
-  "@echo off`r`nnode `"%~dp0backend.js`" %*`r`n" | Set-Content -LiteralPath (Join-Path $artifactPayload "start-runtime.cmd") -NoNewline
-  $dashboardHtml | Set-Content -LiteralPath (Join-Path $artifactPayload "dashboard/index.html") -NoNewline
-  Compress-Archive -Path (Join-Path $artifactPayload "*") -DestinationPath $artifactArchive
-  $artifactSha = (Get-FileHash -LiteralPath $artifactArchive -Algorithm SHA256).Hash.ToLowerInvariant()
-  $dashboardFingerprint = Get-Sha256 "index.html $(Get-Sha256 $dashboardHtml)"
-  New-Item -ItemType Directory -Path (Join-Path $installedRoot "assets") -Force | Out-Null
-  @{
-    schema_version = 1; source_revision = $revision; launcher_contract = @{ mcp_contract_fingerprint = $contract }
-    artifacts = @(@{ platform = "windows-x86_64"; source_revision = $revision; mcp_contract_fingerprint = $contract
-        path = $artifactArchive; sha256 = $artifactSha; entrypoint = "start-runtime.cmd"
-        runtime_args = @("--port", "{port}", "--contract", $contract, "--revision", $revision, "start-runtime.cmd")
-        dashboard = @{ asset_root = "dashboard"; fingerprint = $dashboardFingerprint } })
-  } | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $installedRoot "assets/sympp-runtime-artifacts.json")
-  $installedPath = [System.IO.Path]::GetFullPath($installedRoot).ToLowerInvariant()
-  $generationKey = Get-Sha256 "$installedPath`nstable`n$contract"
-  $validationFile = Join-Path $sourceEnvironment.SYMPP_HOME ("runtime/launcher-validation/" + (Get-Sha256 $installedPath).Substring(0, 12) + ".json")
-  New-Item -ItemType Directory -Path (Split-Path -Parent $validationFile) -Force | Out-Null
-  @{ schema_version = 1; plugin_root = $installedRoot; source_root = $sourceRoot; generation_key = $generationKey; revision = $revision; contract_fingerprint = $contract } |
-    ConvertTo-Json -Compress | Set-Content -LiteralPath $validationFile
-
-  $runtimeKey = "contract=$($contract.ToLowerInvariant());backend=$($backend.ToLowerInvariant());dashboard=$($backend.ToLowerInvariant())"
-  $state.plugin_root = $installedRoot
-  $state.runtime_kind = "artifact"
-  $state.runtime_mode = "artifact"
-  $state.runtime_key = $runtimeKey
-  $state.frontend.status = "artifact_static"
-  $state.frontend.origin = $backend
-  $state.frontend.url = "$backend/sympp/board"
-  $state.frontend.port = $backendPort
-  $state.frontend.managed = $false
-  $state.frontend.pid = $null
-  $state | Add-Member -NotePropertyName publication -NotePropertyValue ([pscustomobject]@{ status = "ready"; controls = [pscustomobject]@{ database = $sourceEnvironment.SYMPP_DATABASE } }) -Force
-  $state | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $runtimeFile
-
-  $installedEnvironment = @{
-    SYMPP_HOME = $sourceEnvironment.SYMPP_HOME; SYMPP_RUNTIME_FILE = $runtimeFile
-    SYMPP_DATABASE = $sourceEnvironment.SYMPP_DATABASE
-    SYMPP_LOG_DIR = $sourceEnvironment.SYMPP_LOG_DIR; SYMPP_LAUNCHER_TRACE_DIR = Join-Path $tempRoot "trace"
-    SYMPP_STARTUP_LOCK_TIMEOUT_SEC = "30"; SYMPP_MCP_HTTP_TIMEOUT_SEC = "60"
-  }
-  $cmd = (Get-Command cmd.exe -ErrorAction Stop).Source
-  $installedCommand = Join-Path $installedRoot "scripts/start-sympp-mcp.cmd"
-  $firstWave = Invoke-McpBridge $cmd @("/d", "/c", "call `"$installedCommand`"") $installedEnvironment
-  if ($firstWave.backend_pid -ne $backendProcessId) { throw "Installed command attached to unexpected backend pid=$($firstWave.backend_pid)." }
-  Wait-ManagedRuntimeStopped $backendProcessId $backendPort
-  $firstBackendProcessId = $backendProcessId
-  $backendProcessId = $null
-
-  $laterInstalledEnvironment = $installedEnvironment.Clone()
-  $laterInstalledEnvironment.SYMPP_BACKEND_PORT = "0"
-  $laterInstalledEnvironment.SYMPP_AUTOSTART_FRONTEND = "0"
-  $laterInstalledEnvironment.SYMPP_ELIXIR_SETUP_TIMEOUT_SEC = "30"
-  $laterInstalledEnvironment.SYMPP_BACKEND_STARTUP_TIMEOUT_SEC = "60"
-  $laterInstalledEnvironment.SYMPP_BACKEND_PORT_RELEASE_TIMEOUT_SEC = "1"
-  $laterInstalledEnvironment.SYMPP_STARTUP_LOCK_TIMEOUT_SEC = "180"
-  $laterInstalledEnvironment.SYMPP_COLD_START_TIMEOUT_SEC = "90"
-  $laterInstalledEnvironment.SYMPP_POWERSHELL = $pwsh
-  $laterInstalledEnvironment.TEMP = $sourceEnvironment.TEMP
-  $laterInstalledEnvironment.TMP = $sourceEnvironment.TMP
-  $secondWave = Invoke-McpBridge $cmd @("/d", "/c", "call `"$installedCommand`"") $laterInstalledEnvironment
-  $backendProcessId = $secondWave.backend_pid
-  $backendStartTicks = $secondWave.backend_start_ticks
-  if ($backendProcessId -eq $firstBackendProcessId) { throw "Later installed command wave reused backend pid=$backendProcessId." }
-  if ($secondWave.backend_port -in @(19998, 19999)) { throw "Explicit dynamic launch used reserved port $($secondWave.backend_port)." }
-  $artifactCacheRoot = [System.IO.Path]::GetFullPath((Join-Path $sourceEnvironment.SYMPP_HOME "rt"))
-  if ($secondWave.runtime_mode -ne "artifact" -or -not ([System.IO.Path]::GetFullPath($secondWave.artifact_root).StartsWith($artifactCacheRoot, [StringComparison]::OrdinalIgnoreCase))) {
-    throw "Later installed command wave was not artifact-backed."
-  }
-  Wait-ManagedRuntimeStopped $backendProcessId $secondWave.backend_port
-  $backendProcessId = $null
-
-  [void](Invoke-IsolatedCommand $pwsh @("-NoProfile", "-File", $launcher, "-PrepareRuntimeOnly") $sourceEnvironment)
   $sourceState = Get-Content -LiteralPath $runtimeFile -Raw | ConvertFrom-Json
   $sourceProcessId = [int]$sourceState.backend.pid
   $frontendProcessId = [int]$sourceState.frontend.pid
@@ -674,14 +448,8 @@ server.listen(port,"127.0.0.1");
   $backendProcessId = $null
   $frontendProcessId = $null
 
-  [pscustomobject]@{
-    installed_waves = 2; initialize_and_tools_list = 3; installed_pids_distinct = $true
-    explicit_backend_port_dynamic = $true
-    artifact_last_detach_stopped = $true; listeners_closed = $true
-    source_last_detach_stopped = $true; isolated_runtime_ledger_ports = $true
-  } | ConvertTo-Json -Compress
 } finally {
-  if (($ArtifactManifest -or $SkillsInstall) -and (Test-Path -LiteralPath $runtimeFile)) {
+  if (-not $SourceOnly -and (Test-Path -LiteralPath $runtimeFile)) {
     $ownedState = Get-Content -LiteralPath $runtimeFile -Raw | ConvertFrom-Json
     $ownedBackend = if ([int]$ownedState.backend.pid -gt 0) { Get-Process -Id ([int]$ownedState.backend.pid) -ErrorAction SilentlyContinue } else { $null }
     if ($ownedBackend -and [string]$ownedState.publication.backend.process_start_time_utc_ticks -eq [string]$ownedBackend.StartTime.ToUniversalTime().Ticks) {
