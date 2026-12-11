@@ -216,31 +216,38 @@ test('opening the mark takes a recorded chief alone in a space in no topic into 
   }
 });
 
-test('with no chief terminal, opening the mark gives the chief space a plain shell as the chief terminal', async () => {
-  const last = { terminal: 'jj/t1', agent: 'codex', session: '33333333-3333-4333-8333-333333333333', cwd: '/work' };
+test('with no chief terminal, opening the mark gives the chief space a plain shell as the chief terminal, in the topic folder', async () => {
+  // The last chief ran in the home folder; the shell opens in the topic's folder instead.
+  const last = { terminal: 'jj/t1', agent: 'codex', session: '33333333-3333-4333-8333-333333333333', cwd: '/home/me' };
   const terminals = [{ address: 'jj/t1', state: 'finished' }];
   const shared = new Map([[CHIEF_SESSIONS, { kraken: last }], ['desk.topics', { groups: [{ id: 'kraken', name: 'Kraken', spaces: [] }] }]]);
   const launches = [], runs = [];
   useHost({ terminals, shared, runs, notices: [], spaces: [],
     async hc() { return { code: 0 }; },
     async exec(app, [, command, json]) {
-      if (app === 'git') return { code: 0 };
+      if (app === 'git') return { code: 0 }; // the last chief's folder is still there
       const args = JSON.parse(json);
       launches.push([command, args]);
       terminals.push({ address: 'jj/t9', state: 'live', name: args.terminal_name, program: { key: 'shell', shell: true } });
       return { code: 0, stdout: JSON.stringify({ terminal: 'jj/t9', space: 'jj/sp9' }) };
     },
   });
-  cx.work = null;
-  const view = new ChiefStart({ topic: 'kraken', name: 'Kraken' }, null, null, cx);
-  await cx.work;
-  assert.equal(view.phase, 'resuming');
+  const folderOn = ChiefStart.prototype.folderOn;
+  ChiefStart.prototype.folderOn = async (machine) => (machine === 'jj' ? '/work' : null);
+  try {
+    cx.work = null;
+    const view = new ChiefStart({ topic: 'kraken', name: 'Kraken' }, null, null, cx);
+    await cx.work;
+    assert.equal(view.phase, 'resuming');
+  } finally {
+    ChiefStart.prototype.folderOn = folderOn;
+  }
   assert.equal(launches.length, 1);
   const [command, args] = launches[0];
   assert.equal(command, 'space.new');
   assert.equal(args.argv, undefined, 'a shell, no agent');
   assert.equal(args.machine, 'jj');
-  assert.equal(args.folder, '/work', "the last chief's folder");
+  assert.equal(args.folder, '/work', "the topic's folder, not the last chief's");
   assert.deepEqual(shared.get(CHIEF_SESSIONS).kraken, { terminal: 'jj/t9', agent: null, session: null, cwd: '/work', resume: last },
     'idle at once; the last conversation stays resumable, apart from the shell');
   assert.deepEqual(shared.get('sympp.chiefs').kraken, [{ domain: 'Kraken', terminal: 'jj/t9', idle: true }]);

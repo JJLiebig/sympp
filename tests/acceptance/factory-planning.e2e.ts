@@ -70,6 +70,9 @@ test('a clarified request becomes a revised plan and a dispatched package', asyn
   const [wp] = await orchestrator.addPackages([contract('Agreed scope')]);
   expect((await orchestrator.call('read_work_request', { work_request_id: id })).work_request.phase).toBe('planned');
   await orchestrator.call('resolve_ask', { ask_id: ask.id, to: 'answered', answer: 'Ship the agreed behavior.' });
+  await chief.call('edit_plan', { work_request_id: id, ops: [{ op: 'update_request', title: 'Clarified scope', description: 'Ship the agreed behavior.' }] });
+  expect((await orchestrator.call('read_work_request', { work_request_id: id, view: 'request' })).work_request)
+    .toMatchObject({ title: 'Clarified scope', human_description: 'Ship the agreed behavior.' });
   const revision = (await orchestrator.readPackage(id, wp)).revision;
   const update = (title: string) => ({ ops: [{ op: 'update_package', work_package_id: wp, expected_revision: revision, patch: { title } }] });
   const updated = await orchestrator.call('edit_plan', update('Refined agreed scope'));
