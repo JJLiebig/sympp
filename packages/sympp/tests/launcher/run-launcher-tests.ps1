@@ -406,6 +406,29 @@ try {
 }
 Assert-True (-not (Test-BridgeLeaseActive $liveLease @{})) "Missing process must be stale"
 
+& {
+  $leaseRoot = Join-Path ([IO.Path]::GetTempPath()) ("sympp-lease-" + [guid]::NewGuid().ToString("N"))
+  $leaseRuntime = Join-Path $leaseRoot "runtime.json"
+  $plan = [pscustomobject]@{ managed = $false; status = "external_loopback" }
+  $observation = @{ removedWhileOpen = $false }
+  try {
+    $leasePath = New-BridgeLease $leaseRuntime $plan $plan "lease-sharing"
+    function ConvertFrom-Json {
+      param([Parameter(ValueFromPipeline = $true)]$InputObject)
+      process {
+        # The production reader still holds its Windows file handle during conversion.
+        Remove-BridgeLease $leasePath
+        $observation.removedWhileOpen = -not [IO.File]::Exists($leasePath)
+        Microsoft.PowerShell.Utility\ConvertFrom-Json -InputObject $InputObject
+      }
+    }
+    $null = Get-ActiveBridgeLeases $leaseRuntime
+    Assert-True $observation.removedWhileOpen "A concurrent detach must remove a lease while its reader is open."
+  } finally {
+    Remove-Item -LiteralPath $leaseRoot -Recurse -Force -ErrorAction SilentlyContinue
+  }
+}
+
 & (Get-Command node.exe -ErrorAction Stop).Source (Join-Path $PSScriptRoot "node-bridge-burst.js")
 $nodeExitCode = $LASTEXITCODE
 Assert-True ($nodeExitCode -eq 0) "Concurrent Node bridge admission must pass"

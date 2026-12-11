@@ -123,7 +123,7 @@ namespace Sympp {
   } finally { $process.Dispose() }
 }
 
-function Read-CodexMcpStatus([string]$Codex, [hashtable]$Environment) {
+function Assert-CodexRuntime([string]$Codex, [hashtable]$Environment, [scriptblock]$AssertRuntime) {
   # The actual native host loads setup's TOML and creates the MCP process.
   # No model turn, credentials, or command-line rewriting.
   $arguments = @("app-server")
@@ -150,7 +150,9 @@ function Read-CodexMcpStatus([string]$Codex, [hashtable]$Environment) {
     }
     $server = @($response.result.data | Where-Object name -eq 'sympp')[0]
     Write-Host ("Native Codex MCP status: " + (@{ name = $server.name; server_info = $server.serverInfo; tools_count = @($server.tools.PSObject.Properties).Count; tools_error = $server.toolsError; health_discovered = [bool]$server.tools.'sympp.health' } | ConvertTo-Json -Depth 6 -Compress))
-    return $server
+    if (-not $server.tools.'sympp.health') { throw 'Native Codex failed to initialize the generated registration and discover sympp_health.' }
+    $state = Get-Content -LiteralPath $Environment.SYMPP_RUNTIME_FILE -Raw | ConvertFrom-Json
+    & $AssertRuntime $state
   } finally {
     $process.StandardInput.Close()
     if (-not $process.WaitForExit(30000)) { $process.Kill($true); $process.WaitForExit() }
@@ -342,21 +344,20 @@ try {
     $setupResult = Read-IsolatedCommand $node @($setup, "--host", "both") $environment
     if ($setupResult.exit -ne 0) { throw "Setup failed from a nonexistent selected home: $($setupResult.stderr) $($setupResult.stdout)" }
     $claude = (Get-Content (Join-Path $environment.CLAUDE_CONFIG_DIR ".claude.json") -Raw | ConvertFrom-Json).mcpServers.sympp
-    if (Test-Path -LiteralPath $database) { throw 'Generated registration qualification requires a fresh ledger.' }
-    $native = Read-CodexMcpStatus $codex $environment
-    if (-not $native.tools.'sympp.health') { throw 'Native Codex failed to initialize the generated registration and discover sympp_health.' }
-    $cmd = $claude.command
-    $commandArgs = @($claude.args)
-    foreach ($property in $claude.env.PSObject.Properties) { $environment[$property.Name] = [string]$property.Value }
     $assertLedger = {
       param($activeState)
-      $readiness = Invoke-RestMethod ($activeState.backend.url + "/mcp/readiness")
+      $readiness = Invoke-RestMethod "http://127.0.0.1:$backendPort/mcp/readiness"
       $actualPath = ([string]$readiness.ledger.identity.display_path).Replace('$HOME', $environment.USERPROFILE).Replace('/', '\')
       if ($readiness.ledger.identity.kind -ne "sqlite" -or [IO.Path]::GetFullPath($actualPath) -ine [IO.Path]::GetFullPath($database)) { throw "Packaged runtime ledger identity '$($readiness.ledger.identity.display_path)' did not match '$database'." }
       if ([int]$activeState.backend.port -ne $backendPort) { throw "Packaged runtime did not bind the requested port." }
       if ($activeState.runtime_mode -ne "artifact" -or $readiness.source.revision -ne $manifest.source_revision) { throw "Packaged runtime source identity mismatch." }
       if ($activeState.plugin_root -ne $installedRoot -or (Test-Path (Join-Path $environment.USERPROFILE ".codex"))) { throw "Portable launch depended on a Codex cache or the source checkout." }
     }
+    if (Test-Path -LiteralPath $database) { throw 'Generated registration qualification requires a fresh ledger.' }
+    Assert-CodexRuntime $codex $environment $assertLedger
+    $cmd = $claude.command
+    $commandArgs = @($claude.args)
+    foreach ($property in $claude.env.PSObject.Properties) { $environment[$property.Name] = [string]$property.Value }
     $first = Invoke-McpBridge $cmd $commandArgs $environment -CreateMarker -OnAttached {
       param($activeState, $markerId, $decisionId)
       & $assertLedger $activeState
@@ -368,10 +369,13 @@ try {
       $foreign.SYMPP_BACKEND_PORT = [string](New-IsolatedPort @($backendPort))
       $foreign.SYMPP_DASHBOARD_PORT = $foreign.SYMPP_BACKEND_PORT
       $isolated = $foreign.Clone()
+      $isolated.SYMPP_BACKEND_PORT = "0"
+      $isolated.SYMPP_DASHBOARD_PORT = "0"
       $isolated.SYMPP_DATABASE = Join-Path $tempRoot "database/second ledger.sqlite3"
       $independent = Invoke-McpBridge $cmd $commandArgs $isolated
       Wait-ManagedRuntimeStopped $independent.backend_pid $independent.backend_port
-      if ($independent.backend_pid -eq $activeState.backend.pid -or $independent.backend_port -ne [int]$isolated.SYMPP_BACKEND_PORT) { throw "Separate ledger attached to the original runtime." }
+      if ($independent.backend_pid -eq $activeState.backend.pid -or $independent.backend_port -eq $backendPort) { throw "Separate ledger attached to the original runtime." }
+      if ($independent.backend_port -le 0 -or $independent.backend_port -in @(19998, 19999)) { throw "Port zero did not start an ephemeral listener." }
       $script:backendProcessId = [int]$activeState.backend.pid
       $script:backendStartTicks = (Get-Process -Id $script:backendProcessId).StartTime.ToUniversalTime().Ticks
       foreach ($expectedError in @("already owned by another", "already in use")) {

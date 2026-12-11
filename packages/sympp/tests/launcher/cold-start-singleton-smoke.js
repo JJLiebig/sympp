@@ -140,9 +140,8 @@ function createArchive(root, shell, backendState, bindReleaseFile, failAfterProb
 async function createChannelServer(mode, manifestBody, archive) {
   const counts = { manifest_attempts: 0, manifest_successes: 0, archive_attempts: 0, archive_successes: 0 };
   let releaseManifest;
-  let releaseArchive;
+  let firstArchiveClosed = false;
   const manifestGate = new Promise((resolve) => { releaseManifest = resolve; });
-  const archiveGate = new Promise((resolve) => { releaseArchive = resolve; });
   let manifestTail = Promise.resolve();
   const server = http.createServer((request, response) => {
     if (request.url === "/manifest.json") {
@@ -158,19 +157,18 @@ async function createChannelServer(mode, manifestBody, archive) {
     }
     if (request.url === "/artifact.zip") {
       counts.archive_attempts++;
-      const attempt = counts.archive_attempts;
-      (async () => {
-        if (mode === "artifact_death" && attempt === 1) await archiveGate;
-        if (response.destroyed) return;
-        counts.archive_successes++;
-        response.end(fs.readFileSync(archive));
-      })();
+      if (mode === "artifact_death" && counts.archive_attempts === 1) {
+        response.once("close", () => { firstArchiveClosed = true; });
+        return;
+      }
+      counts.archive_successes++;
+      response.end(fs.readFileSync(archive));
       return;
     }
     response.writeHead(404).end();
   });
   await new Promise((resolve, reject) => { server.once("error", reject); server.listen(0, "127.0.0.1", resolve); });
-  return { server, counts, origin: `http://127.0.0.1:${server.address().port}`, releaseManifest, releaseArchive };
+  return { server, counts, origin: `http://127.0.0.1:${server.address().port}`, releaseManifest, firstArchiveClosed: () => firstArchiveClosed };
 }
 
 function tracePid(traceDir, event) {
@@ -559,7 +557,8 @@ async function runCase(clientCount, shell, mode = "normal") {
 
     if (mode === "artifact_death") {
       const leader = await waitFor(() => channel.counts.archive_attempts && tracePid(traceDir, "artifact_prepare_begin"), "Artifact leader was not observed.");
-      await terminate(leader); channel.releaseArchive();
+      await terminate(leader);
+      await waitFor(channel.firstArchiveClosed, "Interrupted archive request did not close.");
       const replacement = startClient(barrier, path.join(installedRoot, "scripts", "start-sympp-mcp.cmd"), environment, clients, readyTarget);
       replacement.child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "replacement", version: "1" } } })}\n`);
     } else if (mode === "backend_prebind_death") {
