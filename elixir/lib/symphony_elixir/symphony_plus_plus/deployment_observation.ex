@@ -101,17 +101,18 @@ defmodule SymphonyElixir.SymphonyPlusPlus.DeploymentObservation do
   end
 
   defp observe(request, packages, repo, workflow, state) do
-    revisions = packages |> Enum.filter(&(outcome(&1) == "pr_merged")) |> Enum.map(&value(value(&1, :delivery), :merge_commit_sha))
+    delivered_or_unresolved = Enum.reject(packages, &(outcome(&1) in ["skipped", "abandoned"]))
+    revisions = delivered_or_unresolved |> Enum.filter(&(outcome(&1) == "pr_merged")) |> Enum.map(&value(value(&1, :delivery), :merge_commit_sha))
 
     cond do
-      packages != [] and Enum.all?(packages, &(outcome(&1) == "completed_no_pr")) ->
+      packages != [] and Enum.all?(delivered_or_unresolved, &(outcome(&1) == "completed_no_pr")) ->
         {nil, state}
 
       is_nil(request.completed_at) ->
         {pending(workflow, "unfinished"), state}
 
       revisions == [] or Enum.any?(revisions, &(not sha?(&1))) or
-          Enum.any?(packages, &(outcome(&1) not in ["pr_merged", "completed_no_pr"])) ->
+          Enum.any?(delivered_or_unresolved, &(outcome(&1) not in ["pr_merged", "completed_no_pr"])) ->
         {pending(workflow, "missing_merge_evidence"), state}
 
       true ->

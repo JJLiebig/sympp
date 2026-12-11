@@ -366,9 +366,8 @@ export async function blockerActive(client: Client, wp: string) {
   return detail.blockers.some((blocker: any) => blocker.active);
 }
 
-// Only superseded and skipped can end a planned package, so other outcomes
-// dispatch it first; dispatching an already dispatched package replays and
-// leaves it as it is.
+// Exercise closeout after dispatch in delivery fixtures, except when replacing
+// a package. Dispatching an already dispatched package replays its dispatch.
 export async function close(client: Client, wp: string, outcome = 'completed_no_pr', args: object = { evidence: 'The orchestrator accepted the investigation findings; no code change was needed.' }) {
   if (outcome !== 'superseded') await client.tool('dispatch_work_package', { work_package_id: wp });
   return client.call('close_work_package', { work_package_id: wp, outcome, ...args });

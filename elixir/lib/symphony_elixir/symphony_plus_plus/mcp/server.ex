@@ -18,6 +18,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.Server do
       tool_arguments: 2
     ]
 
+  alias SymphonyElixir.SymphonyPlusPlus.DashboardPubSub
   alias SymphonyElixir.SymphonyPlusPlus.HerdrCore
 
   alias SymphonyElixir.SymphonyPlusPlus.MCP.{
@@ -41,9 +42,12 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.Server do
   }
 
   alias SymphonyElixir.SymphonyPlusPlus.OfflineSandbox
+  alias SymphonyElixir.SymphonyPlusPlus.OperatorAudit
   alias SymphonyElixir.SymphonyPlusPlus.Ownership
   alias SymphonyElixir.SymphonyPlusPlus.Ownership.Terminal
   alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.Repository, as: WorkPackageRepository
+  alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorktreeCleanupQueue
+  alias SymphonyElixir.SymphonyPlusPlus.WorkRequests.Completion
   alias SymphonyElixir.SymphonyPlusPlus.WorkRequests.OperatorReport
   alias SymphonyElixir.SymphonyPlusPlus.WorkRequests.Phase
   alias SymphonyElixir.SymphonyPlusPlus.WorkRequests.Service, as: WorkRequestService
@@ -430,13 +434,30 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.Server do
   defp run("set_blocker", arguments, terminal, %__MODULE__{config: config}),
     do: BlockerTools.call("set_blocker", config, terminal, arguments)
 
-  defp run("complete_work_request" = tool, %{"work_request_id" => id}, %Terminal{} = terminal, %__MODULE__{config: config}) do
-    case WorkRequestService.complete(config.repo, String.trim(id), terminal) do
-      {:ok, work_request} -> {:ok, ToolResult.receipt_result(%{"work_request_id" => work_request.id, "phase" => "done"})}
-      {:error, :not_found} -> not_found_error(tool)
-      {:error, :work_request_archived} -> archived_error(tool)
-      {:error, :work_request_owner_required} -> completion_owner_error(tool)
-      {:error, _reason} -> service_error(tool)
+  defp run("complete_work_request" = tool, %{"work_request_id" => id} = arguments, %Terminal{} = terminal, %__MODULE__{config: config}) do
+    id = String.trim(id)
+
+    case complete_work_request(config.repo, id, terminal, Map.fetch(arguments, "then")) do
+      {:ok, phase} ->
+        {:ok, ToolResult.receipt_result(%{"work_request_id" => id, "phase" => phase})}
+
+      {:error, :chief_only} ->
+        {:error, -32_003, "Only chiefs can archive or delete a WorkRequest.", %{"tool" => tool, "reason" => "chief_only"}}
+
+      {:error, :invalid_completion_action} ->
+        {:error, -32_602, "Invalid params: then must be archive or delete.", %{"tool" => tool, "reason" => "invalid_completion_action"}}
+
+      {:error, :not_found} ->
+        not_found_error(tool)
+
+      {:error, :work_request_archived} ->
+        archived_error(tool)
+
+      {:error, :work_request_owner_required} ->
+        completion_owner_error(tool)
+
+      {:error, _reason} ->
+        service_error(tool)
     end
   end
 
@@ -578,6 +599,49 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.Server do
       :ok -> :ok
       {:error, _reason} -> service_error(resource)
     end
+  end
+
+  defp complete_work_request(repo, id, terminal, :error) do
+    with {:ok, _request} <- WorkRequestService.complete(repo, id, terminal) do
+      WorktreeCleanupQueue.wake()
+      {:ok, "done"}
+    end
+  end
+
+  defp complete_work_request(repo, id, %Terminal{role: "chief"} = terminal, {:ok, action}) when action in ["archive", "delete"] do
+    result =
+      repo.transact(fn ->
+        with :ok <- complete_before_followup(repo, id, terminal),
+             {:ok, phase} <- complete_then(repo, id, action),
+             {:ok, _audit} <- OperatorAudit.append_completion(repo, id, terminal, action) do
+          {:ok, phase}
+        end
+      end)
+
+    with {:ok, _phase} <- result do
+      DashboardPubSub.broadcast_changed()
+      WorktreeCleanupQueue.wake()
+    end
+
+    result
+  end
+
+  defp complete_work_request(_repo, _id, %Terminal{role: "chief"}, {:ok, _action}), do: {:error, :invalid_completion_action}
+  defp complete_work_request(_repo, _id, _terminal, {:ok, _action}), do: {:error, :chief_only}
+
+  defp complete_before_followup(repo, id, terminal) do
+    case repo.get(WorkRequest, id) do
+      %WorkRequest{archived_at: %DateTime{}} -> :ok
+      _ -> with {:ok, _request} <- Completion.complete(repo, id, terminal), do: :ok
+    end
+  end
+
+  defp complete_then(repo, id, "archive") do
+    with {:ok, _request} <- Completion.archive(repo, id), do: {:ok, "archived"}
+  end
+
+  defp complete_then(repo, id, "delete") do
+    with {:ok, _id} <- Completion.delete(repo, id), do: {:ok, "deleted"}
   end
 
   defp archived_error(tool), do: ErrorDetails.lifecycle_error(tool, :work_request_archived, %{"state" => "archived"})

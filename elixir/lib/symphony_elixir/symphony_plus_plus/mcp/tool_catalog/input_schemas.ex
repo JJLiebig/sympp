@@ -49,7 +49,12 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.ToolCatalog.InputSchemas do
     )
   end
 
-  defp tool_schema(name) when name in ["complete_work_request", "release_work_request"] do
+  defp tool_schema("complete_work_request") do
+    schema(%{"work_request_id" => string_schema(), "then" => string_enum_schema(["archive", "delete"])}, ["work_request_id"])
+    |> Map.put("additionalProperties", true)
+  end
+
+  defp tool_schema("release_work_request") do
     schema(%{"work_request_id" => string_schema()}, ["work_request_id"])
     |> Map.put("additionalProperties", true)
   end
@@ -125,7 +130,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.ToolCatalog.InputSchemas do
       %{
         "work_package_id" => string_schema(),
         "outcome" => string_enum_schema(WorkPackageDelivery.close_outcomes()),
-        "evidence" => markdown_string_schema("How the work was delivered without a PR. Required for completed_no_pr."),
+        "evidence" => markdown_string_schema("How the work was delivered without a factory-tracked PR. Required for completed_no_pr."),
         "successor_work_package_id" => described_string_schema("The package that replaces this one. Required for superseded."),
         "rationale" => markdown_string_schema("Why it was superseded or abandoned. Required for both."),
         "idempotency_key" => described_string_schema("Optional key for a deliberate replay; defaults to the package and outcome.")

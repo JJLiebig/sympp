@@ -117,7 +117,9 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.ToolCatalog do
   defp description("create_work_request"),
     do: "Create an unowned WorkRequest. An orchestrator takes ownership on its first owner-gated write. default_review_mode sets the review mode dispatch uses when a call names none."
 
-  defp description("complete_work_request"), do: "Mark a WorkRequest done. Any chief or its owning orchestrator can complete it."
+  defp description("complete_work_request"),
+    do:
+      "Mark a WorkRequest done and end any open packages: planned work is skipped and dispatched or ready work is abandoned. Repeat to end leftovers on a done request. Any chief or the owning orchestrator can complete it. Chiefs may set then to archive or permanently delete the request. Delete only with the user's explicit permission."
 
   defp description("release_work_request"),
     do: "Chief only. End a WorkRequest's live ownership so the next orchestrator's owner-gated write can take it."
@@ -138,7 +140,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.ToolCatalog do
 
   defp description("close_work_package"),
     do:
-      "End a WorkPackage without a merge; the factory records merges itself. skipped: a planned package. completed_no_pr: delivered without a PR (evidence). superseded: replaced by successor_work_package_id in the same WorkRequest (rationale). abandoned: dropped (rationale). Repeating the same close changes nothing; a different close of an ended package is refused with its outcome."
+      "End a WorkPackage without a factory-tracked merge. skipped: planned work no longer needed. completed_no_pr: delivered without a factory-tracked PR, including planned or skipped work delivered outside the factory (evidence). superseded: replaced by successor_work_package_id in the same WorkRequest (rationale). abandoned: dropped (rationale). Repeating the same close changes nothing; other changes to an ending are refused with its recorded outcome."
 
   defp description("record_decision"),
     do:

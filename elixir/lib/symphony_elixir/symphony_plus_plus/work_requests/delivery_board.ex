@@ -69,18 +69,12 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.DeliveryBoard do
              opts
            ),
          {:ok, context} <- projection_context(repo, visible_work_packages, deliveries_by_slice_id, opts) do
-      slices_by_scope = work_packages_by_scope(visible_work_packages)
-
       context =
         context
         |> Map.put(:execution_graphs, execution_graphs)
         |> Map.put(:dependency_indexes, Signals.dependency_context(execution_graphs))
 
-      slices =
-        Enum.map(visible_work_packages, fn %WorkPackage{} = work_package ->
-          project_slice(work_package, deliveries_by_slice_id, slices_by_scope, context, opts)
-        end)
-
+      slices = project_slices(visible_work_packages, deliveries_by_slice_id, context, opts)
       {:ok, board_payload(work_request, slices)}
     end
   rescue
@@ -152,8 +146,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.DeliveryBoard do
          opts
        ) do
     visible_request_work_packages = Map.get(visible_work_packages_by_request, work_request.id, [])
-    slices_by_scope = work_packages_by_scope(visible_request_work_packages)
-    slices = Enum.map(visible_request_work_packages, &project_slice(&1, deliveries_by_slice_id, slices_by_scope, context, opts))
+    slices = project_slices(visible_request_work_packages, deliveries_by_slice_id, context, opts)
 
     board = board_payload(work_request, slices)
 
@@ -500,6 +493,11 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.DeliveryBoard do
     |> context_lookup_chunks()
     |> Enum.map(&WorkPackageActivity.contexts(repo, &1, progress_events_by_id))
     |> Enum.reduce(%{}, &Map.merge/2)
+  end
+
+  defp project_slices(work_packages, deliveries_by_slice_id, context, opts) do
+    slices_by_scope = work_packages_by_scope(work_packages)
+    Enum.map(work_packages, &project_slice(&1, deliveries_by_slice_id, slices_by_scope, context, opts))
   end
 
   defp project_slice(%WorkPackage{} = work_package, deliveries_by_slice_id, slices_by_scope, context, opts) do

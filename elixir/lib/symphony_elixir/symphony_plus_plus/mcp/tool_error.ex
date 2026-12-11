@@ -1,7 +1,9 @@
 defmodule SymphonyElixir.SymphonyPlusPlus.MCP.ToolError do
   @moduledoc """
   The one shape of a tool error. The JSON-RPC error keeps its numeric code
-  and class message; its `data` always carries:
+  and class message. Precondition failures also include the reason and next
+  step in the JSON-RPC message for clients that only display that field.
+  The error's `data` always carries:
 
   - `code`: the machine reason, such as `owned_by_other_terminal`;
   - `message`: one sentence for the caller;
@@ -48,10 +50,21 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.ToolError do
         "next_action" => next_action || default_next_action(code, target)
       })
 
-    {:error, code, message, data}
+    {:error, code, rpc_message(code, message, data), data}
   end
 
   def contract(result, _tool, _arguments, _repo), do: result
+
+  defp rpc_message(-32_009, message, %{"code" => "ending_not_allowed", "state" => state, "outcome" => outcome, "allowed_outcomes" => [_ | _] = allowed}) do
+    "#{message}: package is #{state} and cannot close as #{outcome}; allowed outcomes: #{Enum.join(allowed, ", ")}"
+  end
+
+  defp rpc_message(-32_009, message, %{"code" => reason, "message" => detail, "next_action" => action}) do
+    detail = if detail == class_message(-32_009), do: String.replace(reason, "_", " "), else: detail
+    "#{message}: #{detail} Next step: #{action}"
+  end
+
+  defp rpc_message(_code, message, _data), do: message
 
   # A handler that sets `state` (even to nil) has said all there is to say.
   defp needs_target?(code, _data) when code in @no_lookup_codes, do: false

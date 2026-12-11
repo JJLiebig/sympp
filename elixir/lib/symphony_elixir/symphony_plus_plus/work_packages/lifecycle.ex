@@ -39,7 +39,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.Lifecycle do
   @ending_sources %{
     "pr_merged" => @in_flight_statuses,
     "finished" => @in_flight_statuses,
-    "completed_no_pr" => @in_flight_statuses,
+    "completed_no_pr" => @open_statuses,
     "abandoned" => @in_flight_statuses,
     "skipped" => [@planned],
     "superseded" => @open_statuses

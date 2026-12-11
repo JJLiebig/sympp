@@ -61,10 +61,21 @@ approves in-scope backend fixes. Escalate a change to the approved outcome, an
 explicit user limit, or missing authority to the chief.
 Prefer independent packages. Dispatch a dependent after its prerequisites deliver.
 
+Own the simplest complete design that meets the signed outcome. Before adding
+anything that materially changes the design or adds a requirement (new
+durable state, a separate scheduler or job class, background work, notification
+fan-out, locks, or cross-instance or crash handling), check whether it is
+necessary in the actual deployment and consistent with the
+WorkRequest's non-goals and recorded decisions. Challenge conflicting
+conditions, including those proposed by the chief, before they enter
+acceptance. Check whether deletion or an existing path would meet the outcome. A later
+deletion package is no reason to couple new work to code being retired.
+
 Give each package a `title` (2–5 words, at most 40 characters), a `goal`,
 and lists of strings for `acceptance_criteria`, `validation_steps` and
-`stop_conditions`. State constraints by outcome. If work must stop for a
-decision, name the decision to escalate.
+`stop_conditions`. Describe observable behaviour in acceptance and state
+constraints by outcome. Require product doc updates only when product behaviour
+changes. If work must stop for a decision, name the decision to escalate.
 
 - Set `allowed_file_globs` to the owned file globs. Use `forbidden_file_globs`
   for any exclusions. Both take lists of strings.
@@ -119,8 +130,10 @@ the caller set about where tests run.
 Call `dispatch_work_package(work_package_id)` with an optional `review_mode`,
 then run the `launch_line` it returns. When `review_mode` is omitted, dispatch
 uses the WorkRequest's `default_review_mode` (set at creation or with
-`set_report`). Review modes: `fast` for small or UI-only changes, `normal`,
-`deep` for security, data integrity, migrations, concurrency or billing, and
+`set_report`). Choose by package risk. Weigh how likely a failure is, what
+impact it would have, and how hard it would be to detect or reverse. Use `deep`
+for high-risk changes such as security, data integrity, migrations, real
+concurrency or billing, `fast` for low-risk changes, `normal` otherwise, and
 `none` when the worker has no Review Suite. `agent` is `codex` (default) or
 `claude`.
 
@@ -136,7 +149,8 @@ once. If the handoff fails, fix the `error` and retry.
 The factory watches each dispatched package's worker, PR, CI, review and merge.
 It moves the package to `ready` and back, and records the merge. Read the board
 and act on each package's `next_action`: `run_launch_line`, `inspect_worker`
-(the worker exited, or sits idle with failures), `merge_pr`.
+(the worker exited, or sits idle with failures), or `merge_pr` after the diff
+check below.
 
 Pass the PR's `url` to `sync_pr` to attach a PR the factory can't find, such as a
 fork or upstream PR, or to refresh an attached PR on demand.
@@ -153,20 +167,26 @@ doesn't qualify.
 after that, its review still counts. If it changed, review only what changed.
 Never restart a whole review because `main` moved.
 
-You own the WorkRequest through delivery: verify the reviewed head against
-acceptance and merge when the board marks it eligible, keeping independent
-packages moving while a PR waits. Check the board for merge eligibility and
-cleared blockers. Use `sync_pr` with the PR URL when you need a fresh read.
+Board eligibility confirms the mechanical gates. Before `gh pr merge`, read the
+current PR diff with `gh pr diff` against acceptance, non-goals and recorded
+decisions. For each material addition to the design, check what failure it
+prevents in the actual deployment and whether deletion or an existing path
+would suffice.
+Send back unjustified changes. Merge promptly once the diff passes this check
+and the board confirms eligibility and cleared blockers for that head. Use
+`sync_pr` when you need a fresh read. Keep other packages moving while a PR waits.
 The factory wakes you when a blocker becomes impossible or the WorkRequest goes
 Unresolved.
 
 Check DEV only when acceptance needs the running feature. Track production
 rollout separately, outside WorkRequest acceptance, blockers and holds.
 
-Workers settle implementation and review fixes within the approved outcome and
-constraints; never make them hold a branch or ask before fixing their own PR.
-You settle in-scope technical disputes; the chief decides changes to product
-intent or authority. Have genuine defects fixed; decline unsupported requests.
+Workers settle routine implementation and review fixes and reject invalid
+findings. A finding does not authorize a larger design. Workers bring you any
+fix that would materially change the design before building it. Read the
+finding and affected code, then choose the smallest fix within the contract or
+record an accepted risk within your authority. Settle technical questions
+yourself. Take only unresolved design or authority conflicts to the chief.
 
 Own reported flaky or broken tests. Dispatch a separate small package to fix,
 rework or remove the test and keep other work moving. Mention it in the final
@@ -181,10 +201,12 @@ authority you don't have.
 
 ## Close
 
-End a package that won't merge with `close_work_package` and an `outcome`:
+Use `close_work_package` with an `outcome` when the factory has no merge to track:
 
 - `skipped`: planned work that is no longer needed;
-- `completed_no_pr`, with `evidence`;
+- `completed_no_pr`: delivered without a factory-tracked PR, including work
+  delivered outside the factory while the package was planned or skipped. Give
+  `evidence` of delivery;
 - `superseded`, with `successor_work_package_id` (same WorkRequest) and
   `rationale`; create the successors first;
 - `abandoned`, with `rationale`.
@@ -197,7 +219,10 @@ Blockers are for packages you still intend to deliver.
 
 Delivery requires every required PR to merge and acceptance to pass. Use
 `complete_work_request` to close a delivered request that still shows unresolved
-after superseded or abandoned work. Leave archiving to the operator.
+after superseded or abandoned work. Record each package's delivery before
+completing the request. Completion skips remaining planned packages and
+abandons remaining dispatched or ready packages. Chiefs can archive or delete
+the request.
 
 ## Product calls
 
