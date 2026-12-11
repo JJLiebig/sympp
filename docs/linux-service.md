@@ -24,7 +24,7 @@ SYMPP_SERVICE_HOST=100.123.207.19 bash ~/.agents/skills/sympp/scripts/setup-symp
 ```
 
 The Skills helper builds the official `main` branch in
-`~/.local/share/symphony-plus-plus/source-sympp`. `SYMPP_SERVICE_REF` selects another
+`~/.local/share/symphony-plus-plus/source`. `SYMPP_SERVICE_REF` selects another
 branch or tag. It refuses to overwrite local changes. It installs the same
 systemd user service as `just install`; it does not register an MCP client.
 
