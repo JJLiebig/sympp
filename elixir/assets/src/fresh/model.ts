@@ -137,7 +137,7 @@ const PROGRESS: Record<string, Stage> = { launching: "launching", implementing: 
 const PHASES: Phase[] = ["intake", "planned", "active", "done", "unresolved", "archived"];
 const REVIEW_MODES: Record<string, ReviewMode> = { fast: "fast", base: "normal", normal: "normal", deep: "deep", none: "none" };
 // Review Suite's status for the PR's current head. "pending" means no round has started yet.
-const REVIEW_STATES: Record<string, Review["state"]> = { in_progress: "running", failed: "findings", inspection_needed: "findings", passed: "done" };
+const REVIEW_STATES: Record<string, Review["state"]> = { in_progress: "running", awaiting_reply: "findings", deadlock: "findings", convergence_pause: "findings", failed: "findings", inspection_needed: "findings", passed: "done" };
 const ROLES: Record<string, Role> = { chief: "chief", orchestrator: "orchestrator", worker: "worker", card: "card" };
 const LIVENESS: Record<string, Liveness> = { live: "live", unknown: "unknown", finished: "finished" };
 const UNDELIVERED = new Set<string>(["delivering", "delivery_interrupted", "terminal_finished", "terminal_unreachable", "send_failed", "no_recording_terminal"]);

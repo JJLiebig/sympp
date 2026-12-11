@@ -2,6 +2,8 @@ defmodule SymphonyElixir.SymphonyPlusPlus.ReviewStatusTest do
   use ExUnit.Case, async: false
 
   alias SymphonyElixir.SymphonyPlusPlus.ReviewStatus
+  alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.{Lifecycle, WorkPackage}
+  alias SymphonyElixir.SymphonyPlusPlus.WorkRequests.DeliveryBoard.Signals
 
   setup do
     on_exit(fn -> Application.put_env(:symphony_elixir, :sympp_review_command, nil) end)
@@ -51,6 +53,46 @@ defmodule SymphonyElixir.SymphonyPlusPlus.ReviewStatusTest do
       # The skills install first, else the Codex marketplace plugin.
       assert command =~ ~s("$HOME/.agents/skills/review-suite/plugins/review-suite/scripts/review.py")
       assert command =~ ~s("${CODEX_HOME:-$HOME/.codex}"/plugins/cache/review-suite/review-suite/*/scripts/review.py)
+    end
+  end
+
+  test "conversation states are reported with dispositions and keep a green PR unqualified" do
+    head = String.duplicate("a", 40)
+    id = "rvw_conversation"
+    package = %WorkPackage{status: "dispatched", review_mode: "fast", review_id: id}
+
+    for {status, done, actor, action} <- [
+          {"awaiting_reply", false, "worker", "reply_to_review"},
+          {"deadlock", false, "orchestrator", "resolve_review_deadlock"},
+          {"convergence_pause", false, "orchestrator", "resolve_review_convergence"},
+          {"deadlock", true, "orchestrator", "resolve_review_deadlock"}
+        ] do
+      comments = %{"open" => 1, "replied" => 0, "not_addressed" => 1, "deadlock" => 0, "addressed" => 2, "withdrawn" => 0, "decided_reject" => 1}
+      deslop_comments = %{"decided_reject" => 1}
+
+      payload = %{
+        "review" => id,
+        "status" => status,
+        "done" => done,
+        "accepted_head" => head,
+        "comments" => Map.put(comments, "unexpected", "finding text"),
+        "conformance" => "MATERIALLY_DRIFTED",
+        "deslop_comments" => deslop_comments
+      }
+
+      Application.put_env(:symphony_elixir, :sympp_review_command, fn "python3", _args, _timeout -> answer("python3", Jason.encode!(payload)) end)
+
+      assert {:ok, review} = result = ReviewStatus.read(id, nil)
+      review_state = ReviewStatus.state(result, head)
+      assert Lifecycle.qualification(%{pr_state: "open", ci_status: "passing", review: review_state}) == {:unqualified, ["review_not_done"]}
+
+      signal = Signals.review(package, %{}, review)
+      assert %{status: ^status, comments: ^comments, conformance: "MATERIALLY_DRIFTED", deslop_comments: ^deslop_comments} = signal
+      assert %{stage: "review"} = Signals.board_state(package, %{review_signal: signal}, nil)
+
+      summary = %{review_signal: signal, pr_signal: %{status: "open"}}
+      assert %{"waiting_reason" => ^status, "next_actor" => ^actor, "next_action" => ^action} = Signals.activity(package, summary, %{key: "review_ci"}, [])
+      assert %{"next_action" => "wait"} = Signals.activity(package, Map.put(summary, :observation_stale, ["review"]), %{key: "review_ci"}, [])
     end
   end
 
