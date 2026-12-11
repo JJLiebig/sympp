@@ -286,13 +286,18 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequestDeliveryCloseoutTest do
     append!(repo, package, "pr_attached", Map.put(pr, :source_tool, "attach_pr"))
     append!(repo, package, "pr_synced", Map.merge(pr, %{source_tool: "sync_pr", merge_state: %{merged: true}}))
 
-    append!(repo, package, "github_pr_merged", Map.merge(pr, %{
-      type: "github_pr_merge_reconciliation",
-      source_tool: "operator_sync_prs",
-      merged: true,
-      merged_at: "2026-05-24T12:00:00Z",
-      merge_commit_sha: "merge-sha-#{number}"
-    }))
+    append!(
+      repo,
+      package,
+      "github_pr_merged",
+      Map.merge(pr, %{
+        type: "github_pr_merge_reconciliation",
+        source_tool: "operator_sync_prs",
+        merged: true,
+        merged_at: "2026-05-24T12:00:00Z",
+        merge_commit_sha: "merge-sha-#{number}"
+      })
+    )
   end
 
   defp append_repaired_merged_pr_evidence!(repo, package, number, head) do

@@ -156,6 +156,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.ObserverTest do
                })
 
       merged = pr(9, "head-a", %{"state" => "merged", "merged" => true, "merged_at" => "2026-11-09T10:00:00Z", "merge_commit_sha" => "merge-9"})
+
       snapshot = fn _entries ->
         assert {:ok, _blocker} =
                  PlanningRepository.append_progress_event(repo, %{
