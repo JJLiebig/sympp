@@ -1,9 +1,9 @@
-Code.require_file("../../../support/symphony_plus_plus/mcp_case.exs", __DIR__)
-
 defmodule SymphonyElixir.SymphonyPlusPlus.MCP.ConnectionBootstrap02Test do
-  use SymphonyElixir.SymphonyPlusPlus.MCPCase
+  use ExUnit.Case, async: true
 
   alias SymphonyElixir.SymphonyPlusPlus.MCP.ToolCatalog
+
+  @codex_forbidden_top_level_schema_keys ["oneOf", "anyOf", "allOf", "enum", "not"]
 
   test "the manifest declares every tool that requires ownership" do
     manifest = Path.expand("../../../../priv/symphony_plus_plus/mcp_contract.json", __DIR__)
