@@ -139,7 +139,9 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.PlanEdit do
         entry -> entry
       end)
 
-    with {:ok, request} <- Repository.update(context.repo, context.work_request_id, attrs) do
+    with {:ok, previous} <- Repository.get(context.repo, context.work_request_id),
+         {:ok, request} <- Repository.update(context.repo, context.work_request_id, attrs) do
+      sync_inherited_description(context.repo, previous, request)
       {:ok, context, %{"op" => "update_request", "work_request_id" => request.id}}
     end
   end
@@ -200,6 +202,23 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.PlanEdit do
   end
 
   defp apply_op(_op, _context), do: {:error, {:invalid_op, @ops}}
+
+  # Package creation copies the request description by default. Keep that
+  # inherited context current without changing distinct package scope or ended work.
+  defp sync_inherited_description(_repo, %WorkRequest{human_description: description}, %WorkRequest{human_description: description}), do: :ok
+
+  defp sync_inherited_description(repo, previous, request) do
+    repo.update_all(
+      from(package in WorkPackage,
+        where:
+          package.work_request_id == ^request.id and package.product_description == ^previous.human_description and
+            package.status in ^Lifecycle.open_statuses()
+      ),
+      set: [product_description: request.human_description, updated_at: request.updated_at]
+    )
+
+    :ok
+  end
 
   defp update_work_package(context, %WorkPackage{} = work_package, expected_revision, patch) do
     case Repository.update_work_package(context.repo, context.work_request_id, work_package.id, expected_revision, patch) do

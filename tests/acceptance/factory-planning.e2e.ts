@@ -275,7 +275,8 @@ deliveryTest('the launch assignment opens with what the request builds and where
   });
   orchestrator.workRequest = created.work_request.id;
   const [reviewed, unreviewed] = await orchestrator.addPackages(['feat/reviewed', 'feat/unreviewed'].map((branch) =>
-    contract(`Hand off ${branch}`, { goal: "Preserve the operator's $draft and `quoted` input.\nKeep each field.", group: 'Backend / Intake ghp_assignmentgroupsecret12345', branch_pattern: branch })));
+    contract(`Hand off ${branch}`, { goal: "Preserve the operator's $draft and `quoted` input.\nKeep each field.", group: 'Backend / Intake ghp_assignmentgroupsecret12345', branch_pattern: branch,
+      ...(branch === 'feat/unreviewed' ? { product_description: 'Keep the package-specific draft rules.' } : {}) })));
   const args = { work_package_id: reviewed, review_mode: 'fast', target_repo_root: repo.checkout, machine: 'factory' };
   const launched = await orchestrator.call('dispatch_work_package', args);
   const assignment = await readFile(launched.assignment_file, 'utf8');
@@ -335,7 +336,10 @@ deliveryTest('the launch assignment opens with what the request builds and where
   expect(await git(root, launched.worktree.path, 'branch', '--show-current')).toBe('feat/reviewed');
   expect(replay.next_action).toContain('message it to re-read assignment_file; do not launch another');
   expect(replay.next_action).toContain('Otherwise: Run launch_line');
-  expect(await readFile(replay.assignment_file, 'utf8')).toContain('**Clarified WorkRequest intake.** Operators submit revised requests.');
+  const replayedAssignment = await readFile(replay.assignment_file, 'utf8');
+  expect(replayedAssignment).toContain('**Clarified WorkRequest intake.** Operators submit revised requests.');
+  expect(replayedAssignment).not.toContain('Operators file requests in one place.');
+  expect(replayedAssignment).not.toContain('This edit must roll back.');
   // A host-local command retains the selected agent and labels without a remote self-hop.
   const none = await orchestrator.call('dispatch_work_package', { work_package_id: unreviewed, review_mode: 'none', agent: 'claude', target_repo_root: repo.checkout });
   expect(none.worktree.machine).toBe(provider.core!.name);
@@ -350,6 +354,7 @@ deliveryTest('the launch assignment opens with what the request builds and where
   expect(localArgs.slice(-3)).toEqual(['--', 'claude', `Read ${none.assignment_file}`]);
   expect(plain).not.toContain('review.py');
   expect(plain).toContain('**Clarified WorkRequest intake.** Operators submit revised requests.');
+  expect(plain).toContain('Keep the package-specific draft rules.');
   const progress = (await orchestrator.inspect(`/api/v1/sympp/operator/work-packages/${reviewed}`)).progress;
   expect(JSON.stringify(progress)).not.toContain(repo.checkout);
 });
