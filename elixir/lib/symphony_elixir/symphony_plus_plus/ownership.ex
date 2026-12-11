@@ -117,7 +117,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Ownership do
   # A refused BEGIN ran no acquisition code. The writer may commit the owner
   # before a fresh transaction can take the lock.
   defp recover_busy_begin(repo, work_request_id, terminal, finished_owner_id, retry?) do
-    case owner(repo, work_request_id) do
+    case committed_owner_after_busy_begin(repo, work_request_id) do
       %WorkedOn{id: id, terminal_key: key} = row when id != finished_owner_id and key != terminal.key ->
         {:error, {:owned_by_other_terminal, refusal(row)}}
 
@@ -127,6 +127,13 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Ownership do
       _owner ->
         {:error, :database_busy}
     end
+  end
+
+  defp committed_owner_after_busy_begin(repo, work_request_id) do
+    owner(repo, work_request_id)
+  rescue
+    error in Exqlite.Error ->
+      if busy?(error), do: nil, else: reraise(error, __STACKTRACE__)
   end
 
   defp acquire_in_transaction(repo, work_request_id, terminal, finished_owner_id) do

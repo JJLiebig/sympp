@@ -6,6 +6,8 @@ defmodule SymphonyElixir.SymphonyPlusPlus.OwnershipTest do
   alias Exqlite.Error
   alias SymphonyElixir.SymphonyPlusPlus.HerdrCore
 
+  @immediate_begin "BEGIN IMMEDIATE TRANSACTION"
+
   setup %{repo: repo} do
     work_request = create_work_request!(repo, %{"title" => "Ownership"})
     on_exit(fn -> Application.put_env(:symphony_elixir, :sympp_herdr_core, nil) end)
@@ -47,8 +49,10 @@ defmodule SymphonyElixir.SymphonyPlusPlus.OwnershipTest do
         repo.transaction(
           fn ->
             send(parent, :writer_locked)
-            assert_receive :commit_owner, 5_000
+            assert_receive :insert_owner, 5_000
             assert {:ok, row, :acquired} = Ownership.acquire(repo, request_id, winner_terminal)
+            send(parent, :owner_pending)
+            assert_receive :commit_owner, 5_000
             row
           end,
           mode: :immediate
@@ -62,13 +66,14 @@ defmodule SymphonyElixir.SymphonyPlusPlus.OwnershipTest do
     handler = {__MODULE__, make_ref()}
     event = repo.config()[:telemetry_prefix] ++ [:query]
 
-    assert :ok = :telemetry.attach(handler, event, &commit_on_busy_begin/4, winner.pid)
+    assert :ok = :telemetry.attach(handler, event, &advance_writer/4, {winner.pid, cache})
 
     try do
       assert {:error, {:owned_by_other_terminal, %{"address" => ^winner_address}}} =
                Ownership.gated(repo, request_id, test_terminal("loser"), losing_write)
 
       assert_received {:busy_begin, ^busy_message}
+      if cache == "shared", do: assert_received(:locked_owner_lookup)
       assert {:ok, %{id: owner_id}} = Task.await(winner)
       assert [%WorkedOn{id: ^owner_id}] = live_owner_rows(repo, request_id)
     after
@@ -76,14 +81,25 @@ defmodule SymphonyElixir.SymphonyPlusPlus.OwnershipTest do
     end
   end
 
-  defp commit_on_busy_begin(_, _, %{result: {:error, %Error{} = error}}, writer) when error.statement == "BEGIN IMMEDIATE TRANSACTION" do
-    send(self(), {:busy_begin, error.message})
+  defp advance_writer(_, _, %{result: {:error, %Error{statement: @immediate_begin, message: message}}}, {writer, cache}) do
+    send(self(), {:busy_begin, message})
+    send(writer, :insert_owner)
+    receive do: (:owner_pending -> :ok)
+    if cache == "private", do: commit_writer(writer)
+  end
+
+  defp advance_writer(_, _, %{source: "sympp_worked_on", result: {:error, %Error{}}}, {writer, "shared"}) do
+    send(self(), :locked_owner_lookup)
+    commit_writer(writer)
+  end
+
+  defp advance_writer(_, _, _, _), do: :ok
+
+  defp commit_writer(writer) do
     monitor = Process.monitor(writer)
     send(writer, :commit_owner)
     receive do: ({:DOWN, ^monitor, :process, ^writer, _reason} -> :ok)
   end
-
-  defp commit_on_busy_begin(_, _, _, _), do: :ok
 
   test "the factory core view never treats an unseen or unreachable terminal as finished" do
     Application.put_env(:symphony_elixir, :sympp_herdr_core, nil)
