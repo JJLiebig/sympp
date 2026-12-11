@@ -40,7 +40,6 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorkPackage do
           base_branch: String.t() | nil,
           branch_pattern: String.t() | nil,
           product_description: String.t() | nil,
-          product_description_inherited: boolean() | nil,
           engineering_scope: String.t() | nil,
           allowed_file_globs: [String.t()] | nil,
           forbidden_file_globs: [String.t()] | nil,
@@ -77,7 +76,6 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorkPackage do
     field(:base_branch, :string)
     field(:branch_pattern, :string)
     field(:product_description, :string)
-    field(:product_description_inherited, :boolean)
     field(:engineering_scope, :string)
     field(:allowed_file_globs, StringList, default: [])
     field(:forbidden_file_globs, StringList, default: [])
@@ -144,13 +142,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorkPackage do
   def update_changeset(%__MODULE__{} = work_package, attrs) do
     attrs = Map.drop(normalize_keys(attrs), ["id", "status", "inserted_at", "updated_at", "created_at"])
 
-    changeset = changeset(work_package, attrs)
-
-    if Map.has_key?(attrs, "product_description") do
-      put_change(changeset, :product_description_inherited, false)
-    else
-      changeset
-    end
+    changeset(work_package, attrs)
   end
 
   @spec changeset(t(), map()) :: Ecto.Changeset.t()

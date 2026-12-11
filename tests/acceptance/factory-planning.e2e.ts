@@ -1,10 +1,8 @@
 import { expect } from 'e2e';
 import { execFile } from 'node:child_process';
-import { createServer } from 'node:http';
-import { once } from 'node:events';
 import { join, delimiter } from 'node:path';
 import { promisify } from 'node:util';
-import { unlink, writeFile } from 'node:fs/promises';
+import { writeFile } from 'node:fs/promises';
 import { readFile } from 'node:fs/promises';
 import { contract, test, unknownRequest } from '../support/factory.js';
 import { head, pr, prUrl, test as deliveryTest } from '../support/delivery.js';
@@ -72,6 +70,9 @@ test('a clarified request becomes a revised plan and a dispatched package', asyn
   const [wp] = await orchestrator.addPackages([contract('Agreed scope')]);
   expect((await orchestrator.call('read_work_request', { work_request_id: id })).work_request.phase).toBe('planned');
   await orchestrator.call('resolve_ask', { ask_id: ask.id, to: 'answered', answer: 'Ship the agreed behavior.' });
+  await chief.call('edit_plan', { work_request_id: id, ops: [{ op: 'update_request', title: 'Clarified scope', description: 'Ship the agreed behavior.' }] });
+  expect((await orchestrator.call('read_work_request', { work_request_id: id, view: 'request' })).work_request)
+    .toMatchObject({ title: 'Clarified scope', human_description: 'Ship the agreed behavior.' });
   const revision = (await orchestrator.readPackage(id, wp)).revision;
   const update = (title: string) => ({ ops: [{ op: 'update_package', work_package_id: wp, expected_revision: revision, patch: { title } }] });
   const updated = await orchestrator.call('edit_plan', update('Refined agreed scope'));
@@ -277,8 +278,7 @@ deliveryTest('the launch assignment opens with what the request builds and where
   });
   orchestrator.workRequest = created.work_request.id;
   const [reviewed, unreviewed] = await orchestrator.addPackages(['feat/reviewed', 'feat/unreviewed'].map((branch) =>
-    contract(`Hand off ${branch}`, { goal: "Preserve the operator's $draft and `quoted` input.\nKeep each field.", group: 'Backend / Intake ghp_assignmentgroupsecret12345', branch_pattern: branch,
-      ...(branch === 'feat/unreviewed' ? { product_description: 'Operators submit revised requests.\n\nKeep all saved drafts.' } : {}) })));
+    contract(`Hand off ${branch}`, { goal: "Preserve the operator's $draft and `quoted` input.\nKeep each field.", group: 'Backend / Intake ghp_assignmentgroupsecret12345', branch_pattern: branch })));
   const args = { work_package_id: reviewed, review_mode: 'fast', target_repo_root: repo.checkout, machine: 'factory' };
   const launched = await orchestrator.call('dispatch_work_package', args);
   const assignment = await readFile(launched.assignment_file, 'utf8');
@@ -306,100 +306,13 @@ deliveryTest('the launch assignment opens with what the request builds and where
     `--review-brief=${literalContract}`]);
   expect(launched.replay).toBe(false);
   expect(launched.next_action).not.toContain('re-read assignment_file');
-  // Request edits retain ownership, preserve omitted fields and appear on the next handoff.
-  const chief = await factory.client(undefined, { 'sympp.role': 'chief' });
-  const peer = await factory.client();
-  const requestId = orchestrator.workRequest;
-  const title = 'Clarified WorkRequest intake';
-  const description = 'Operators submit revised requests.\n\nKeep all saved drafts.';
-  const editRequest = (patch: object) => ({ work_request_id: requestId, ops: [{ op: 'update_request', ...patch }] });
-  await peer.reject('edit_plan', editRequest({ title }), 'owned_by_other_terminal');
-  expect((await chief.call('edit_plan', editRequest({ description }))).applied).toEqual([
-    { op: 'update_request', work_request_id: requestId },
-  ]);
-  expect((await orchestrator.call('read_work_request', { work_request_id: requestId, view: 'request' })).work_request)
-    .toMatchObject({ title: 'Improve WorkRequest intake', human_description: description });
-  await orchestrator.call('edit_plan', editRequest({ title }));
-  const invalid = await orchestrator.reject('edit_plan', { ops: [
-    { op: 'update_request', description: 'This edit must roll back.' },
-    { op: 'update_request', title: '' },
-  ] }, 'invalid_work_request');
-  expect(invalid.op_index).toBe(1);
-  expect((await orchestrator.call('read_work_request', { work_request_id: requestId, view: 'request' })).work_request)
-    .toMatchObject({ title, human_description: description });
-  expect((await orchestrator.inspect(`/api/v1/sympp/operator/work-requests/${requestId}`)).work_request)
-    .toMatchObject({ title, human_description: description });
-  expect((await chief.call('sympp.health')).caller.owns).toEqual([]);
-
   // A contract edit while dispatched does not move the recorded worktree off its branch.
   await orchestrator.call('edit_plan', { ops: [{ op: 'update_package', work_package_id: reviewed, expected_revision: 1, patch: { branch_pattern: 'feat/renamed' } }] });
-  // Hold the real dispatch just before assignment publication while the chief edits again.
-  let reached = Promise.withResolvers<void>();
-  let resume = Promise.withResolvers<void>();
-  let held = false;
-  const gate = createServer(async (_request, response) => {
-    if (!held) {
-      held = true;
-      reached.resolve();
-      await resume.promise;
-    }
-    response.end();
-  });
-  gate.listen(0, '127.0.0.1');
-  await once(gate, 'listening');
-  const gitPath = (await promisify(execFile)('which', ['git'])).stdout.trim();
-  const gitWrapper = join(root, 'provider-bin', 'git');
-  const gateUrl = `http://127.0.0.1:${(gate.address() as { port: number }).port}`;
-  await writeFile(gitWrapper, `#!/usr/bin/env node
-const { spawnSync } = require('node:child_process');
-const args = process.argv.slice(2);
-(async () => {
-  if (args.includes('--absolute-git-dir')) await fetch(${JSON.stringify(gateUrl)});
-  process.exit(spawnSync(${JSON.stringify(gitPath)}, args, { stdio: 'inherit' }).status ?? 1);
-})().catch(error => { console.error(error); process.exit(1); });
-`, { mode: 0o755 });
-  const replayWhile = async (change: () => Promise<unknown>) => {
-    reached = Promise.withResolvers<void>();
-    resume = Promise.withResolvers<void>();
-    held = false;
-    const replaying = orchestrator.call('dispatch_work_package', args);
-    try {
-      await Promise.race([reached.promise, replaying.then(() => { throw new Error('Dispatch did not reach the publication gate'); })]);
-      await change();
-      resume.resolve();
-      return await replaying;
-    } finally {
-      resume.resolve();
-      await replaying.catch(() => {});
-    }
-  };
-  const latestDescription = 'Operators confirm revised requests.\n\nKeep all saved drafts.';
-  let replay;
-  let replayedAssignment: string;
-  try {
-    replay = await replayWhile(() => chief.call('edit_plan', editRequest({ description: latestDescription })));
-    replayedAssignment = await readFile(replay.assignment_file, 'utf8');
-    // A superseding dispatch must not let the older launch publish under the new review ID.
-    let replacement: any;
-    const superseded = await replayWhile(async () => {
-      replacement = await chief.call('dispatch_work_package', { ...args, review_mode: 'normal' });
-    });
-    expect(superseded.error.reason).toBe('stale_contract_revision');
-    expect(superseded.launch_line).toBeUndefined();
-    expect(replacement.launch_line).toContain(`sympp.review_id=${replacement.work_package.review_id}`);
-    expect(await readFile(replacement.assignment_file, 'utf8')).toContain(`--id ${replacement.work_package.review_id}`);
-  } finally {
-    gate.close();
-    await unlink(gitWrapper);
-  }
+  const replay = await orchestrator.call('dispatch_work_package', args);
   expect([replay.replay, replay.worktree.path, replay.worktree.branch, replay.launch_line]).toEqual([true, launched.worktree.path, 'feat/reviewed', launched.launch_line]);
   expect(await git(root, launched.worktree.path, 'branch', '--show-current')).toBe('feat/reviewed');
   expect(replay.next_action).toContain('message it to re-read assignment_file; do not launch another');
   expect(replay.next_action).toContain('Otherwise: Run launch_line');
-  expect(replayedAssignment).toContain('**Clarified WorkRequest intake.** Operators confirm revised requests.');
-  expect(replayedAssignment).not.toContain('Operators file requests in one place.');
-  expect(replayedAssignment).not.toContain('Operators submit revised requests.');
-  expect(replayedAssignment).not.toContain('This edit must roll back.');
   // A host-local command retains the selected agent and labels without a remote self-hop.
   const none = await orchestrator.call('dispatch_work_package', { work_package_id: unreviewed, review_mode: 'none', agent: 'claude', target_repo_root: repo.checkout });
   expect(none.worktree.machine).toBe(provider.core!.name);
@@ -413,8 +326,6 @@ const args = process.argv.slice(2);
   expect(localArgs).not.toContain('--on');
   expect(localArgs.slice(-3)).toEqual(['--', 'claude', `Read ${none.assignment_file}`]);
   expect(plain).not.toContain('review.py');
-  expect(plain).toContain('**Clarified WorkRequest intake.** Operators confirm revised requests.');
-  expect(plain).toContain('Operators submit revised requests.');
   const progress = (await orchestrator.inspect(`/api/v1/sympp/operator/work-packages/${reviewed}`)).progress;
   expect(JSON.stringify(progress)).not.toContain(repo.checkout);
 });

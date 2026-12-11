@@ -48,7 +48,9 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkPackageLaunch do
           {:ok, hand_off()} | {:error, term()} | {:tool_error, term()} | {:tool_error, String.t(), map()}
   def hand_off(%Config{} = config, %Terminal{} = terminal, %WorkPackage{} = work_package, agent, target_repo_root \\ nil) when agent in @agents do
     with {:ok, worktree} <- prepare_worktree(config, terminal, work_package, target_repo_root),
-         {:ok, file} <- write_assignment(config.repo, worktree, work_package) do
+         {:ok, assignment} <- WorkPackageDispatch.assignment(config.repo, worktree.work_package),
+         {:ok, decisions} <- WorkRequestService.list_decisions(config.repo, work_package.work_request_id),
+         {:ok, file} <- write_assignment(config.repo, worktree, assignment, decisions) do
       line = launch_line(work_package, worktree.worktree_path, file, agent)
       {:ok, %{worktree: worktree, assignment_file: file, launch_line: line}}
     end
@@ -112,13 +114,16 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkPackageLaunch do
       {:error, {:worktree_progress_failed, {:storage_failed, Exception.message(error)}}}
   end
 
-  defp write_assignment(repo, worktree, package) do
+  defp write_assignment(repo, worktree, assignment, decisions) do
     case git_dir(worktree.worktree_path) do
       {:ok, git_dir} ->
         file = Path.join(git_dir, @assignment_file)
-        # A move or request edit can commit while a worktree is being checked.
-        # Read and publish the assignment from one current ledger snapshot.
-        repo.transact(fn -> publish_assignment(repo, worktree, package, file) end, mode: :immediate)
+        package = worktree.work_package
+        contents = render_assignment(package, worktree, assignment, decisions)
+
+        # A move can commit while an existing worktree is being checked.
+        # Publish only while the revision used for the assignment is current.
+        repo.transact(fn -> publish_assignment(repo, package, file, contents) end, mode: :immediate)
 
       {:error, reason} ->
         {:error, {:assignment_write_failed, reason}}
@@ -132,28 +137,19 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkPackageLaunch do
         else: {:error, {:storage_failed, message}}
   end
 
-  defp publish_assignment(repo, worktree, %WorkPackage{} = dispatched, file) do
-    case WorkPackageRepository.get(repo, dispatched.id) do
-      {:ok, %WorkPackage{} = package}
-      when package.contract_revision == dispatched.contract_revision and package.review_id == dispatched.review_id and
-             package.review_mode == dispatched.review_mode and package.launch_machine == dispatched.launch_machine ->
-        render_and_write_assignment(repo, package, worktree, file)
+  defp publish_assignment(repo, %WorkPackage{id: id, contract_revision: revision}, file, contents) do
+    case WorkPackageRepository.get(repo, id) do
+      {:ok, %WorkPackage{contract_revision: ^revision}} ->
+        case File.write(file, contents) do
+          :ok -> {:ok, file}
+          {:error, reason} -> {:error, {:assignment_write_failed, reason}}
+        end
 
       {:ok, %WorkPackage{}} ->
         {:error, :stale_contract_revision}
 
       error ->
         error
-    end
-  end
-
-  defp render_and_write_assignment(repo, package, worktree, file) do
-    with {:ok, assignment} <- WorkPackageDispatch.assignment(repo, package),
-         {:ok, decisions} <- WorkRequestService.list_decisions(repo, package.work_request_id) do
-      case File.write(file, render_assignment(package, worktree, assignment, decisions)) do
-        :ok -> {:ok, file}
-        {:error, reason} -> {:error, {:assignment_write_failed, reason}}
-      end
     end
   end
 
