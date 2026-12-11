@@ -90,13 +90,13 @@ On PRs, Windows jobs run for their launcher, packaging, release, toolchain,
 frontend and workflow inputs; ordinary Elixir source changes skip them.
 Non-docs main pushes and manual runs include Windows.
 
-Changes only to recognized documentation and skill Markdown files or
-documentation diagrams skip runtime, frontend, native, offline and browser
+Changes only to recognized regular Markdown files in documentation and skill
+paths or documentation diagrams skip runtime, frontend, native, offline and browser
 qualification, including macOS. Docs-only PRs still run path selection, portable package consistency
 (`node scripts/package-portable-skills.mjs --check`), PR description validation
 and the aggregate `make-all` check, but skip runtime artifact builds.
-Main runtime artifact publication is unchanged. The final gate accepts only
-skips explicitly allowed by a successful path selection job.
+The final gate accepts only skips explicitly allowed by a successful path
+selection job.
 
 Journeys are the main proof. ExUnit and the other non-journey suites keep only
 boundary checks that a journey cannot reasonably prove:
@@ -114,10 +114,8 @@ Boundary checks run once, without partitions or coverage thresholds. Prove any
 other behaviour in its owning journey, and delete tests that mirror the
 implementation or repeat a journey. Sequential authorized clients do not prove
 ownership races or SQLite contention. Fresh bootstrap still applies the full
-migration chain. Populated historical upgrade fixtures through schema
-20261201150000 are retired; the active ledger has already applied those migrations.
-Qualify future upgrades from the shipped schema. Define expected outcomes from
-requirements or external contracts before writing replacements.
+migration chain. Define expected outcomes from requirements or external
+contracts before writing replacements.
 
 Retain `.e2e/report.json`, traces, process logs, checkout/head/base revisions,
 commands, and job timings as hosted artifacts. Distinguish literal definitions
