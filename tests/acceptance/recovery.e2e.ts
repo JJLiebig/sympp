@@ -5,6 +5,28 @@ import { initialize, packages, snapshot, test, tool } from '../support/authority
 import { test as coreTest } from '../support/herdr-core.js';
 
 const description = 'Synthetic acceptance request; no external work is executed.';
+
+test('simultaneous first writes give one terminal ownership and apply only its report', async ({ processes }) => {
+  const factory = processes.factory();
+  const contenders = await Promise.all([factory.client(), factory.client()]);
+  const work_request_id = await contenders[0].request('Contended request');
+  const briefs = ['First terminal report', 'Second terminal report'];
+  for (const contender of contenders) expect((await contender.call('sympp.health')).caller.owns).toEqual([]);
+
+  const results = await Promise.all(contenders.map((contender, index) =>
+    contender.tool('set_report', { work_request_id, brief: briefs[index] })));
+  expect(results.filter((result) => result.result && !result.result.isError)).toHaveLength(1);
+  const winningIndex = results.findIndex((result) => result.result && !result.result.isError);
+  const losingIndex = 1 - winningIndex;
+  const winner = contenders[winningIndex];
+  const loser = contenders[losingIndex];
+  expect(results[winningIndex].result.structuredContent).toMatchObject({ work_request_id, applied: { brief: 'set' } });
+  expect(results[losingIndex].error?.data).toMatchObject({ code: 'owned_by_other_terminal', owner: { address: winner.address } });
+  expect((await winner.call('sympp.health')).caller.owns.map((entry: any) => entry.work_request_id)).toEqual([work_request_id]);
+  expect((await loser.call('sympp.health')).caller.owns).toEqual([]);
+  expect((await loser.call('read_work_request', { work_request_id })).work_request.operator_report.brief.text).toBe(briefs[winningIndex]);
+});
+
 test('a supported disposable offline snapshot denies MCP and dispatch without changing the source ledger', async ({ processes }) => {
   const source = processes.factory();
   const orchestrator = await source.client();
