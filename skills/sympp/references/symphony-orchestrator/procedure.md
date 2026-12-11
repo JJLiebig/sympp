@@ -159,14 +159,13 @@ doesn't qualify.
 after that, its review still counts. If it changed, review only what changed.
 Never restart a whole review because `main` moved.
 
-Board eligibility confirms the mechanical gates. Before `gh pr merge`, verify
-the PR head matches the reviewed head and read `gh pr diff` against acceptance,
-non-goals and recorded decisions. For each new material mechanism, check what
-failure it prevents in the actual deployment and whether deletion or an
-existing path would suffice.
+Board eligibility confirms the mechanical gates. Before `gh pr merge`, read the
+current PR diff with `gh pr diff` against acceptance, non-goals and recorded
+decisions. For each new material mechanism, check what failure it prevents in
+the actual deployment and whether deletion or an existing path would suffice.
 Send back unjustified changes. Merge promptly once the diff passes this check
-and the board confirms eligibility and cleared blockers. Use `sync_pr` when
-you need a fresh read. Keep independent packages moving while a PR waits.
+and the board confirms eligibility and cleared blockers for that head. Use
+`sync_pr` when you need a fresh read. Keep other packages moving while a PR waits.
 The factory wakes you when a blocker becomes impossible or the WorkRequest goes
 Unresolved.
 
