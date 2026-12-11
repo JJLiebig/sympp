@@ -22,16 +22,53 @@ defmodule SymphonyElixir.SymphonyPlusPlus.OwnershipTest do
     end)
   end
 
-  test "two terminals racing for one WorkRequest end with exactly one live owner", %{repo: repo, work_request: work_request} do
-    results =
-      ["t1", "t2", "t3", "t4"]
-      |> Enum.map(fn address -> Task.async(fn -> Ownership.acquire(repo, work_request.id, test_terminal(address)) end) end)
-      |> Enum.map(&Task.await(&1, 10_000))
+  test "a contended acquisition reports the committed owner and fences the losing write", %{repo: repo, work_request: work_request} do
+    %{rows: [[_, "main", path]]} = repo.query!("PRAGMA database_list")
+    contender_repo = start_supervised!({repo, database: path, name: nil, pool_size: 1, busy_timeout: 0}, id: :contender_repo)
+    repo.put_dynamic_repo(contender_repo)
+    assert %{rows: [[1]]} = repo.query!("SELECT 1")
+    parent = self()
+    request_id = work_request.id
 
-    assert [{:ok, _row, :acquired}] = Enum.filter(results, &match?({:ok, _row, _how}, &1))
-    assert Enum.count(results, &match?({:error, {:owned_by_other_terminal, _owner}}, &1)) == 3
-    assert [_one] = live_owner_rows(repo, work_request.id)
+    winner =
+      Task.async(fn ->
+        repo.transaction(
+          fn ->
+            assert {:ok, row, :acquired} = Ownership.acquire(repo, request_id, test_terminal("winner"))
+            send(parent, :owner_pending)
+            assert_receive :commit_owner, 5_000
+            row
+          end,
+          mode: :immediate
+        )
+      end)
+
+    assert_receive :owner_pending, 5_000
+    losing_write = fn -> flunk("the losing payload must never run") end
+    assert {:error, :database_busy} = Ownership.gated(repo, request_id, test_terminal("loser"), losing_write)
+
+    handler = {__MODULE__, make_ref()}
+
+    assert :ok = :telemetry.attach(handler, repo.config()[:telemetry_prefix] ++ [:query], &commit_on_busy_begin/4, winner.pid)
+
+    try do
+      assert {:error, {:owned_by_other_terminal, %{"address" => "winner"}}} =
+               Ownership.gated(repo, request_id, test_terminal("loser"), losing_write)
+
+      assert {:ok, row} = Task.await(winner)
+      assert [^row] = live_owner_rows(repo, request_id)
+    after
+      :telemetry.detach(handler)
+    end
   end
+
+  defp commit_on_busy_begin(_, _, %{result: {:error, %Exqlite.Error{statement: "BEGIN IMMEDIATE TRANSACTION"}}}, writer) do
+    monitor = Process.monitor(writer)
+    send(writer, :commit_owner)
+    receive do: ({:DOWN, ^monitor, :process, ^writer, _reason} -> :ok)
+  end
+
+  defp commit_on_busy_begin(_, _, _, _), do: :ok
 
   test "the factory core view never treats an unseen or unreachable terminal as finished" do
     Application.put_env(:symphony_elixir, :sympp_herdr_core, nil)
