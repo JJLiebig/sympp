@@ -19,8 +19,7 @@ export SYMPP_SERVICE_NAME="${SYMPP_SERVICE_NAME:-sympp}"
 export SYMPP_SERVICE_CONFIG="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 [[ "$SYMPP_HOME" == /* && "$SYMPP_DATABASE" == /* && "$SYMPP_REPOS_ROOT" == /* ]] || { echo 'Factory home, ledger and repos root paths must be absolute.' >&2; exit 1; }
 [[ "$SYMPP_SERVICE_NAME" =~ ^[a-zA-Z0-9_-]+$ ]] || { echo 'Invalid service name.' >&2; exit 1; }
-export SYMPP_SERVICE_SOURCE="$XDG_DATA_HOME/symphony-plus-plus/source"
-[[ "$SYMPP_SERVICE_NAME" == sympp ]] || SYMPP_SERVICE_SOURCE+="-$SYMPP_SERVICE_NAME"
+export SYMPP_SERVICE_SOURCE="$XDG_DATA_HOME/symphony-plus-plus/source-$SYMPP_SERVICE_NAME"
 systemctl --user show-environment >/dev/null
 command -v ss >/dev/null
 mkdir -p "$SYMPP_HOME/service"
@@ -67,6 +66,7 @@ export SYMPP_SOURCE_REVISION="$service_revision"
 
 # Seed the managed repository's origin even when installing from a developer
 # checkout. No checkout or configuration changes are needed in that repository.
+origin_changed=false
 if [[ "$repo_root" != "$SYMPP_SERVICE_SOURCE" ]]; then
   origin="$(git -C "$repo_root" config --get remote.origin.url || true)"
   if [[ -n "$origin" && "$origin" != /* && "$origin" != *:* ]]; then
@@ -75,6 +75,9 @@ if [[ "$repo_root" != "$SYMPP_SERVICE_SOURCE" ]]; then
   if [[ ! -d "$SYMPP_SERVICE_SOURCE/.git" ]]; then
     git init --quiet "$SYMPP_SERVICE_SOURCE"
   fi
+  previous_origin="$(git -C "$SYMPP_SERVICE_SOURCE" config --get remote.origin.url || true)"
+  previous_fetch="$(git -C "$SYMPP_SERVICE_SOURCE" config --get remote.origin.fetch || true)"
+  origin_changed=true
   git -C "$SYMPP_SERVICE_SOURCE" config remote.origin.fetch "+refs/heads/*:refs/remotes/origin/*"
   git -C "$SYMPP_SERVICE_SOURCE" config remote.origin.url "${origin:-https://github.com/JJLiebig/sympp.git}"
 fi
@@ -175,6 +178,17 @@ if { write_unit &&
   printf 'factory: ready (%ss)\n' "$((SECONDS-started))"
 else
   echo "factory: failed during restarting/readiness; inspect $build_log and journalctl --user -u $SYMPP_SERVICE_NAME; restoring previous release" >&2
+  if "$origin_changed"; then
+    for key in url fetch; do
+      value="$previous_origin"
+      [[ "$key" != fetch ]] || value="$previous_fetch"
+      if [[ -n "$value" ]]; then
+        git -C "$SYMPP_SERVICE_SOURCE" config "remote.origin.$key" "$value"
+      else
+        git -C "$SYMPP_SERVICE_SOURCE" config --unset "remote.origin.$key" || true
+      fi
+    done
+  fi
   if [[ -n "$previous_release" && -f "$previous_unit" ]]; then
     ln -s "$previous_release" "$SYMPP_HOME/service/current.rollback"
     mv -Tf "$SYMPP_HOME/service/current.rollback" "$SYMPP_HOME/service/current"

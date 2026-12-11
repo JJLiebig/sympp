@@ -36,7 +36,7 @@ fragment = subprocess.check_output(['systemctl', '--user', 'show', unit, '-p', '
 env['XDG_CONFIG_HOME'] = str(Path(fragment).resolve().parents[2])
 # Always update the managed source, never the checkout saved by older installers.
 saved_source = values.get('SYMPP_SERVICE_SOURCE')
-source_name = 'source' if service_name == 'sympp' else 'source-' + service_name
+source_name = 'source-' + service_name
 # Older managed installs recorded the complete path, but not XDG_DATA_HOME.
 legacy_path = Path(saved_source) if saved_source else None
 legacy_data_home = (legacy_path.parents[1] if legacy_path and
@@ -58,6 +58,8 @@ except BlockingIOError:
 env['SYMPP_UPDATE_LOCK_FD'] = str(lock.fileno())
 if not (source / '.git').is_dir():
     subprocess.run(['git', 'init', '--quiet', str(source)], check=True)
+if subprocess.run(['git', '-C', str(source), 'config', '--get', 'remote.origin.url'],
+                  capture_output=True).returncode != 0:
     subprocess.run(['git', '-C', str(source), 'remote', 'add', 'origin', 'https://github.com/JJLiebig/sympp.git'], check=True)
 if migrating and saved_source and Path(saved_source).is_dir():
     # Read the legacy checkout's origin without fetching or modifying it.

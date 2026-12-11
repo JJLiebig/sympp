@@ -5,8 +5,7 @@ set -euo pipefail
 export XDG_DATA_HOME="$(realpath -ms "${XDG_DATA_HOME:-$HOME/.local/share}")"
 service_name="${SYMPP_SERVICE_NAME:-sympp}"
 [[ "$service_name" =~ ^[a-zA-Z0-9_-]+$ ]] || { echo 'Invalid service name.' >&2; exit 1; }
-source_root="$XDG_DATA_HOME/symphony-plus-plus/source"
-[[ "$service_name" == sympp ]] || source_root+="-$service_name"
+source_root="$XDG_DATA_HOME/symphony-plus-plus/source-$service_name"
 ref="${SYMPP_SERVICE_REF:-main}"
 export SYMPP_HOME="${SYMPP_HOME:-$HOME/.agents/splusplus}"
 mkdir -p "$SYMPP_HOME/service"
