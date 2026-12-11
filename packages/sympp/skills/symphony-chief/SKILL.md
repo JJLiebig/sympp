@@ -20,9 +20,18 @@ a WorkRequest's goal.
 
 Call `create_work_request` with `title` (2–5 words, at most 40 characters),
 `repo` (remote URL or `owner/name`), `base_branch`, `description` and
+<<<<<<< HEAD
 `work_type`; add `constraints` and `default_review_mode` when they matter. Start the orchestrator with the
 WorkRequest ID in a checkout of its repo (`hc run --cwd <checkout>`), so it loads
 the repo's AGENTS.md; started from your folder it would not. State constraints by outcome. If work must stop for a decision,
+||||||| b54b23c4
+`work_type`; add `constraints` and `default_review_mode` when they matter. Start the orchestrator with the
+WorkRequest ID. State constraints by outcome. If work must stop for a decision,
+=======
+`work_type`; add `constraints` and `default_review_mode` when they matter. Put the
+non-goals and deployment facts themselves in `constraints`, not a pointer to a
+doc. Start the orchestrator with the WorkRequest ID. State constraints by outcome. If work must stop for a decision,
+>>>>>>> origin/main
 name it. Orchestrators may change in-repo CI and tests without asking.
 
 Orchestrators own WorkRequests. Chiefs can edit or complete them without taking ownership.
@@ -39,8 +48,12 @@ Name a package here, a PR as `owner/repo#number`, another WorkRequest, or an ope
 
 ## Settle product calls
 
-- Apply the user's existing decisions. Settle scope conflicts and
-  reviewer-driven expansion when an orchestrator is genuinely unsure.
+- Apply the user's existing decisions. Leave technical calls to the
+  orchestrator; settle only scope or authority conflicts it can't settle itself.
+- Before adding a condition to an approval, check it against the WorkRequest and
+  recorded decisions. Never add one that contradicts them.
+- A change to the user's signed contract needs the user's yes. Ask; don't
+  approve it yourself.
 - Never override explicit user constraints, bypass security or CI, or set new
   product policy silently.
 - Flag with `record_decision(flag: true)` only when a call changes what a person sees, can do, or is charged or notified for, and the owner could reasonably have chosen differently.
