@@ -5,7 +5,7 @@
 
 import { shortRepo, lanesOf, chiefBindings, chiefsOf } from "./model.js";
 import * as J from "./job.js";
-import { intoTopic, chiefAgentKey, chiefTerminal, recordedChief } from "./chief.js";
+import { intoTopic, chiefAgentKey, chiefTerminal, machineOf, recordedChief } from "./chief.js";
 
 export const UNSORTED = "unsorted";
 export const NOWHERE = "nowhere";
@@ -228,6 +228,29 @@ export function homeChiefSpaces(deskTopics, made, spaceIds) {
     if (!moved) continue;
     moved.groups.find((g) => g.id === topic).folded = group.folded;
     next = moved;
+  }
+  return next;
+}
+
+// A chief started or restored outside Start chief can sit alone in a space in no topic: that space's
+// id (machine-qualified like the desk's), or null. The person's sorted spaces stay theirs.
+export function strayedSpace(term, spaceList, deskTopics) {
+  const machine = machineOf(term.address), own = term.labels?.["herdr.space"];
+  const id = own && machine ? `${machine}/${own}` : own || null;
+  const space = id && spaceList.find((s) => s.id === id);
+  const sorted = (deskTopics?.groups ?? []).some((g) => (g.spaces ?? []).includes(id));
+  return space?.tabs.length === 1 && space.tabs[0].panes === 1 && !sorted ? id : null;
+}
+
+// Each topic's running chief left alone in a stray space makes that space its chief space, which
+// homeChiefSpaces then takes into the topic. The new chief-space map, or null when nothing changes.
+export function strayChiefSpaces(chiefs, spaceList, deskTopics, made) {
+  const known = made && typeof made === "object" ? made : {};
+  let next = null;
+  for (const { topic, terminal, entries } of chiefs) {
+    // An idle shell left by the chief stays where it is until the mark opens it.
+    const id = terminal && !entries[0]?.idle && strayedSpace(terminal, spaceList, deskTopics);
+    if (id && !(id in known)) next = { ...(next ?? known), [id]: topic.id };
   }
   return next;
 }
