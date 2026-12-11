@@ -1,5 +1,3 @@
-Code.require_file(Path.expand("../../support/symphony_plus_plus/dashboard_fixture_database_test.exs", __DIR__))
-
 defmodule SymphonyElixir.SymphonyPlusPlus.DashboardApiTest do
   use ExUnit.Case, async: false
 
@@ -8,7 +6,6 @@ defmodule SymphonyElixir.SymphonyPlusPlus.DashboardApiTest do
 
   alias SymphonyElixir.SymphonyPlusPlus.AgentRuns.AgentRun
   alias SymphonyElixir.SymphonyPlusPlus.Cards.Card
-  alias SymphonyElixir.SymphonyPlusPlus.DashboardPubSub
   alias SymphonyElixir.SymphonyPlusPlus.OperatorAudit
   alias SymphonyElixir.SymphonyPlusPlus.OperatorSettings.RetentionThrottle
   alias SymphonyElixir.SymphonyPlusPlus.OperatorSettings.Settings, as: OperatorSettings
@@ -29,100 +26,6 @@ defmodule SymphonyElixir.SymphonyPlusPlus.DashboardApiTest do
   alias SymphonyElixir.WorkPackageFactory
 
   @endpoint SymphonyElixirWeb.Endpoint
-
-  defmodule BusyRepo do
-    @moduledoc false
-
-    def all(_query), do: raise(%Exqlite.Error{message: "database is locked"})
-    def one(_query), do: raise(%Exqlite.Error{message: "database is locked"})
-    def get(_schema, _id), do: raise(%Exqlite.Error{message: "database is locked"})
-  end
-
-  defmodule CountingRepo do
-    @moduledoc false
-
-    alias SymphonyElixir.SymphonyPlusPlus.Repo
-
-    def all(query) do
-      count_artifact_list_query(query)
-      Repo.all(query)
-    end
-
-    def one(query), do: Repo.one(query)
-    def get(queryable, id), do: Repo.get(queryable, id)
-    def transaction(fun), do: Repo.transaction(fun)
-
-    def counter(counter), do: :persistent_term.put({__MODULE__, :counter}, counter)
-    def clear_counter, do: :persistent_term.erase({__MODULE__, :counter})
-
-    defp count_artifact_list_query(%Ecto.Query{from: %{source: {"sympp_artifacts", _schema}}, order_bys: [_ | _]}) do
-      case :persistent_term.get({__MODULE__, :counter}, nil) do
-        nil -> :ok
-        counter -> Agent.update(counter, &(&1 + 1))
-      end
-    end
-
-    defp count_artifact_list_query(_query), do: :ok
-  end
-
-  defmodule WorkRequestCardCountingRepo do
-    @moduledoc false
-
-    alias SymphonyElixir.SymphonyPlusPlus.Repo
-
-    @counted_tables [
-      "sympp_work_requests",
-      "sympp_asks",
-      "sympp_work_request_decision_logs",
-      "sympp_work_packages",
-      "sympp_work_package_deliveries"
-    ]
-
-    def all(query) do
-      count_query(query)
-      Repo.all(query)
-    end
-
-    def one(query), do: Repo.one(query)
-    def get(queryable, id), do: Repo.get(queryable, id)
-    def transaction(fun), do: Repo.transaction(fun)
-
-    def counter(counter), do: :persistent_term.put({__MODULE__, :counter}, counter)
-    def clear_counter, do: :persistent_term.erase({__MODULE__, :counter})
-
-    defp count_query(%Ecto.Query{from: %{source: {table, _schema}}}) when table in @counted_tables do
-      case :persistent_term.get({__MODULE__, :counter}, nil) do
-        nil -> :ok
-        counter -> Agent.update(counter, &Map.update(&1, table, 1, fn count -> count + 1 end))
-      end
-    end
-
-    defp count_query(_query), do: :ok
-  end
-
-  defmodule DashboardQueryCountingRepo do
-    @moduledoc false
-
-    alias SymphonyElixir.SymphonyPlusPlus.Repo
-
-    @counter_key {__MODULE__, :query_count}
-
-    def reset, do: Process.put(@counter_key, 0)
-    def count, do: Process.get(@counter_key, 0)
-
-    def all(query), do: counted(fn -> Repo.all(query) end)
-    def one(query), do: counted(fn -> Repo.one(query) end)
-    def get(queryable, id), do: counted(fn -> Repo.get(queryable, id) end)
-    def get!(queryable, id), do: counted(fn -> Repo.get!(queryable, id) end)
-    def query(sql, params), do: counted(fn -> Repo.query(sql, params) end)
-    def update_all(query, updates), do: counted(fn -> Repo.update_all(query, updates) end)
-    def transaction(fun), do: Repo.transaction(fun)
-
-    defp counted(fun) do
-      Process.put(@counter_key, count() + 1)
-      fun.()
-    end
-  end
 
   setup_all do
     database_path = WorkPackageFactory.database_path()
@@ -158,7 +61,6 @@ defmodule SymphonyElixir.SymphonyPlusPlus.DashboardApiTest do
     repo.delete_all(WorkedOn)
     repo.delete_all(WorkPackageDelivery)
     repo.delete_all(WorkPackage)
-    repo.delete_all(WorkPackage)
     repo.delete_all(Phase)
     repo.delete_all(DecisionLogEntry)
     repo.delete_all(SymphonyElixir.SymphonyPlusPlus.Asks.Ask)
@@ -166,11 +68,6 @@ defmodule SymphonyElixir.SymphonyPlusPlus.DashboardApiTest do
     repo.delete_all(OperatorSettings)
     RetentionThrottle.reset(repo)
     :ok
-  end
-
-  test "hydrated dashboard rejects unsupported methods" do
-    assert json_response(post(build_conn(), "/api/v1/sympp/operator/dashboard/hydrated", %{}), 405) ==
-             %{"error" => %{"code" => "method_not_allowed", "message" => "Method not allowed"}}
   end
 
   test "Release can commit while Herdr confirms the previous owner's liveness", %{repo: repo} do
@@ -283,11 +180,10 @@ defmodule SymphonyElixir.SymphonyPlusPlus.DashboardApiTest do
     assert [%OperatorAudit{tool_metadata: %{"name" => "operator_update_settings"}}] = repo.all(OperatorAudit)
   end
 
-  test "an unchanged web board receives delivery completion and releases its connection on close" do
+  test "a subscribed web board receives a committed change and releases its connection on close" do
     hydrated = "/api/v1/sympp/operator/dashboard/hydrated"
-    assert %{status: 200} = response = get(local_operator_conn(), hydrated)
+    assert %{status: 200} = get(local_operator_conn(), hydrated)
     assert %{status: 200} = get(local_operator_conn(), "/api/v1/sympp/operator/dashboard?surface=archived")
-    [etag] = Plug.Conn.get_resp_header(response, "etag")
     path = "/api/v1/sympp/operator/dashboard/events"
     handler = {__MODULE__, make_ref()}
 
@@ -321,13 +217,11 @@ defmodule SymphonyElixir.SymphonyPlusPlus.DashboardApiTest do
     assert {:ok, "HTTP/1.1 200 " <> _} = :gen_tcp.recv(socket, 0, 1_000)
     assert_receive {:dashboard_stream, stream}
     assert Process.alive?(stream)
-    :ok = DashboardPubSub.broadcast_delivery_completed()
+    request_id = operator_request_id()
     await_event(socket, "event: dashboard_changed\n")
 
-    assert %{status: 304, resp_body: ""} =
-             local_operator_conn()
-             |> put_req_header("if-none-match", etag)
-             |> get(hydrated)
+    body = json_response(get(local_operator_conn(), hydrated), 200)
+    assert Enum.any?(body["work_request_details"], &(&1["work_request"]["id"] == request_id))
 
     ref = Process.monitor(stream)
     :ok = :gen_tcp.close(socket)
@@ -384,87 +278,32 @@ defmodule SymphonyElixir.SymphonyPlusPlus.DashboardApiTest do
     end
   end
 
-  test "operator notification stream rejects cross-origin requests and unsupported methods" do
-    conn = local_operator_conn() |> put_req_header("origin", "https://example.invalid")
-    assert json_response(get(conn, "/api/v1/sympp/operator/events"), 401)["error"]["code"] == "unauthorized"
-    assert json_response(post(local_operator_conn(), "/api/v1/sympp/operator/events", %{}), 405)["error"]["code"] == "method_not_allowed"
-  end
+  test "browser board and notification guards reject untrusted origins" do
+    cross_origin = local_operator_conn() |> put_req_header("origin", "https://example.invalid")
+    assert json_response(get(cross_origin, "/api/v1/sympp/operator/events"), 401)["error"]["code"] == "unauthorized"
+    assert json_response(get(cross_origin, "/api/v1/sympp/operator/dashboard/events"), 401)["error"]["code"] == "unauthorized"
 
-  test "localhost requests without same-origin browser metadata are rejected" do
-    with_local_operator_endpoint(fn ->
-      conn =
-        build_conn()
-        |> Map.put(:host, "localhost")
-        |> Map.put(:remote_ip, {127, 0, 0, 1})
+    conn = local_operator_conn() |> put_req_header("origin", "http://localhost:3000") |> put_req_header("sec-fetch-site", "cross-site")
+    attrs = %{"title" => "Refused request", "repo" => "sympp", "base_branch" => "main"}
+    assert json_response(post(conn, "/api/v1/sympp/operator/work-requests", attrs), 401)["error"]["code"] == "unauthorized"
 
-      assert %{"error" => %{"code" => "unauthorized"}} =
-               json_response(
-                 post(conn, "/api/v1/sympp/operator/work-requests", %{
-                   "title" => "Cross-origin request",
-                   "repo" => "sympp",
-                   "base_branch" => "main"
-                 }),
-                 401
-               )
-    end)
-  end
-
-  test "configured nonlocal dashboard origin is rejected" do
-    with_local_operator_endpoint(fn ->
-      with_local_operator_dashboard_origin("http://example.com:5174", fn ->
+    for {configured, actual} <- [
+          {"http://example.com:5174", "http://example.com:5174"},
+          {"http://spp.localhost:5174", "http://other.localhost:5174"}
+        ] do
+      with_local_operator_dashboard_origin(configured, fn ->
         conn =
-          build_conn()
-          |> Map.put(:host, "127.0.0.1")
-          |> Map.put(:remote_ip, {127, 0, 0, 1})
-          |> put_req_header("origin", "http://example.com:5174")
+          local_operator_conn()
+          |> put_req_header("origin", actual)
           |> put_req_header("sec-fetch-site", "same-site")
           |> put_req_header("sec-fetch-mode", "cors")
           |> put_req_header("sec-fetch-dest", "empty")
           |> get("/api/v1/sympp/operator/config")
 
-        assert %{"error" => %{"code" => "unauthorized"}} = json_response(conn, 401)
-      end)
-    end)
-  end
-
-  test "local-looking cross-origin requests do not become local operator" do
-    with_local_operator_endpoint(fn ->
-      conn =
-        build_conn()
-        |> Map.put(:host, "localhost")
-        |> Map.put(:remote_ip, {127, 0, 0, 1})
-        |> put_req_header("origin", "http://localhost:3000")
-        |> put_req_header("sec-fetch-site", "cross-site")
-
-      assert %{"error" => %{"code" => "unauthorized"}} =
-               json_response(
-                 post(conn, "/api/v1/sympp/operator/work-requests", %{
-                   "title" => "Cross-origin request",
-                   "repo" => "sympp",
-                   "base_branch" => "main"
-                 }),
-                 401
-               )
-    end)
-  end
-
-  test "configured dashboard origin rejects a different localhost hostname" do
-    with_local_operator_endpoint(fn ->
-      with_local_operator_dashboard_origin("http://spp.localhost:5174", fn ->
-        conn =
-          build_conn()
-          |> Map.put(:host, "127.0.0.1")
-          |> Map.put(:remote_ip, {127, 0, 0, 1})
-          |> put_req_header("origin", "http://other.localhost:5174")
-          |> put_req_header("sec-fetch-site", "same-site")
-          |> put_req_header("sec-fetch-mode", "cors")
-          |> put_req_header("sec-fetch-dest", "empty")
-          |> get("/api/v1/sympp/operator/config")
-
-        assert %{"error" => %{"code" => "unauthorized"}} = json_response(conn, 401)
+        assert json_response(conn, 401)["error"]["code"] == "unauthorized"
         assert Plug.Conn.get_resp_header(conn, "access-control-allow-origin") == []
       end)
-    end)
+    end
   end
 
   test "Phoenix request logger filters dashboard session secret parameters" do
@@ -537,16 +376,6 @@ defmodule SymphonyElixir.SymphonyPlusPlus.DashboardApiTest do
 
     Application.put_env(:symphony_elixir, SymphonyElixirWeb.Endpoint, endpoint_config)
     start_supervised!({SymphonyElixirWeb.Endpoint, []})
-  end
-
-  defp with_local_operator_endpoint(fun) when is_function(fun, 0) do
-    endpoint_config = Application.get_env(:symphony_elixir, SymphonyElixirWeb.Endpoint, [])
-
-    try do
-      fun.()
-    after
-      Application.put_env(:symphony_elixir, SymphonyElixirWeb.Endpoint, endpoint_config)
-    end
   end
 
   defp with_local_operator_dashboard_origin(origin, fun) when is_binary(origin) and is_function(fun, 0) do

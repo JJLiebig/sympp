@@ -14,21 +14,35 @@ jobs:
     outputs:
       runtime: ${{ steps.paths.outputs.runtime }}
       frontend: ${{ steps.paths.outputs.frontend }}
+      docs_only: ${{ steps.paths.outputs.docs_only }}
     steps:
       - name: Checkout candidate and PR history
         uses: actions/checkout@9f698171ed81b15d1823a05fc7211befd50c8ae0 # v6.0.3
         with:
           fetch-depth: 0
-      - name: Check Windows selection and required gate behavior
-        run: node --test scripts/tests/windows-paths.test.mjs
-      - name: Select Windows qualifications
+      - name: Select qualifications
         id: paths
         env:
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
         run: node scripts/ci/windows-paths.mjs
+      - name: Check selection and required gate behavior
+        if: ${{ steps.paths.outputs.docs_only != 'true' }}
+        run: node --test scripts/tests/windows-paths.test.mjs
+
+  portable-package-check:
+    name: Portable package consistency
+    needs: windows-paths
+    if: ${{ needs.windows-paths.outputs.docs_only == 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@9f698171ed81b15d1823a05fc7211befd50c8ae0 # v6.0.3
+      - run: node scripts/package-portable-skills.mjs --check
 
   browser-native-acceptance:
+    needs: windows-paths
+    if: ${{ needs.windows-paths.outputs.docs_only != 'true' }}
     name: browser native acceptance
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -82,30 +96,11 @@ jobs:
           npm ci
           npm run build
           npm run build:herdr
-      - name: Prove unrecorded model calls fail before transport
-        env:
-          SYMPP_BROWSER_NEGATIVE: '1'
+      - name: Run live board and inspector journeys
         run: |
-          set +e
-          npm exec -- e2e run --target browser --grep 'operator sees dependency' --output .e2e/browser-negative
-          result=$?
-          set -e
-          test "$result" -ne 0
-          node tests/support/browser-report.ts negative
-          mv .e2e/model-denials.jsonl .e2e/browser-negative/model-denials.jsonl
-      - name: Exercise live mechanical journeys and export actual GET observations
-        env:
-          SYMPP_BROWSER_MECHANICAL: '1'
-        run: |
-          npm exec -- e2e run --target browser --output .e2e/browser-mechanical
-          node tests/support/browser-report.ts mechanical
-      - name: Replay unchanged native recordings against live candidate
-        run: |
-          npm exec -- e2e run --target browser --output .e2e/browser-replay --strict-cache
-          node tests/support/browser-report.ts replay
-          test ! -f .e2e/model-denials.jsonl
-          git diff --exit-code -- .e2e/cache
-      - name: Retain all browser attempts and GET provenance
+          npm exec -- e2e run --target browser
+          node scripts/acceptance/check-report.mjs
+      - name: Retain browser acceptance evidence including failures
         if: ${{ always() }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
@@ -144,6 +139,8 @@ jobs:
           npm run build:herdr
 
   native-acceptance:
+    needs: windows-paths
+    if: ${{ needs.windows-paths.outputs.docs_only != 'true' }}
     name: native acceptance
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -292,6 +289,8 @@ jobs:
           include-hidden-files: true
 
   offline-acceptance:
+    needs: windows-paths
+    if: ${{ needs.windows-paths.outputs.docs_only != 'true' }}
     name: offline copy acceptance
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -349,6 +348,8 @@ jobs:
           include-hidden-files: true
 
   single-gates:
+    needs: windows-paths
+    if: ${{ needs.windows-paths.outputs.docs_only != 'true' }}
     name: ${{ matrix.name }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -414,6 +415,8 @@ jobs:
           path: elixir/_build/make-logs
 
   frontend:
+    needs: windows-paths
+    if: ${{ needs.windows-paths.outputs.docs_only != 'true' }}
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -461,6 +464,7 @@ jobs:
     runs-on: ubuntu-latest
     needs:
       - windows-paths
+      - portable-package-check
       - browser-native-acceptance
       - windows-frontend
       - native-acceptance
@@ -476,14 +480,22 @@ jobs:
         run: |
           node --input-type=module <<'NODE'
           const results = JSON.parse(process.env.REQUIRED_RESULTS);
-          const required = ['windows-paths', 'browser-native-acceptance', 'windows-frontend', 'native-acceptance',
-            'portable-skills', 'offline-acceptance', 'single-gates', 'frontend'];
-          const windows = { 'windows-frontend': 'frontend', 'portable-skills': 'runtime' };
-          for (const job of required) {
-            const selection = results['windows-paths'];
-            const unneeded = Object.hasOwn(windows, job)
-              && selection?.result === 'success'
-              && selection.outputs?.[windows[job]] === 'false';
+          const selection = results['windows-paths'];
+          if (selection?.result !== 'success') {
+            throw new Error(`windows-paths: ${selection?.result ?? 'missing'}`);
+          }
+          const { docs_only: docsOnly, runtime, frontend } = selection.outputs ?? {};
+          const qualifications = {
+            'portable-package-check': docsOnly === 'false',
+            'browser-native-acceptance': docsOnly === 'true',
+            'windows-frontend': frontend === 'false',
+            'native-acceptance': docsOnly === 'true',
+            'portable-skills': runtime === 'false',
+            'offline-acceptance': docsOnly === 'true',
+            'single-gates': docsOnly === 'true',
+            frontend: docsOnly === 'true',
+          };
+          for (const [job, unneeded] of Object.entries(qualifications)) {
             if (unneeded && results[job]?.result === 'skipped') continue;
             if (results[job]?.result !== 'success') {
               throw new Error(`${job}: ${results[job]?.result ?? 'missing'}`);

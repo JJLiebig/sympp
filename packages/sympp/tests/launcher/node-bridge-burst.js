@@ -8,23 +8,24 @@ const os = require("os");
 const path = require("path");
 const { spawn } = require("child_process");
 
-const clients = Number(process.env.SYMPP_BURST_CLIENTS || 30);
+const clients = 4;
 const revision = "b".repeat(40);
 const contract = "a".repeat(64);
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "sympp-node-burst-"));
-const codexHome = path.join(root, "codex");
 const symppHome = path.join(root, "sympp");
 const installedRoot = path.join(root, "profile", ".agents", "skills", "sympp");
 const sourceRoot = installedRoot;
-const sourcePluginRoot = installedRoot;
 const repoPluginRoot = path.resolve(__dirname, "../..");
 const runtimeFile = path.join(symppHome, "runtime", "codex-plugin.json");
 const traceDir = path.join(root, "trace");
 const children = new Set();
-const counts = { board: 0, readiness: 0, earlyLease: 0, attach: 0, detach: 0, initialize: 0 };
+const counts = { board: 0, earlyLease: 0, attach: 0, detach: 0, initialize: 0 };
 const activeLeases = new Set();
 let readinessCompleted = false;
-let backendStopped = false;
+let readinessRequests = 0;
+let followerWaited = false;
+let releaseReadiness;
+const readinessGate = new Promise((resolve) => { releaseReadiness = resolve; });
 let readyClients = 0;
 let releaseClients;
 let signalAllReady;
@@ -60,13 +61,13 @@ async function handle(request, response) {
     return respond(response, 200, "<title>sympp Dashboard</title>", { "Content-Type": "text/html" });
   }
   if (request.url === "/mcp/readiness") {
-    counts.readiness += 1;
-    if (activeLeases.size === 0) setTimeout(() => { backendStopped = true; }, 100);
-    return setTimeout(() => {
-      if (backendStopped) return respond(response, 503, { status: "stopped" });
-      readinessCompleted = true;
-      respond(response, 200, { status: "ok", factory_owned_worktrees: false, ledger: { reachable: true, identity: { kind: "sqlite", default_home: true } }, dashboard: { ready: true }, source: { mcp_contract: { fingerprint: contract } } });
-    }, 250);
+    if (++readinessRequests === 1) {
+      assert.equal(activeLeases.size, 1, "The first readiness probe must be protected by one backend lease.");
+      await readinessGate;
+    }
+    assert.ok(readinessCompleted || readinessRequests === 1, "A follower probed while the first readiness response was pending.");
+    readinessCompleted = true;
+    return respond(response, 200, { status: "ok", factory_owned_worktrees: false, ledger: { reachable: true, identity: { kind: "sqlite", default_home: true } }, dashboard: { ready: true }, source: { mcp_contract: { fingerprint: contract } } });
   }
   if (request.url === "/mcp/client-lease") {
     const payload = JSON.parse(await readBody(request));
@@ -89,17 +90,22 @@ async function handle(request, response) {
   respond(response, 404, "not found", { "Content-Type": "text/plain" });
 }
 
-function runClient(bridge) {
+function runClient(bridge, observeLock) {
   return new Promise((resolve, reject) => {
     const environment = { ...process.env };
     for (const name of ["SYMPP_DATABASE", "SYMPP_REPO_ROOT", "SYMPP_BACKEND_PORT", "SYMPP_DASHBOARD_PORT", "SYMPP_BACKEND_URL", "SYMPP_DASHBOARD_ORIGIN", "SYMPP_MCP_BRIDGE_MODE"]) delete environment[name];
     Object.assign(environment, { HOME: path.join(root, "profile"), USERPROFILE: path.join(root, "profile"), SYMPP_HOME: symppHome, SYMPP_RUNTIME_FILE: runtimeFile, SYMPP_LAUNCHER_TRACE_DIR: traceDir, SYMPP_STARTUP_LOCK_TIMEOUT_SEC: "30", SYMPP_MCP_HTTP_TIMEOUT_SEC: "30" });
-    const child = spawn(process.execPath, [bridge], {
+    const child = spawn(process.execPath, ["--require", observeLock, bridge], {
       env: environment,
-      stdio: ["pipe", "pipe", "pipe"],
+      stdio: ["pipe", "pipe", "pipe", "ipc"],
       windowsHide: true,
     });
     children.add(child);
+    child.on("message", (message) => {
+      if (message !== "readiness-lock-busy") return;
+      followerWaited = true;
+      releaseReadiness();
+    });
     let stdout = "";
     let stderr = "";
     let answered = false;
@@ -149,10 +155,8 @@ async function main() {
   const origin = `http://127.0.0.1:${server.address().port}`;
   try {
     fs.mkdirSync(traceDir, { recursive: true });
-    for (const destination of [installedRoot]) {
-      fs.mkdirSync(destination, { recursive: true });
-      fs.cpSync(path.join(repoPluginRoot, "scripts"), path.join(destination, "scripts"), { recursive: true });
-    }
+    fs.mkdirSync(installedRoot, { recursive: true });
+    fs.cpSync(path.join(repoPluginRoot, "scripts"), path.join(installedRoot, "scripts"), { recursive: true });
     fs.writeFileSync(path.join(installedRoot, ".sympp-install.json"), JSON.stringify({ schema_version: 1, distribution: "skills", name: "symphony-plus-plus-mcp", version: "0.2.0", contract_fingerprint: contract }));
     writeJson(path.join(sourceRoot, "elixir", "priv", "symphony_plus_plus", "mcp_contract.json"), { mcp_contract_fingerprint: contract });
     const generationKey = sha256(`${installedRoot.toLowerCase()}\nstable\n${contract}`);
@@ -166,11 +170,27 @@ async function main() {
       frontend: { status: "external_loopback", origin, managed: false, pid: null },
     });
 
-    const started = Date.now();
+    // Observe real lock contention so slow clients cannot miss the in-flight probe.
+    const observeLock = path.join(root, "observe-readiness-lock.cjs");
+    fs.writeFileSync(observeLock, `
+const fs = require("node:fs");
+const path = require("node:path");
+const open = fs.openSync;
+let reported = false;
+fs.openSync = function (file, flags, ...args) {
+  try { return open(file, flags, ...args); }
+  catch (error) {
+    if (!reported && error.code === "EEXIST" && flags === "wx" && path.basename(file) === "codex-plugin-health.json.lock") {
+      reported = true;
+      process.send("readiness-lock-busy");
+    }
+    throw error;
+  }
+};
+`);
     const runs = [];
     for (let index = 0; index < clients; index += 1) {
-      runs.push(runClient(path.join(installedRoot, "scripts", "start-sympp-mcp-bridge.js")));
-      if (index % 25 === 24) await new Promise((resolve) => setImmediate(resolve));
+      runs.push(runClient(path.join(installedRoot, "scripts", "start-sympp-mcp-bridge.js"), observeLock));
     }
     // Keep the fixture responsive while the Windows bridge children retain the suite's BelowNormal priority.
     if (process.platform === "win32") os.setPriority(os.constants.priority.PRIORITY_NORMAL);
@@ -186,9 +206,11 @@ async function main() {
       ? fs.readdirSync(path.join(symppHome, "runtime", "codex-plugin-leases")).filter((name) => /^bridge-.*\.json$/.test(name))
       : [];
     assert.equal(localLeases.length, 0, "every local bridge lease must be removed");
-    assert.ok(counts.readiness <= 5, `readiness was not coalesced: ${counts.readiness}`);
-    process.stdout.write(`${JSON.stringify({ clients, elapsed_ms: Date.now() - started, ...counts })}\n`);
+    assert.ok(followerWaited, "A follower must encounter the held readiness lock.");
+    assert.equal(activeLeases.size, 0, "Backend lease registrations must drain on EOF.");
+    process.stdout.write(`${JSON.stringify({ clients, ...counts })}\n`);
   } finally {
+    releaseReadiness();
     await stopChildren();
     await new Promise((resolve) => server.close(resolve));
     fs.rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });

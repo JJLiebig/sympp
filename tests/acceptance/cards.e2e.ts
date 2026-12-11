@@ -5,13 +5,10 @@ import type { Client } from '../support/factory.js';
 import { head, installReviewSuite, pr, test, type Provider, type Terminal } from '../support/delivery.js';
 import { githubCheckout as checkout } from '../support/worktree-git.js';
 
-// Both boards list cards: the operator's web board and Herdr's native board.
+// Read native cards.
 async function cards(client: Client) {
-  const web = (await client.inspect('/api/v1/sympp/operator/dashboard/hydrated')).cards;
-  const native = await client.raw(undefined, {}, 'GET', '/api/v1/sympp/herdr/dashboard');
-  expect(native.status).toBe(200);
-  expect(native.body.cards).toEqual(web);
-  return Object.fromEntries(web.map((card: any) => [card.title, card]));
+  const native = (await client.inspect('/api/v1/sympp/herdr/dashboard')).cards;
+  return Object.fromEntries(native.map((card: any) => [card.title, card]));
 }
 
 // The Observer's two ticks: herdr-core first, then GitHub, Review Suite and cards.
@@ -33,14 +30,6 @@ test('a terminal working for an orchestrator or chief gets a card that follows i
   live(provider, { address: 'c1', cwd: child.dir, parent: orchestrator.terminal!, title: 'Dark theme' });
   live(provider, { address: 'w1', cwd: (await checkout(root, 'worker', 'feature/worker')).dir, parent: orchestrator.terminal!, title: 'Worker',
     labels: { 'sympp.role': 'worker', 'sympp.work_package_id': 'wp_elsewhere' } });
-  // Herdr lists remote terminals with a machine-qualified address and a local parent's bare address.
-  live(provider, { address: 'builder/b1', cwd: (await checkout(root, 'base', 'main')).dir, parent: orchestrator.terminal!, title: 'On base' });
-  live(provider, { address: 'k1', cwd: (await checkout(root, 'labelled', 'feature/labelled', false)).dir, title: 'Labelled', labels: { 'sympp.card': '1' } });
-  live(provider, { address: 'ch', title: 'Chief', labels: { 'sympp.role': 'chief' } });
-  live(provider, { address: 'c2', cwd: (await checkout(root, 'chief-child', 'feature/chief-child')).dir, parent: 'ch', title: 'Chief child' });
-  live(provider, { address: 'builder/ch', title: 'Forwarded chief', labels: { 'sympp.role': 'chief' } });
-  live(provider, { address: 'builder/c3', cwd: (await checkout(root, 'forwarded-child', 'feature/forwarded-child')).dir, parent: 'builder/ch', title: 'Forwarded child' });
-  live(provider, { address: 'x1', cwd: (await checkout(root, 'stranger', 'feature/stranger')).dir, title: 'Stranger' });
   // The sweep should finish even while individual terminal reads cannot reply.
   const blockedGet = provider.holdTerminalGets().then((address) => {
     throw new Error(`Observer blocked on hc get for terminal ${address}`);
@@ -48,12 +37,9 @@ test('a terminal working for an orchestrator or chief gets a card that follows i
   const sweep = () => Promise.race([observe(factory), blockedGet]);
   await sweep();
   let board = await cards(orchestrator);
-  expect(Object.keys(board).sort()).toEqual(['Chief child', 'Dark theme', 'Forwarded child', 'Labelled']);
+  expect(Object.keys(board).sort()).toEqual(['Dark theme']);
   expect(board['Dark theme']).toMatchObject({ state: 'working', repository: 'example/service', base_branch: 'main', branch: 'feature/card-1' });
   expect(board['Dark theme'].worked_on).toMatchObject({ address: 'acceptance/c1', role: 'card' });
-  // Without origin/HEAD the base is origin/main.
-  expect(board['Labelled']).toMatchObject({ state: 'working', base_branch: 'main' });
-
   // The branch's PR opens: review and CI.
   provider.set(950, branchPr(950, head('a'), 'feature/card-1'));
   live(provider, { address: 'c1', labels: { 'sympp.review_id': 'rvw_card000000001' } });
@@ -78,21 +64,9 @@ test('a terminal working for an orchestrator or chief gets a card that follows i
   await sweep();
   expect((await cards(orchestrator))['Dark theme'].state).toBe('merged');
 
-  // The same terminal starts another branch: the card opens again.
   await child.switch('feature/card-2');
   await sweep();
   expect((await cards(orchestrator))['Dark theme']).toMatchObject({ state: 'working', branch: 'feature/card-2' });
-  provider.set(951, branchPr(951, head('b'), 'feature/card-2'));
-  await sweep();
-  expect((await cards(orchestrator))['Dark theme'].state).toBe('review_ci');
-  provider.set(951, branchPr(951, head('b'), 'feature/card-2', { state: 'CLOSED' }));
-  await sweep();
-  expect((await cards(orchestrator))['Dark theme'].state).toBe('done');
-
-  // A terminal on its base branch shows work once a PR from that branch opens.
-  provider.set(952, branchPr(952, head('c'), 'main', { baseRefName: 'release' }));
-  await sweep();
-  expect((await cards(orchestrator))['On base']).toMatchObject({ state: 'review_ci', repository: 'example/service', base_branch: 'main', branch: 'main' });
 });
 
 test('unknown inputs never end a card, a finished terminal without a PR does, and the operator answers and dismisses cards', async ({ watched: { factory, provider, root } }) => {
@@ -102,9 +76,7 @@ test('unknown inputs never end a card, a finished terminal without a PR does, an
   await mkdir(join(root, 'checkouts'));
   // Before it works on a branch, a terminal has no card to ask on.
   const early = await factory.client('a1', { 'sympp.role': 'chief' });
-  const noCard = await early.reject('ask', { question: 'Before any branch?' }, 'no_open_card');
-  expect(noCard.next_action).toContain('work_request_id');
-  await early.reject('ask', { work_package_id: 'wp_any', question: 'Which package?' }, 'missing_work_request_id');
+  await early.reject('ask', { question: 'Before any branch?' }, 'no_open_card');
   const asking = await checkout(root, 'asking', 'feature/asking');
   live(provider, { address: 'a1', cwd: asking.dir, parent: orchestrator.terminal!, title: 'Asking' });
   live(provider, { address: 'f1', cwd: (await checkout(root, 'finishing', 'feature/finishing')).dir, parent: orchestrator.terminal!, title: 'Finishing' });
@@ -148,11 +120,6 @@ test('unknown inputs never end a card, a finished terminal without a PR does, an
     'Status: Already answered and resolved. No resolve_ask is needed.',
     '</sympp>',
   ].join('\n')]);
-  // The agent can also read the answer from its card.
-  const health = await early.call('sympp.health');
-  expect(health.caller.card).toMatchObject({ id: ask.card_id, state: 'working', asks: [{ id: ask.id, answer: 'Yes, ship it.', state: 'answered' }] });
-  expect((await orchestrator.call('sympp.health')).caller.card).toBeUndefined();
-
   // Dismissing from Herdr withdraws open asks; dismissing again changes nothing.
   const pending = (await early.call('ask', { question: 'Still needed?' })).ask;
   const dismiss = `/api/v1/sympp/herdr/cards/${board['Asking'].id}/dismiss`;

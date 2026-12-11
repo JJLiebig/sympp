@@ -31,8 +31,9 @@ defmodule SymphonyElixir.SymphonyPlusPlus.RepoMigrationFileLockTest do
     database_path = WorkPackageFactory.database_path()
     lock_path = database_path <> ".migration.lock"
     parent = self()
+    holder_finishing = :atomics.new(1, [])
 
-    Application.put_env(:symphony_elixir, :sympp_migration_lock_retry_delay_ms, 1)
+    Application.put_env(:symphony_elixir, :sympp_migration_lock_retry_delay_ms, 0)
     Application.put_env(:symphony_elixir, @lock_wait_observer_key, parent)
 
     try do
@@ -46,7 +47,9 @@ defmodule SymphonyElixir.SymphonyPlusPlus.RepoMigrationFileLockTest do
               send(parent, :migration_file_lock_acquired)
 
               receive do
-                :release -> :released
+                :release ->
+                  :atomics.put(holder_finishing, 1, 1)
+                  :released
               end
             end)
 
@@ -55,17 +58,18 @@ defmodule SymphonyElixir.SymphonyPlusPlus.RepoMigrationFileLockTest do
 
       assert_receive :migration_file_lock_acquired, 1_000
 
-      waiter = Task.async(fn -> MigrationFileLock.run(database_path, fn -> :waited end) end)
+      waiter = Task.async(fn -> MigrationFileLock.run(database_path, fn -> :atomics.get(holder_finishing, 1) end) end)
       waiter_pid = waiter.pid
 
       try do
-        assert_receive {:migration_lock_wait, ^lock_path, ^waiter_pid}, 1_000
-        assert Task.yield(waiter, 50) == nil
+        for _attempt <- 1..3 do
+          assert_receive {:migration_lock_wait, ^lock_path, ^waiter_pid}, 1_000
+        end
       after
         send(holder, :release)
       end
 
-      assert Task.await(waiter, 1_000) == :waited
+      assert Task.await(waiter, 1_000) == 1
       assert_receive {:migration_file_lock_result, :released}, 1_000
       refute File.exists?(lock_path)
     after
