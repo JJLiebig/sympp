@@ -184,9 +184,9 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkPackageLaunch do
       fix a conflict. If the PR's own diff is unchanged after that, its review still counts. If it changed, review
       only what changed. Never restart a whole review because `main` moved.
     #{review_step(work_package, worktree.worktree_path, assignment)}
-    - Make no sympp MCP calls. Message only your parent terminal: one final handoff with the PR URL, the
-      exact head, check and review results, and remaining risks, plus questions or blockers. Never message
-      any other chief or orchestrator, and never send status or acknowledgements. Keep messages short.
+    - Make no sympp MCP calls. Message only your parent terminal: one final handoff with the PR URL,
+      seven-character head SHA, check and review results, and remaining risks, plus questions or blockers.
+      Never message any other chief or orchestrator, and never send status or acknowledgements. Keep messages short.
     - Follow the worker procedure's decision and escalation rules. Never print or store secrets.
 
     #{delivery_decisions(work_package, decisions)}

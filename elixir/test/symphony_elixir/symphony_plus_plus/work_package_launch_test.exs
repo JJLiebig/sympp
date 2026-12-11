@@ -15,6 +15,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackageLaunchTest do
     assert assignment =~ "review.py --id #{review_id} --mode fast --cd /tmp/review --review-brief="
     assert assignment =~ "Keep review concise"
     assert assignment =~ "done: accepted <short-sha>"
+    assert assignment =~ "seven-character head SHA"
 
     assert assignment =~
              ~s(review.py reply --id #{review_id} '[[[1,3],"fixed","abc1234","how"],[2,"rejected","why"]]')
