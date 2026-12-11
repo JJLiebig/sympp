@@ -257,27 +257,36 @@ defmodule SymphonyElixir.SymphonyPlusPlus.DashboardCacheTest do
     assert Jason.decode!(body)["worker"] == "live"
   end
 
-  test "projection checkouts cannot exhaust the operator write pool", %{pid: pid} do
+  test "stalled cold projections isolate writes and other reads, and notify on failure", %{pid: pid} do
+    clock = controlled_clock()
     caller = self()
 
-    builds =
-      for surface <- [:browser_checkout, :native_checkout] do
-        Task.async(fn ->
-          Repo.put_dynamic_repo(pid)
+    builder = fn surface ->
+      fn ->
+        Repo.checkout(fn ->
+          send(caller, {:checkout_held, surface, self()})
 
-          DashboardCache.json(Repo, surface, fn ->
-            Repo.checkout(fn ->
-              send(caller, {:checkout_held, self()})
-              receive do: (:continue -> payload())
-            end)
-          end)
+          receive do
+            :continue -> payload()
+            :fail -> Repo.query!("SELECT value FROM missing_table")
+          end
         end)
       end
+    end
 
-    assert_receive {:checkout_held, first}
-    assert_receive {:checkout_held, second}
-    release_first = release_on_exit(first)
+    cold = builder.(:browser_checkout)
+    {cache, ref} = watch(:browser_checkout, cold)
+    browser = :gen_server.send_request(cache, {:json, pid, :browser_checkout, cold})
+    native = :gen_server.send_request(cache, {:json, pid, :native_checkout, builder.(:native_checkout)})
+    assert_receive {:checkout_held, :browser_checkout, first}
+    assert_receive {:checkout_held, :native_checkout, second}
+    release_on_exit(first)
     release_second = release_on_exit(second)
+
+    {job_key, job} = Enum.find(:sys.get_state(cache).refreshing, fn {_key, job} -> job.pid == first end)
+    Process.cancel_timer(job.read_timer)
+    send(cache, {:read_budget_elapsed, job_key, job.sequence})
+    assert {:reply, :building} = :gen_server.wait_response(browser, 1_000)
 
     write =
       Task.async(fn ->
@@ -286,12 +295,27 @@ defmodule SymphonyElixir.SymphonyPlusPlus.DashboardCacheTest do
       end)
 
     assert %{num_rows: 1} = Task.await(write, 1_000)
-    independent = :gen_server.send_request(DashboardCache, {:json, pid, :independent, &payload/0})
+    independent = :gen_server.send_request(cache, {:json, pid, :independent, &payload/0})
     assert {:reply, {:ok, body, _etag}} = :gen_server.wait_response(independent, 1_000)
     assert Jason.decode!(body)["decision"] == "acknowledged"
-    release_first.()
+
+    send(first, :fail)
+    assert_receive {:dashboard_changed, ^ref, _failed}
+    assert {:error, {:storage_failed, _reason}} = DashboardCache.json(Repo, :browser_checkout, cold)
+
+    finished = Process.monitor(second)
     release_second.()
-    Enum.each(builds, &Task.await/1)
+    assert_receive {:DOWN, ^finished, :process, ^second, :normal}, 1_000
+    assert {:reply, _response} = :gen_server.wait_response(native, 1_000)
+
+    :atomics.add(clock, 1, 2_000)
+    refresh_watches()
+    assert_receive {:checkout_held, :browser_checkout, retry}
+    release = release_on_exit(retry)
+    release.()
+    assert_receive {:dashboard_changed, ^ref, _recovered}
+    assert {:ok, body, _etag} = DashboardCache.json(Repo, :browser_checkout, cold)
+    assert Jason.decode!(body)["decision"] == "acknowledged"
   end
 
   test "external writes during projection catch up to the latest commit", %{path: path} do
@@ -310,11 +334,14 @@ defmodule SymphonyElixir.SymphonyPlusPlus.DashboardCacheTest do
 
     assert {:ok, _old, _etag} = DashboardCache.json(Repo, :coalesced, builder)
     {_cache, ref} = watch(:coalesced, builder)
+    {_cache, inspector} = watch(:detail, :revision)
+    assert_receive {:dashboard_changed, ^inspector, _initial}
     {:ok, writer} = Exqlite.Sqlite3.open(path)
     on_exit(fn -> Exqlite.Sqlite3.close(writer) end)
     :ok = Exqlite.Sqlite3.execute(writer, "UPDATE probe SET value = 'building'")
     refresh_watches()
     assert_receive {:background_projection, worker}
+    assert_receive {:dashboard_changed, ^inspector, _external_commit}
     release = release_on_exit(worker)
 
     for value <- ["intermediate", "latest"] do
