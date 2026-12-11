@@ -242,13 +242,14 @@ export function strayedSpace(term, spaceList, deskTopics) {
   return space?.tabs.length === 1 && space.tabs[0].panes === 1 && !sorted ? id : null;
 }
 
-// Each topic's chief terminal left alone in a stray space makes that space its chief space, which
+// Each topic's running chief left alone in a stray space makes that space its chief space, which
 // homeChiefSpaces then takes into the topic. The new chief-space map, or null when nothing changes.
 export function strayChiefSpaces(chiefs, spaceList, deskTopics, made) {
   const known = made && typeof made === "object" ? made : {};
   let next = null;
-  for (const { topic, terminal } of chiefs) {
-    const id = terminal && strayedSpace(terminal, spaceList, deskTopics);
+  for (const { topic, terminal, entries } of chiefs) {
+    // An idle shell left by the chief stays where it is until the mark opens it.
+    const id = terminal && !entries[0]?.idle && strayedSpace(terminal, spaceList, deskTopics);
     if (id && !(id in known)) next = { ...(next ?? known), [id]: topic.id };
   }
   return next;
