@@ -419,18 +419,30 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.DeliveryBoard.Signals do
     Enum.find(~w(replan reclassify wait), fn action -> Enum.any?(blockers, &(&1.next_action == action)) end)
   end
 
-  defp review_activity(%{pr_signal: %{status: "open"}} = summary, review) do
+  defp review_activity(%{pr_signal: %{status: pr_status}} = summary, review) when pr_status in ["none", "open"] do
     unless "review" in (summary[:observation_stale] || []) do
       case review[:status] do
-        "awaiting_reply" -> {"awaiting_reply", "worker", "reply_to_review"}
-        "deadlock" -> {"deadlock", "orchestrator", "resolve_review_deadlock"}
-        "convergence_pause" -> {"convergence_pause", "orchestrator", "resolve_review_convergence"}
-        _other -> nil
+        "awaiting_reply" ->
+          if worker_idle?(summary[:worker_terminal]),
+            do: {"awaiting_reply", "orchestrator", "inspect_worker"},
+            else: {"awaiting_reply", "worker", "reply_to_review"}
+
+        "deadlock" ->
+          {"deadlock", "orchestrator", "resolve_review_deadlock"}
+
+        "convergence_pause" ->
+          {"convergence_pause", "orchestrator", "resolve_review_convergence"}
+
+        _other ->
+          nil
       end
     end
   end
 
   defp review_activity(_summary, _review), do: nil
+
+  # A worker that is idle or has exited can't act on failing CI or findings.
+  defp worker_idle?(terminal), do: match?(%{status: "idle"}, terminal) or match?(%{state: "finished"}, terminal)
 
   defp package_activity(work_package, summary, review, worker) do
     dependency = map_value(summary, "dependency_signal") || %{}
@@ -438,15 +450,12 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.DeliveryBoard.Signals do
     unmet = Map.get(dependency, :unmet_work_package_ids, [])
     checks_failing? = get_in(summary, [:pr_signal, :checks, :status]) == "failing"
 
-    terminal = Map.get(summary, :worker_terminal)
-
     facts = %{
       dependencies_met?: unmet == [],
       stacked_on: Map.get(summary, :stacked_on, []),
       progress: progress(summary),
       attention?: checks_failing? or review[:status] in ["inspection_needed", "failed"],
-      # A worker that is idle or has exited can't act on failing CI or findings.
-      worker_idle?: match?(%{status: "idle"}, terminal) or match?(%{state: "finished"}, terminal)
+      worker_idle?: worker_idle?(summary[:worker_terminal])
     }
 
     %{action: action, actor: actor} = Lifecycle.next_action(work_package, facts)

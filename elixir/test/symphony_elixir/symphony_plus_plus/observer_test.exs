@@ -82,6 +82,46 @@ defmodule SymphonyElixir.SymphonyPlusPlus.ObserverTest do
       assert %Observation{pr_absent: false, stale: ["review"]} = repo.get!(Observation, package.id)
     end
 
+    test "fresh conversation actions follow the worker's availability before and after PR attachment", %{repo: repo} do
+      previous_core = Application.get_env(:symphony_elixir, :sympp_herdr_core)
+      on_exit(fn -> Application.put_env(:symphony_elixir, :sympp_herdr_core, previous_core) end)
+
+      for pr_status <- ["none", "open"], worker_status <- ["working", "idle", "finished"] do
+        package = package!(repo, "WP-OBS-CONVERSATION-#{pr_status}-#{worker_status}", review_mode: "fast", review_id: "review-conversation")
+        if pr_status == "open", do: attach!(repo, package, 937)
+
+        terminal = %{
+          "state" => if(worker_status == "finished", do: "finished", else: "live"),
+          "status" => worker_status,
+          "labels" => %{"sympp.role" => "worker", "sympp.work_package_id" => package.id}
+        }
+
+        terminals = %{"t1" => terminal}
+        core = %{core_id: "core-review", terminals: terminals}
+        Application.put_env(:symphony_elixir, :sympp_herdr_core, fn -> {:ok, core} end)
+        :ok = Ownership.observe_core(repo, core.core_id, nil, terminals, [package.id], DateTime.utc_now(:microsecond))
+
+        observation = repo.insert!(%Observation{work_package_id: package.id, pr_absent: pr_status == "none"})
+        {reply_actor, reply_action} = if worker_status == "working", do: {"worker", "reply_to_review"}, else: {"orchestrator", "inspect_worker"}
+
+        for {status, actor, action} <- [
+              {"awaiting_reply", reply_actor, reply_action},
+              {"deadlock", "orchestrator", "resolve_review_deadlock"},
+              {"convergence_pause", "orchestrator", "resolve_review_convergence"}
+            ] do
+          repo.update!(Ecto.Changeset.change(observation, review: %{"status" => status}))
+
+          assert {:ok, %{work_packages: [slice]}} = DeliveryBoard.project(repo, package.work_request_id)
+          assert %{pr_signal: %{status: ^pr_status}, worker_terminal: %{status: ^worker_status}} = slice.work_package
+          assert %{"waiting_reason" => ^status, "next_actor" => ^actor, "next_action" => ^action} = slice.operational_state.activity_signal
+        end
+
+        repo.update!(Ecto.Changeset.change(observation, stale: ["review"]))
+        assert {:ok, %{work_packages: [slice]}} = DeliveryBoard.project(repo, package.work_request_id)
+        refute slice.operational_state.activity_signal["next_action"] in ["reply_to_review", "resolve_review_deadlock", "resolve_review_convergence"]
+      end
+    end
+
     test "PR discovery clears a review outage recorded during its sweep", %{repo: repo} do
       package = package!(repo, "WP-OBS-REVIEW-RACE", branch_pattern: "agent/example", review_mode: "fast", review_id: "review-race")
       branch = {:branch, "nextide", "repo", "agent/example", "main"}

@@ -246,7 +246,7 @@ function decisionsOf(list) {
 // leave the panel.
 const CARD_STATES = new Set(["working", "review_ci", "merged", "done"]);
 // Review Suite's reading of a review: running, findings, done, or unknown when its host can't be read.
-const REVIEW_STATE = { in_progress: "running", passed: "done", failed: "findings", inspection_needed: "findings" };
+const REVIEW_STATE = { in_progress: "running", passed: "done", failed: "findings", inspection_needed: "findings", awaiting_reply: "findings", deadlock: "findings", convergence_pause: "findings" };
 // A card's review: done only when the backend says it covers the current PR head; a pass on an older
 // head is still pending.
 function cardReview(review) {
