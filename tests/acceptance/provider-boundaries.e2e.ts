@@ -104,7 +104,7 @@ test('provider public tracker API batches issue refresh and validates real HTTP 
   expect((await u.api('issues', ids)).issues.map((row) => row.id)).toEqual(ids);
   const batches = p.requests.filter((r) => r.variables?.ids);
   expect(batches.map((r) => r.variables.ids.length)).toEqual([50, 5]);
-  expect(batches.every((r) => r.authenticated)).toBe(true);
+  expect(batches.every((r) => r.authenticated && r.query.includes('[ID!]'))).toBe(true);
   expect((await u.api('comment', ['BATCH-1', 'Provider acceptance comment'])).status).toBe('ok');
   expect(p.requests.find((r) => r.query.includes('SymphonyCreateComment')).variables).toEqual({ issueId: 'BATCH-1', body: 'Provider acceptance comment' });
   expect((await u.api('state', ['BATCH-1', 'Done'])).status).toBe('ok');
