@@ -356,14 +356,15 @@ try {
     }
     if (Test-Path -LiteralPath $database) { throw 'Generated registration qualification requires a fresh ledger.' }
     try {
-      @{ schema_version = $candidateManifest.schema_version; plugin = $candidateManifest.plugin; artifacts = @() } |
-        ConvertTo-Json -Depth 16 | Set-Content -LiteralPath $floatingManifest
-      $incomplete = Read-IsolatedCommand $claude.command @($claude.args) $environment
-      if ($incomplete.exit -eq 0 -or $incomplete.stderr -notmatch 'channel_not_ready') {
-        throw "Installed launcher did not refuse the incomplete channel: $($incomplete.stderr)"
+      $incompatible = $candidateManifest | ConvertTo-Json -Depth 16 | ConvertFrom-Json
+      $incompatible.launcher_contract.mcp_contract_fingerprint = '0' * 64
+      $incompatible | ConvertTo-Json -Depth 16 | Set-Content -LiteralPath $floatingManifest
+      $refusal = Read-IsolatedCommand $claude.command @($claude.args) $environment
+      if ($refusal.exit -eq 0 -or $refusal.stderr -notmatch 'different MCP contracts') {
+        throw "Installed launcher did not refuse the incompatible runtime: $($refusal.stderr)"
       }
       if ((Test-Path -LiteralPath $database) -or -not (Test-PortAvailable $backendPort)) {
-        throw "An incomplete channel started the runtime."
+        throw "An incompatible channel started the runtime."
       }
     } finally {
       $manifest | ConvertTo-Json -Depth 16 | Set-Content -LiteralPath $floatingManifest
