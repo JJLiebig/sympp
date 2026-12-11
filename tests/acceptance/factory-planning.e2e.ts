@@ -278,7 +278,7 @@ deliveryTest('the launch assignment opens with what the request builds and where
   orchestrator.workRequest = created.work_request.id;
   const [reviewed, unreviewed] = await orchestrator.addPackages(['feat/reviewed', 'feat/unreviewed'].map((branch) =>
     contract(`Hand off ${branch}`, { goal: "Preserve the operator's $draft and `quoted` input.\nKeep each field.", group: 'Backend / Intake ghp_assignmentgroupsecret12345', branch_pattern: branch,
-      ...(branch === 'feat/unreviewed' ? { product_description: 'Keep the package-specific draft rules.' } : {}) })));
+      ...(branch === 'feat/unreviewed' ? { product_description: 'Operators submit revised requests.\n\nKeep all saved drafts.' } : {}) })));
   const args = { work_package_id: reviewed, review_mode: 'fast', target_repo_root: repo.checkout, machine: 'factory' };
   const launched = await orchestrator.call('dispatch_work_package', args);
   const assignment = await readFile(launched.assignment_file, 'utf8');
@@ -334,11 +334,15 @@ deliveryTest('the launch assignment opens with what the request builds and where
   // A contract edit while dispatched does not move the recorded worktree off its branch.
   await orchestrator.call('edit_plan', { ops: [{ op: 'update_package', work_package_id: reviewed, expected_revision: 1, patch: { branch_pattern: 'feat/renamed' } }] });
   // Hold the real dispatch just before assignment publication while the chief edits again.
-  const reached = Promise.withResolvers<void>();
-  const resume = Promise.withResolvers<void>();
+  let reached = Promise.withResolvers<void>();
+  let resume = Promise.withResolvers<void>();
+  let held = false;
   const gate = createServer(async (_request, response) => {
-    reached.resolve();
-    await resume.promise;
+    if (!held) {
+      held = true;
+      reached.resolve();
+      await resume.promise;
+    }
     response.end();
   });
   gate.listen(0, '127.0.0.1');
@@ -354,17 +358,37 @@ const args = process.argv.slice(2);
   process.exit(spawnSync(${JSON.stringify(gitPath)}, args, { stdio: 'inherit' }).status ?? 1);
 })().catch(error => { console.error(error); process.exit(1); });
 `, { mode: 0o755 });
-  const replaying = orchestrator.call('dispatch_work_package', args);
+  const replayWhile = async (change: () => Promise<unknown>) => {
+    reached = Promise.withResolvers<void>();
+    resume = Promise.withResolvers<void>();
+    held = false;
+    const replaying = orchestrator.call('dispatch_work_package', args);
+    try {
+      await Promise.race([reached.promise, replaying.then(() => { throw new Error('Dispatch did not reach the publication gate'); })]);
+      await change();
+      resume.resolve();
+      return await replaying;
+    } finally {
+      resume.resolve();
+      await replaying.catch(() => {});
+    }
+  };
   const latestDescription = 'Operators confirm revised requests.\n\nKeep all saved drafts.';
   let replay;
+  let replayedAssignment: string;
   try {
-    await Promise.race([reached.promise, replaying.then(() => { throw new Error('Dispatch did not reach the publication gate'); })]);
-    await chief.call('edit_plan', editRequest({ description: latestDescription }));
-    resume.resolve();
-    replay = await replaying;
+    replay = await replayWhile(() => chief.call('edit_plan', editRequest({ description: latestDescription })));
+    replayedAssignment = await readFile(replay.assignment_file, 'utf8');
+    // A superseding dispatch must not let the older launch publish under the new review ID.
+    let replacement: any;
+    const superseded = await replayWhile(async () => {
+      replacement = await chief.call('dispatch_work_package', { ...args, review_mode: 'normal' });
+    });
+    expect(superseded.error.reason).toBe('stale_contract_revision');
+    expect(superseded.launch_line).toBeUndefined();
+    expect(replacement.launch_line).toContain(`sympp.review_id=${replacement.work_package.review_id}`);
+    expect(await readFile(replacement.assignment_file, 'utf8')).toContain(`--id ${replacement.work_package.review_id}`);
   } finally {
-    resume.resolve();
-    await replaying.catch(() => {});
     gate.close();
     await unlink(gitWrapper);
   }
@@ -372,7 +396,6 @@ const args = process.argv.slice(2);
   expect(await git(root, launched.worktree.path, 'branch', '--show-current')).toBe('feat/reviewed');
   expect(replay.next_action).toContain('message it to re-read assignment_file; do not launch another');
   expect(replay.next_action).toContain('Otherwise: Run launch_line');
-  const replayedAssignment = await readFile(replay.assignment_file, 'utf8');
   expect(replayedAssignment).toContain('**Clarified WorkRequest intake.** Operators confirm revised requests.');
   expect(replayedAssignment).not.toContain('Operators file requests in one place.');
   expect(replayedAssignment).not.toContain('Operators submit revised requests.');
@@ -391,7 +414,7 @@ const args = process.argv.slice(2);
   expect(localArgs.slice(-3)).toEqual(['--', 'claude', `Read ${none.assignment_file}`]);
   expect(plain).not.toContain('review.py');
   expect(plain).toContain('**Clarified WorkRequest intake.** Operators confirm revised requests.');
-  expect(plain).toContain('Keep the package-specific draft rules.');
+  expect(plain).toContain('Operators submit revised requests.');
   const progress = (await orchestrator.inspect(`/api/v1/sympp/operator/work-packages/${reviewed}`)).progress;
   expect(JSON.stringify(progress)).not.toContain(repo.checkout);
 });

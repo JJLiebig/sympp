@@ -207,11 +207,11 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.PlanEdit do
   # inherited context current without changing distinct package scope or ended work.
   defp sync_inherited_description(_repo, %WorkRequest{human_description: description}, %WorkRequest{human_description: description}), do: :ok
 
-  defp sync_inherited_description(repo, previous, request) do
+  defp sync_inherited_description(repo, _previous, request) do
     repo.update_all(
       from(package in WorkPackage,
         where:
-          package.work_request_id == ^request.id and package.product_description == ^previous.human_description and
+          package.work_request_id == ^request.id and package.product_description_inherited and
             package.status in ^Lifecycle.open_statuses()
       ),
       set: [product_description: request.human_description, updated_at: request.updated_at]

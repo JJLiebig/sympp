@@ -198,11 +198,14 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.Repository do
   @spec add_work_package(repo(), String.t(), map()) :: {:ok, WorkPackage.t()} | {:error, error()}
   def add_work_package(repo, work_request_id, attrs)
       when is_atom(repo) and is_binary(work_request_id) and is_map(attrs) do
+    attrs = normalize_keys(attrs)
+    inherited? = Map.get(attrs, "product_description") in [nil, ""]
+
     repo.transaction(fn ->
       with {:ok, %WorkRequest{} = work_request} <- get(repo, work_request_id),
            :ok <- Phase.require_writable(work_request),
            {:ok, attrs} <- work_package_attrs(work_request, attrs, next_sequence(repo, WorkPackage, work_request.id)),
-           {:ok, work_package} <- attrs |> WorkPackage.create_changeset() |> repo.insert() do
+           {:ok, work_package} <- attrs |> WorkPackage.create_changeset() |> Changeset.put_change(:product_description_inherited, inherited?) |> repo.insert() do
         work_package
       else
         {:error, reason} -> repo.rollback(reason)
@@ -517,7 +520,6 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.Repository do
   defp work_package_attrs(%WorkRequest{} = work_request, attrs, sequence) do
     attrs =
       attrs
-      |> normalize_keys()
       |> rename_key("review", "review_requirement")
       |> Map.drop(@work_package_create_ignored_attrs)
       |> put_new_value("repo", work_request.repo)
