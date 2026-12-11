@@ -17,7 +17,9 @@ test('fresh candidate bootstrap reports healthy isolated ledgers through its rea
     expect(initialized.capabilities.tools).toBeDefined();
 
     const catalog = await candidate.request('tools/list');
-    expect(catalog.tools.map((tool: { name: string }) => tool.name)).toContain('sympp.health');
+    expect(catalog.tools.map((tool: { name: string }) => tool.name)).toEqual(contract.tool_sets.tools);
+    expect(catalog.tools.filter((tool: { annotations: { readOnlyHint: boolean } }) => tool.annotations.readOnlyHint)
+      .map((tool: { name: string }) => tool.name)).toEqual(contract.tool_sets.read_tools);
     const result = await candidate.request('tools/call', { name: 'sympp.health', arguments: {} });
     expect(result.isError).not.toBe(true);
     const health = result.structuredContent;

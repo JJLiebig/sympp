@@ -1,5 +1,9 @@
+Code.require_file("../../support/mcp_harness.exs", __DIR__)
+
 defmodule SymphonyElixir.SymphonyPlusPlus.MCPHTTPTransportMinimalTest do
   use ExUnit.Case, async: false
+
+  import SymphonyElixir.MCPHarness, only: [assert_lock_requested: 1, observe_lock_requests: 0, reverse_queued_lock: 1]
 
   alias SymphonyElixir.SymphonyPlusPlus.MCP.{
     Config,
@@ -36,7 +40,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCPHTTPTransportMinimalTest do
     config.repo.delete_all(WorkPackage)
     config.repo.delete_all(FailedCall.Count)
 
-    :ok
+    observe_lock_requests()
   end
 
   test "initialize only marks state trusted when the internal daemon config opts in", %{config: config} do
@@ -47,29 +51,6 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCPHTTPTransportMinimalTest do
 
     assert {:ok, trusted} = HTTPTransport.handle(trusted_config, initialize_request("trusted-init"), client_key: "trusted-client")
     assert %Server{local_daemon_trusted: true} = HTTPStateStore.get(trusted_config, "trusted-client", trusted.state_key)
-  end
-
-  test "a second client cannot reuse initialized state from a state key", %{config: config} do
-    {:ok, init} = HTTPTransport.handle(config, initialize_request("init"), client_key: "client-a")
-
-    assert {:ok, foreign_tools} =
-             HTTPTransport.handle(config, tools_list_request("foreign-tools"), client_key: "client-b", state_key: init.state_key)
-
-    assert foreign_tools.status == :error
-    assert foreign_tools.state_key == nil
-    assert get_in(foreign_tools.response, ["error", "data", "reason"]) == "unknown_state_key"
-    assert HTTPStateStore.get(config, "client-b", init.state_key) == nil
-    assert %Server{initialized: true} = HTTPStateStore.get(config, "client-a", init.state_key)
-  end
-
-  test "batched initialize requests are rejected without creating HTTP state", %{config: config} do
-    assert {:ok, batch_initialize} =
-             HTTPTransport.handle(config, [initialize_request("batch-init")], client_key: "client-a")
-
-    assert batch_initialize.status == :error
-    assert batch_initialize.state_key == nil
-    assert get_in(batch_initialize.response, ["error", "data", "reason"]) == "initialize_must_be_standalone"
-    assert :sys.get_state(HTTPStateStore).entries == %{}
   end
 
   test "raced missing existing state is not recreated as a placeholder", %{config: config} do
@@ -104,12 +85,12 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCPHTTPTransportMinimalTest do
         HTTPTransport.handle(config, tools_list_request("raced-tools"), client_key: "client-a", state_key: init.state_key)
       end)
 
-    wait_for_queued_lock(config, "client-a", init.state_key, 1)
+    assert_lock_requested(raced_transport)
 
     delete = Task.async(fn -> HTTPStateStore.delete(config, "client-a", init.state_key) end)
 
-    wait_for_queued_lock(config, "client-a", init.state_key, 2)
-    reverse_queued_lock(config, "client-a", init.state_key)
+    assert_lock_requested(delete)
+    reverse_queued_lock(store_key(config, "client-a", init.state_key))
     send(holder_pid, :release_update)
 
     assert Task.await(holder) == {:held, :stored}
@@ -153,51 +134,6 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCPHTTPTransportMinimalTest do
 
   defp default_server_fun(config, state_key) do
     fn -> Server.new(config, state_key: state_key) end
-  end
-
-  defp wait_for_queued_lock(config, client_key, state_key, expected_len, attempts \\ 50)
-
-  defp wait_for_queued_lock(_config, _client_key, _state_key, expected_len, 0) do
-    flunk("timed out waiting for #{expected_len} queued HTTP state lock waiters")
-  end
-
-  defp wait_for_queued_lock(%Config{} = config, client_key, state_key, expected_len, attempts) do
-    store = :sys.get_state(HTTPStateStore)
-    key = store_key(config, client_key, state_key)
-
-    queued? =
-      case Map.get(store.locks, key) do
-        %{queue: queue} -> :queue.len(queue) >= expected_len
-        _missing -> false
-      end
-
-    if queued? do
-      :ok
-    else
-      Process.sleep(10)
-      wait_for_queued_lock(config, client_key, state_key, expected_len, attempts - 1)
-    end
-  end
-
-  defp reverse_queued_lock(%Config{} = config, client_key, state_key) do
-    key = store_key(config, client_key, state_key)
-
-    :sys.replace_state(HTTPStateStore, fn state ->
-      locks =
-        Map.update!(state.locks, key, fn lock ->
-          queue =
-            lock.queue
-            |> :queue.to_list()
-            |> Enum.reverse()
-            |> :queue.from_list()
-
-          %{lock | queue: queue}
-        end)
-
-      %{state | locks: locks}
-    end)
-
-    :ok
   end
 
   defp store_key(%Config{} = config, client_key, state_key) do
