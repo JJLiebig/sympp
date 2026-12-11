@@ -154,6 +154,8 @@ check below.
 
 Pass the PR's `url` to `sync_pr` to attach a PR the factory can't find, such as a
 fork or upstream PR, or to refresh an attached PR on demand.
+When manually waiting for an attached PR's checks, use `gh pr checks <PR-URL> --watch --fail-fast --interval 120`;
+if CI publishes an `Early failure` check, it carries the first failures while the job still runs.
 
 Override CI (`sync_pr` with `ci_override`) only when it's busy, stuck or
 irrelevant to the change, and say why.
