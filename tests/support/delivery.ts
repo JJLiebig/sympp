@@ -19,7 +19,6 @@ export class Provider {
   readonly replies = new Map<number, Reply>();
   readonly apiReplies = new Map<string, Reply>();
   private readonly pausedApiReplies = new Map<string, () => Promise<void>>();
-  private readonly pausedHttpReplies = new Map<string, () => Promise<void>>();
   readonly calls: { argv: string[]; reply: Reply }[] = [];
   // GitHub's HTTP API: down answers 503; unreadable PRs and branch lookups resolve to nothing.
   github: 'up' | 'down' = 'up';
@@ -29,7 +28,6 @@ export class Provider {
   readonly rest: string[] = [];
   readonly baseTips = new Map<string, string>();
   readonly commitParents = new Map<string, string[]>();
-  readonly unreadableComparisons = new Set<string>();
   // herdr-core: `core` null is unreachable. `sent` records `hc send`.
   core: { id: string; name: string } | null = { id: 'acceptance-core', name: 'acceptance' };
   readonly terminals = new Map<string, Terminal>();
@@ -60,11 +58,6 @@ export class Provider {
       reply = answer;
     } else {
       const url = request.url ?? '/';
-      const paused = this.pausedHttpReplies.get(url);
-      if (paused) {
-        this.pausedHttpReplies.delete(url);
-        await paused();
-      }
       [status, reply] = this.http(request.method ?? 'GET', url, body);
       await appendFile(this.receipt, `${JSON.stringify({ http: `${request.method} ${request.url}`, status })}\n`);
     }
@@ -79,10 +72,6 @@ export class Provider {
 
   pauseApiReply(path: string) {
     return this.pauseReply(this.pausedApiReplies, path);
-  }
-
-  pauseHttpReply(path: string) {
-    return this.pauseReply(this.pausedHttpReplies, path);
   }
 
   private pauseReply(replies: Map<string, () => Promise<void>>, path: string) {
@@ -186,7 +175,7 @@ export class Provider {
   }
 
   private compare(left: string, right: string): [number, unknown] {
-    if (this.unreadableComparisons.has(`${left}...${right}`) || !this.commitParents.has(left) || !this.commitParents.has(right)) return [404, {}];
+    if (!this.commitParents.has(left) || !this.commitParents.has(right)) return [404, {}];
     const mine = this.ancestors(left);
     const theirs = this.ancestors(right);
     const common = [...mine].filter((sha) => theirs.has(sha));
@@ -391,7 +380,7 @@ export async function installReviewSuite(home: string) {
   const answerPath = join(directory, 'answer.json');
   const receipt = join(directory, 'calls.jsonl');
   await writeFile(receipt, '');
-  await writeFile(join(directory, 'review.py'), `import json, sys, time
+  await writeFile(join(directory, 'review.py'), `import json, sys
 with open(${JSON.stringify(receipt)}, 'a', encoding='utf-8') as calls:
     calls.write(json.dumps(sys.argv[1:]) + '\\n')
 with open(${JSON.stringify(answerPath)}, encoding='utf-8') as source:
@@ -399,14 +388,13 @@ with open(${JSON.stringify(answerPath)}, encoding='utf-8') as source:
 if 'reviews' in answer:
     review_id = sys.argv[sys.argv.index('--id') + 1]
     answer = answer['reviews'].get(review_id, {'stdout': {'error': 'unknown review cycle id: ' + review_id}, 'status': 2})
-time.sleep(answer.get('delay_ms', 0) / 1000)
 print(json.dumps(answer['stdout']))
 raise SystemExit(answer['status'])
 `);
   return {
     answer: (stdout: object, status = 0) => writeFile(answerPath, JSON.stringify({ stdout, status })),
-    cycles: (reviews: Record<string, object>, delayMs = 0) => writeFile(answerPath, JSON.stringify({ reviews:
-      Object.fromEntries(Object.entries(reviews).map(([id, stdout]) => [id, { stdout, status: 0, delay_ms: delayMs }])) })),
+    cycles: (reviews: Record<string, object>) => writeFile(answerPath, JSON.stringify({ reviews:
+      Object.fromEntries(Object.entries(reviews).map(([id, stdout]) => [id, { stdout, status: 0 }])) })),
     calls: async () => (await readFile(receipt, 'utf8')).split('\n').filter(Boolean).map((line) => JSON.parse(line)),
   };
 }

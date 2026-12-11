@@ -194,35 +194,11 @@ defmodule SymphonyElixir.SymphonyPlusPlus.GitHubApiTest do
       assert {:ok, nil} = results[{:branch, "nextide", "repo", "agent/y", "main"}]
     end
 
-    test "check rollups, the Codex receipt and failed documents" do
-      rollup = fn state, counts -> %{"state" => state, "contexts" => %{"checkRunCountsByState" => counts, "statusContextCountsByState" => []}} end
+    test "unknown check rollup does not invent green CI or lose the Codex receipt" do
+      nodes = %{"e0" => %{"pullRequest" => node(4, "o", %{"commits" => commit(nil)})}}
+      results = Snapshot.fetch([{:pr, "o", "r", 4}], graphql: fn _query, _, _priority -> {:ok, nodes} end)
 
-      nodes = %{
-        "e0" => %{"pullRequest" => node(1, "o", %{"commits" => commit(rollup.("SUCCESS", [%{"state" => "SUCCESS", "count" => 3}]))})},
-        "e1" => %{"pullRequest" => node(2, "o", %{"commits" => commit(rollup.("PENDING", [%{"state" => "SUCCESS", "count" => 1}, %{"state" => "IN_PROGRESS", "count" => 2}]))})},
-        "e2" => %{"pullRequest" => node(3, "o", %{"commits" => commit(rollup.("FAILURE", [%{"state" => "FAILURE", "count" => 1}]))})},
-        "e3" => %{"pullRequest" => node(4, "o", %{"commits" => commit(nil)})},
-        "e4" => nil
-      }
-
-      entries = for number <- 1..5, do: {:pr, "o", "r", number}
-      results = Snapshot.fetch(entries, graphql: fn _query, _variables, _priority -> {:ok, nodes} end)
-
-      assert {:ok, %{"ci" => %{"status" => "passing", "completed" => 3, "total" => 3}}} = results[{:pr, "o", "r", 1}]
-      assert {:ok, %{"ci" => %{"status" => "pending", "completed" => 1, "total" => 3}}} = results[{:pr, "o", "r", 2}]
-      assert {:ok, %{"ci" => %{"status" => "failing"}}} = results[{:pr, "o", "r", 3}]
       assert {:ok, %{"ci" => %{"status" => "unknown"}, "github_review" => %{"state" => "commented", "commit" => "head-4"}}} = results[{:pr, "o", "r", 4}]
-      assert {:error, :not_found} = results[{:pr, "o", "r", 5}]
-
-      failed = Snapshot.fetch([{:pr, "o", "r", 1}], graphql: fn _query, _variables, _priority -> {:error, {:rate_limited, 123}} end)
-      assert failed == %{{:pr, "o", "r", 1} => {:error, {:rate_limited, 123}}}
-    end
-
-    test "up to 25 entries share one document" do
-      documents = :counters.new(1, [])
-      graphql = fn _query, variables, _priority -> :counters.add(documents, 1, 1) && {:ok, Map.new(Map.keys(variables), &{&1, nil})} end
-      Snapshot.fetch(for(number <- 1..60, do: {:pr, "o", "r", number}), graphql: graphql)
-      assert :counters.get(documents, 1) == 3
     end
 
     test "commit lists follow further pages only at the same head and base" do

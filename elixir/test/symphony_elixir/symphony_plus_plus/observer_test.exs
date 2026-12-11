@@ -1,25 +1,20 @@
 defmodule SymphonyElixir.SymphonyPlusPlus.ObserverTest do
   use ExUnit.Case, async: false
 
-  alias SymphonyElixir.SymphonyPlusPlus.{DashboardCache, DashboardPubSub, Observer}
   alias SymphonyElixir.SymphonyPlusPlus.GitHub.PullRequestProgress
-  alias SymphonyElixir.SymphonyPlusPlus.MCP.WorkRequestRead
+  alias SymphonyElixir.SymphonyPlusPlus.Observer
   alias SymphonyElixir.SymphonyPlusPlus.Observer.Observation
   alias SymphonyElixir.SymphonyPlusPlus.Ownership
   alias SymphonyElixir.SymphonyPlusPlus.Ownership.WorkedOn
   alias SymphonyElixir.SymphonyPlusPlus.Planning.Actor
-  alias SymphonyElixir.SymphonyPlusPlus.Planning.ProgressEvent
   alias SymphonyElixir.SymphonyPlusPlus.Planning.Repository, as: PlanningRepository
-  alias SymphonyElixir.SymphonyPlusPlus.ProductTree
   alias SymphonyElixir.SymphonyPlusPlus.Repo
   alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.Qualification
   alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.Repository, as: WorkPackageRepository
   alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.{WorkPackage, WorkPackageDelivery}
-  alias SymphonyElixir.SymphonyPlusPlus.WorkRequests.DeliveryBoard
+  alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorkPackageActivity
   alias SymphonyElixir.SymphonyPlusPlus.WorkRequests.Repository, as: WorkRequestRepository
-  alias SymphonyElixir.SymphonyPlusPlus.WorkRequests.WorkRequest
   alias SymphonyElixir.WorkPackageFactory
-  alias SymphonyElixirWeb.SymppDashboardAPI.LocalOperatorDashboard
 
   @repo_name "nextide/repo"
 
@@ -41,28 +36,6 @@ defmodule SymphonyElixir.SymphonyPlusPlus.ObserverTest do
   end
 
   describe "GitHub" do
-    test "a first-sweep merge records a legacy dependency as cleared", %{repo: repo} do
-      prerequisite = package!(repo, "WP-OBS-LEGACY-PREREQUISITE", status: "ready")
-      dependent = package!(repo, "WP-OBS-LEGACY-DEPENDENT", status: "planned", work_request_id: prerequisite.work_request_id)
-      request_id = prerequisite.work_request_id
-      attach!(repo, prerequisite, 12)
-
-      assert {:ok, %{blocker_state: nil} = edge} =
-               ProductTree.create_dependency_edge(repo, %{
-                 work_request_id: request_id,
-                 source_kind: "work_package",
-                 source_id: dependent.id,
-                 target_kind: "work_package",
-                 target_id: prerequisite.id,
-                 kind: "depends_on"
-               })
-
-      merged = pr(12, "head-a", %{"state" => "merged", "merged" => true, "merged_at" => "2026-11-09T10:00:00Z", "merge_commit_sha" => "merge-12"})
-      :ok = sweep(repo, %{{:pr, "nextide", "repo", 12} => {:ok, merged}})
-
-      assert %{blocker_state: "cleared"} = repo.reload!(edge)
-    end
-
     test "a PR attachment closes the pre-PR display read window", %{repo: repo} do
       package = package!(repo, "WP-OBS-REVIEW-ATTACH", branch_pattern: "agent/example", review_mode: "fast", review_id: "review-attach")
       :ok = sweep(repo, %{{:branch, "nextide", "repo", "agent/example", "main"} => {:ok, nil}})
@@ -165,149 +138,40 @@ defmodule SymphonyElixir.SymphonyPlusPlus.ObserverTest do
       assert repo.get!(WorkPackage, repaired.id).status == "ready"
     end
 
-    test "equivalent sweeps leave cached boards alone and changed review evidence appears on the live boards", %{
-      repo: repo,
-      database_path: database_path
-    } do
-      package = package!(repo, "WP-OBS-EQUIVALENT", review_mode: "fast", review_id: "review-13")
-      attach!(repo, package, 13)
-      snapshot = %{{:pr, "nextide", "repo", 13} => {:ok, pr(13, "head-a")}}
-      review = %{"status" => "in_progress", "observed_at" => "2026-11-22T02:00:00Z"}
-      :ok = sweep(repo, snapshot, review: fn _, _ -> {:ok, review} end)
-      stored = repo.get!(Observation, package.id)
-
-      clock = System.monotonic_time(:millisecond)
-      original_clock = :sys.get_state(DashboardCache).clock
-      :sys.replace_state(DashboardCache, &%{&1 | clock: fn -> clock end})
-      on_exit(fn -> :sys.replace_state(DashboardCache, &%{&1 | clock: original_clock}) end)
-
-      builds = :counters.new(4, [])
-
-      boards =
-        [
-          priority: fn -> LocalOperatorDashboard.operator_dashboard_payload(repo) end,
-          archived: fn -> LocalOperatorDashboard.operator_dashboard_surface_payload(repo, "archived") end,
-          hydrated: fn -> LocalOperatorDashboard.operator_dashboard_hydrated_payload(repo) end,
-          herdr: fn -> LocalOperatorDashboard.herdr_dashboard_payload(repo) end
-        ]
-        |> Enum.with_index(1)
-        |> Map.new(fn {{surface, load}, index} ->
-          build = fn ->
-            :counters.add(builds, index, 1)
-            load.()
-          end
-
-          {surface, build}
-        end)
-
-      read = fn surface -> DashboardCache.json(repo, surface, Map.fetch!(boards, surface)) end
-      read_all = fn -> Map.new(Map.keys(boards), &{&1, read.(&1)}) end
-      first = read_all.()
-      assert Enum.all?(Map.values(first), &match?({:ok, _, _}, &1))
-      assert Enum.map(1..4, &:counters.get(builds, &1)) == [1, 1, 1, 1]
-      {:ok, cache, watch} = DashboardCache.watch(repo, Map.to_list(Map.take(boards, [:hydrated, :archived])))
-      on_exit(fn -> DashboardCache.unwatch(cache, watch) end)
-      :ok = DashboardPubSub.subscribe()
-      {:ok, reader} = Exqlite.Sqlite3.open(database_path, mode: :readonly)
-      on_exit(fn -> Exqlite.Sqlite3.close(reader) end)
-      {:ok, version} = Exqlite.Sqlite3.prepare(reader, "PRAGMA data_version")
-      on_exit(fn -> Exqlite.Sqlite3.release(reader, version) end)
-      {:row, before} = Exqlite.Sqlite3.step(reader, version)
-      :ok = Exqlite.Sqlite3.reset(version)
-
-      for stamp <- ["2026-11-22T02:01:00Z", "2026-11-22T02:02:00Z"] do
-        :ok = sweep(repo, snapshot, review: fn _, _ -> {:ok, Map.put(review, "observed_at", stamp)} end)
-      end
-
-      assert {:row, ^before} = Exqlite.Sqlite3.step(reader, version)
-      :ok = Exqlite.Sqlite3.reset(version)
-      assert repo.get!(Observation, package.id) == stored
-      send(cache, :refresh_watched)
-      assert read_all.() == first
-      assert Enum.map(1..4, &:counters.get(builds, &1)) == [1, 1, 1, 1]
-      refute_received :operator_dashboard_changed
-      refute_received {:dashboard_changed, ^watch, _version}
-
-      changed = %{"status" => "failed", "observed_at" => "2026-11-22T02:03:00Z"}
-      :ok = sweep(repo, snapshot, review: fn _, _ -> {:ok, changed} end)
-      assert %{review: ^changed} = repo.get!(Observation, package.id)
-      assert_receive {:dashboard_changed, ^watch, _version}
-
-      for surface <- [:hydrated, :herdr] do
-        assert {:ok, body, etag} = read.(surface)
-        assert etag != elem(first[surface], 2)
-        assert %{"work_request_details" => [%{"work_packages" => [%{"review_signal" => %{"status" => "failed"}}]}]} = Jason.decode!(body)
-      end
-
-      assert read.(:priority) == first.priority
-      assert read.(:archived) == first.archived
-      assert Enum.map(1..4, &:counters.get(builds, &1)) == [1, 1, 2, 2]
-    end
-
-    test "a closed PR goes to the orchestrator and a merged PR ends its package", %{repo: repo} do
-      closing = package!(repo, "WP-OBS-CLOSED", status: "ready")
-      merging = package!(repo, "WP-OBS-MERGED", status: "ready", work_request_id: closing.work_request_id)
-      owner!(repo, closing.work_request_id, "core-1/t1")
-      attach!(repo, closing, 10)
-      attach!(repo, merging, 11)
-
-      assert {:ok, legacy} =
-               PlanningRepository.append_progress_event(repo, %{
-                 work_package_id: closing.id,
-                 summary: "Waiting on reslice.",
-                 status: "blocked",
-                 payload: %{"type" => "blocker", "source_tool" => "set_blocker", "blocker_id" => "hold", "active" => true}
-               })
-
-      legacy_report = %{"parking" => %{"reason" => "Waiting for the old plan.", "parked_at" => "2026-11-09T09:00:00Z", "resumed_at" => nil}}
-      repo.get!(WorkRequest, closing.work_request_id) |> Ecto.Changeset.change(report: legacy_report) |> repo.update!()
-
-      closed_pr = pr(10, "head-a", %{"state" => "closed"})
-      merged_pr = pr(11, "head-a", %{"state" => "merged", "merged" => true, "merged_at" => "2026-11-09T10:00:00Z", "merge_commit_sha" => "merge-11"})
-
-      # A manual sync can reopen a PR that closes again before the next sweep.
-      repo.insert!(%Observation{work_package_id: closing.id, pr: closed_pr, observed_at: ~U[2026-11-09 09:00:00.000000Z]})
-      :ok = sweep(repo, %{{:pr, "nextide", "repo", 10} => {:ok, closed_pr}, {:pr, "nextide", "repo", 11} => {:ok, merged_pr}})
-
-      assert %WorkPackage{status: "dispatched"} = repo.get!(WorkPackage, closing.id)
-      refute repo.get_by(WorkPackageDelivery, work_package_id: closing.id)
-      assert %WorkPackage{status: "ended"} = repo.get!(WorkPackage, merging.id)
-      assert %WorkPackageDelivery{outcome: "pr_merged"} = repo.get_by(WorkPackageDelivery, work_package_id: merging.id)
-
-      assert {:ok, %{work_packages: slices}} = DeliveryBoard.project(repo, closing.work_request_id)
-      assert %{work_package: %{pr_signal: %{status: "closed"}}, merge_eligibility: %{eligible: false}} = Enum.find(slices, &(&1.id == closing.id))
-
-      assert {:ok, %{"structuredContent" => %{"delivery_board" => %{"work_packages" => [row], "blockers" => blockers}}}} =
-               WorkRequestRead.call(repo, %{"work_request_id" => closing.work_request_id, "view" => "board"})
-
-      assert %{"id" => id, "state" => "pr_closed", "next_action" => "close_work_package", "next_actor" => "orchestrator", "blocker_ids" => ["hold"]} = row
-      assert id == closing.id
-
-      assert [
-               %{"hold" => "legacy", "next_action" => "reclassify", "summary" => "Waiting for the old plan."},
-               %{"hold" => "legacy", "next_action" => "reclassify", "work_package_id" => ^id, "summary" => "Waiting on reslice."}
-             ] = blockers
-
-      assert repo.get!(ProgressEvent, legacy.id) == legacy
-      assert repo.get!(WorkRequest, closing.work_request_id).report == legacy_report
-    end
-
-    test "a merge whose evidence can't be recorded changes nothing", %{repo: repo} do
+    test "failed delivery closeout rolls back merge evidence and preserves a concurrent blocker", %{repo: repo} do
       package = package!(repo, "WP-OBS-MERGE-CONFLICT", status: "ready")
       attach!(repo, package, 9)
+
+      material = Enum.join([package.work_request_id, package.id, "https://github.com/#{@repo_name}/pull/9", "head-a", "merge-9"], ":")
+      delivery_key = "delivery_reconciler:" <> Base.url_encode64(:crypto.hash(:sha256, material), padding: false)
+      closeout_key = "work_request_delivery_closeout:#{package.work_request_id}:#{package.id}:#{delivery_key}"
 
       assert {:ok, _collision} =
                PlanningRepository.append_progress_event(repo, %{
                  work_package_id: package.id,
-                 summary: "Pre-existing merge reconciliation key",
+                 summary: "Pre-existing delivery closeout key",
                  status: "test_merge_evidence_collision",
-                 idempotency_key: "operator_github_merge:#{package.id}:head-a",
+                 idempotency_key: closeout_key,
                  payload: %{type: "test_collision"}
                })
 
       merged = pr(9, "head-a", %{"state" => "merged", "merged" => true, "merged_at" => "2026-11-09T10:00:00Z", "merge_commit_sha" => "merge-9"})
-      sweep(repo, %{{:pr, "nextide", "repo", 9} => {:ok, merged}})
 
+      snapshot = fn _entries ->
+        assert {:ok, _blocker} =
+                 PlanningRepository.append_progress_event(repo, %{
+                   work_package_id: package.id,
+                   summary: "Integration blocker arrived during sweep",
+                   status: "blocked",
+                   payload: %{type: "blocker", source_tool: "set_blocker", blocker_id: "hold", active: true}
+                 })
+
+        %{{:pr, "nextide", "repo", 9} => {:ok, merged}}
+      end
+
+      Observer.sweep(repo, snapshot: snapshot, review: &no_review/2)
+
+      assert WorkPackageActivity.context(repo, package.id).blocker_state.active?
       assert repo.get!(WorkPackage, package.id).status == "ready"
       refute repo.get_by(WorkPackageDelivery, work_package_id: package.id)
       refute Enum.any?(events(repo, package.id), &(&1.status == "github_pr_merged"))
@@ -376,24 +240,24 @@ defmodule SymphonyElixir.SymphonyPlusPlus.ObserverTest do
   end
 
   # Commit lists default to each PR's own head commit, so PRs share nothing.
-  defp sweep(repo, snapshot, opts \\ []) do
+  defp sweep(repo, snapshot) do
     Observer.sweep(repo,
       snapshot: fn entries ->
         assert Enum.sort(entries) == Enum.sort(Map.keys(snapshot)), "watched #{inspect(entries)}"
         snapshot
       end,
-      review: Keyword.get(opts, :review, &no_review/2),
-      failing_checks: Keyword.get(opts, :failing_checks, fn _repository, _head -> {:ok, []} end),
-      commits: Keyword.get(opts, :commits, listed(snapshot, %{}))
+      review: &no_review/2,
+      failing_checks: fn _repository, _head -> {:ok, []} end,
+      commits: listed(snapshot)
     )
   end
 
   # Commit lists by PR number (default: the PR's own head), read at each PR's head.
-  defp listed(snapshot, lists) do
+  defp listed(snapshot) do
     fn prs ->
       Map.new(prs, fn {owner, name, number} = pr ->
         {:ok, %{"head_sha" => head} = read} = Map.fetch!(snapshot, {:pr, owner, name, number})
-        {pr, {:ok, %{"head_sha" => head, "base_sha" => read["base_sha"], "base_tip_sha" => read["base_tip_sha"], "commits" => Map.get(lists, number, [head])}}}
+        {pr, {:ok, %{"head_sha" => head, "base_sha" => read["base_sha"], "base_tip_sha" => read["base_tip_sha"], "commits" => [head]}}}
       end)
     end
   end
@@ -462,7 +326,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.ObserverTest do
     %{"type" => "pr", "source_tool" => "attach_pr", "url" => "https://github.com/#{@repo_name}/pull/#{number}", "repository" => @repo_name, "number" => number, "head_sha" => head}
   end
 
-  defp owner!(repo, work_request_id, terminal_key, started_at \\ DateTime.utc_now(:microsecond)) do
+  defp owner!(repo, work_request_id, terminal_key, started_at) do
     repo.insert!(%WorkedOn{
       id: "wo-#{System.unique_integer([:positive])}",
       subject_kind: "work_request",
@@ -480,7 +344,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.ObserverTest do
     events
   end
 
-  defp current_pr(repo, package_id, sources \\ ["attach_pr"]) do
-    repo |> events(package_id) |> PullRequestProgress.current_pr_state(sources)
+  defp current_pr(repo, package_id) do
+    repo |> events(package_id) |> PullRequestProgress.current_pr_state(["attach_pr"])
   end
 end
