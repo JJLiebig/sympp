@@ -87,12 +87,13 @@ The `make-all` workflow requires native API acceptance, live browser acceptance,
 installed Windows runtime, offline copy, Windows frontend and Linux frontend
 checks, static checks, Dialyzer, and boundary checks when selected.
 On PRs, Windows jobs run for their launcher, packaging, release, toolchain,
-frontend and workflow inputs; ordinary Elixir source changes skip them.
+frontend and workflow inputs. Ordinary Elixir source changes skip them.
 Non-docs main pushes and manual runs include Windows.
 
 Changes only to recognized regular Markdown files in documentation and skill
-paths or documentation diagrams skip runtime, frontend, native, offline and browser
-qualification, including macOS. Docs-only PRs still run path selection, portable package consistency
+paths or documentation diagrams skip runtime, frontend, native, offline and
+browser qualification, including macOS. Docs-only PRs still run path selection,
+portable package consistency
 (`node scripts/package-portable-skills.mjs --check`), PR description validation
 and the aggregate `make-all` check, but skip runtime artifact builds.
 The final gate accepts only skips explicitly allowed by a successful path
