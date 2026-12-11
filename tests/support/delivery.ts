@@ -302,13 +302,19 @@ async function delivery(watcher: boolean, use: (value: Delivery) => Promise<void
       ...(watcher ? { watcher: started.endpoint } : {}),
       onTerminal: provider.clientTerminal,
     };
-    current = new Factory(root, started, options);
     const restart = async () => {
-      await current!.stop();
-      current = new Factory(root, started, { ...options, database: current!.database });
+      await current?.stop();
+      current = new Factory(root, started, { ...options, database: current?.database });
       return current;
     };
-    await use({ factory: current, provider, root, restart });
+    await use({
+      get factory() {
+        return current ??= new Factory(root, started, options);
+      },
+      provider,
+      root,
+      restart,
+    });
   } finally {
     await current?.stop();
     await provider.stop();
