@@ -5,8 +5,8 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Cards.Git do
   the terminals it lists.
 
   The repository (origin remote) and base branch (`origin/HEAD`) are cached
-  per cwd for 5 minutes; the current branch is read on every call. A cwd whose
-  origin isn't on GitHub has no card. Without `origin/HEAD` the base is
+  per cwd for 5 minutes, including misses. The current branch of a GitHub
+  checkout is read on every call. Without `origin/HEAD` the base is
   `origin/main` or `origin/master` when that ref exists, else empty.
   """
 
@@ -34,13 +34,12 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Cards.Git do
 
     case Map.fetch(cache, cwd) do
       {:ok, {entry, at}} when now - at < @cache_ms ->
-        {:ok, entry}
+        entry
 
       _missing_or_old ->
-        with {:ok, entry} <- read_repository(git, cwd) do
-          :persistent_term.put(@cache_key, Map.put(cache, cwd, {entry, now}))
-          {:ok, entry}
-        end
+        entry = read_repository(git, cwd)
+        :persistent_term.put(@cache_key, Map.put(cache, cwd, {entry, now}))
+        entry
     end
   end
 
@@ -71,7 +70,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Cards.Git do
   end
 
   defp run(git, cwd, args) do
-    task = Task.async(fn -> System.cmd(git, ["-C", cwd | args], stderr_to_stdout: false) end)
+    task = Task.async(fn -> System.cmd(git, ["-C", cwd | args], stderr_to_stdout: true) end)
 
     case Task.yield(task, @timeout_ms) || Task.shutdown(task, :brutal_kill) do
       {:ok, {output, 0}} -> {:ok, String.trim(output)}
