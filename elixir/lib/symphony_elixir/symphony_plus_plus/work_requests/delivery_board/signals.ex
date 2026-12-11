@@ -440,7 +440,14 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.DeliveryBoard.Signals do
     # Merge eligibility adds dependency reasons on top of ready.
     action = if Lifecycle.ready?(work_package) and not facts.attention? and is_binary(eligibility[:next_action]), do: eligibility[:next_action], else: action
 
-    {waiting_reason(work_package, summary, review, worker, eligibility, unmet, checks_failing?), actor, action}
+    stale_review? = "review" in (summary[:observation_stale] || [])
+
+    case {facts.progress, review[:status], stale_review?} do
+      {"review_ci", "awaiting_reply", false} -> {"awaiting_reply", "worker", "reply_to_review"}
+      {"review_ci", "deadlock", false} -> {"deadlock", "orchestrator", "resolve_review_deadlock"}
+      {"review_ci", "convergence_pause", false} -> {"convergence_pause", "orchestrator", "resolve_review_convergence"}
+      _other -> {waiting_reason(work_package, summary, review, worker, eligibility, unmet, checks_failing?), actor, action}
+    end
   end
 
   @doc """

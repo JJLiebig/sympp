@@ -61,7 +61,12 @@ defmodule SymphonyElixir.SymphonyPlusPlus.ReviewStatusTest do
     id = "rvw_conversation"
     package = %WorkPackage{status: "dispatched", review_mode: "fast", review_id: id}
 
-    for {status, done} <- [{"awaiting_reply", false}, {"deadlock", false}, {"convergence_pause", false}, {"deadlock", true}] do
+    for {status, done, actor, action} <- [
+          {"awaiting_reply", false, "worker", "reply_to_review"},
+          {"deadlock", false, "orchestrator", "resolve_review_deadlock"},
+          {"convergence_pause", false, "orchestrator", "resolve_review_convergence"},
+          {"deadlock", true, "orchestrator", "resolve_review_deadlock"}
+        ] do
       comments = %{"open" => 1, "replied" => 0, "not_addressed" => 1, "deadlock" => 0, "addressed" => 2, "withdrawn" => 0, "decided_reject" => 1}
       deslop_comments = %{"decided_reject" => 1}
 
@@ -84,6 +89,10 @@ defmodule SymphonyElixir.SymphonyPlusPlus.ReviewStatusTest do
       signal = Signals.review(package, %{}, review)
       assert %{status: ^status, comments: ^comments, conformance: "MATERIALLY_DRIFTED", deslop_comments: ^deslop_comments} = signal
       assert %{stage: "review"} = Signals.board_state(package, %{review_signal: signal}, nil)
+
+      summary = %{review_signal: signal, pr_signal: %{status: "open"}}
+      assert %{"waiting_reason" => ^status, "next_actor" => ^actor, "next_action" => ^action} = Signals.activity(package, summary, %{key: "review_ci"}, [])
+      assert %{"next_action" => "wait"} = Signals.activity(package, Map.put(summary, :observation_stale, ["review"]), %{key: "review_ci"}, [])
     end
   end
 
