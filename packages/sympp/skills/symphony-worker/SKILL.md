@@ -26,7 +26,10 @@ return one reviewed, merge-ready PR to the chief. If it needs another PR or a
 product decision, hand it back to the chief for an orchestrator.
 
 You settle implementation and review fixes within the approved outcome, paths
-and constraints, including CI, lint, tests and merge conflicts. Orchestrators
+and constraints, including CI, lint, tests and merge conflicts. Before adding
+anything that materially changes the design, whether your own idea or a review
+fix, check it against the WorkRequest's non-goals and recorded decisions and
+bring it to your parent with the smallest alternative first. Orchestrators
 settle in-scope technical disputes. Chiefs decide changes to product intent or
 authority. Scopes state constraints by outcome. An intentional narrow stop
 names the decision to escalate.
@@ -59,7 +62,10 @@ parts.
   otherwise on CI (wait with `gh run watch`).
 - When the assignment gives a Review Suite id and mode, run
   `review.py --id <id> --mode <mode> --cd <worktree>` once and wait for it.
-  Resume with the same command. Run one review at a time. Fix in-scope findings.
+  Resume with the same command. Run one review at a time. You are the first
+  filter for findings: fix those that show a real failure of the approved
+  contract in the actual deployment, and reject the rest yourself with a
+  one-line reason. A finding never authorizes a larger design.
 - `main` moving never blocks work. Leave a ready branch alone until merge;
   merge `main` in or rebase only to fix a conflict. If the PR's own diff is
   unchanged after that, its review still counts. If it changed, review only
