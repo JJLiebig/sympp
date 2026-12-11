@@ -121,7 +121,8 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorProductTreeTools do
   # Names the failing operation, what state blocked it and what to do next. The
   # whole edit was rolled back.
   defp edit_plan_op_error(index, op, %Ecto.Changeset{} = changeset) do
-    {:error, code, message, data} = changeset_invalid_params_error("edit_plan", "invalid_work_package", changeset)
+    reason = if op == "update_request", do: "invalid_work_request", else: "invalid_work_package"
+    {:error, code, message, data} = changeset_invalid_params_error("edit_plan", reason, changeset)
     {:error, code, message, Map.merge(data, op_error_fields(index, op, "Fix the listed fields and resend the whole edit."))}
   end
 

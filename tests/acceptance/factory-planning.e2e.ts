@@ -303,6 +303,31 @@ deliveryTest('the launch assignment opens with what the request builds and where
     `--review-brief=${literalContract}`]);
   expect(launched.replay).toBe(false);
   expect(launched.next_action).not.toContain('re-read assignment_file');
+  // Request edits retain ownership, preserve omitted fields and appear on the next handoff.
+  const chief = await factory.client(undefined, { 'sympp.role': 'chief' });
+  const peer = await factory.client();
+  const requestId = orchestrator.workRequest;
+  const title = 'Clarified WorkRequest intake';
+  const description = 'Operators submit revised requests.\n\nKeep all saved drafts.';
+  const editRequest = (patch: object) => ({ work_request_id: requestId, ops: [{ op: 'update_request', ...patch }] });
+  await peer.reject('edit_plan', editRequest({ title }), 'owned_by_other_terminal');
+  expect((await chief.call('edit_plan', editRequest({ description }))).applied).toEqual([
+    { op: 'update_request', work_request_id: requestId },
+  ]);
+  expect((await orchestrator.call('read_work_request', { work_request_id: requestId, view: 'request' })).work_request)
+    .toMatchObject({ title: 'Improve WorkRequest intake', human_description: description });
+  await orchestrator.call('edit_plan', editRequest({ title }));
+  const invalid = await orchestrator.reject('edit_plan', { ops: [
+    { op: 'update_request', description: 'This edit must roll back.' },
+    { op: 'update_request', title: '' },
+  ] }, 'invalid_work_request');
+  expect(invalid.op_index).toBe(1);
+  expect((await orchestrator.call('read_work_request', { work_request_id: requestId, view: 'request' })).work_request)
+    .toMatchObject({ title, human_description: description });
+  expect((await orchestrator.inspect(`/api/v1/sympp/operator/work-requests/${requestId}`)).work_request)
+    .toMatchObject({ title, human_description: description });
+  expect((await chief.call('sympp.health')).caller.owns).toEqual([]);
+
   // A contract edit while dispatched does not move the recorded worktree off its branch.
   await orchestrator.call('edit_plan', { ops: [{ op: 'update_package', work_package_id: reviewed, expected_revision: 1, patch: { branch_pattern: 'feat/renamed' } }] });
   const replay = await orchestrator.call('dispatch_work_package', args);
@@ -310,6 +335,7 @@ deliveryTest('the launch assignment opens with what the request builds and where
   expect(await git(root, launched.worktree.path, 'branch', '--show-current')).toBe('feat/reviewed');
   expect(replay.next_action).toContain('message it to re-read assignment_file; do not launch another');
   expect(replay.next_action).toContain('Otherwise: Run launch_line');
+  expect(await readFile(replay.assignment_file, 'utf8')).toContain('**Clarified WorkRequest intake.** Operators submit revised requests.');
   // A host-local command retains the selected agent and labels without a remote self-hop.
   const none = await orchestrator.call('dispatch_work_package', { work_package_id: unreviewed, review_mode: 'none', agent: 'claude', target_repo_root: repo.checkout });
   expect(none.worktree.machine).toBe(provider.core!.name);
@@ -323,6 +349,7 @@ deliveryTest('the launch assignment opens with what the request builds and where
   expect(localArgs).not.toContain('--on');
   expect(localArgs.slice(-3)).toEqual(['--', 'claude', `Read ${none.assignment_file}`]);
   expect(plain).not.toContain('review.py');
+  expect(plain).toContain('**Clarified WorkRequest intake.** Operators submit revised requests.');
   const progress = (await orchestrator.inspect(`/api/v1/sympp/operator/work-packages/${reviewed}`)).progress;
   expect(JSON.stringify(progress)).not.toContain(repo.checkout);
 });

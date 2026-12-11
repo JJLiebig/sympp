@@ -83,6 +83,8 @@ changes. If work must stop for a decision, name the decision to escalate.
 
 `edit_plan(work_request_id, ops)` applies its ops atomically:
 
+- `update_request` takes a new `title` and/or `description` for the WorkRequest.
+  Omitted fields stay unchanged.
 - `add_package` takes the contract fields directly. An optional `key` lets
   later ops in this call refer to it. `depends_on` takes IDs or earlier keys.
 - `update_package` takes `work_package_id`, `expected_revision` and a `patch`.
@@ -131,7 +133,7 @@ concurrency or billing, `fast` for low-risk changes, `normal` otherwise, and
 `claude`.
 
 Apply each recorded delivery decision to every package it covers, including
-packages already in flight. Dispatch again after a contract edit, to change an
+packages already in flight. Dispatch again after a request or contract edit, to change an
 in-flight package's `review_mode`, or when a ready package needs more work.
 Re-dispatching reuses the worktree and writes a fresh assignment; a changed
 `review_mode` also starts a fresh review. Ask a running worker to reread it
