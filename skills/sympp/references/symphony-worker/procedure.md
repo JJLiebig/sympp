@@ -58,9 +58,9 @@ parts.
   if CI publishes an `Early failure` check, it carries the first failures while the job still runs.
   For other runs, use `gh run watch`.
 - If assigned a Review Suite id, run the initial command once with its frozen brief.
-  Wait for numbered findings or the next action. Use only the initial command
-  and emitted reply or validation actions in the routine loop, not status, help,
-  list or continue probes.
+  Wait for numbered findings or the next action. Follow the emitted action,
+  usually a reply or validation, including any required base-interaction check
+  or recovery step. Skip unsolicited status, help, list or continue probes.
   `done: accepted <short-sha>` is sufficient review evidence for handoff.
 - Verify each finding against the contract and actual deployment. Commit, validate
   and push the smallest in-scope fixes. Give a reason for each rejection.
