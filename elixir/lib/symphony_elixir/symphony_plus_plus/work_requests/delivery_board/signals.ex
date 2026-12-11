@@ -17,6 +17,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.DeliveryBoard.Signals do
 
   @request_chunk_size 400
   @string_limit 240
+  @active_review_statuses ~w(in_progress awaiting_reply deadlock convergence_pause)
 
   @spec execution_graphs(module(), [WorkRequest.t()], map(), map(), keyword()) :: {:ok, map()} | {:error, term()}
   def execution_graphs(_repo, [], _work_packages_by_request, _deliveries_by_slice_id, _opts), do: {:ok, %{}}
@@ -171,6 +172,9 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.DeliveryBoard.Signals do
       round: observation |> map_value("round") |> integer_value(),
       steps: map_value(observation, "steps"),
       round_history: map_value(observation, "round_history"),
+      comments: map_value(observation, "comments"),
+      conformance: map_value(observation, "conformance"),
+      deslop_comments: map_value(observation, "deslop_comments"),
       started_at: map_value(observation, "started_at"),
       round_started_at: map_value(observation, "round_started_at"),
       observed_at: map_value(observation, "observed_at"),
@@ -276,7 +280,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.DeliveryBoard.Signals do
   defp board_stage(_package, %{status: "merged"} = pr, _review, _delivery),
     do: {"done", pr[:merged_at], pr[:source] || "recorded_pr"}
 
-  defp board_stage(_package, _pr, %{status: "in_progress"} = review, _delivery),
+  defp board_stage(_package, _pr, %{status: status} = review, _delivery) when status in @active_review_statuses,
     do: {"review", review[:round_started_at] || review[:started_at], "provider"}
 
   defp board_stage(%{status: "ready"}, _pr, _review, _delivery), do: {"merge", nil, "recorded_status"}
@@ -365,7 +369,10 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.DeliveryBoard.Signals do
   defp accountable_owner(id), do: %{id: id, source: "work_package"}
 
   defp activity_stage(_work_package, %{key: "pr_closed"}, _review), do: "pr_closed"
-  defp activity_stage(%{status: status}, _operational_state, %{status: "in_progress"}) when status != "ended", do: "reviewing"
+
+  defp activity_stage(%{status: status}, _operational_state, %{status: review_status}) when status != "ended" and review_status in @active_review_statuses,
+    do: "reviewing"
+
   defp activity_stage(%{status: "ready"}, _operational_state, _review), do: "ready"
 
   defp activity_stage(_work_package, operational_state, _review), do: operational_state.key
