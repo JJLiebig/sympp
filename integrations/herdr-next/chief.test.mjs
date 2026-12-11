@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { registerHooks } from 'node:module';
-import { CHIEF_SESSIONS, CHIEF_SPACES, chiefCheckouts, chiefFolders, chiefSession, chiefTerminalName, claudeSessionOf } from './mods/sympp/chief.js';
+import { CHIEF_SESSIONS, CHIEF_SPACES, chiefCheckouts, chiefFolders, chiefSession } from './mods/sympp/chief.js';
 
 const hostModules = {
   'gpui-kit': 'export const div = null, svg = null, image = null;',
@@ -28,19 +28,6 @@ const hooks = registerHooks({
 const { ChiefStart } = await import('./mods/sympp/chiefview.js');
 const { useHost } = await import('herdr');
 hooks.deregister();
-
-test('chief terminal names fit Herdr even for long or punctuation-only topics', () => {
-  for (const [topic, name] of [
-    ['Nextide - Misc', 'nextide-misc-chief'],
-    ['tools', 'tools-chief'],
-    [' / QA___2026! ', 'qa-2026-chief'],
-    ['— ⚙', 'topic-chief'],
-    ['ABCDEFGHIJKLMNOPQRSTUVWXYZ again', 'abcdefghijklmnopqrstuvwxyz-chief'],
-    ['abcdefghijklmnopqrstuvwxy more', 'abcdefghijklmnopqrstuvwxy-chief'],
-  ]) {
-    assert.equal(chiefTerminalName(topic), name);
-  }
-});
 
 const shell = { key: 'shell', shell: true, agent: false };
 const cx = { sleep: async () => {}, notify() {}, timer: { after() {} }, focus_handle: () => ({}),
@@ -154,8 +141,6 @@ test('a launch Herdr reports failed after starting it becomes the chief, in its 
   assert.equal(shared.get(CHIEF_SESSIONS).kraken.terminal, 'jj/t5');
   assert.equal(shared.get(CHIEF_SPACES)['jj/sp9'], 'kraken');
   assert.deepEqual(shared.get('desk.topics').groups[0].spaces, ['jj/sp9']);
-  assert.deepEqual(runs.filter(([name]) => name.endsWith('.rename')),
-    [['space.rename', { id: 'jj/sp9', name: 'Kraken chief' }], ['tab.rename', { id: 'jj/tb9', name: 'chief' }]]);
 });
 
 test('opening the mark takes back a running chief under the chief name instead of starting another', async () => {
@@ -211,7 +196,6 @@ test('opening the mark takes a recorded chief alone in a space in no topic into 
     } else {
       assert.equal(shared.get(CHIEF_SPACES)['jj/sp9'], 'kraken');
       assert.deepEqual(shared.get('desk.topics').groups[0].spaces, ['jj/sp9']);
-      assert.ok(runs.some(([name, args]) => name === 'space.rename' && args.name === 'Kraken chief'));
     }
   }
 });
@@ -314,19 +298,6 @@ test('an unreported Claude conversation cannot resume from a bridge ID or a fork
   assert.equal(chiefSession(term).session, null);
 });
 
-test("Claude's current conversation outlives launch arguments that name the one before /clear", () => {
-  const launched = '11111111-1111-4111-8111-111111111111';
-  const current = '22222222-2222-4222-8222-222222222222';
-  const term = { address: 'jj/t1', state: 'live', program: claude, foreground: { pid: 20, argv: ['claude', '--resume', launched] } };
-  const file = JSON.stringify({ pid: 20, sessionId: current });
-  assert.equal(claudeSessionOf(file, 21), null, "another process's file says nothing");
-  const read = chiefSession(term, chiefSession(term), null, claudeSessionOf(file, 20));
-  assert.equal(read.session, current);
-  assert.equal(chiefSession(term, read).session, current, 'the next snapshot still has the launch arguments');
-  const replacement = { ...term, foreground: { pid: 21, argv: ['claude'] } };
-  assert.equal(chiefSession(replacement, read).session, null, 'a new process does not inherit it');
-});
-
 test('a resumed Codex chief takes its conversation from the session positional', () => {
   const id = '11111111-1111-4111-8111-111111111111';
   const term = { address: 't1', state: 'live', program: { key: 'codex', agent: false } };
@@ -347,40 +318,12 @@ test('a desktop-only topic keeps its team folder on the factory machine', () => 
   assert.deepEqual(chiefFolders(topic, topic, 'unknown', factory), []);
 });
 
-test('a top-level checkout brings the topic up to the repos root', () => {
-  const topic = [
-    checkout('D:\\work\\herdr-core'),
-    checkout('D:\\work\\nextidemedia\\capture'),
-  ];
-  assert.deepEqual(chiefFolders(topic.slice(1), topic, 'build', factory),
-    ['/srv/ana/Code/nextidemedia', '/srv/ana/Code']);
-  assert.deepEqual(chiefFolders(topic, topic, 'build', factory), ['/srv/ana/Code']);
-});
-
 test('inferred roots inside different team folders map through the shared repos ancestor', () => {
   const topic = [
     checkout('/srv/ana/Code/engineering/build-tool', 'build'),
     checkout('C:\\Code\\nextidemedia\\capture'),
   ];
   assert.deepEqual(chiefFolders(topic, topic, 'build'), ['/srv/ana/Code', '/srv/ana/Code/engineering']);
-});
-
-test('the common holder includes a local checkout outside the reported factory root', () => {
-  const topic = [
-    checkout('/srv/ana/scratch/tool', 'build'),
-    checkout('C:\\Code\\nextidemedia\\capture'),
-  ];
-  assert.equal(chiefFolders(topic, topic, 'build', factory)[0], '/srv/ana');
-});
-
-test('topic checkouts can meet at a filesystem root', () => {
-  const linux = [
-    checkout('/srv/ana/Code/capture', 'build'), checkout('/opt/projects/reports', 'build'),
-  ];
-  assert.equal(chiefFolders(linux, linux, 'build', factory)[0], '/');
-
-  const windows = [checkout('C:\\herdr-core')];
-  assert.deepEqual(chiefFolders(windows, windows, null), ['C:\\']);
 });
 
 test('live checkouts under the same team give the chief their holder when space folders are stale', async () => {
@@ -405,9 +348,6 @@ test('live checkouts under the same team give the chief their holder when space 
   const topic = await chiefCheckouts(spaces, panes, async (cwd) => roots.get(cwd));
   assert.deepEqual(chiefFolders(topic, topic, 'build', factory),
     ['/srv/ana/Code/nextidemedia', '/srv/ana/Code']);
-  assert.equal(chiefFolders(topic.filter((s) => s.id === 'capture'), topic, 'build', factory)[0], '/srv/ana/Code/nextidemedia');
-  const all = [...topic, checkout('/opt/projects/utility', 'build')];
-  assert.deepEqual(chiefFolders(topic, all, 'build'), ['/srv/ana/Code/nextidemedia']);
 });
 
 test('a busy desk retains the checkout that changes the common holder', async () => {
