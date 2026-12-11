@@ -4,7 +4,6 @@ set -euo pipefail
 [[ "$(uname -s)" == Linux ]] || { echo 'This installer requires Linux.' >&2; exit 1; }
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 export XDG_DATA_HOME="$(realpath -ms "${XDG_DATA_HOME:-$HOME/.local/share}")"
-export SYMPP_SERVICE_SOURCE="$XDG_DATA_HOME/symphony-plus-plus/source"
 service_revision="$(git -C "$repo_root" rev-parse HEAD)"
 service_ref="${SYMPP_SERVICE_REF:-$(git -C "$repo_root" symbolic-ref --short -q HEAD || true)}"
 if [[ -z "$service_ref" && "$(git -C "$repo_root" config --get sympp.serviceRevision || true)" == "$service_revision" ]]; then
@@ -20,6 +19,8 @@ export SYMPP_SERVICE_NAME="${SYMPP_SERVICE_NAME:-sympp}"
 export SYMPP_SERVICE_CONFIG="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 [[ "$SYMPP_HOME" == /* && "$SYMPP_DATABASE" == /* && "$SYMPP_REPOS_ROOT" == /* ]] || { echo 'Factory home, ledger and repos root paths must be absolute.' >&2; exit 1; }
 [[ "$SYMPP_SERVICE_NAME" =~ ^[a-zA-Z0-9_-]+$ ]] || { echo 'Invalid service name.' >&2; exit 1; }
+export SYMPP_SERVICE_SOURCE="$XDG_DATA_HOME/symphony-plus-plus/source"
+[[ "$SYMPP_SERVICE_NAME" == sympp ]] || SYMPP_SERVICE_SOURCE+="-$SYMPP_SERVICE_NAME"
 systemctl --user show-environment >/dev/null
 command -v ss >/dev/null
 mkdir -p "$SYMPP_HOME/service"
@@ -68,6 +69,9 @@ export SYMPP_SOURCE_REVISION="$service_revision"
 # checkout. No checkout or configuration changes are needed in that repository.
 if [[ "$repo_root" != "$SYMPP_SERVICE_SOURCE" ]]; then
   origin="$(git -C "$repo_root" config --get remote.origin.url || true)"
+  if [[ -n "$origin" && "$origin" != /* && "$origin" != *:* ]]; then
+    origin="$(realpath -ms "$repo_root/$origin")"
+  fi
   if [[ ! -d "$SYMPP_SERVICE_SOURCE/.git" ]]; then
     git init --quiet "$SYMPP_SERVICE_SOURCE"
   fi
