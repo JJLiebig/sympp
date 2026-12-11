@@ -135,9 +135,12 @@ function Assert-CodexRuntime([string]$Codex, [hashtable]$Environment, [scriptblo
   $process = Start-IsolatedProcess $Codex $arguments $Environment
   $stderr = $process.StandardError.ReadToEndAsync()
   try {
+    # Thread-scoped discovery keeps the bridge attached after status is returned.
+    $statusParams = @{ serverName = "sympp"; detail = "toolsAndAuthOnly" }
     foreach ($request in @(
       @{ id = 1; method = "initialize"; params = @{ clientInfo = @{ name = "sympp-registration-test"; version = "1" }; capabilities = @{ experimentalApi = $true } } },
-      @{ id = 2; method = "mcpServerStatus/list"; params = @{} }
+      @{ id = 2; method = "thread/start"; params = @{ ephemeral = $true } },
+      @{ id = 3; method = "mcpServerStatus/list"; params = $statusParams }
     )) {
       $process.StandardInput.WriteLine(($request | ConvertTo-Json -Depth 10 -Compress))
       $process.StandardInput.Flush()
@@ -147,6 +150,10 @@ function Assert-CodexRuntime([string]$Codex, [hashtable]$Environment, [scriptblo
         $response = $line.Result | ConvertFrom-Json
       } while ($response.id -ne $request.id)
       if ($response.error) { throw "Native Codex request failed: $($line.Result)" }
+      if ($request.id -eq 2) {
+        $statusParams.threadId = [string]$response.result.thread.id
+        if (-not $statusParams.threadId) { throw "Native Codex did not return a thread identity." }
+      }
     }
     $server = @($response.result.data | Where-Object name -eq 'sympp')[0]
     Write-Host ("Native Codex MCP status: " + (@{ name = $server.name; server_info = $server.serverInfo; tools_count = @($server.tools.PSObject.Properties).Count; tools_error = $server.toolsError; health_discovered = [bool]$server.tools.'sympp.health' } | ConvertTo-Json -Depth 6 -Compress))
@@ -347,10 +354,10 @@ try {
     $claude = (Get-Content (Join-Path $environment.CLAUDE_CONFIG_DIR ".claude.json") -Raw | ConvertFrom-Json).mcpServers.sympp
     $assertLedger = {
       param($activeState)
+      if ([int]$activeState.backend.port -ne $backendPort) { throw "Packaged runtime used port $($activeState.backend.port), expected $backendPort." }
       $readiness = Invoke-RestMethod "http://127.0.0.1:$backendPort/mcp/readiness"
       $actualPath = ([string]$readiness.ledger.identity.display_path).Replace('$HOME', $environment.USERPROFILE).Replace('/', '\')
       if ($readiness.ledger.identity.kind -ne "sqlite" -or [IO.Path]::GetFullPath($actualPath) -ine [IO.Path]::GetFullPath($database)) { throw "Packaged runtime ledger identity '$($readiness.ledger.identity.display_path)' did not match '$database'." }
-      if ([int]$activeState.backend.port -ne $backendPort) { throw "Packaged runtime did not bind the requested port." }
       if ($activeState.runtime_mode -ne "artifact" -or $readiness.source.revision -ne $manifest.source_revision) { throw "Packaged runtime source identity mismatch." }
       if ($activeState.plugin_root -ne $installedRoot -or (Test-Path (Join-Path $environment.USERPROFILE ".codex"))) { throw "Portable launch depended on a Codex cache or the source checkout." }
     }
