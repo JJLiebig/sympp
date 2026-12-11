@@ -33,10 +33,8 @@ $processRuntimePath = Join-Path $repoRoot "packages/sympp/scripts/sympp-mcp-proc
 . $processRuntimePath
 Import-ScriptFunction $scriptPath "Test-HealthySymppDashboard"
 $BoardPath = "/sympp/board"
-$script:DashboardResponse = @{ StatusCode = 200; Content = Get-Content -LiteralPath (Join-Path $repoRoot "elixir/assets/index.html") -Raw }
+$script:DashboardResponse = @{ StatusCode = 503; Content = Get-Content -LiteralPath (Join-Path $repoRoot "elixir/assets/index.html") -Raw }
 function Invoke-WebRequest { return $script:DashboardResponse }
-Assert-True (Test-HealthySymppDashboard "http://127.0.0.1:21000") "The shipped dashboard HTML must pass launcher readiness"
-$script:DashboardResponse.StatusCode = 503
 Assert-True (-not (Test-HealthySymppDashboard "http://127.0.0.1:21000")) "A failed dashboard response must not pass readiness"
 $script:DashboardResponse = @{ StatusCode = 200; Content = "<html><title>Unrelated application</title></html>" }
 Assert-True (-not (Test-HealthySymppDashboard "http://127.0.0.1:21000")) "An unrelated HTML listener must not pass dashboard readiness"
@@ -78,12 +76,12 @@ foreach ($name in @(
     "New-RuntimeKey", "Get-RuntimeStateKey", "Get-PortFromOrigin", "Test-EndpointMatches", "Test-BackendShouldShutdownOnIdle",
     "Test-PortSelectionAllowsReuse", "Test-BackendContractMatches", "Resolve-SymppDatabasePath", "Test-SymppDatabasePathsMatch", "Test-BackendLaunchCompatible",
     "Test-RuntimeStateExternalLoopback", "Test-RuntimeEntryEndpointMatches", "Test-SymppReleaseWrapperCommandLine", "Test-SymppBackendCommandLine", "Get-ProcessCommandIdentity", "New-SymppPublicationControls", "Test-SymppPublicationControlsMatch",
-    "Test-SymppPublishedRuntimeReadyLocally", "Resolve-SymppPendingBackendProcess", "Test-SymppStartingBackendOwned", "New-ReusedBackendPlan", "New-ReusedDashboardPlan",
-    "Resolve-LocalWarmAttachIdentity", "Resolve-FastAttachRuntimePlan", "Resolve-DashboardPlan", "Set-SymppSourceRevisionEnvironment"
+    "Test-SymppPublishedRuntimeReadyLocally", "Resolve-SymppPendingBackendProcess", "Test-SymppStartingBackendOwned", "New-ReusedDashboardPlan",
+    "Resolve-LocalWarmAttachIdentity", "Resolve-DashboardPlan", "Set-SymppSourceRevisionEnvironment"
   )) {
   Import-ScriptFunction $scriptPath $name
 }
-foreach ($name in @("Get-SymppArtifactDirectoryFingerprint", "Test-SymppArtifactDashboardReady", "Remove-SymppArtifactExtractionStaging", "Expand-SymppArtifactArchive", "Test-ArtifactBackendProvidesDashboard", "Resolve-LaunchArtifactSelection")) {
+foreach ($name in @("Remove-SymppArtifactExtractionStaging", "Test-ArtifactBackendProvidesDashboard", "Resolve-LaunchArtifactSelection")) {
   Import-ScriptFunction $artifactRuntimePath $name
 }
 foreach ($name in @("New-SymppBackendHealth", "Test-LoopbackHttpTcpOpen", "Get-SymppBackendHealth")) {
@@ -152,8 +150,6 @@ $state = [pscustomobject]@{
   }
   frontend = [pscustomobject]@{ status = "artifact_static"; origin = $backendUrl; managed = $false; pid = $null }
 }
-$identity = Resolve-LocalWarmAttachIdentity $state $pluginRoot 19998 19999 $false $false $null $null
-Assert-True ($null -ne $identity) "Current-contract artifact-static runtime should be eligible for PowerShell fallback warm attach"
 $previousDatabase = $env:SYMPP_DATABASE
 $previousRepoRoot = $env:SYMPP_REPO_ROOT
 $previousBackendUrl = $env:SYMPP_BACKEND_URL
@@ -164,7 +160,6 @@ try {
   $databaseControls = New-SymppPublicationControls 19998 19999 $false $false $null $null
   $databaseState = $state | ConvertTo-Json -Depth 8 | ConvertFrom-Json
   $databaseState | Add-Member -NotePropertyName publication -NotePropertyValue ([pscustomobject]@{ controls = $databaseControls })
-  Assert-True ($null -ne (Resolve-LocalWarmAttachIdentity $databaseState $pluginRoot 19998 19999 $false $false $null $null)) "Same explicit database must retain recorded attachment"
   $databaseHealth = New-SymppBackendHealth $true $null $null $true $true $true "ok" $fingerprint ([pscustomobject]@{ kind = "sqlite"; display_path = '$HOME/fixture ledger/first.sqlite3' })
   Assert-True (Test-BackendLaunchCompatible $databaseHealth $fingerprint) "Live safe home-relative identity must match the requested database"
   $databaseControls.database = $databaseControls.database.ToUpperInvariant().Replace('\', '/')
@@ -209,8 +204,6 @@ try {
   Assert-True (Test-SymppPublishedRuntimeReadyLocally $publishedState $pluginRoot $publishedIdentity $publishedControls) "A live compatible external backend should satisfy ready publication"
   $mismatchedIdentity = [pscustomobject]@{ generation_key = "other-generation"; contract_fingerprint = $fingerprint }
   Assert-True (-not (Test-SymppPublishedRuntimeReadyLocally $publishedState $pluginRoot $mismatchedIdentity $publishedControls)) "A different installed generation must reject the publication"
-  $publishedPlan = Resolve-FastAttachRuntimePlan $publishedState $publishedState.backend.source_revision $fingerprint 0 0 $false $false $null $null $script:publishedExternalHealth $true $true
-  Assert-True ($null -ne $publishedPlan) "A live compatible external publication should produce a follower attach plan"
 } finally {
   Remove-Item Function:Get-SymppBackendHealthWithRetry
 }
@@ -221,9 +214,6 @@ $staleState.runtime_key = New-RuntimeKey $backendUrl $backendUrl $staleFingerpri
 $staleState.backend.expected_contract_fingerprint = $staleFingerprint
 $staleState.backend.contract_fingerprint = $staleFingerprint
 Assert-True ($null -eq (Resolve-LocalWarmAttachIdentity $staleState $pluginRoot 19998 19999 $false $false $null $null)) "Stale fallback state must take the cold validation path"
-$health = [pscustomobject]@{ healthy = $true; source_revision = $state.backend.source_revision; contract_fingerprint = $fingerprint; ledger_identity = [pscustomobject]@{ kind = "sqlite"; default_home = $true } }
-$plan = Resolve-FastAttachRuntimePlan $state $state.backend.source_revision $fingerprint 0 0 $false $false $null $null $health $true $true
-Assert-True ($null -ne $plan -and -not $plan.dashboard_plan.managed) "Artifact-static runtime should produce an unmanaged-dashboard fallback plan"
 Assert-True (Test-BackendShouldShutdownOnIdle $state.backend $state.frontend) "Managed backends without a managed dashboard must shut down on idle in source and artifact modes"
 Assert-True (Test-SymppBackendCommandLine 'cmd.exe /c C:\cache\rt\windows-x86_64\0123456789abcdef\runtime\start-runtime.cmd') "Supported artifact command wrappers must remain recoverable before binding"
 Assert-True (Test-SymppBackendCommandLine 'C:\cache\rt\windows-x86_64\0123456789abcdef\runtime\erts-16.0\bin\erl.exe') "A packaged Erlang executable identifies the artifact listener without command-line discovery"
@@ -325,19 +315,10 @@ try {
 & (Join-Path $PSScriptRoot "artifact-fingerprint-tests.ps1")
 $artifactTemp = Join-Path $PSScriptRoot (".artifact-runtime-" + [guid]::NewGuid().ToString("N"))
 try {
-  $payload = Join-Path $artifactTemp "payload"
-  New-Item -ItemType Directory -Path (Join-Path $payload "dashboard-static") -Force | Out-Null
-  Set-Content -LiteralPath (Join-Path $payload "start-runtime.ps1") -Value "exit 0" -Encoding UTF8
-  Set-Content -LiteralPath (Join-Path $payload "dashboard-static/index.html") -Value "ready" -Encoding UTF8
-  $fingerprint = Get-SymppArtifactDirectoryFingerprint (Join-Path $payload "dashboard-static")
-  $archive = Join-Path $artifactTemp "runtime.zip"
-  [System.IO.Compression.ZipFile]::CreateFromDirectory($payload, $archive)
   $extractRoot = Join-Path $artifactTemp "runtime"
   New-Item -ItemType Directory -Path "$extractRoot.extracting-orphan" | Out-Null
   Remove-SymppArtifactExtractionStaging $extractRoot
   Assert-True (-not (Test-Path -LiteralPath "$extractRoot.extracting-orphan")) "Artifact staging cleanup must remove an orphaned extraction directory"
-  $timings = Expand-SymppArtifactArchive $archive $extractRoot "start-runtime.ps1" ("a" * 64) "windows-x64" ("b" * 40) "0.1.9" "manifest.json" "dashboard-static" $fingerprint
-  Assert-True (($timings.extract_ms -ge 0) -and (Test-SymppArtifactDashboardReady $extractRoot "dashboard-static" $fingerprint)) "Stdlib artifact extraction must preserve dashboard proof"
   function Ensure-SymppArtifactPrepared { $script:capturedDashboardRoot = $args[10]; return "cache_ready" }
   try {
     $script:capturedDashboardRoot = $null

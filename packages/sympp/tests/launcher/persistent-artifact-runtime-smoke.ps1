@@ -355,6 +355,19 @@ try {
       if ($activeState.plugin_root -ne $installedRoot -or (Test-Path (Join-Path $environment.USERPROFILE ".codex"))) { throw "Portable launch depended on a Codex cache or the source checkout." }
     }
     if (Test-Path -LiteralPath $database) { throw 'Generated registration qualification requires a fresh ledger.' }
+    try {
+      @{ schema_version = $candidateManifest.schema_version; plugin = $candidateManifest.plugin; artifacts = @() } |
+        ConvertTo-Json -Depth 16 | Set-Content -LiteralPath $floatingManifest
+      $incomplete = Read-IsolatedCommand $claude.command @($claude.args) $environment
+      if ($incomplete.exit -eq 0 -or $incomplete.stderr -notmatch 'channel_not_ready') {
+        throw "Installed launcher did not refuse the incomplete channel: $($incomplete.stderr)"
+      }
+      if ((Test-Path -LiteralPath $database) -or -not (Test-PortAvailable $backendPort)) {
+        throw "An incomplete channel started the runtime."
+      }
+    } finally {
+      $manifest | ConvertTo-Json -Depth 16 | Set-Content -LiteralPath $floatingManifest
+    }
     $nativeBackend = Assert-CodexRuntime $codex $environment $assertLedger
     Wait-ManagedRuntimeStopped $nativeBackend.pid $nativeBackend.port
     $cmd = $claude.command
