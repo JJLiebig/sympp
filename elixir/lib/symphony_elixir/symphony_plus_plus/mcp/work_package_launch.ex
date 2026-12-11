@@ -137,19 +137,23 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkPackageLaunch do
       {:ok, %WorkPackage{} = package}
       when package.contract_revision == dispatched.contract_revision and package.review_id == dispatched.review_id and
              package.review_mode == dispatched.review_mode and package.launch_machine == dispatched.launch_machine ->
-        with {:ok, assignment} <- WorkPackageDispatch.assignment(repo, package),
-             {:ok, decisions} <- WorkRequestService.list_decisions(repo, package.work_request_id) do
-          case File.write(file, render_assignment(package, worktree, assignment, decisions)) do
-            :ok -> {:ok, file}
-            {:error, reason} -> {:error, {:assignment_write_failed, reason}}
-          end
-        end
+        render_and_write_assignment(repo, package, worktree, file)
 
       {:ok, %WorkPackage{}} ->
         {:error, :stale_contract_revision}
 
       error ->
         error
+    end
+  end
+
+  defp render_and_write_assignment(repo, package, worktree, file) do
+    with {:ok, assignment} <- WorkPackageDispatch.assignment(repo, package),
+         {:ok, decisions} <- WorkRequestService.list_decisions(repo, package.work_request_id) do
+      case File.write(file, render_assignment(package, worktree, assignment, decisions)) do
+        :ok -> {:ok, file}
+        {:error, reason} -> {:error, {:assignment_write_failed, reason}}
+      end
     end
   end
 
