@@ -64,9 +64,8 @@ parts.
   For other runs, use `gh run watch`.
 - Run one review at a time. If assigned a Review Suite id, start it once with its frozen brief.
   To resume an interrupted cycle, run `review.py --id <id> --cd <worktree>`.
-  Wait for numbered findings or the next action. Follow the local review action,
-  usually a reply or validation, including any required base-interaction check
-  or recovery step. Skip unsolicited status, help, list or continue probes.
+  Wait for numbered findings or the next action. Follow the emitted local review
+  action. Skip unsolicited status, help, list or continue probes.
   `done: accepted <short-sha>` is sufficient review evidence for handoff.
 - You are the first filter for findings: fix those that show a real failure of the approved contract in the actual deployment, and reject the rest yourself with a one-line reason. A finding never authorizes a larger design.
   Commit and validate the smallest in-scope fixes. Push only when the task has a remote.
