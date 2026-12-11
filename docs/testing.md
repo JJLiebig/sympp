@@ -13,8 +13,8 @@ ACCEPTANCE_CHECKOUT_SHA=$(git rev-parse HEAD) npm run test:e2e
 node scripts/acceptance/check-report.mjs
 ```
 
-The `api` target has no browser, engine, executor, or model. It fixes workers to
-one, retries to zero, and cache to strict read-only. No recordings are needed.
+The `api` target has no browser, engine, executor, or model. It uses zero
+retries and a strict read-only cache. No recordings are needed.
 Without a configured model, accidental agent acquisition fails before model
 transport is constructed. Hosted acceptance supplies `E2E_OAUTH_CREDENTIALS={}`
 and no provider credentials.
@@ -83,16 +83,25 @@ along with stored authority and transaction qualifications. A repository-backed
 failed-call journey does not qualify health calls that lack the selected ledger
 context. Report that diagnostic limitation separately.
 
-The `make-all` workflow requires native API acceptance, unchanged-cache browser
-replay, installed Windows runtime, offline copy, Windows launcher and offline snapshot and
-frontend builds, static checks, Dialyzer, and boundary checks.
-On PRs, Windows jobs run for their launcher, packaging, release, toolchain, frontend and workflow inputs; ordinary Elixir source or docs changes skip them.
-Main pushes and manual runs always include Windows; the final gate accepts only skips explicitly allowed by a successful path selection job.
+The `make-all` workflow requires native API acceptance, live browser acceptance,
+installed Windows runtime, offline copy, Windows frontend and Linux frontend
+checks, static checks, Dialyzer, and boundary checks when selected.
+On PRs, Windows jobs run for their launcher, packaging, release, toolchain,
+frontend and workflow inputs; ordinary Elixir source changes skip them.
+Non-docs main pushes and manual runs include Windows.
+
+Changes only to recognized documentation and skill Markdown files or
+documentation diagrams skip runtime, frontend, native, offline and browser
+qualification, including macOS. Docs-only PRs still run path selection, portable package consistency
+(`node scripts/package-portable-skills.mjs --check`), PR description validation
+and the aggregate `make-all` check, but skip runtime artifact builds.
+Main runtime artifact publication is unchanged. The final gate accepts only
+skips explicitly allowed by a successful path selection job.
 
 Journeys are the main proof. ExUnit and the other non-journey suites keep only
 boundary checks that a journey cannot reasonably prove:
 
-- real-ledger migrations and stored constraints;
+- migration loading and locking, and stored constraints;
 - true concurrency and atomicity: ownership races, SQLite contention, sequence
   retries and compare-and-set;
 - native route authority, origin checks and secret redaction;
@@ -104,8 +113,11 @@ boundary checks that a journey cannot reasonably prove:
 Boundary checks run once, without partitions or coverage thresholds. Prove any
 other behaviour in its owning journey, and delete tests that mirror the
 implementation or repeat a journey. Sequential authorized clients do not prove
-ownership races, SQLite contention or historical migrations. Define expected
-outcomes from requirements or external contracts before writing replacements.
+ownership races or SQLite contention. Fresh bootstrap still applies the full
+migration chain. Populated historical upgrade fixtures through schema
+20261201150000 are retired; the active ledger has already applied those migrations.
+Qualify future upgrades from the shipped schema. Define expected outcomes from
+requirements or external contracts before writing replacements.
 
 Retain `.e2e/report.json`, traces, process logs, checkout/head/base revisions,
 commands, and job timings as hosted artifacts. Distinguish literal definitions
@@ -140,8 +152,8 @@ Retention journeys use public operator settings and lifecycle actions against
 disposable candidate ledgers. Age fixtures stop the candidate before changing
 timestamps; they never manufacture completion, archive, ownership or dispatch.
 Card states and asks are watcher journeys; a dismissal racing a sweep stays a
-boundary check. Historical migrations and precise contention remain separate
-hosted storage checks.
+boundary check. Migration loading, locking and precise contention remain
+separate hosted storage checks.
 
 Worktree journeys use real disposable Git repositories. They prove preparation,
 replay, current remote bases, divergent local branch refusal and offline
@@ -161,18 +173,10 @@ programs qualify discovery, command and parser behavior, not live providers or
 the owning package's actual FAST review. The same-origin asset proxy does not
 qualify origin denial; keep the endpoint's security checks.
 
-The assigned worker's bounded recording exception uses unchanged actual hosted
-GET captures for read/navigation only. It rejects mutations and never emulates
-state transitions. Luna low uses the existing login; generated native cache is
-committed unchanged. No agent step is recorded for the current board, so the
-journeys run mechanically and the replay proves no positive native replay until
-one is re-recorded. Final hosted replay loads no GET transcript and uses the
-live candidate backend. Native strict read-only cache and zero retries combine
-with a public model identity whose generation/stream methods throw before
-transport. Hosted replay constructs no provider or OAuth client. Require suite
-success, every recorded agent action self-finalized, zero model calls/tokens and
-unchanged cache. A native unrecorded goal must fail at the throwing descriptor;
-zero counters on that failed attempt alone are insufficient proof.
+Hosted browser acceptance runs the live board and inspector journeys once,
+without recording or replay. The browser target uses strict read-only cache,
+zero retries and no configured model. The report gate requires every discovered
+case to pass in one attempt, with zero skips, model calls and model tokens.
 
 The compiled inspector uses real request detail and invalidation with a synthetic
 Herdr socket host. It qualifies binding, graph navigation, pinning, unknown
