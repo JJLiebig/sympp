@@ -55,21 +55,22 @@ parts.
 - Run checks yourself, with your own containers, ports and databases. Never
   share them or wait on a lock. Run locally while the workstation has headroom,
   otherwise on CI (wait with `gh run watch`).
-- When the assignment gives a Review Suite id and mode, run
-  its initial command once. Wait for both reviewers when there are two,
-  then follow the emitted Action. Run one review at a time.
-- When findings await a reply, run `review.py findings list --id <id>`.
-  Check each trigger for reachability in the actual deployment. Make the
-  smallest fix for a real failure of the approved contract, validate and push
-  it; reject invalid findings with a reason. A finding never authorizes a
-  larger design.
-- Reply to all outstanding findings in one call, for example:
-  `review.py findings reply --id <id> '[[1,"fixed","<sha>","how"],[2,"rejected","why"]]'`.
-  Resume only as directed by the emitted Action, including fast-mode escalation
-  to normal after two rounds if required.
-- For deadlock or convergence pause, give your parent the findings, evidence
-  and recommendation. Never decide your own deadlock or convergence pause.
-  Follow your parent's recorded decision to resume or stop.
+- Run the assignment's initial Review Suite command once with its frozen brief.
+  It blocks until it prints numbered findings or `done: accepted <short-sha>`.
+- Verify each finding against the contract and actual deployment. Commit, validate
+  and push the smallest in-scope fixes. Give a reason for each rejection.
+  Reply to every outstanding finding in one call:
+  `review.py reply --id <id> '[[[1,3],"fixed","abc1234","how"],[2,"rejected","why"]]'`.
+  Use an integer for one finding or group IDs that share the same reply. Use
+  seven-character SHAs. Review Suite resumes reviewers and runs any required
+  fresh round, deslop and sign-off before returning the next result.
+- Include applicable `--focused-validation`, `--full-suite` and `--ci` flags
+  in the final reply for the current head, with `--validation-note` for a waiver.
+  Use `review.py reply --id <id> '[]'` with those flags if the review is clean
+  or validation finishes later.
+- Send deadlock lines, fast-mode cap or convergence pauses to your parent with
+  evidence and a recommendation. Your parent owns those decisions. Follow the
+  recorded decision or the installed Review Suite recovery procedure as applicable.
 - `main` moving never blocks work. Leave a ready branch alone until merge;
   merge `main` in or rebase only to fix a conflict. If the PR's own diff is
   unchanged after that, its review still counts. If it changed, review only
