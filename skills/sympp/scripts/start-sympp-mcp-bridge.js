@@ -308,7 +308,7 @@ function generationKey(pluginRoot, sourceRoot) {
   try {
     if (!fs.statSync(pluginRoot).isDirectory()) return null;
     const portable = portableInstall(pluginRoot);
-    if (portable) return sha256(`${path.resolve(pluginRoot).toLowerCase()}\n${process.env.SYMPP_RUNTIME_CHANNEL || "stable"}\n${portable.contract_fingerprint}\n${portable.payload_sha256}`);
+    if (portable) return sha256(`${path.resolve(pluginRoot).toLowerCase()}\n${process.env.SYMPP_RUNTIME_CHANNEL || "stable"}\n${portable.contract_fingerprint}`);
     return null;
   } catch (_) {
     return null;
@@ -318,8 +318,7 @@ function generationKey(pluginRoot, sourceRoot) {
 function portableInstall(pluginRoot) {
   const install = readJson(path.join(pluginRoot, ".sympp-install.json"));
   if (!install || install.schema_version !== 1 || install.distribution !== "skills" ||
-      !/^[0-9a-f]{64}$/.test(install.contract_fingerprint || "") ||
-      !/^[0-9a-f]{64}$/.test(install.payload_sha256 || "")) return null;
+      !/^[0-9a-f]{64}$/.test(install.contract_fingerprint || "")) return null;
   return install;
 }
 
@@ -594,7 +593,9 @@ function prepareCleanupScript(identity) {
       !/^[0-9a-f]{64}$/i.test(String(identity.generationKey || ""))) return null;
   try {
     const names = fs.readdirSync(__dirname).filter((name) => name.toLowerCase().endsWith(".ps1")).sort();
-    const directory = path.join(resolveHome(), "runtime", "launcher-cleanup", `${identity.revision}-${identity.generationKey.slice(0, 12)}`);
+    const sourceHashes = new Map(names.map((name) => [name, sha256(fs.readFileSync(path.join(__dirname, name)))]));
+    const snapshot = sha256(JSON.stringify([...sourceHashes])).slice(0, 12);
+    const directory = path.join(resolveHome(), "runtime", "launcher-cleanup", `${identity.revision}-${identity.generationKey.slice(0, 12)}-${snapshot}`);
     const installedScriptRoot = installedScripts(identity);
     fs.mkdirSync(directory, { recursive: true });
     const script = path.join(directory, "start-sympp-mcp.ps1");
@@ -610,10 +611,9 @@ function prepareCleanupScript(identity) {
       trace("cleanup_scripts_cached");
       return script;
     }
-    for (const name of names) {
+    for (const [name, sourceHash] of sourceHashes) {
       const source = path.join(__dirname, name);
       const destination = path.join(directory, name);
-      const sourceHash = sha256(fs.readFileSync(source));
       let installedHash;
       try { installedHash = sha256(fs.readFileSync(path.join(installedScriptRoot, name))); } catch (_) { return CLEANUP_SOURCE_CHANGED; }
       if (sourceHash !== installedHash) return CLEANUP_SOURCE_CHANGED;

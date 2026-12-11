@@ -21,10 +21,10 @@ open fresh agent sessions only when the command reports a Skills/contract change
 `HERDR_APP_HOME` selects a non-default Herdr home; setup leaves desk mods and layouts untouched.
 
 The checkout build stays selected through idle shutdown and reboot. Its commit,
-dirty flag, install time and Skills bundle hash appear in `artifact.checkout` and
-the factory's `runtime/checkout-artifacts.json`. Last install wins: `npx skills update sympp -g`
-returns to published builds. On the next cold start, a changed Skills bundle quietly
-drops the checkout pin; an unchanged bundle keeps it. Use one Skills installation
+dirty flag and install time appear in `artifact.checkout` and the factory's
+`runtime/checkout-artifacts.json`. The pin applies while the Skills path and
+MCP contract match. An update that changes the MCP contract selects the published
+runtime. Use one Skills installation
 per factory; sharing its directory between independent factories is unsupported.
 Restart briefly loses client leases; the panel restarts an idle factory within about
 25 seconds, and bridges cold-start it on their next request.

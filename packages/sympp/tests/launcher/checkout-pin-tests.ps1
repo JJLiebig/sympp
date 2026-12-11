@@ -4,16 +4,11 @@ $root = Join-Path ([IO.Path]::GetTempPath()) ('sympp-checkout-pin-' + [guid]::Ne
 New-Item -ItemType Directory -Path (Join-Path $root 'runtime'), (Join-Path $root 'bundle/assets') -Force | Out-Null
 try {
   $bundle = Join-Path $root 'bundle'
-  'original instructions' | Set-Content (Join-Path $bundle 'SKILL.md')
-  $published = @{ source_revision = 'b' * 40; artifacts = @(@{ platform = 'windows-x86_64'; path = 'published.zip' }) }
-  $published | ConvertTo-Json -Depth 8 | Set-Content (Join-Path $root 'published.json')
-  @{ channels = @{ stable = @{ manifest = @{ path = (Join-Path $root 'published.json') } } } } | ConvertTo-Json -Depth 8 | Set-Content (Join-Path $bundle 'assets/sympp-runtime-artifacts.json')
-  $helpers = Join-Path $repo 'packages/sympp/scripts'
-  . (Join-Path $helpers 'sympp-mcp-launcher-helpers.ps1')
   Copy-Item -LiteralPath (Join-Path $repo 'skills/sympp/.sympp-install.json') -Destination $bundle
-  $hash = Get-SymppSkillsBundleHash $bundle
   $pin = Join-Path $root 'runtime/checkout-artifacts.json'
-  @{ factory_plugin_root = $bundle; source_revision = 'a' * 40; checkout = @{ revision = 'a' * 40; dirty = $true; skills_hash = $hash }; artifacts = @(@{ platform = 'windows-x86_64'; path = 'retained-cache.zip' }) } | ConvertTo-Json -Depth 8 | Set-Content $pin
+  $metadata = Get-Content -LiteralPath (Join-Path $bundle '.sympp-install.json') -Raw | ConvertFrom-Json
+  @{ factory_plugin_root = $bundle; source_revision = 'a' * 40; launcher_contract = @{ mcp_contract_fingerprint = $metadata.contract_fingerprint }; checkout = @{ revision = 'a' * 40; dirty = $true }; artifacts = @(@{ platform = 'windows-x86_64'; path = 'retained-cache.zip' }) } | ConvertTo-Json -Depth 8 | Set-Content $pin
+  @{ source_revision = 'b' * 40 } | ConvertTo-Json | Set-Content (Join-Path $bundle 'assets/sympp-runtime-artifacts.json')
   # Fresh processes use the actual cold-launch manifest resolver.
   $probe = Join-Path $root 'probe.ps1'
   @'
@@ -30,7 +25,7 @@ Read-SymppArtifactManifest $Bundle | ConvertTo-Json -Depth 12 -Compress
 '@ | Set-Content $probe
   $first = & pwsh -NoProfile -File $probe $repo $bundle | ConvertFrom-Json
   $second = & pwsh -NoProfile -File $probe $repo $bundle | ConvertFrom-Json
-  if ($first.source_revision -ne ('a' * 40) -or $second.source_revision -ne $first.source_revision -or -not $second.checkout.dirty -or -not (Test-Path $pin)) { throw 'An unchanged Skills bundle lost the checkout pin.' }
+  if ($first.source_revision -ne ('a' * 40) -or $second.source_revision -ne $first.source_revision -or -not $second.checkout.dirty -or -not (Test-Path $pin)) { throw 'The selected Skills installation lost the checkout pin.' }
   $alias = Join-Path $root 'claude-skills'
   New-Item -ItemType Junction -Path $alias -Target $bundle | Out-Null
   $junction = & pwsh -NoProfile -File $probe $repo $alias $root | ConvertFrom-Json
@@ -47,16 +42,11 @@ Read-SymppArtifactManifest $Bundle | ConvertTo-Json -Depth 12 -Compress
   @{ source_revision = 'd' * 40 } | ConvertTo-Json | Set-Content (Join-Path $other 'assets/sympp-runtime-artifacts.json')
   $fallback = & (Get-Command pwsh).Source -NoProfile -File $probe $repo $other $root -NoNode | ConvertFrom-Json
   if ($fallback.source_revision -ne ('d' * 40) -or -not (Test-Path $pin)) { throw 'An unrelated checkout pin broke the Node-free non-portable fallback.' }
-  # An outside update can change instructions without updating the install marker.
-  # A rollback also retains a legacy selection for the previous installed launcher.
-  @{ source_revision = 'c' * 40 } | ConvertTo-Json | Set-Content (Join-Path $bundle '.sympp-runtime-artifacts.json')
-  'published instructions from an outside Skills update' | Set-Content (Join-Path $bundle 'SKILL.md')
-  $updated = & pwsh -NoProfile -File $probe $repo $bundle | ConvertFrom-Json
-  if ($updated.source_revision -ne ('b' * 40) -or (Test-Path $pin) -or $updated.checkout) { throw 'An outside Skills update did not drop the pin and select the published channel.' }
-  if (Test-Path (Join-Path $bundle '.sympp-runtime-artifacts.json')) { throw 'An outside update retained a rollback selection.' }
-  $again = & pwsh -NoProfile -File $probe $repo $bundle | ConvertFrom-Json
-  if ($again.source_revision -ne $updated.source_revision) { throw 'Published selection did not survive another cold start.' }
-  Write-Host 'Checkout pin qualified: untouched Skills retain the build; an outside update drops the pin and selects the channel.'
+  $metadata.contract_fingerprint = 'e' * 64
+  $metadata | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $bundle '.sympp-install.json')
+  $updated = & pwsh -NoProfile -File $probe $repo $bundle $root | ConvertFrom-Json
+  if ($updated.source_revision -ne ('b' * 40)) { throw 'An incompatible checkout pin prevented selecting the published runtime.' }
+  Write-Host "Checkout pin qualified: cold starts and junctions retain the selected build."
 } finally {
   if ([IO.Path]::GetFullPath($root).StartsWith([IO.Path]::GetTempPath(), [StringComparison]::OrdinalIgnoreCase)) { Remove-Item -LiteralPath $root -Recurse -Force }
 }

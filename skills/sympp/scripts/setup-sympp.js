@@ -285,7 +285,6 @@ function main(args) {
   }
   require("./sympp-command.js").saveConnection({ env, setup: { cwd: os.homedir(), homes: Object.fromEntries(['CODEX_HOME', 'CLAUDE_CONFIG_DIR', 'HERDR_APP_HOME'].map(key => [key, process.env[key] ? path.resolve(process.env[key]) : ''])), hosts: selection, ...(server ? { server } : {}), remote: Object.fromEntries(['SYMPP_REMOTE_HOME', 'SYMPP_REMOTE_PORT', 'SYMPP_REMOTE_SERVICE'].map(key => [key, process.env[key] || ''])) } });
   emit("channel", server ? "remote" : env.SYMPP_RUNTIME_CHANNEL);
-  emit("install", install.payload_sha256);
   emit("next", "Open fresh host sessions and verify sympp tools before ledger work.");
 }
 
