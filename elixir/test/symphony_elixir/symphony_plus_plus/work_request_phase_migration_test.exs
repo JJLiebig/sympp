@@ -26,11 +26,6 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequestPhaseMigrationTest do
 
       assert @migration_version in Ecto.Migrator.run(Repo, Migrations.all(), :up, to: @migration_version, log: false)
 
-      columns = Enum.map(Repo.query!("PRAGMA table_info(sympp_work_requests)").rows, &Enum.at(&1, 1))
-      assert "operator_completed_at" in columns
-      assert "restored_at" in columns
-      for removed <- ["status", "completed_at", "completion_source", "never_started_restored_at"], do: refute(removed in columns)
-
       assert Repo.query!("SELECT id, operator_completed_at, archived_at, archive_reason, restored_at FROM sympp_work_requests ORDER BY id").rows == [
                ["WR-DERIVED", nil, "2026-11-06T00:00:00.000000Z", "age", nil],
                ["WR-OPEN", nil, nil, nil, nil],

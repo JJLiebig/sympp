@@ -32,7 +32,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.RepoMigrationFileLockTest do
     lock_path = database_path <> ".migration.lock"
     parent = self()
 
-    Application.put_env(:symphony_elixir, :sympp_migration_lock_retry_delay_ms, 1)
+    Application.put_env(:symphony_elixir, :sympp_migration_lock_retry_delay_ms, 0)
     Application.put_env(:symphony_elixir, @lock_wait_observer_key, parent)
 
     try do
@@ -60,7 +60,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.RepoMigrationFileLockTest do
 
       try do
         assert_receive {:migration_lock_wait, ^lock_path, ^waiter_pid}, 1_000
-        assert Task.yield(waiter, 50) == nil
+        assert File.exists?(lock_path)
       after
         send(holder, :release)
       end

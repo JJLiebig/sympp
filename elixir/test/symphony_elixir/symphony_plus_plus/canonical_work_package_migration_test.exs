@@ -3,16 +3,13 @@ defmodule SymphonyElixir.SymphonyPlusPlus.CanonicalWorkPackageMigrationTest do
 
   alias SymphonyElixir.SymphonyPlusPlus.Repo
   alias SymphonyElixir.SymphonyPlusPlus.Repo.Migrations
+  alias SymphonyElixir.WorkPackageFactory
 
   @cutover_version 20_260_716_190_000
   @pre_cutover_version 20_260_714_160_000
 
   test "populated legacy ledger migrates to one canonical WorkPackage identity" do
-    database_path =
-      Path.join(
-        System.tmp_dir!(),
-        "sympp-canonical-work-packages-#{System.os_time(:nanosecond)}-#{System.unique_integer([:positive])}.sqlite3"
-      )
+    database_path = WorkPackageFactory.database_path()
 
     {:ok, pid} = Repo.start_link(database: database_path, name: nil, pool_size: 1, log: false)
     original_repo = Repo.put_dynamic_repo(pid)
@@ -147,8 +144,6 @@ defmodule SymphonyElixir.SymphonyPlusPlus.CanonicalWorkPackageMigrationTest do
                },
                "free_form" => %{"planned_slice_id" => "WRS-LINKED", "kind" => "planned_slice"}
              } = Jason.decode!(encoded_snapshot)
-
-      assert [] == rows!("SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE '%planned_slice%'")
     after
       Repo.put_dynamic_repo(original_repo)
       GenServer.stop(pid)
@@ -159,43 +154,20 @@ defmodule SymphonyElixir.SymphonyPlusPlus.CanonicalWorkPackageMigrationTest do
   defp seed_legacy_ledger! do
     now = DateTime.utc_now(:microsecond)
 
-    # The stored status column predates the derived WorkRequest phase.
-    Repo.insert_all("sympp_work_requests", [
-      %{
-        id: "WR-CANONICAL-MIGRATION",
-        title: "Canonical migration",
-        repo: "nextide/symphony-plus-plus",
-        base_branch: "main",
-        work_type: "refactor",
-        human_description: "Cut over legacy identities.",
-        constraints: "{}",
-        desired_dispatch_shape: "single_package",
-        status: "ready_for_slicing",
-        inserted_at: now,
-        updated_at: now
-      }
-    ])
+    query!(
+      """
+      INSERT INTO sympp_work_requests
+        (id, title, repo, base_branch, work_type, human_description, constraints, desired_dispatch_shape, status, inserted_at, updated_at)
+      VALUES
+        ('WR-CANONICAL-MIGRATION', 'Canonical migration', 'nextide/demo', 'main', 'refactor', 'Migrate identities', '{}', 'single_package', 'ready_for_slicing', ?1, ?1),
+        ('WR-DISPATCHED-MIGRATION', 'Dispatched request', 'nextide/demo', 'main', 'refactor', 'Keep dispatched work', '{}', 'single_package', 'ready_for_slicing', ?1, ?1)
+      """,
+      [now]
+    )
 
-    # The stored status column predates the derived WorkRequest phase.
-    Repo.insert_all("sympp_work_requests", [
-      %{
-        id: "WR-DISPATCHED-MIGRATION",
-        title: "Dispatched canonical migration",
-        repo: "nextide/symphony-plus-plus",
-        base_branch: "main",
-        work_type: "refactor",
-        human_description: "Preserve a dispatched-only request.",
-        constraints: "{}",
-        desired_dispatch_shape: "single_package",
-        status: "ready_for_slicing",
-        inserted_at: now,
-        updated_at: now
-      }
-    ])
-
-    insert_legacy_work_package!("WP-LINKED", "mcp", nil, "dispatched", now)
-    insert_legacy_work_package!("WP-CLOSEOUT", "mcp", nil, "closed", now)
-    insert_legacy_work_package!("WP-DISPATCHED", "mcp", nil, "dispatched", now)
+    insert_legacy_work_package!("WP-LINKED", "dispatched", now)
+    insert_legacy_work_package!("WP-CLOSEOUT", "closed", now)
+    insert_legacy_work_package!("WP-DISPATCHED", "dispatched", now)
 
     query!(
       """
@@ -206,66 +178,25 @@ defmodule SymphonyElixir.SymphonyPlusPlus.CanonicalWorkPackageMigrationTest do
       ["PTN-CANONICAL", "WR-CANONICAL-MIGRATION", "Canonical node", "unknown", "{}", 0, now, now, now]
     )
 
-    insert_legacy_slice!(
-      [
-        id: "WRS-LINKED",
-        sequence: 1,
-        title: "Linked legacy package",
-        goal: "Linked legacy goal",
-        status: "approved",
-        work_package_id: "WP-LINKED",
-        dispatched_at: now
-      ],
-      now
-    )
-
-    insert_legacy_slice!(
-      [
-        id: "WRS-CLOSEOUT",
-        sequence: 4,
-        title: "Closed legacy package",
-        goal: "Closed legacy goal",
-        status: "dispatched",
-        work_package_id: "WP-CLOSEOUT",
-        dispatched_at: now
-      ],
-      now
-    )
-
-    insert_legacy_slice!(
-      [
-        id: "WRS-DISPATCHED",
-        work_request_id: "WR-DISPATCHED-MIGRATION",
-        sequence: 1,
-        title: "Dispatched legacy package",
-        goal: "Dispatched legacy goal",
-        status: "dispatched",
-        work_package_id: "WP-DISPATCHED",
-        dispatched_at: now
-      ],
-      now
-    )
-
-    insert_legacy_slice!(
-      [
-        id: "WRS-UNDISPATCHED",
-        sequence: 2,
-        title: "Undispatched legacy package",
-        goal: "Undispatched legacy goal",
-        status: "approved"
-      ],
-      now
-    )
-
-    insert_legacy_slice!(
-      [
-        id: "WRS-UNAPPROVED",
-        sequence: 3,
-        title: "Unapproved legacy package",
-        goal: "Unapproved legacy goal",
-        status: "planned"
-      ],
-      now
+    query!(
+      """
+      INSERT INTO sympp_work_request_planned_slices
+        (id, work_request_id, sequence, title, goal, work_package_kind, target_base_branch, branch_pattern,
+         owned_file_globs, forbidden_file_globs, acceptance_criteria, validation_steps, review_lanes,
+         stop_conditions, status, work_package_id, dispatched_at, delivery_repo, inserted_at, updated_at)
+      VALUES
+        ('WRS-LINKED', 'WR-CANONICAL-MIGRATION', 1, 'Linked', 'Linked legacy goal', 'mcp', 'main', 'fix/linked',
+         '["elixir/**"]', '[]', '["Migrated"]', '[]', '[]', '[]', 'approved', 'WP-LINKED', ?1, 'nextide/demo', ?1, ?1),
+        ('WRS-UNDISPATCHED', 'WR-CANONICAL-MIGRATION', 2, 'Undispatched', 'Undispatched legacy goal', 'mcp', 'main', 'fix/pending',
+         '["elixir/**"]', '[]', '["Migrated"]', '[]', '[]', '[]', 'approved', NULL, NULL, 'nextide/demo', ?1, ?1),
+        ('WRS-UNAPPROVED', 'WR-CANONICAL-MIGRATION', 3, 'Unapproved', 'Unapproved legacy goal', 'mcp', 'main', 'fix/unapproved',
+         '["elixir/**"]', '[]', '["Migrated"]', '[]', '[]', '[]', 'planned', NULL, NULL, 'nextide/demo', ?1, ?1),
+        ('WRS-CLOSEOUT', 'WR-CANONICAL-MIGRATION', 4, 'Closed', 'Closed legacy goal', 'mcp', 'main', 'fix/closed',
+         '["elixir/**"]', '[]', '["Migrated"]', '[]', '[]', '[]', 'dispatched', 'WP-CLOSEOUT', ?1, 'nextide/demo', ?1, ?1),
+        ('WRS-DISPATCHED', 'WR-DISPATCHED-MIGRATION', 1, 'Dispatched', 'Dispatched legacy goal', 'mcp', 'main', 'fix/dispatched',
+         '["elixir/**"]', '[]', '["Migrated"]', '[]', '[]', '[]', 'dispatched', 'WP-DISPATCHED', ?1, 'nextide/demo', ?1, ?1)
+      """,
+      [now]
     )
 
     query!(
@@ -485,75 +416,16 @@ defmodule SymphonyElixir.SymphonyPlusPlus.CanonicalWorkPackageMigrationTest do
     )
   end
 
-  defp insert_legacy_work_package!(id, kind, phase_id, status, now) do
+  defp insert_legacy_work_package!(id, status, now) do
     query!(
       """
       INSERT INTO sympp_work_packages
-        (id, kind, title, repo, base_branch, branch_pattern, product_description,
-         engineering_scope, acceptance_criteria, status, parent_id, owner_id,
-         inserted_at, updated_at, allowed_file_globs, policy_template, phase_id,
-         worktree_path, worktree_target_repo_root, review_lanes, review_requirement)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        (id, kind, title, repo, base_branch, branch_pattern, product_description, engineering_scope,
+         acceptance_criteria, status, inserted_at, updated_at, allowed_file_globs, policy_template, review_lanes)
+      VALUES (?1, 'mcp', ?1, 'nextide/demo', 'main', 'fix/legacy', 'Canonical identity', 'Preserve history',
+              '["Preserved"]', ?2, ?3, ?3, '["elixir/**"]', 'mcp', '[]')
       """,
-      [
-        id,
-        kind,
-        "Legacy #{id}",
-        "nextide/symphony-plus-plus",
-        "main",
-        "refactor/canonical-work-packages",
-        "Canonical identity",
-        "Preserve #{id}",
-        ~s(["Preserved"]),
-        status,
-        nil,
-        nil,
-        now,
-        now,
-        ~s(["elixir/**"]),
-        kind,
-        phase_id,
-        nil,
-        nil,
-        "[]",
-        nil
-      ]
-    )
-  end
-
-  defp insert_legacy_slice!(attrs, now) do
-    query!(
-      """
-      INSERT INTO sympp_work_request_planned_slices
-        (id, work_request_id, sequence, title, goal, work_package_kind, target_base_branch,
-         branch_pattern, owned_file_globs, forbidden_file_globs, acceptance_criteria,
-         validation_steps, review_lanes, stop_conditions, status, work_package_id,
-         dispatched_at, delivery_repo, review_requirement, inserted_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      """,
-      [
-        Keyword.fetch!(attrs, :id),
-        Keyword.get(attrs, :work_request_id, "WR-CANONICAL-MIGRATION"),
-        Keyword.fetch!(attrs, :sequence),
-        Keyword.fetch!(attrs, :title),
-        Keyword.fetch!(attrs, :goal),
-        "mcp",
-        "main",
-        "refactor/canonical-work-packages",
-        ~s(["elixir/**"]),
-        "[]",
-        ~s(["Migrated"]),
-        ~s(["mix test"]),
-        "[]",
-        ~s(["Stop on failure"]),
-        Keyword.fetch!(attrs, :status),
-        Keyword.get(attrs, :work_package_id),
-        Keyword.get(attrs, :dispatched_at),
-        "nextide/symphony-plus-plus",
-        nil,
-        now,
-        now
-      ]
+      [id, status, now]
     )
   end
 

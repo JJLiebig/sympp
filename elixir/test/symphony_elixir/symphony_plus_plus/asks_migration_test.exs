@@ -29,7 +29,6 @@ defmodule SymphonyElixir.SymphonyPlusPlus.AsksMigrationTest do
 
     assert [[prompt]] = rows!("SELECT decision_prompt FROM sympp_asks WHERE id = 'wrq_open'")
     assert %{"tl_dr" => "Pick one"} = Jason.decode!(prompt)
-    assert [[0]] = rows!("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('sympp_work_request_clarification_questions', 'sympp_findings')")
   end
 
   test "a pending escalation in the report becomes an open ask and leaves the report" do

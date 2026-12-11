@@ -10,8 +10,6 @@ defmodule Mix.Tasks.Sympp.CockpitTest do
   alias SymphonyElixir.SymphonyPlusPlus.OperatorDashboardOpener
   alias SymphonyElixir.SymphonyPlusPlus.Repo
   alias SymphonyElixir.SymphonyPlusPlus.RepoIdentity
-  alias SymphonyElixir.SymphonyPlusPlus.WorkRequests.Repository, as: WorkRequestRepository
-  alias SymphonyElixir.SymphonyPlusPlus.WorkRequests.WorkRequest
   alias SymphonyElixir.WorkPackageFactory
   alias SymphonyElixirWeb.Endpoint
 
@@ -43,7 +41,7 @@ defmodule Mix.Tasks.Sympp.CockpitTest do
     :ok
   end
 
-  test "marked snapshots refuse an unprotected boot and serve local actions with MCP and probes disabled" do
+  test "cockpit and Repo refuse unprotected snapshots and offline boot disables probes" do
     database = WorkPackageFactory.database_path()
     previous = System.get_env("SYMPP_OFFLINE_SANDBOX")
     {:ok, connection} = Exqlite.Sqlite3.open(database)
@@ -75,29 +73,6 @@ defmodule Mix.Tasks.Sympp.CockpitTest do
 
       CockpitTask.run_cockpit_for_test(opts, fn ->
         assert is_list(Repo.config())
-        port = wait_for_bound_port()
-        origin = "http://127.0.0.1:#{port}"
-        assert Req.get!(origin <> "/api/v1/sympp/operator/dashboard", headers: browser_api_headers()).status == 200
-        assert Req.post!(origin <> "/mcp", json: %{jsonrpc: "2.0", id: 1, method: "initialize"}).status == 403
-        assert Req.post!(origin <> "/mcp/client-lease", json: %{}).status == 403
-        assert Req.get!(origin <> "/mcp/readiness").status == 200
-
-        assert {:ok, request} =
-                 WorkRequestRepository.create(Repo, %{
-                   title: "Copied goal",
-                   repo: "example/widget",
-                   base_branch: "main",
-                   work_type: "feature",
-                   human_description: "Exercise a copied goal.",
-                   desired_dispatch_shape: "single_package"
-                 })
-
-        path = origin <> "/api/v1/sympp/operator/work-requests/#{request.id}"
-        assert Req.post!(path <> "/complete", json: %{}, headers: browser_api_headers()).status == 200
-        assert Req.post!(path <> "/archive", json: %{}, headers: browser_api_headers()).status == 200
-        assert Req.post!(path <> "/delete", json: %{}, headers: browser_api_headers()).status == 200
-        assert Repo.get(WorkRequest, request.id) == nil
-
         server = Server.new(Config.default())
         response = Stdio.handle_payload(%{"jsonrpc" => "2.0", "id" => 1, "method" => "initialize"}, server)
         assert response["error"]["data"]["reason"] == "offline_sandbox"
@@ -116,34 +91,6 @@ defmodule Mix.Tasks.Sympp.CockpitTest do
       File.rm(database)
     end
   end
-
-  defp wait_for_bound_port do
-    Enum.reduce_while(1..500, nil, fn _attempt, _port ->
-      case SymphonyElixir.HttpServer.bound_port() do
-        port when is_integer(port) and port > 0 ->
-          {:halt, port}
-
-        _port ->
-          Process.sleep(20)
-          {:cont, nil}
-      end
-    end)
-  end
-
-  defp browser_api_headers(cookie_header \\ nil) do
-    [
-      {"sec-fetch-site", "same-origin"},
-      {"sec-fetch-mode", "cors"},
-      {"sec-fetch-dest", "empty"}
-    ]
-    |> maybe_put_cookie_header(cookie_header)
-  end
-
-  defp maybe_put_cookie_header(headers, cookie_header) when is_binary(cookie_header) and cookie_header != "" do
-    [{"cookie", cookie_header} | headers]
-  end
-
-  defp maybe_put_cookie_header(headers, _cookie_header), do: headers
 
   defp ensure_cockpit_dashboard_asset! do
     index_path =

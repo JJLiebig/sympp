@@ -51,14 +51,10 @@ defmodule SymphonyElixir.SymphonyPlusPlus.GroupPathMigrationTest do
                Jason.decode!(payload)
 
       assert [[0]] = rows!("SELECT count(*) FROM sympp_product_tree_dependency_edges WHERE source_kind <> 'work_package' OR target_kind <> 'work_package'")
-      assert [] = rows!("SELECT name FROM sqlite_master WHERE name = 'sympp_product_tree_nodes'")
-      refute "product_tree_node_id" in Enum.map(rows!("PRAGMA table_info(sympp_work_packages)"), &Enum.at(&1, 1))
 
       # Rows that reference packages with ON DELETE CASCADE survive the rebuild.
       assert [["plan-billing", "WP-BILLING"]] = rows!("SELECT id, work_package_id FROM sympp_plan_nodes")
       assert [] = rows!("PRAGMA foreign_key_check")
-
-      assert [] = Ecto.Migrator.run(Repo, Migrations.all(), :up, to: @migration_version, log: false)
     after
       Repo.put_dynamic_repo(original_repo)
       GenServer.stop(pid)

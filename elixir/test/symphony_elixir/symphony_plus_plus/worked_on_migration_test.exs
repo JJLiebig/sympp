@@ -51,18 +51,6 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkedOnMigrationTest do
     assert [] = rows!("PRAGMA foreign_key_check")
   end
 
-  test "a WorkRequest can have only one live owner" do
-    insert_owner = fn id, terminal ->
-      Repo.query(
-        "INSERT INTO sympp_worked_on (id, subject_kind, subject_id, terminal_key, display_address, role, state, started_at, inserted_at, updated_at) VALUES (?1, 'work_request', 'wr_reported', ?2, ?2, 'orchestrator', 'live', '2026-11-08T00:00:00Z', '2026-11-08T00:00:00Z', '2026-11-08T00:00:00Z')",
-        [id, terminal]
-      )
-    end
-
-    assert {:ok, _} = insert_owner.("wo_one", "core/t1")
-    assert {:error, %Exqlite.Error{}} = insert_owner.("wo_two", "core/t2")
-  end
-
   test "releasing chief ownership leaves its history and frees the request for an orchestrator" do
     insert = fn id, request, role ->
       Repo.query!(

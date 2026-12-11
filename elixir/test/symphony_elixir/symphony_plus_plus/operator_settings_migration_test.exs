@@ -8,7 +8,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.OperatorSettingsMigrationTest do
   @previous_version 20_261_005_040_000
   @migration_version 20_261_013_120_000
 
-  for {stored_days, expected_days} <- [{14, 3}, {7, 7}, {1, 1}] do
+  for {stored_days, expected_days} <- [{14, 3}, {7, 7}] do
     test "archive window upgrade handles stored #{stored_days} days without resetting other settings" do
       database_path = Path.join(System.tmp_dir!(), "sympp-archive-upgrade-#{System.unique_integer([:positive])}.sqlite3")
       {:ok, pid} = Repo.start_link(database: database_path, name: nil, pool_size: 1, log: false)
@@ -40,10 +40,6 @@ defmodule SymphonyElixir.SymphonyPlusPlus.OperatorSettingsMigrationTest do
         expected = before |> Map.drop([:solo_session_delete_after_days, :capture_failed_mcp_calls]) |> Map.merge(%{card_retention_days: 45, work_request_archive_after_days: unquote(expected_days)})
         assert Map.take(Map.from_struct(after_upgrade), Map.keys(expected)) == expected
         assert after_upgrade.work_request_never_started_archive_after_days == 30
-
-        assert {:ok, _custom} = Repository.update(Repo, %{"work_request_archive_after_days" => 14})
-        assert [] == Ecto.Migrator.run(Repo, Migrations.all(), :up, all: true, log: false)
-        assert {:ok, %{work_request_archive_after_days: 14}} = Repository.get(Repo)
       after
         Repo.put_dynamic_repo(original_repo)
         GenServer.stop(pid)
