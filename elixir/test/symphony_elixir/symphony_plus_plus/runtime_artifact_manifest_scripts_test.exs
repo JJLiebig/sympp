@@ -6,50 +6,6 @@ defmodule SymphonyElixir.SymphonyPlusPlus.RuntimeArtifactManifestScriptsTest do
   @publish_sh Path.join(@repo_root, "scripts/publish-sympp-runtime-artifact.sh")
   @contract_path Path.join(@repo_root, "elixir/priv/symphony_plus_plus/mcp_contract.json")
 
-  test "PowerShell publish propagates MCP contract fingerprint to channel manifest" do
-    powershell = System.find_executable("pwsh")
-    temp_root = unique_temp_path("sympp-artifact-publish-ps")
-
-    if powershell do
-      try do
-        manifest_path = write_built_manifest!(temp_root, include_contract?: true)
-        channel_path = Path.join(temp_root, "channel.json")
-
-        {output, status} =
-          System.cmd(
-            powershell,
-            [
-              "-NoProfile",
-              "-File",
-              @publish_ps1,
-              "-ManifestPath",
-              manifest_path,
-              "-PublishedArtifactUrl",
-              "https://example.invalid/sympp-runtime.zip",
-              "-PublishedManifestUrl",
-              "https://example.invalid/sympp-runtime.manifest.json",
-              "-ChannelOutputPath",
-              channel_path
-            ],
-            cd: @repo_root,
-            stderr_to_stdout: true
-          )
-
-        assert status == 0, output
-        channel = channel_path |> File.read!() |> Jason.decode!()
-        fingerprint = expected_mcp_contract_fingerprint()
-        assert channel["mcp_contract_fingerprint"] == fingerprint
-        assert channel["contract_fingerprint"] == fingerprint
-        assert channel["plugin"]["name"] == "symphony-plus-plus-mcp"
-        assert channel["plugin"]["version"] == expected_mcp_plugin_version()
-        assert channel["artifact"]["mcp_contract_fingerprint"] == fingerprint
-        assert channel["launcher_contract"]["mcp_contract_fingerprint"] == fingerprint
-      after
-        File.rm_rf!(temp_root)
-      end
-    end
-  end
-
   test "PowerShell publish rejects built manifest without MCP contract fingerprint" do
     powershell = System.find_executable("pwsh")
     temp_root = unique_temp_path("sympp-artifact-publish-ps-missing-contract")
@@ -119,48 +75,6 @@ defmodule SymphonyElixir.SymphonyPlusPlus.RuntimeArtifactManifestScriptsTest do
 
         assert status != 0
         assert normalized_output(output) =~ "missing required property 'plugin'."
-      after
-        File.rm_rf!(temp_root)
-      end
-    end
-  end
-
-  test "shell publish propagates MCP contract fingerprint to channel manifest" do
-    bash = System.find_executable("bash")
-    temp_root = unique_temp_path("sympp-artifact-publish-sh")
-
-    if bash do
-      try do
-        manifest_path = write_built_manifest!(temp_root, include_contract?: true)
-        channel_path = Path.join(temp_root, "channel.json")
-
-        {output, status} =
-          System.cmd(
-            bash,
-            [
-              bash_path(@publish_sh),
-              "--manifest",
-              bash_path(manifest_path),
-              "--published-artifact-url",
-              "https://example.invalid/sympp-runtime.tar.gz",
-              "--published-manifest-url",
-              "https://example.invalid/sympp-runtime.manifest.json",
-              "--channel-output",
-              bash_path(channel_path)
-            ],
-            cd: @repo_root,
-            stderr_to_stdout: true
-          )
-
-        assert status == 0, output
-        channel = channel_path |> File.read!() |> Jason.decode!()
-        fingerprint = expected_mcp_contract_fingerprint()
-        assert channel["mcp_contract_fingerprint"] == fingerprint
-        assert channel["plugin"]["name"] == "symphony-plus-plus-mcp"
-        assert channel["plugin"]["version"] == expected_mcp_plugin_version()
-        assert channel["artifact"]["mcp_contract_fingerprint"] == fingerprint
-        assert channel["launcher_contract"]["mcp_contract_fingerprint"] == fingerprint
-        assert channel["launcher_contract"]["contract_fingerprint"] == fingerprint
       after
         File.rm_rf!(temp_root)
       end

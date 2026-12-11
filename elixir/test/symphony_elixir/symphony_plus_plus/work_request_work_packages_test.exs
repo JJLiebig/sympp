@@ -30,13 +30,14 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequestWorkPackagesTest do
   alias SymphonyElixir.SymphonyPlusPlus.WorkRequests.Repository
   alias SymphonyElixir.SymphonyPlusPlus.WorkRequests.Service, as: WorkRequestService
   alias SymphonyElixir.SymphonyPlusPlus.WorkRequests.WorkRequest
+  alias SymphonyElixir.WorkPackageFactory
 
   setup_all do
-    database_path = database_path()
+    database_path = WorkPackageFactory.database_path()
     start_supervised!({Repo, database: database_path, pool_size: 1})
     assert :ok = Repository.migrate(Repo)
     on_exit(fn -> File.rm(database_path) end)
-    {:ok, repo: Repo, database_path: database_path}
+    {:ok, repo: Repo}
   end
 
   setup %{repo: repo} do
@@ -70,16 +71,13 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequestWorkPackagesTest do
     assert persisted.contract_revision == package.contract_revision
   end
 
-  test "activation returns a stale-status error when the planned package changed", %{repo: repo} do
+  test "activation rejects a stale status or contract revision", %{repo: repo} do
     work_request = create_work_request!(repo)
     package = slice_one!(repo, work_request.id)
 
     assert {:ok, _skipped} = WorkRequestService.record_work_package_delivery(repo, work_request.id, package.id, %{"outcome" => "skipped", "idempotency_key" => "skip"})
     assert {:error, :stale_status} = CreateWork.activate(repo, package)
-  end
 
-  test "activation rejects a contract revision changed after dispatch validation", %{repo: repo} do
-    work_request = create_work_request!(repo)
     package = slice_one!(repo, work_request.id)
 
     assert {:ok, updated} =
@@ -95,48 +93,40 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequestWorkPackagesTest do
     assert persisted.title == "Newer contract"
   end
 
-  defp slice_one!(repo, work_request_id, attrs \\ package_attrs()) do
-    assert {:ok, package} = Repository.add_work_package(repo, work_request_id, attrs)
+  defp slice_one!(repo, work_request_id) do
+    assert {:ok, package} = Repository.add_work_package(repo, work_request_id, package_attrs())
     package
   end
 
-  defp create_work_request!(repo, overrides \\ []) do
-    attrs =
-      Enum.into(overrides, %{
-        id: "WR-#{System.unique_integer([:positive])}",
-        title: "Canonical package cutover",
-        repo: "nextide/example",
-        base_branch: "main",
-        work_type: "feature",
-        human_description: "Create one canonical package identity.",
-        constraints: %{"allowed_paths" => ["elixir/lib"], "forbidden_paths" => [], "requires_secret" => false},
-        desired_dispatch_shape: "single_package"
-      })
+  defp create_work_request!(repo) do
+    attrs = %{
+      id: "WR-#{System.unique_integer([:positive])}",
+      title: "Canonical package cutover",
+      repo: "nextide/example",
+      base_branch: "main",
+      work_type: "feature",
+      human_description: "Create one canonical package identity.",
+      constraints: %{"allowed_paths" => ["elixir/lib"], "forbidden_paths" => [], "requires_secret" => false},
+      desired_dispatch_shape: "single_package"
+    }
 
     assert {:ok, work_request} = Repository.create(repo, attrs)
     work_request
   end
 
-  defp package_attrs(overrides \\ []) do
-    Enum.into(overrides, %{
+  defp package_attrs do
+    %{
       id: "wp_#{System.unique_integer([:positive])}",
       title: "Canonical WorkPackage",
       goal: "Execute the package without a second identity.",
       kind: "mcp",
-      branch_pattern: "refactor/canonical-work-packages",
+      branch_pattern: "feature/#{System.unique_integer([:positive])}",
       allowed_file_globs: ["elixir/lib/**"],
       forbidden_file_globs: [],
       acceptance_criteria: ["One WorkPackage id is used end to end."],
       validation_steps: ["mix test"],
       review: %{"type" => "review-suite", "args" => %{"mode" => "normal"}},
       stop_conditions: ["Stop on migration data loss."]
-    })
-  end
-
-  defp database_path do
-    Path.join(
-      System.tmp_dir!(),
-      "sympp-canonical-work-packages-#{System.os_time(:nanosecond)}-#{System.unique_integer([:positive])}.sqlite3"
-    )
+    }
   end
 end
