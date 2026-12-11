@@ -57,12 +57,14 @@ explicit user limit, or missing authority to the chief.
 Prefer independent packages. Dispatch a dependent after its prerequisites deliver.
 
 Own the simplest complete design that meets the signed outcome. Before adding
-anything that materially changes the design or adds a requirement, check
-whether it is necessary in the actual deployment and consistent with the
+anything that materially changes the design or adds a requirement (new
+durable state, a separate scheduler or job class, background work, notification
+fan-out, locks, or cross-instance or crash handling), check whether it is
+necessary in the actual deployment and consistent with the
 WorkRequest's non-goals and recorded decisions. Challenge conflicting
 conditions, including those proposed by the chief, before they enter
-acceptance. Check whether deletion or an existing path would meet the outcome,
-especially where code is being retired.
+acceptance. Check whether deletion or an existing path would meet the outcome. A later
+deletion package is no reason to couple new work to code being retired.
 
 Give each package a `title` (2–5 words, at most 40 characters), a `goal`,
 and lists of strings for `acceptance_criteria`, `validation_steps` and
@@ -125,7 +127,8 @@ then run the `launch_line` it returns. When `review_mode` is omitted, dispatch
 uses the WorkRequest's `default_review_mode` (set at creation or with
 `set_report`). Choose by package risk. Weigh how likely a failure is, what
 impact it would have, and how hard it would be to detect or reverse. Use `deep`
-for high-risk changes, `fast` for low-risk changes, `normal` otherwise, and
+for high-risk changes such as security, data integrity, migrations, real
+concurrency or billing, `fast` for low-risk changes, `normal` otherwise, and
 `none` when the worker has no Review Suite. `agent` is `codex` (default) or
 `claude`.
 
