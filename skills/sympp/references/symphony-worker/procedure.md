@@ -58,7 +58,7 @@ parts.
   if CI publishes an `Early failure` check, it carries the first failures while the job still runs.
   For other runs, use `gh run watch`.
 - If assigned a Review Suite id, run the initial command once with its frozen brief.
-  Wait for numbered findings or the next action. Follow the emitted action,
+  Wait for numbered findings or the next action. Follow the local review action,
   usually a reply or validation, including any required base-interaction check
   or recovery step. Skip unsolicited status, help, list or continue probes.
   `done: accepted <short-sha>` is sufficient review evidence for handoff.
@@ -78,8 +78,6 @@ parts.
   or validation finishes later.
   For local tasks without a PR or remote, ask your parent for any required
   waivers. Neither a missing remote nor a provider error authorizes a waiver.
-- Follow the installed Review Suite GitHub procedure for any emitted GitHub
-  handoff and record the result on the same review before delivery.
 - Send deadlock lines, fast-mode cap or convergence pauses to your parent with
   evidence and a recommendation. Your parent owns those decisions. Follow the
   recorded decision or the installed Review Suite recovery procedure as applicable.
