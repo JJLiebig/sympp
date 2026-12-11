@@ -151,10 +151,11 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCPHTTPStateStoreTest do
 
     assert :ok = HTTPStateStore.put(config, "client", "source-state", source_server)
     assert HTTPStateStore.publish_alias(config, "client", "source-state", "client", @current_state_key, source_server)
+    alias_default = default_server_fun(config, @current_state_key)
 
     holder =
       Task.async(fn ->
-        HTTPStateStore.update_with_status(config, "client", @current_state_key, default_server_fun(config, @current_state_key), fn server ->
+        HTTPStateStore.update_with_status(config, "client", @current_state_key, alias_default, fn server ->
           send(parent, :holding_alias_update)
           receive do: (:release_alias_update -> :ok)
           {:held, server}
