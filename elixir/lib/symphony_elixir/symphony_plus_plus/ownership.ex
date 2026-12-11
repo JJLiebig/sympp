@@ -109,22 +109,26 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Ownership do
       case error do
         %Exqlite.Error{statement: "BEGIN IMMEDIATE TRANSACTION", message: message}
         when message in ["database is locked", "database is busy"] ->
-          # A refused BEGIN ran no acquisition code. The writer may commit the
-          # owner before a fresh transaction can take the lock.
-          case owner(repo, work_request_id) do
-            %WorkedOn{id: id, terminal_key: key} = row when id != finished_owner_id and key != terminal.key ->
-              {:error, {:owned_by_other_terminal, refusal(row)}}
-
-            _owner when retry? ->
-              acquire_with_lock(repo, work_request_id, terminal, finished_owner_id, false)
-
-            _owner ->
-              {:error, :database_busy}
-          end
+          recover_busy_begin(repo, work_request_id, terminal, finished_owner_id, retry?)
 
         _error ->
           reraise error, __STACKTRACE__
       end
+  end
+
+  # A refused BEGIN ran no acquisition code. The writer may commit the owner
+  # before a fresh transaction can take the lock.
+  defp recover_busy_begin(repo, work_request_id, terminal, finished_owner_id, retry?) do
+    case owner(repo, work_request_id) do
+      %WorkedOn{id: id, terminal_key: key} = row when id != finished_owner_id and key != terminal.key ->
+        {:error, {:owned_by_other_terminal, refusal(row)}}
+
+      _owner when retry? ->
+        acquire_with_lock(repo, work_request_id, terminal, finished_owner_id, false)
+
+      _owner ->
+        {:error, :database_busy}
+    end
   end
 
   defp acquire_in_transaction(repo, work_request_id, terminal, finished_owner_id) do

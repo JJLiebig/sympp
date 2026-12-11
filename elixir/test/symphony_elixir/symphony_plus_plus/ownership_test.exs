@@ -3,6 +3,7 @@ Code.require_file("../../support/symphony_plus_plus/mcp_case.exs", __DIR__)
 defmodule SymphonyElixir.SymphonyPlusPlus.OwnershipTest do
   use SymphonyElixir.SymphonyPlusPlus.MCPCase
 
+  alias Exqlite.Error
   alias SymphonyElixir.SymphonyPlusPlus.HerdrCore
 
   setup %{repo: repo} do
@@ -22,9 +23,10 @@ defmodule SymphonyElixir.SymphonyPlusPlus.OwnershipTest do
     end)
   end
 
-  test "a contended acquisition reports the committed owner and fences the losing write", %{repo: repo, work_request: work_request} do
-    %{rows: [[_, "main", path]]} = repo.query!("PRAGMA database_list")
-    contender_repo = start_supervised!({repo, database: path, name: nil, pool_size: 1, busy_timeout: 0}, id: :contender_repo)
+  test "a busy claim fences the loser and reports the committed owner", %{repo: repo, work_request: work_request} do
+    %{rows: [[path]]} = repo.query!("SELECT file FROM pragma_database_list WHERE name = 'main'")
+    opts = [database: path, name: nil, pool_size: 1, busy_timeout: 0]
+    contender_repo = start_supervised!({repo, opts}, id: :contender_repo)
     repo.put_dynamic_repo(contender_repo)
     assert %{rows: [[1]]} = repo.query!("SELECT 1")
     parent = self()
@@ -48,8 +50,9 @@ defmodule SymphonyElixir.SymphonyPlusPlus.OwnershipTest do
     assert {:error, :database_busy} = Ownership.gated(repo, request_id, test_terminal("loser"), losing_write)
 
     handler = {__MODULE__, make_ref()}
+    event = repo.config()[:telemetry_prefix] ++ [:query]
 
-    assert :ok = :telemetry.attach(handler, repo.config()[:telemetry_prefix] ++ [:query], &commit_on_busy_begin/4, winner.pid)
+    assert :ok = :telemetry.attach(handler, event, &commit_on_busy_begin/4, winner.pid)
 
     try do
       assert {:error, {:owned_by_other_terminal, %{"address" => "winner"}}} =
@@ -62,7 +65,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.OwnershipTest do
     end
   end
 
-  defp commit_on_busy_begin(_, _, %{result: {:error, %Exqlite.Error{statement: "BEGIN IMMEDIATE TRANSACTION"}}}, writer) do
+  defp commit_on_busy_begin(_, _, %{result: {:error, %Error{statement: "BEGIN IMMEDIATE TRANSACTION"}}}, writer) do
     monitor = Process.monitor(writer)
     send(writer, :commit_owner)
     receive do: ({:DOWN, ^monitor, :process, ^writer, _reason} -> :ok)
