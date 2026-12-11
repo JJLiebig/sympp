@@ -5,8 +5,8 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Cards.Git do
   the terminals it lists.
 
   The repository (origin remote) and base branch (`origin/HEAD`) are cached
-  per cwd for 5 minutes; the current branch is read on every call. A cwd whose
-  origin isn't on GitHub has no card. Without `origin/HEAD` the base is
+  per cwd for 5 minutes, including misses. The current branch of a GitHub
+  checkout is read on every call. Without `origin/HEAD` the base is
   `origin/main` or `origin/master` when that ref exists, else empty.
   """
 
@@ -34,12 +34,16 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Cards.Git do
 
     case Map.fetch(cache, cwd) do
       {:ok, {entry, at}} when now - at < @cache_ms ->
-        {:ok, entry}
+        entry
 
       _missing_or_old ->
-        with {:ok, entry} <- read_repository(git, cwd) do
-          :persistent_term.put(@cache_key, Map.put(cache, cwd, {entry, now}))
-          {:ok, entry}
+        case read_repository(git, cwd) do
+          :unavailable ->
+            :error
+
+          entry ->
+            :persistent_term.put(@cache_key, Map.put(cache, cwd, {entry, now}))
+            entry
         end
     end
   end
@@ -49,6 +53,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Cards.Git do
          {:ok, {owner, name}} <- RepoIdentity.github_repository(origin) do
       {:ok, {owner <> "/" <> name, base(git, cwd)}}
     else
+      :unavailable -> :unavailable
       _not_github -> :error
     end
   end
@@ -71,13 +76,30 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Cards.Git do
   end
 
   defp run(git, cwd, args) do
-    task = Task.async(fn -> System.cmd(git, ["-C", cwd | args], stderr_to_stdout: false) end)
+    task = Task.async(fn -> quiet_git(git, ["-C", cwd | args]) end)
 
     case Task.yield(task, @timeout_ms) || Task.shutdown(task, :brutal_kill) do
       {:ok, {output, 0}} -> {:ok, String.trim(output)}
-      _failed -> :error
+      {:ok, {_output, status}} when status not in [126, 127] -> :error
+      _unavailable -> :unavailable
+    end
+  end
+
+  # Pass Git arguments as data so stderr can be discarded without mixing it into refs.
+  defp quiet_git(git, args) do
+    case :os.type() do
+      {:win32, _} ->
+        System.cmd(
+          "pwsh",
+          ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "$gitArgs = ConvertFrom-Json $env:SYMPP_CARD_GIT_ARGS; & $env:SYMPP_CARD_GIT @gitArgs 2>$null; exit $LASTEXITCODE"],
+          env: [{"SYMPP_CARD_GIT", git}, {"SYMPP_CARD_GIT_ARGS", Jason.encode!(args)}],
+          stderr_to_stdout: true
+        )
+
+      _unix ->
+        System.cmd("sh", ["-c", "exec \"$@\" 2>/dev/null", "sympp-git", git | args], stderr_to_stdout: true)
     end
   rescue
-    _error -> :error
+    _error -> :unavailable
   end
 end
