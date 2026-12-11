@@ -51,7 +51,8 @@ export class UpstreamProvider {
           const candidates = this.issues.filter((row) => variables.stateNames.includes(row.state.name));
           const offset = variables.after ? Number(variables.after) : 0;
           const nodes = candidates.slice(offset, offset + this.pageSize);
-          result = this.pollFault ?? { status: 200, body: { data: { issues: { nodes,
+          const fault = variables.stateNames.includes('Todo') ? this.pollFault : undefined;
+          result = fault ?? { status: 200, body: { data: { issues: { nodes,
             pageInfo: { hasNextPage: offset + nodes.length < candidates.length, endCursor: String(offset + nodes.length) },
           } } } };
         } else if (body.query.includes('SymphonyLinearViewer')) {

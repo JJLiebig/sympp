@@ -47,15 +47,14 @@ export class UpstreamRuntime {
     // JSON is a YAML subset. This avoids a new fixture dependency.
     await writeFile(this.workflow, `---\n${JSON.stringify(config)}\n---\n${prompt}\n`);
   }
-  async start(args?: string[], ready = args === undefined) {
+  async start(args?: string[]) {
     this.generation++;
-    const logOption = args?.lastIndexOf('--logs-root') ?? -1;
-    this.logsRoot = logOption >= 0 ? args![logOption + 1] : join(this.root, `run-${this.generation}`);
+    this.logsRoot = join(this.root, `run-${this.generation}`);
     const log = createWriteStream(this.logPath, { flags: 'a' });
     // Public CLI entrypoint; no TestSupport, ExUnit, application overrides or state injection.
     const child = spawn('mix', ['run', '--no-start', '--no-compile', '-e',
       'File.cd!(System.fetch_env!("ACCEPTANCE_CWD")); SymphonyElixir.CLI.main(System.argv())', '--',
-      ...(args ? [...args, ...(logOption < 0 ? ['--logs-root', this.logsRoot] : [])]
+      ...(args ? [...args, '--logs-root', this.logsRoot]
         : [acknowledgement, '--port', '0', '--logs-root', this.logsRoot, this.workflow])], {
       cwd: resolve('elixir'), detached: true, stdio: 'pipe',
       env: { PATH: process.env.PATH, HOME: join(this.root, 'home'), USERPROFILE: join(this.root, 'home'),
@@ -70,7 +69,7 @@ export class UpstreamRuntime {
     child.stdout.pipe(log, { end: false });
     child.stderr.pipe(log, { end: false });
     child.once('close', () => log.end());
-    if (!ready) return;
+    if (args) return;
     // The public CLI redirects Logger to disk, including Phoenix's ephemeral port.
     await expect.poll(async () => {
       const match = (await this.runtimeLog()).match(/Running SymphonyElixirWeb.Endpoint.*127\.0\.0\.1:(\d+)/);
@@ -79,14 +78,13 @@ export class UpstreamRuntime {
     }, { timeout: 30000 }).toBe(true);
     await expect.poll(async () => (await this.state()).counts, { timeout: 10000 }).toBeDefined();
   }
-  async request(path: string, method = 'GET') {
-    const response = await fetch(`${this.endpoint}${path}`, { method, signal: AbortSignal.timeout(10000) });
+  async request(path: string) {
+    const response = await fetch(`${this.endpoint}${path}`, { signal: AbortSignal.timeout(10000) });
     const body = await response.json();
-    this.provider.record({ kind: 'status', path, method, status: response.status, body });
+    this.provider.record({ kind: 'status', path, status: response.status, body });
     return { status: response.status, body };
   }
   async state() { return (await this.request('/api/v1/state')).body; }
-  async refresh() { expect((await this.request('/api/v1/refresh', 'POST')).status).toBe(202); }
   async worker(identifier: string, turn = 1) {
     await expect.poll(() => this.provider.worker(identifier)?.turns.length ?? 0, { timeout: 20000 }).toBeGreaterThanOrEqual(turn);
     return this.provider.worker(identifier)!;
