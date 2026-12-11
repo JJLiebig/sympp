@@ -140,6 +140,13 @@ test('only nonempty docs and skill text diffs qualify, using the entire push ran
     assert.notEqual(select({ PR_BASE_SHA: 'missing-base', PR_HEAD_SHA: docs }).status, 0);
     assert.throws(() => readFileSync(output), { code: 'ENOENT' });
 
+    for (const path of ['docs/design/factory-workflow.excalidraw', 'docs/design/factory-workflow.svg',
+      'scripts/benchmarks/sympp-dashboard/README.md', 'plugins/symphony-plus-plus/skills/sympp-moved/SKILL.md',
+      'plugins/symphony-plus-plus-mcp/skills/sympp-moved/SKILL.md']) {
+      commit(path, 'documentation');
+    }
+    expect({ PR_BASE_SHA: docs, PR_HEAD_SHA: git('rev-parse', 'HEAD') }, true);
+
     const runtime = commit('elixir/WORKFLOW.md', 'changed runtime config');
     const mixed = commit('docs/testing.md', 'docs update');
     expect({ PR_BASE_SHA: docs, PR_HEAD_SHA: mixed }, false);
