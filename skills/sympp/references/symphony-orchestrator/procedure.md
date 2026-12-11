@@ -175,8 +175,10 @@ Check DEV only when acceptance needs the running feature. Track production
 rollout separately, outside WorkRequest acceptance, blockers and holds.
 
 Workers verify findings, make the smallest in-scope fixes and reply with their
-evidence. A finding does not authorize a larger design. For escalated findings
-or a deadlock, read `review.py findings list --id <id>` and the affected code;
+evidence. A finding does not authorize a larger design. Run caller review
+commands with the installed Review Suite on the worker's recorded machine
+(`hc exec --on <machine>` when remote). For escalated findings or a deadlock,
+read `review.py findings list --id <id>` and the affected code;
 verify reachability and the worker's evidence. Decide each deadlocked finding:
 `review.py --id <id> --decide <finding-id> accept|reject --reason "<why>" --by orchestrator`
 (choose one disposition). Accept returns it to the worker for a fix; reject
