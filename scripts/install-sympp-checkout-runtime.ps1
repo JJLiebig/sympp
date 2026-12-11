@@ -188,6 +188,9 @@ try {
     }
   }
   $stagePin = Join-Path $candidateBundle '.sympp-runtime-artifacts.json'
+  if (-not (Test-SymppCheckoutContract $manifest $install.contract_fingerprint)) {
+    throw 'No checkout artifact matches the checkout Skills contract. Build a runtime matching the Skills contract.'
+  }
   Write-InstallJson $stagePin $manifest
   $candidate = Resolve-SymppPreparedArtifactRuntime $candidateBundle $null $install.contract_fingerprint -ValidateOnly
   if ($candidate.status -ne 'artifact_selected') {
