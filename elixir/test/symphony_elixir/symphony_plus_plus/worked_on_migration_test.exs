@@ -53,7 +53,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkedOnMigrationTest do
 
   test "releasing chief ownership leaves its history and frees the request for an orchestrator" do
     insert = fn id, request, role ->
-      Repo.query!(
+      Repo.query(
         """
         INSERT INTO sympp_worked_on (id, subject_kind, subject_id, terminal_key, display_address, role, state, started_at, inserted_at, updated_at)
         VALUES (?1, 'work_request', ?2, ?1, ?1, ?3, 'live', '2026-11-08T00:00:00Z', '2026-11-08T00:00:00Z', '2026-11-08T00:00:00Z')
@@ -62,8 +62,9 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkedOnMigrationTest do
       )
     end
 
-    insert.("chief", "wr_reported", "chief")
-    insert.("orchestrator", "wr_quiet", "orchestrator")
+    assert {:ok, _} = insert.("chief", "wr_reported", "chief")
+    assert {:error, %Exqlite.Error{message: "UNIQUE constraint failed:" <> _}} = insert.("successor", "wr_reported", "orchestrator")
+    assert {:ok, _} = insert.("orchestrator", "wr_quiet", "orchestrator")
     assert @release_chiefs_version in Ecto.Migrator.run(Repo, Migrations.all(), :up, to: @release_chiefs_version, log: false)
 
     assert %WorkedOn{state: "finished", role: "chief", finish_reason: "chief_ownership_released", started_at: started_at, finished_at: %DateTime{}} =
@@ -71,7 +72,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkedOnMigrationTest do
 
     assert DateTime.compare(started_at, ~U[2026-11-08 00:00:00Z]) == :eq
     assert %WorkedOn{state: "live", role: "orchestrator", finished_at: nil} = Repo.get!(WorkedOn, "orchestrator")
-    insert.("successor", "wr_reported", "orchestrator")
+    assert {:ok, _} = insert.("successor", "wr_reported", "orchestrator")
     assert %WorkedOn{state: "live"} = Repo.get!(WorkedOn, "successor")
   end
 

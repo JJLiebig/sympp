@@ -5,6 +5,7 @@ import { expect } from 'e2e';
 import { parseBoard } from '../../integrations/herdr-next/mods/sympp/model.js';
 import { Client, contract } from '../support/factory.js';
 import { test } from '../support/offline-copy.js';
+import { requestPath } from '../support/retention-history.js';
 
 // A separate required hosted job selects this journey; no platform skips count as proof.
 if (process.env.SYMPP_OFFLINE_ACCEPTANCE === '1') {
@@ -49,6 +50,11 @@ if (process.env.SYMPP_OFFLINE_ACCEPTANCE === '1') {
     for (const route of ['/mcp', '/mcp/client-lease']) {
       expect((await viewer.raw({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }, {}, 'POST', route)).status).toBe(403);
     }
+    for (const action of ['complete', 'archive', 'delete']) {
+      expect((await viewer.operator(`${requestPath(request)}/${action}`, {})).status).toBe(200);
+    }
+    const edited = await viewer.inspect('/api/v1/sympp/operator/dashboard/hydrated');
+    expect(JSON.stringify(edited)).not.toContain('Synthetic online snapshot');
     expect(await orchestrator.readPackage(request, wp)).toEqual(before);
     await offline.stop();
 
