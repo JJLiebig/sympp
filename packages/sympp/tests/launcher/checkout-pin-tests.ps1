@@ -42,10 +42,15 @@ Read-SymppArtifactManifest $Bundle | ConvertTo-Json -Depth 12 -Compress
   @{ source_revision = 'd' * 40 } | ConvertTo-Json | Set-Content (Join-Path $other 'assets/sympp-runtime-artifacts.json')
   $fallback = & (Get-Command pwsh).Source -NoProfile -File $probe $repo $other $root -NoNode | ConvertFrom-Json
   if ($fallback.source_revision -ne ('d' * 40) -or -not (Test-Path $pin)) { throw 'An unrelated checkout pin broke the Node-free non-portable fallback.' }
+  Copy-Item -LiteralPath $pin -Destination (Join-Path $bundle '.sympp-runtime-artifacts.json')
+  Remove-Item -LiteralPath $pin
+  $rollback = & pwsh -NoProfile -File $probe $repo $bundle $root | ConvertFrom-Json
+  if ($rollback.source_revision -ne ('a' * 40) -or -not $rollback.checkout.dirty) { throw 'A compatible rollback pin was ignored.' }
+  Copy-Item -LiteralPath (Join-Path $bundle '.sympp-runtime-artifacts.json') -Destination $pin
   $metadata.contract_fingerprint = 'e' * 64
   $metadata | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $bundle '.sympp-install.json')
   $updated = & pwsh -NoProfile -File $probe $repo $bundle $root | ConvertFrom-Json
-  if ($updated.source_revision -ne ('b' * 40)) { throw 'An incompatible checkout pin prevented selecting the published runtime.' }
+  if ($updated.source_revision -ne ('b' * 40)) { throw 'An incompatible checkout or rollback pin prevented selecting the published runtime.' }
   Write-Host "Checkout pin qualified: cold starts and junctions retain the selected build."
 } finally {
   if ([IO.Path]::GetFullPath($root).StartsWith([IO.Path]::GetTempPath(), [StringComparison]::OrdinalIgnoreCase)) { Remove-Item -LiteralPath $root -Recurse -Force }

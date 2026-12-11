@@ -106,26 +106,36 @@ function Resolve-ExpectedSourceRevision([string]$PluginRoot) {
   return $null
 }
 
+function Test-SymppCheckoutContract($Manifest, [string]$Contract) {
+  foreach ($artifact in @(Get-SymppArtifactCandidates $Manifest)) {
+    if (Test-SymppArtifactContractMatches $artifact $Contract $Manifest.launcher_contract.mcp_contract_fingerprint) {
+      return $true
+    }
+  }
+  return $false
+}
+
 function Get-SymppArtifactManifestPath([string]$PluginRoot) {
   $factoryPin = Join-Path (Resolve-SymppPluginHome) 'runtime/checkout-artifacts.json'
-  if ((Test-Path -LiteralPath $factoryPin -PathType Leaf) -and ($portable = Read-SymppPortableInstall $PluginRoot)) {
+  $portable = Read-SymppPortableInstall $PluginRoot
+  if ($portable -and (Test-Path -LiteralPath $factoryPin -PathType Leaf)) {
     $selection = Get-Content -LiteralPath $factoryPin -Raw | ConvertFrom-Json
     $sameRoot = & node -e "const fs = require('node:fs'); const real = p => fs.existsSync(p) ? fs.realpathSync.native(p).toLowerCase() : null; const root = real(process.argv[1]); process.stdout.write(String(root !== null && root === real(process.argv[2])));" ([string]$selection.factory_plugin_root) $PluginRoot
     if ($LASTEXITCODE -ne 0) { throw 'Could not resolve the installed Skills paths.' }
-    if ($sameRoot -eq 'true') {
-      foreach ($artifact in @(Get-SymppArtifactCandidates $selection)) {
-        if (Test-SymppArtifactContractMatches $artifact $portable.contract_fingerprint $selection.launcher_contract.mcp_contract_fingerprint) {
-          return $factoryPin
-        }
-      }
+    if ($sameRoot -eq 'true' -and (Test-SymppCheckoutContract $selection $portable.contract_fingerprint)) {
+      return $factoryPin
     }
   }
-  foreach ($relativePath in @(".sympp-runtime-artifacts.json", "assets/sympp-runtime-artifacts.json")) {
-    $candidate = Join-Path $PluginRoot $relativePath
-    if (Test-Path -LiteralPath $candidate -PathType Leaf) {
-      return [System.IO.Path]::GetFullPath($candidate)
+  $localManifest = Join-Path $PluginRoot '.sympp-runtime-artifacts.json'
+  if (Test-Path -LiteralPath $localManifest -PathType Leaf) {
+    if (-not $portable) { return [System.IO.Path]::GetFullPath($localManifest) }
+    $selection = Get-Content -LiteralPath $localManifest -Raw | ConvertFrom-Json
+    if (-not $selection.checkout -or (Test-SymppCheckoutContract $selection $portable.contract_fingerprint)) {
+      return [System.IO.Path]::GetFullPath($localManifest)
     }
   }
+  $publishedManifest = Join-Path $PluginRoot 'assets/sympp-runtime-artifacts.json'
+  if (Test-Path -LiteralPath $publishedManifest -PathType Leaf) { return [System.IO.Path]::GetFullPath($publishedManifest) }
 
   return $null
 }

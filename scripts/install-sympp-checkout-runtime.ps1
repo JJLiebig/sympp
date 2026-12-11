@@ -232,6 +232,11 @@ try {
     })
   }
   if ($original.artifact.checkout) { $rollbackManifest.checkout = $original.artifact.checkout }
+  if (Test-Path -LiteralPath $pinFile -PathType Leaf) {
+    $previousPin = Get-Content -LiteralPath $pinFile -Raw | ConvertFrom-Json
+    $servingArtifact = Get-SymppArtifactCandidates $previousPin | Where-Object { (Get-SymppArtifactSha256 $_) -eq $marker.sha256 }
+    if ($previousPin.checkout -and $servingArtifact) { $rollbackManifest.checkout = $previousPin.checkout }
+  }
   Write-InstallJson (Join-Path $stage '.sympp-runtime-artifacts.json') $rollbackManifest
   $rollback = Resolve-SymppPreparedArtifactRuntime $stage $null $originalContract -ValidateOnly -PrepareArtifact
   if ($rollback.runtime.source_revision -ne $original.backend.source_revision) { throw 'The previous checkout artifact is unavailable for rollback.' }
