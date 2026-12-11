@@ -60,7 +60,7 @@ parts.
 - Run checks yourself, with your own containers, ports and databases. Never
   share them or wait on a lock. Run locally while the workstation has headroom,
   otherwise on CI (wait with `gh run watch`).
-- Run the assignment's initial Review Suite command once with its frozen brief.
+- If assigned a Review Suite id, run the initial command once with its frozen brief.
   It blocks until it prints numbered findings or `done: accepted <short-sha>`.
 - Verify each finding against the contract and actual deployment. Commit, validate
   and push the smallest in-scope fixes. Give a reason for each rejection.
@@ -73,6 +73,8 @@ parts.
   in the final reply for the current head, with `--validation-note` for a waiver.
   Use `review.py reply --id <id> '[]'` with those flags if the review is clean
   or validation finishes later.
+- Follow the emitted GitHub review handoff when required and record the result
+  on the same review before delivery.
 - Send deadlock lines, fast-mode cap or convergence pauses to your parent with
   evidence and a recommendation. Your parent owns those decisions. Follow the
   recorded decision or the installed Review Suite recovery procedure as applicable.
