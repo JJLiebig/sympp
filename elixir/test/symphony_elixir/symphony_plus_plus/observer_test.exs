@@ -138,16 +138,20 @@ defmodule SymphonyElixir.SymphonyPlusPlus.ObserverTest do
       assert repo.get!(WorkPackage, repaired.id).status == "ready"
     end
 
-    test "a merge whose evidence can't be recorded changes nothing", %{repo: repo} do
+    test "failed delivery closeout rolls back merge evidence and preserves a concurrent blocker", %{repo: repo} do
       package = package!(repo, "WP-OBS-MERGE-CONFLICT", status: "ready")
       attach!(repo, package, 9)
+
+      material = Enum.join([package.work_request_id, package.id, "https://github.com/#{@repo_name}/pull/9", "head-a", "merge-9"], ":")
+      delivery_key = "delivery_reconciler:" <> Base.url_encode64(:crypto.hash(:sha256, material), padding: false)
+      closeout_key = "work_request_delivery_closeout:#{package.work_request_id}:#{package.id}:#{delivery_key}"
 
       assert {:ok, _collision} =
                PlanningRepository.append_progress_event(repo, %{
                  work_package_id: package.id,
-                 summary: "Pre-existing merge reconciliation key",
+                 summary: "Pre-existing delivery closeout key",
                  status: "test_merge_evidence_collision",
-                 idempotency_key: "operator_github_merge:#{package.id}:head-a",
+                 idempotency_key: closeout_key,
                  payload: %{type: "test_collision"}
                })
 

@@ -31,8 +31,8 @@ test('deployment truth requires every delivered revision and survives rollback o
     updated_at: `2026-10-10T${hour}:00:00Z`, repository: { full_name: 'example/service' },
     head_repository: { full_name: 'example/service' }, ...patch,
   });
-  const observe = async (workflow: string, runs: object[], expected: object, exitCode = 0) => {
-    api(`repos/example/service/actions/workflows/${workflow}/runs?per_page=100&page=1`, { workflow_runs: runs, total_count: runs.length }, exitCode);
+  const observe = async (workflow: string, runs: object[], expected: object, exitCode = 0, total = runs.length) => {
+    api(`repos/example/service/actions/workflows/${workflow}/runs?per_page=100&page=1`, { workflow_runs: runs, total_count: total }, exitCode);
     await writeFile(join(configRoot, 'operator-board.json'), JSON.stringify({
       repos: { 'example/service': { deploy_workflows: { dev: workflow } } },
     }));
@@ -43,11 +43,15 @@ test('deployment truth requires every delivered revision and survives rollback o
   const rollback = run(2, 'd', 12);
   await observe('deployed.yml', [good], { status: 'ok', revision: head('c') });
   await observe('rollback.yml', [good, rollback], { reason: 'not_deployed' });
-  await observe('retry.yml', [
+  const firstPage = [
     run(7, 'c', 16, { event: 'pull_request' }),
     run(4, 'c', 15, { head_repository: { full_name: 'outsider/service' } }),
-    good, run(1, 'd', 14, { run_attempt: 2 }),
-  ], { reason: 'not_deployed' });
+    ...Array.from({ length: 98 }, (_, i) => run(20 + i, 'c', 11)),
+  ];
+  api('repos/example/service/actions/workflows/retry.yml/runs?per_page=100&page=2', {
+    workflow_runs: [run(1, 'd', 14, { run_attempt: 2 })], total_count: 101,
+  });
+  await observe('retry.yml', firstPage, { reason: 'not_deployed' }, 0, 101);
   await observe('unavailable.yml', [], { reason: 'unavailable', observed_at: expect.any(String) }, 1);
 });
 test('separate repository deployments preserve live attempt time and no-PR work has no invented revision', async ({ delivery: { factory, provider } }) => {
@@ -112,6 +116,7 @@ test('a ready package replays in its existing worktree, switches review mode und
   const deep = await orchestrator.call('dispatch_work_package', { ...args, review_mode: 'deep' });
   expect(deep.worktree.path).toBe(first.worktree.path);
   expect(deep.work_package.review_id).not.toBe(reviewId);
+  expect(await row(orchestrator, request, wp)).toMatchObject({ status: "dispatched", merge_eligibility: { eligible: false } });
   expect((await orchestrator.call('sync_pr', { work_package_id: wp, url: prUrl(113) })).work_package.status).toBe('dispatched');
   await review.answer({ review: deep.work_package.review_id, done: true, status: 'done', accepted_head: head('a') });
   expect((await orchestrator.call('sync_pr', { work_package_id: wp, url: prUrl(113) })).work_package.status).toBe('ready');
@@ -335,7 +340,7 @@ test('the watcher carries a dispatched package through ready to a recorded merge
   const [wp] = await orchestrator.addPackages([contract('Watched change', { branch_pattern: 'feature/delivery-901' })]);
   const reviewId = (await orchestrator.call('dispatch_work_package', { work_package_id: wp, review_mode: 'fast' })).work_package.review_id;
   const review = await installReviewSuite(factory.home);
-  await review.answer({ review: reviewId, done: false, status: 'running' });
+  await review.answer({ review: reviewId, done: true, status: 'done', accepted_head: head('a') });
   provider.terminal({
     address: 't7', name: wp, state: 'live', status: 'done',
     labels: { 'sympp.role': 'worker', 'sympp.work_package_id': wp },
@@ -352,6 +357,7 @@ test('the watcher carries a dispatched package through ready to a recorded merge
   expect(waiting.metadata.pr.number).toBe(901);
   expect(waiting.metadata.pr.check_summary.status).toBe('pending');
   expect((await row(orchestrator, request, wp)).status).toBe('dispatched');
+  await review.answer({ review: reviewId, done: false, status: 'running' });
   provider.set(901, pr(901, head('a')));
   await factory.tick('sweep');
   expect((await row(orchestrator, request, wp)).merge_eligibility.eligible).toBe(false);
@@ -437,6 +443,8 @@ test('the watcher unqualifies a retargeted, closed or elsewhere-merged PR and wa
   provider.set(921, pr(921, head('b'), { state: 'CLOSED' }));
   await factory.tick('sweep');
   expect((await row(orchestrator, request, closing)).status).toBe('dispatched');
+  const closeoutBoard = (await orchestrator.board(request)).work_packages.find((entry: any) => entry.id === closing);
+  expect(closeoutBoard).toMatchObject({ state: 'pr_closed', next_actor: 'orchestrator', next_action: 'close_work_package' });
   const closedReads = () => provider.graphql.filter(({ variables }) => Object.values(variables).includes(921)).length;
   const before = closedReads();
   await factory.tick('sweep');
@@ -506,9 +514,8 @@ test('the watcher holds work on unknown GitHub or Review Suite input and follows
   await review.answer({ traceback: 'Traceback (most recent call last)' } as object, 1);
   await factory.tick('sweep');
   expect(await row(orchestrator, request, wp)).toMatchObject({ status: 'ready', observation_stale: ['review'], merge_eligibility: { eligible: false } });
-  // A fix commit changed the patch: the review no longer covers the head.
-  await review.answer({ review: reviewId, done: false, status: 'stale', review_ladder: 'invalidated', reviewed_head: head('d'), current_head: head('e') });
-  provider.set(910, pr(910, head('e')));
+  // An invalidated review with the matching head and retained done bit cannot authorize merge.
+  await done('d', 'd', { status: 'invalidated' });
   await factory.tick('sweep');
   expect(await status(wp)).toBe('dispatched');
 });
