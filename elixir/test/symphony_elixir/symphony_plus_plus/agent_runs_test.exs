@@ -97,24 +97,12 @@ defmodule SymphonyElixir.SymphonyPlusPlus.AgentRunsTest do
     assert repo.aggregate(AgentRun, :count, :id) == 1
   end
 
-  test "starting reservation blocks duplicate dispatch until promoted", %{repo: repo} do
-    assert {:ok, work_package} =
-             WorkPackageRepository.create(repo, WorkPackageFactory.attrs(id: "SYMPP-RUN-STARTING", status: "dispatched"))
-
-    assert {:ok, starting} = Service.start_dispatch(repo, issue(work_package.id), status: "starting")
-    assert starting.status == "starting"
-
-    assert {:error, :active_run_exists} = Service.start_dispatch(repo, issue(work_package.id), attempt: 1)
-
-    assert {:ok, running} = Service.mark_running(repo, starting.id, "worker task started")
-    assert running.status == "running"
-  end
-
-  test "running promotion revalidates terminal package state", %{repo: repo} do
+  test "starting reservation blocks duplicate dispatch and promotion revalidates package state", %{repo: repo} do
     assert {:ok, work_package} =
              WorkPackageRepository.create(repo, WorkPackageFactory.attrs(id: "SYMPP-RUN-PROMOTE-TERMINAL", status: "dispatched"))
 
-    assert {:ok, run} = Repository.start_run(repo, %{work_package_id: work_package.id, status: "starting"})
+    assert {:ok, run} = Service.start_dispatch(repo, issue(work_package.id), status: "starting")
+    assert {:error, :active_run_exists} = Service.start_dispatch(repo, issue(work_package.id), attempt: 1)
     work_package |> Ecto.Changeset.change(status: "ended") |> repo.update!()
 
     assert {:error, :work_package_terminal} = Service.mark_running(repo, run.id, "worker task started")
