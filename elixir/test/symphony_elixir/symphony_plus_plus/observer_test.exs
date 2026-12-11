@@ -111,7 +111,8 @@ defmodule SymphonyElixir.SymphonyPlusPlus.ObserverTest do
         for {status, actor, action} <- [
               {"awaiting_reply", reply_actor, reply_action},
               {"deadlock", "orchestrator", "resolve_review_deadlock"},
-              {"convergence_pause", "orchestrator", "resolve_review_convergence"}
+              {"convergence_pause", "orchestrator", "resolve_review_convergence"},
+              {"fast_cap", "orchestrator", "restart_mode"}
             ] do
           repo.update!(Ecto.Changeset.change(observation, review: %{"status" => status}))
 
@@ -123,7 +124,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.ObserverTest do
 
         repo.update!(Ecto.Changeset.change(observation, stale: ["review"]))
         assert {:ok, %{work_packages: [slice]}} = DeliveryBoard.project(repo, package.work_request_id)
-        refute slice.operational_state.activity_signal["next_action"] in ["reply_to_review", "resolve_review_deadlock", "resolve_review_convergence"]
+        refute slice.operational_state.activity_signal["next_action"] in ["reply_to_review", "resolve_review_deadlock", "resolve_review_convergence", "restart_mode"]
       end
     end
 

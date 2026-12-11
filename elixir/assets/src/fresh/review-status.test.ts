@@ -2,7 +2,7 @@ import { expect, it } from "vitest";
 
 import { buildBoard } from "./model";
 
-it.each(["awaiting_reply", "deadlock", "convergence_pause"])("shows %s as requiring review attention", (status) => {
+it.each(["awaiting_reply", "deadlock", "convergence_pause", "fast_cap"])("shows %s as requiring review attention", (status) => {
   const { board } = buildBoard({
     work_request_details: [{
       work_request: { id: "wr-review", phase: "active" },

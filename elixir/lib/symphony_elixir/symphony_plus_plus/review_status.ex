@@ -197,7 +197,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.ReviewStatus do
       {_done, "head_changed_after_review"} -> "inspection_needed"
       {true, _status} when base_check? -> "inspection_needed"
       {_done, status} when status in ["stale", "fix-pending", "failed", "invalidated"] -> "failed"
-      {_done, status} when status in ["awaiting_reply", "deadlock", "convergence_pause"] -> status
+      {_done, status} when status in ["awaiting_reply", "deadlock", "convergence_pause", "fast_cap"] -> status
       {_done, "done"} -> "passed"
       {true, _status} -> "passed"
       _active -> "in_progress"

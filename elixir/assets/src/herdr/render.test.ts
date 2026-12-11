@@ -17,7 +17,7 @@ describe("execution inspector rendering", () => {
     expect(Math.max(...output.split("\n").map(terminalCellWidth))).toBeLessThanOrEqual(28);
   });
 
-  it.each(["awaiting_reply", "deadlock", "convergence_pause"] as const)("keeps a review in %s on the active frontier", (status) => {
+  it.each(["awaiting_reply", "deadlock", "convergence_pause", "fast_cap"] as const)("keeps a review in %s on the active frontier", (status) => {
     const unrelated = pkg("wp-a", "Unrelated work", "dispatched");
     const reviewing = { ...pkg("wp-b", "Review in progress", "dispatched"), review_signal: { status } };
     const graph = state([unrelated, reviewing]).detail!.execution_graph!;
