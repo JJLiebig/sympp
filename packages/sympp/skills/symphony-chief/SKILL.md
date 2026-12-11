@@ -21,7 +21,8 @@ a WorkRequest's goal.
 Call `create_work_request` with `title` (2–5 words, at most 40 characters),
 `repo` (remote URL or `owner/name`), `base_branch`, `description` and
 `work_type`; add `constraints` and `default_review_mode` when they matter. Start the orchestrator with the
-WorkRequest ID. State constraints by outcome. If work must stop for a decision,
+WorkRequest ID in a checkout of its repo (`hc run --cwd <checkout>`), so it loads
+the repo's AGENTS.md; started from your folder it would not. State constraints by outcome. If work must stop for a decision,
 name it. Orchestrators may change in-repo CI and tests without asking.
 
 Orchestrators own WorkRequests. Chiefs can edit or complete them without taking ownership.
