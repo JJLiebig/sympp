@@ -81,17 +81,6 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.ConnectionBootstrap01Test do
     refute inspect(dsn_response) =~ "Server="
   end
 
-  defp sqlite_file_uri(path, query) do
-    encoded_path =
-      path
-      |> String.replace("\\", "/")
-      |> URI.encode(&sqlite_file_uri_path_char?/1)
-
-    "file:#{encoded_path}?#{query}"
-  end
-
-  defp sqlite_file_uri_path_char?(char), do: URI.char_unreserved?(char) or char in [?/, ?:]
-
   defp current_main_database_path(repo) do
     assert {:ok, %{rows: rows}} = SQL.query(repo, "PRAGMA database_list", [], log: false)
 

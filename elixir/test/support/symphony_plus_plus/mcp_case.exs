@@ -31,14 +31,25 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCPCase do
 
   def test_terminal(address), do: Terminal.from_meta(MCPHarness.herdr_meta(address))
 
+  def restore_env(key, nil), do: System.delete_env(key)
+  def restore_env(key, value), do: System.put_env(key, value)
+
+  def sqlite_file_uri(path, query) do
+    encoded_path =
+      path
+      |> String.replace("\\", "/")
+      |> URI.encode(fn char -> URI.char_unreserved?(char) or char in [?/, ?:] end)
+
+    "file:#{encoded_path}?#{query}"
+  end
+
   defmacro __using__(_opts) do
     quote do
       use ExUnit.Case, async: false
 
       import Ecto.Query, only: [from: 2]
       import ExUnit.CaptureLog, only: [capture_log: 1]
-      import SymphonyElixir.SymphonyPlusPlus.MCPCase, only: [create_work_request!: 2, test_terminal: 1]
-      import SymphonyElixir.TestSupport, only: [restore_env: 2]
+      import unquote(__MODULE__), only: [create_work_request!: 2, restore_env: 2, sqlite_file_uri: 2, test_terminal: 1]
 
       alias SymphonyElixir.MCPHarness
       alias SymphonyElixir.SymphonyPlusPlus.MCP.Config
