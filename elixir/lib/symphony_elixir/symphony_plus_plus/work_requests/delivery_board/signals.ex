@@ -17,7 +17,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.DeliveryBoard.Signals do
 
   @request_chunk_size 400
   @string_limit 240
-  @active_review_statuses ~w(in_progress awaiting_reply deadlock convergence_pause)
+  @active_review_statuses ~w(in_progress awaiting_reply deadlock convergence_pause fast_cap)
 
   @spec execution_graphs(module(), [WorkRequest.t()], map(), map(), keyword()) :: {:ok, map()} | {:error, term()}
   def execution_graphs(_repo, [], _work_packages_by_request, _deliveries_by_slice_id, _opts), do: {:ok, %{}}
@@ -426,6 +426,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.DeliveryBoard.Signals do
         {"awaiting_reply", false} -> {"awaiting_reply", "worker", "reply_to_review"}
         {"deadlock", _idle} -> {"deadlock", "orchestrator", "resolve_review_deadlock"}
         {"convergence_pause", _idle} -> {"convergence_pause", "orchestrator", "resolve_review_convergence"}
+        {"fast_cap", _idle} -> {"fast_cap", "orchestrator", "restart_mode"}
         _other -> nil
       end
     end

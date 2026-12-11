@@ -200,7 +200,7 @@ function packageIsLive(pkg: WorkRequestExecutionGraphModel["work_packages"][numb
 }
 
 function packageHasLiveDelivery(pkg: WorkRequestExecutionGraphModel["work_packages"][number]) {
-  return pkg.worker_signal?.status === "active" || ["in_progress", "awaiting_reply", "deadlock", "convergence_pause", "failed", "inspection_needed"].includes(pkg.review_signal?.status ?? "")
+  return pkg.worker_signal?.status === "active" || ["in_progress", "awaiting_reply", "deadlock", "convergence_pause", "fast_cap", "failed", "inspection_needed"].includes(pkg.review_signal?.status ?? "")
     || ["pending", "failing"].includes(pkg.pr_signal?.checks?.status ?? "");
 }
 

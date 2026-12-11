@@ -23,7 +23,7 @@ export type WorkPackagePrSignal = {
 export type WorkPackageReviewSignal = {
   type?: string | null;
   args?: Record<string, unknown> | null;
-  status: "pending" | "in_progress" | "awaiting_reply" | "deadlock" | "convergence_pause" | "passed" | "failed" | "inspection_needed" | "unavailable";
+  status: "pending" | "in_progress" | "awaiting_reply" | "deadlock" | "convergence_pause" | "fast_cap" | "passed" | "failed" | "inspection_needed" | "unavailable";
   current?: number | null;
   total?: number | null;
   step?: string | null;

@@ -65,7 +65,9 @@ defmodule SymphonyElixir.SymphonyPlusPlus.ReviewStatusTest do
           {"awaiting_reply", false, "worker", "reply_to_review"},
           {"deadlock", false, "orchestrator", "resolve_review_deadlock"},
           {"convergence_pause", false, "orchestrator", "resolve_review_convergence"},
-          {"deadlock", true, "orchestrator", "resolve_review_deadlock"}
+          {"deadlock", true, "orchestrator", "resolve_review_deadlock"},
+          {"fast_cap", false, "orchestrator", "restart_mode"},
+          {"fast_cap", true, "orchestrator", "restart_mode"}
         ] do
       comments = %{"open" => 1, "replied" => 0, "not_addressed" => 1, "deadlock" => 0, "addressed" => 2, "withdrawn" => 0, "decided_reject" => 1}
       deslop_comments = %{"decided_reject" => 1}
@@ -80,6 +82,8 @@ defmodule SymphonyElixir.SymphonyPlusPlus.ReviewStatusTest do
         "deslop_comments" => deslop_comments
       }
 
+      payload = if status == "fast_cap", do: Map.put(payload, "next_action", "restart_mode"), else: payload
+
       Application.put_env(:symphony_elixir, :sympp_review_command, fn "python3", _args, _timeout -> answer("python3", Jason.encode!(payload)) end)
 
       assert {:ok, review} = result = ReviewStatus.read(id, nil)
@@ -88,11 +92,29 @@ defmodule SymphonyElixir.SymphonyPlusPlus.ReviewStatusTest do
 
       signal = Signals.review(package, %{}, review)
       assert %{status: ^status, comments: ^comments, conformance: "MATERIALLY_DRIFTED", deslop_comments: ^deslop_comments} = signal
+      if status == "fast_cap", do: assert(%{provider_status: "fast_cap", next_action: "restart_mode"} = signal)
       assert %{stage: "review"} = Signals.board_state(package, %{review_signal: signal}, nil)
 
       summary = %{review_signal: signal, pr_signal: %{status: "open"}}
       assert %{"waiting_reason" => ^status, "next_actor" => ^actor, "next_action" => ^action} = Signals.activity(package, summary, %{key: "review_ci"}, [])
       assert %{"next_action" => "wait"} = Signals.activity(package, Map.put(summary, :observation_stale, ["review"]), %{key: "review_ci"}, [])
+
+      closed = %{summary | pr_signal: %{status: "closed"}} |> Map.put(:merge_eligibility, %{next_action: "close_work_package"})
+      assert %{"stage" => "pr_closed", "next_actor" => "orchestrator", "next_action" => "close_work_package"} = Signals.activity(package, closed, %{key: "pr_closed"}, [])
+
+      ended = %{package | status: "ended"}
+      refute Map.has_key?(Signals.review(ended, %{}, review), :next_action)
+      refute Map.has_key?(Signals.activity(ended, summary, %{key: "ended"}, []), "next_action")
+    end
+  end
+
+  test "ready and confirming reviews still report in progress" do
+    id = "rvw_conversation"
+
+    for status <- ["ready", "confirming"] do
+      payload = %{"review" => id, "status" => status, "done" => false}
+      Application.put_env(:symphony_elixir, :sympp_review_command, fn "python3", _args, _timeout -> answer("python3", Jason.encode!(payload)) end)
+      assert {:ok, %{"status" => "in_progress", "provider_status" => ^status}} = ReviewStatus.read(id, nil)
     end
   end
 
