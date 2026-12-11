@@ -66,9 +66,10 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Ownership do
     end
   rescue
     error in Exqlite.Error ->
-      message = String.downcase(error.message)
-      if String.contains?(message, ["locked", "busy"]), do: {:error, :database_busy}, else: reraise(error, __STACKTRACE__)
+      if busy?(error), do: {:error, :database_busy}, else: reraise(error, __STACKTRACE__)
   end
+
+  defp busy?(%Exqlite.Error{message: message}), do: String.contains?(String.downcase(message), ["locked", "busy"])
 
   defp acquire_for_open_request(
          _repo,
@@ -106,13 +107,10 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Ownership do
     end
   rescue
     error in Exqlite.Error ->
-      case error do
-        %Exqlite.Error{statement: "BEGIN IMMEDIATE TRANSACTION", message: message}
-        when message in ["database is locked", "database is busy"] ->
-          recover_busy_begin(repo, work_request_id, terminal, finished_owner_id, retry?)
-
-        _error ->
-          reraise error, __STACKTRACE__
+      if error.statement == "BEGIN IMMEDIATE TRANSACTION" and busy?(error) do
+        recover_busy_begin(repo, work_request_id, terminal, finished_owner_id, retry?)
+      else
+        reraise error, __STACKTRACE__
       end
   end
 

@@ -23,31 +23,39 @@ defmodule SymphonyElixir.SymphonyPlusPlus.OwnershipTest do
     end)
   end
 
-  test "a busy claim fences the loser and reports the committed owner", %{repo: repo, work_request: work_request} do
+  for {cache, message} <- [{"private", "database is locked"}, {"shared", "database table is locked"}] do
+    test "a busy claim fences the loser with #{cache} cache", %{repo: repo, work_request: work_request} do
+      assert_contended_claim(repo, work_request.id, unquote(cache), unquote(message))
+    end
+  end
+
+  defp assert_contended_claim(repo, request_id, cache, busy_message) do
     %{rows: [[path]]} = repo.query!("SELECT file FROM pragma_database_list WHERE name = 'main'")
-    opts = [database: path, name: nil, pool_size: 1, busy_timeout: 0]
+    opts = [database: sqlite_file_uri(path, "cache=#{cache}"), name: nil, pool_size: 1, busy_timeout: 0]
+    winner_repo = start_supervised!({repo, opts}, id: :winner_repo)
     contender_repo = start_supervised!({repo, opts}, id: :contender_repo)
     repo.put_dynamic_repo(contender_repo)
     assert %{rows: [[1]]} = repo.query!("SELECT 1")
     parent = self()
-    request_id = work_request.id
     winner_terminal = test_terminal("winner")
     winner_address = winner_terminal.display_address
 
     winner =
       Task.async(fn ->
+        repo.put_dynamic_repo(winner_repo)
+
         repo.transaction(
           fn ->
-            assert {:ok, row, :acquired} = Ownership.acquire(repo, request_id, winner_terminal)
-            send(parent, :owner_pending)
+            send(parent, :writer_locked)
             assert_receive :commit_owner, 5_000
+            assert {:ok, row, :acquired} = Ownership.acquire(repo, request_id, winner_terminal)
             row
           end,
           mode: :immediate
         )
       end)
 
-    assert_receive :owner_pending, 5_000
+    assert_receive :writer_locked, 5_000
     losing_write = fn -> flunk("the losing payload must never run") end
     assert {:error, :database_busy} = Ownership.gated(repo, request_id, test_terminal("loser"), losing_write)
 
@@ -60,6 +68,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.OwnershipTest do
       assert {:error, {:owned_by_other_terminal, %{"address" => ^winner_address}}} =
                Ownership.gated(repo, request_id, test_terminal("loser"), losing_write)
 
+      assert_received {:busy_begin, ^busy_message}
       assert {:ok, %{id: owner_id}} = Task.await(winner)
       assert [%WorkedOn{id: ^owner_id}] = live_owner_rows(repo, request_id)
     after
@@ -67,7 +76,8 @@ defmodule SymphonyElixir.SymphonyPlusPlus.OwnershipTest do
     end
   end
 
-  defp commit_on_busy_begin(_, _, %{result: {:error, %Error{statement: "BEGIN IMMEDIATE TRANSACTION"}}}, writer) do
+  defp commit_on_busy_begin(_, _, %{result: {:error, %Error{} = error}}, writer) when error.statement == "BEGIN IMMEDIATE TRANSACTION" do
+    send(self(), {:busy_begin, error.message})
     monitor = Process.monitor(writer)
     send(writer, :commit_owner)
     receive do: ({:DOWN, ^monitor, :process, ^writer, _reason} -> :ok)
