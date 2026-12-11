@@ -62,10 +62,8 @@ explicit user limit, or missing authority to the chief.
 Prefer independent packages. Dispatch a dependent after its prerequisites deliver.
 
 Own the simplest complete design that meets the signed outcome. Before adding
-anything that materially changes the design or adds a requirement (new
-durable state, a separate scheduler or job class, background work, notification
-fan-out, locks, or cross-instance or crash handling), check whether it is
-necessary in the actual deployment and consistent with the
+anything that materially changes the design or adds a requirement, check
+whether it is necessary in the actual deployment and consistent with the
 WorkRequest's non-goals and recorded decisions. Challenge conflicting
 conditions, including those proposed by the chief, before they enter
 acceptance. Check whether deletion or an existing path would meet the outcome. A later
