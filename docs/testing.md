@@ -109,7 +109,7 @@ boundary checks that a journey cannot reasonably prove:
 - worktree cleanup safety, and workspace path, symlink and shell safety;
 - Windows process, port and path identity;
 - packaging, release and MCP manifests;
-- provider protocols, with live provider qualification opt-in.
+- provider protocols.
 
 Boundary checks run once, without partitions or coverage thresholds. Prove any
 other behaviour in its owning journey, and delete tests that mirror the
@@ -130,10 +130,10 @@ validation runs on GitHub-hosted CI. Local source/Git reads and edits remain
 available. Do not run tests, builds, formatters, launchers, or runtime probes.
 
 Task acceptance invokes the candidate's actual Mix CLIs with disposable homes,
-databases and controlled external commands. It proves missing-spec rejection and
-specific exemptions, demo no-force preservation and explicit force replacement,
-cockpit loopback/origin refusal and opener overrides, and workspace hook branch
-selection and provider failures. It does not infer live GitHub compatibility.
+databases and controlled external commands. It proves explicit database selection,
+demo no-force preservation, explicit force replacement and secret redaction,
+cockpit loopback/origin refusal and opener flag overrides, and workspace hook branch
+scope and PR closure failure handling. It does not infer live GitHub compatibility.
 The cockpit's refusal to boot an offline snapshot without protection stays a
 boundary check.
 
@@ -195,9 +195,8 @@ Public tracker API processes cover batched refresh and HTTP comment/state writes
 that have no daemon HTTP entrypoint.
 
 These journeys qualify adapter-owned behavior. Existing delivery journeys own
-the controlled GitHub CLI boundary. Real Linear, GitHub, model-provider and SSH
-compatibility remain separate opt-in qualifications; passing synthetic peers
-does not establish live compatibility. Preserve distinct path/SSH/Windows safety,
-simultaneous ownership and historical recovery checks where ordinary journeys
-cannot reach the failure. All candidate execution occurs on hosted CI when the
-workstation execution prohibition applies.
+the controlled GitHub CLI boundary. Passing synthetic peers does not establish
+live Linear, GitHub, model-provider or SSH compatibility. Preserve distinct
+path/SSH/Windows safety, simultaneous ownership and historical recovery checks
+where ordinary journeys cannot reach the failure. All candidate execution
+occurs on hosted CI when the workstation execution prohibition applies.

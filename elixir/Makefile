@@ -1,4 +1,4 @@
-.PHONY: help all setup deps build static fmt fmt-check lint assets-check test ci ci-prepare ci-fast ci-static ci-test ci-dialyzer ci-full dialyzer e2e
+.PHONY: help all setup deps build static fmt fmt-check lint assets-check test ci ci-prepare ci-fast ci-static ci-test ci-dialyzer ci-full dialyzer
 
 MIX ?= mix
 QUIET ?= 1
@@ -47,7 +47,7 @@ endef
 endif
 
 help:
-	@echo Targets: setup, deps, build, static, fmt, fmt-check, lint, assets-check, test, dialyzer, e2e
+	@echo Targets: setup, deps, build, static, fmt, fmt-check, lint, assets-check, test, dialyzer
 	@echo CI targets: ci-fast, ci-static, ci-test, ci-dialyzer, ci-full
 	@echo make all is quiet by default. Logs are written under $(GATE_LOG_ROOT). Use VERBOSE=1 for streamed output.
 	@echo make all runs static and retained qualification. Use make ci-full to include Dialyzer.
@@ -81,9 +81,6 @@ test:
 
 dialyzer:
 	@$(MIX) dialyzer --format short
-
-e2e:
-	@SYMPHONY_RUN_LIVE_E2E=1 $(MIX) test test/symphony_elixir/live_e2e_test.exs
 
 ci-prepare:
 	$(call run_ci_step,setup,$(MIX) setup)

@@ -28,6 +28,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Ownership do
   alias SymphonyElixir.SymphonyPlusPlus.WorkRequests.WorkRequest
 
   @subject "work_request"
+  @acquisition_retry_delay_ms 20
 
   @type repo :: module()
   @type owner :: %{required(String.t()) => term()}
@@ -66,9 +67,10 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Ownership do
     end
   rescue
     error in Exqlite.Error ->
-      message = String.downcase(error.message)
-      if String.contains?(message, ["locked", "busy"]), do: {:error, :database_busy}, else: reraise(error, __STACKTRACE__)
+      if busy?(error), do: {:error, :database_busy}, else: reraise(error, __STACKTRACE__)
   end
+
+  defp busy?(%Exqlite.Error{message: message}), do: String.contains?(String.downcase(message), ["locked", "busy"])
 
   defp acquire_for_open_request(
          _repo,
@@ -93,7 +95,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Ownership do
     acquire_with_lock(repo, work_request_id, terminal, finished_owner_id)
   end
 
-  defp acquire_with_lock(repo, work_request_id, terminal, finished_owner_id) do
+  defp acquire_with_lock(repo, work_request_id, terminal, finished_owner_id, retry? \\ true) do
     repo.transaction(
       fn -> acquire_in_transaction(repo, work_request_id, terminal, finished_owner_id) end,
       mode: :immediate
@@ -104,6 +106,37 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Ownership do
       {:ok, {:ok, row, how}} -> notify_acquired({:ok, row, how})
       {:error, reason} -> {:error, reason}
     end
+  rescue
+    error in Exqlite.Error ->
+      if error.statement == "BEGIN IMMEDIATE TRANSACTION" and busy?(error) do
+        recover_busy_begin(repo, work_request_id, terminal, finished_owner_id, retry?)
+      else
+        reraise error, __STACKTRACE__
+      end
+  end
+
+  # A refused BEGIN ran no acquisition code. The writer may commit the owner
+  # before a fresh transaction can take the lock.
+  defp recover_busy_begin(repo, work_request_id, terminal, finished_owner_id, retry?) do
+    case committed_owner_after_busy_begin(repo, work_request_id) do
+      %WorkedOn{id: id, terminal_key: key} = row when id != finished_owner_id and key != terminal.key ->
+        {:error, {:owned_by_other_terminal, refusal(row)}}
+
+      _owner when retry? ->
+        # A shared-cache lock can bypass SQLite's busy timeout.
+        Process.sleep(@acquisition_retry_delay_ms)
+        acquire_with_lock(repo, work_request_id, terminal, finished_owner_id, false)
+
+      _owner ->
+        {:error, :database_busy}
+    end
+  end
+
+  defp committed_owner_after_busy_begin(repo, work_request_id) do
+    owner(repo, work_request_id)
+  rescue
+    error in Exqlite.Error ->
+      if busy?(error), do: nil, else: reraise(error, __STACKTRACE__)
   end
 
   defp acquire_in_transaction(repo, work_request_id, terminal, finished_owner_id) do
