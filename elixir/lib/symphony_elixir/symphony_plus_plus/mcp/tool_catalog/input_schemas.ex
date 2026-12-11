@@ -239,6 +239,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.ToolCatalog.InputSchemas do
           "description" => "Ops apply in order. A failure rolls back the batch and reports the op index. Package references use IDs or keys from earlier add_package ops.",
           "items" => %{
             "oneOf" => [
+              update_request_op_schema(),
               add_package_op_schema(),
               update_package_op_schema(),
               set_dependency_op_schema(),
@@ -304,6 +305,17 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.ToolCatalog.InputSchemas do
   end
 
   defp object_schema, do: %{"type" => "object", "additionalProperties" => true}
+
+  defp update_request_op_schema do
+    schema(
+      %{
+        "op" => %{"const" => "update_request"},
+        "title" => task_title_schema(),
+        "description" => markdown_string_schema("WorkRequest human-facing description in Markdown.")
+      },
+      ["op"]
+    )
+  end
 
   defp add_package_op_schema do
     schema(
