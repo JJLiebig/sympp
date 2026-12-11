@@ -231,10 +231,7 @@ try {
       dashboard = @{ asset_root = $marker.dashboard_root; fingerprint = $marker.dashboard_fingerprint }
     })
   }
-  if (Test-Path -LiteralPath $pinFile) {
-    $previousPin = Get-Content -LiteralPath $pinFile -Raw | ConvertFrom-Json
-    if ($previousPin.checkout) { $rollbackManifest.checkout = $previousPin.checkout }
-  }
+  if ($original.artifact.checkout) { $rollbackManifest.checkout = $original.artifact.checkout }
   Write-InstallJson (Join-Path $stage '.sympp-runtime-artifacts.json') $rollbackManifest
   $rollback = Resolve-SymppPreparedArtifactRuntime $stage $null $originalContract -ValidateOnly -PrepareArtifact
   if ($rollback.runtime.source_revision -ne $original.backend.source_revision) { throw 'The previous checkout artifact is unavailable for rollback.' }

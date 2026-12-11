@@ -7,7 +7,7 @@ try {
   Copy-Item -LiteralPath (Join-Path $repo 'skills/sympp/.sympp-install.json') -Destination $bundle
   $pin = Join-Path $root 'runtime/checkout-artifacts.json'
   $metadata = Get-Content -LiteralPath (Join-Path $bundle '.sympp-install.json') -Raw | ConvertFrom-Json
-  @{ factory_plugin_root = $bundle; source_revision = 'a' * 40; launcher_contract = @{ mcp_contract_fingerprint = $metadata.contract_fingerprint }; checkout = @{ revision = 'a' * 40; dirty = $true }; artifacts = @(@{ platform = 'windows-x86_64'; path = 'retained-cache.zip' }) } | ConvertTo-Json -Depth 8 | Set-Content $pin
+  @{ factory_plugin_root = $bundle; source_revision = 'a' * 40; checkout = @{ revision = 'a' * 40; dirty = $true }; artifacts = @(@{ platform = 'windows-x86_64'; path = 'retained-cache.zip'; mcp_contract_fingerprint = $metadata.contract_fingerprint }) } | ConvertTo-Json -Depth 8 | Set-Content $pin
   @{ source_revision = 'b' * 40 } | ConvertTo-Json | Set-Content (Join-Path $bundle 'assets/sympp-runtime-artifacts.json')
   # Fresh processes use the actual cold-launch manifest resolver.
   $probe = Join-Path $root 'probe.ps1'

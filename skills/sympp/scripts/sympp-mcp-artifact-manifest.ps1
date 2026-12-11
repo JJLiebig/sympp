@@ -112,8 +112,12 @@ function Get-SymppArtifactManifestPath([string]$PluginRoot) {
     $selection = Get-Content -LiteralPath $factoryPin -Raw | ConvertFrom-Json
     $sameRoot = & node -e "const fs = require('node:fs'); const real = p => fs.existsSync(p) ? fs.realpathSync.native(p).toLowerCase() : null; const root = real(process.argv[1]); process.stdout.write(String(root !== null && root === real(process.argv[2])));" ([string]$selection.factory_plugin_root) $PluginRoot
     if ($LASTEXITCODE -ne 0) { throw 'Could not resolve the installed Skills paths.' }
-    if ($sameRoot -eq 'true' -and $selection.launcher_contract.mcp_contract_fingerprint -eq $portable.contract_fingerprint) {
-      return $factoryPin
+    if ($sameRoot -eq 'true') {
+      foreach ($artifact in @(Get-SymppArtifactCandidates $selection)) {
+        if (Test-SymppArtifactContractMatches $artifact $portable.contract_fingerprint $selection.launcher_contract.mcp_contract_fingerprint) {
+          return $factoryPin
+        }
+      }
     }
   }
   foreach ($relativePath in @(".sympp-runtime-artifacts.json", "assets/sympp-runtime-artifacts.json")) {
