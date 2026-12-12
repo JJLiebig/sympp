@@ -1,6 +1,7 @@
 import { expect } from 'e2e';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { parseBoard } from '../../integrations/herdr-next/mods/sympp/model.js';
 import { contract, unknownRequest } from '../support/factory.js';
 import { blockerActive, close, head, installReviewSuite, pr, prUrl, progress, row, sync, test } from '../support/delivery.js';
 import { git, repository } from '../support/worktree-git.js';
@@ -361,7 +362,10 @@ test('the watcher carries a dispatched package through ready to a recorded merge
   provider.set(901, pr(901, head('a')));
   await factory.tick('sweep');
   expect((await row(orchestrator, request, wp)).merge_eligibility.eligible).toBe(false);
-  await review.answer({ review: reviewId, done: true, status: 'done', accepted_head: head('a') });
+  await review.answer({ review: reviewId, done: true, status: 'done', accepted_head: head('a'), rounds: 3,
+    round_history: [1, 2, 3].map(number => ({ number, lane: 'review', step: 'review', status: 'done',
+      outcome: number === 3 ? 'clean' : 'findings', findings: number === 3 ? 0 : 1,
+      started_at: '2026-01-01T10:00:00Z', finished_at: '2026-01-01T11:00:00Z' })) });
   await factory.tick('sweep');
   expect(await row(orchestrator, request, wp)).toMatchObject({ status: 'ready', merge_eligibility: { eligible: true } });
   const mergeTime = new Date().toISOString();
@@ -380,7 +384,19 @@ test('the watcher carries a dispatched package through ready to a recorded merge
   orchestrator = await factory.client(orchestrator.terminal);
   await factory.tick('sweep');
   expect(await progress(orchestrator, wp)).toEqual(recorded);
-  expect((await row(orchestrator, request, wp)).delivery).toEqual(delivered.delivery);
+  const restored = await row(orchestrator, request, wp);
+  expect(restored.delivery).toEqual(delivered.delivery);
+
+  const native = await orchestrator.inspect('/api/v1/sympp/herdr/dashboard');
+  const [requestDetail] = native.work_request_details;
+  const full = { ...requestDetail, work_packages: [restored] };
+  expect(parseBoard(native)).toEqual(parseBoard({ ...native, work_request_details: [full] }));
+
+  // Size the actual wire projection at incident scale without running thousands of dispatches.
+  const history = Array.from({ length: 133 }, (_, i) => ({
+    ...requestDetail, work_packages: Array(i < 16 ? 21 : 20).fill(requestDetail.work_packages[0]),
+  }));
+  expect(Buffer.byteLength(JSON.stringify({ ...native, work_request_details: history }))).toBeLessThan(8 * 1024 * 1024);
 });
 
 test('an explicit end closes the worker at its forwarded address when Herdr is reachable', async ({ watched: { factory, provider } }) => {
