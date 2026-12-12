@@ -388,13 +388,13 @@ test('the watcher carries a dispatched package through ready to a recorded merge
   expect(restored.delivery).toEqual(delivered.delivery);
 
   const native = await orchestrator.inspect('/api/v1/sympp/herdr/dashboard');
-  const [detail] = native.work_request_details;
-  const full = { ...detail, work_packages: [restored] };
+  const [requestDetail] = native.work_request_details;
+  const full = { ...requestDetail, work_packages: [restored] };
   expect(parseBoard(native)).toEqual(parseBoard({ ...native, work_request_details: [full] }));
 
   // Size the actual wire projection at incident scale without running thousands of dispatches.
   const history = Array.from({ length: 133 }, (_, i) => ({
-    ...detail, work_packages: Array(i < 16 ? 21 : 20).fill(detail.work_packages[0]),
+    ...requestDetail, work_packages: Array(i < 16 ? 21 : 20).fill(requestDetail.work_packages[0]),
   }));
   expect(Buffer.byteLength(JSON.stringify({ ...native, work_request_details: history }))).toBeLessThan(8 * 1024 * 1024);
 });
