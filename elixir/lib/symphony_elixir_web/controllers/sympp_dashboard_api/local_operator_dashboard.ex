@@ -176,8 +176,7 @@ defmodule SymphonyElixirWeb.SymppDashboardAPI.LocalOperatorDashboard do
        %{
          generated_at: timestamp(DateTime.utc_now(:microsecond)),
          work_request_details: details,
-         cards: Cards.list(repo, context.settings_record.card_retention_days),
-         work_packages: native_active_runs(context, projection_context)
+         cards: Cards.list(repo, context.settings_record.card_retention_days)
        }
        |> Map.put(:runtime, %{offline: OfflineSandbox.enabled?(), repos_root: SymphonyElixir.Config.factory_repos_root()})}
     end
@@ -188,20 +187,6 @@ defmodule SymphonyElixirWeb.SymppDashboardAPI.LocalOperatorDashboard do
       :package_records, live, archive -> Map.merge(live, archive, fn _kind, rows, archived_rows -> Map.merge(rows, archived_rows) end)
       _kind, live, archive -> Map.merge(live, archive)
     end)
-  end
-
-  # Native clients only use the run identity from the package-card projection.
-  # Reuse the loaded run context instead of projecting every card a second time.
-  defp native_active_runs(context, projection_context) do
-    visible = MapSet.new(context.active_work_request_work_package_ids)
-
-    projection_context.work_packages
-    |> Enum.filter(&MapSet.member?(visible, &1.id))
-    |> Enum.map(fn package ->
-      runs = get_in(projection_context, [:work_package_contexts, package.id, :agent_runs]) || []
-      %{id: package.id, active_agent_run: OperationalProjection.latest_active_agent_run(runs)}
-    end)
-    |> Enum.sort_by(& &1.id)
   end
 
   defp native_attention_detail(detail) do
@@ -242,42 +227,58 @@ defmodule SymphonyElixirWeb.SymppDashboardAPI.LocalOperatorDashboard do
         :deployments
       ])
     )
-    |> Map.update!(:work_packages, fn packages ->
-      Enum.map(
-        packages,
-        &Map.take(&1, [
-          :id,
-          :work_package_id,
-          :title,
-          :repo,
-          :repo_display,
-          :sequence,
-          :group,
-          :status,
-          :raw_status,
-          :dispatched_at,
-          :inserted_at,
-          :dispatched_by,
-          :delivery,
-          :board_state,
-          :repo_signal,
-          :pr_signal,
-          :review_signal,
-          :ci_override,
-          :review,
-          :activity_signal,
-          :operational_state,
-          :dependency_signal,
-          :blockers,
-          :session_location,
-          :worker_terminal,
-          :observation_stale,
-          :progress
-        ])
-      )
-    end)
+    |> Map.update!(:work_packages, fn packages -> Enum.map(packages, &native_package/1) end)
     |> Map.update!(:product_tree, &native_product_tree/1)
   end
+
+  @native_review_fields ~w(type mode status round provider_status next_action step current total steps
+                           observation_state observed_at started_at round_started_at round_history)
+
+  # The board includes archived packages too. Send the signals the panel draws
+  # and leave supporting evidence on the per-request detail route.
+  defp native_package(package) do
+    package
+    |> Map.take([
+      :id,
+      :title,
+      :repo,
+      :repo_display,
+      :sequence,
+      :group,
+      :status,
+      :dispatched_at,
+      :inserted_at,
+      :dispatched_by,
+      :repo_signal,
+      :blockers,
+      :session_location,
+      :observation_stale,
+      :progress
+    ])
+    |> Map.merge(%{
+      operational_state: Map.take(package.operational_state, [:key]),
+      delivery: native_fields(package[:delivery], ~w(outcome legacy_status recorded_at)),
+      board_state: native_fields(package[:board_state], ~w(entered_at)),
+      worker_terminal: native_fields(package.worker_terminal, ~w(address state status)),
+      dependency_signal: native_fields(package[:dependency_signal], ~w(unmet_work_package_ids)),
+      activity_signal: native_fields(package[:activity_signal], ~w(observation_state waiting_reason next_actor)),
+      pr_signal: native_pr(package[:pr_signal]),
+      review_signal: native_fields(package[:review_signal], @native_review_fields)
+    })
+    |> Map.reject(fn {_key, value} -> is_nil(value) end)
+  end
+
+  defp native_pr(nil), do: nil
+
+  defp native_pr(pr) do
+    pr
+    |> Map.take(~w(status number url repository checks))
+    |> Map.update("checks", nil, &native_fields(&1, ~w(status changed_at)))
+  end
+
+  # Delivery signals have already passed through Sanitizer.redacted_json/1.
+  defp native_fields(nil, _fields), do: nil
+  defp native_fields(signal, fields), do: Map.take(signal, fields)
 
   @doc false
   @spec native_asks(map()) :: [map()]
@@ -310,9 +311,8 @@ defmodule SymphonyElixirWeb.SymppDashboardAPI.LocalOperatorDashboard do
   defp native_decision_routes(_wait, _base), do: %{}
 
   defp native_product_tree(tree) do
-    tree
-    |> Map.take([:execution_graph])
-    |> Map.update!(:execution_graph, &Map.take(&1, [:effective_edges]))
+    edges = Enum.map(tree.execution_graph.effective_edges, &Map.take(&1, [:prerequisite_work_package_id, :dependent_work_package_id]))
+    %{execution_graph: %{effective_edges: edges}}
   end
 
   defp put_area_path(work_request, context) do
