@@ -11,7 +11,7 @@ MCP calls: its terminal gets no sympp tools.
 
 ## Start
 
-For a dispatched package, read the assignment file in its worktree. Check
+For a dispatched package, read the assignment at the supplied path. Check
 dependencies and use the full contract and applicable
 decisions for the outcome, constraints and required proof, even when the summary
 omits them. If essential context is missing, ask your parent before proceeding
@@ -62,8 +62,6 @@ parts.
   if CI publishes an `Early failure` check, it carries the first failures while the job still runs.
   For other runs, use `gh run watch`.
 - Run one review at a time. If assigned a Review Suite id, start it once with its frozen brief.
-  After a contract change, follow the installed review procedure to update the
-  brief before continuing review.
   To resume an interrupted cycle, run `review.py --id <id> --cd <worktree>`.
   Wait for numbered findings or the next action. Follow the emitted local review
   action. Skip unsolicited status, help, list or continue probes.
