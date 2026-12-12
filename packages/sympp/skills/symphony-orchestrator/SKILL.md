@@ -72,8 +72,16 @@ deletion package is no reason to couple new work to code being retired.
 Give each package a `title` (2–5 words, at most 40 characters), a `goal`,
 and lists of strings for `acceptance_criteria`, `validation_steps` and
 `stop_conditions`. Describe observable behaviour in acceptance and state
-constraints by outcome. Require product doc updates only when product behaviour
-changes. If work must stop for a decision, name the decision to escalate.
+what the worker can decide. Include the substance of applicable decisions and
+constraints, the evidence that proves the outcome and the decision that would
+require a stop. Read the full decision when a summary leaves any of this out.
+Cite each applicable decision ID alongside its substance in acceptance so the
+assignment and frozen review brief include its rationale and scope.
+
+When the human changes lasting intent, include the authorized rule and its
+owning location in each affected contract. Update or remove the rule with the
+behaviour in the same PR when possible, otherwise in the same delivery wave.
+An agreed correction can ship alone. Leave unchanged guidance alone.
 
 - Set `allowed_file_globs` to the owned file globs. Use `forbidden_file_globs`
   for any exclusions. Both take lists of strings.
@@ -181,11 +189,14 @@ and the board confirms eligibility and cleared blockers for that head. Use
 The factory wakes you when a blocker becomes impossible or the WorkRequest goes
 Unresolved.
 
-Check DEV only when acceptance needs the running feature. Track production
+For changed intent, verify the rule at its owning location against the merged
+behaviour. Check DEV only when acceptance needs the running feature. Track production
 rollout separately, outside WorkRequest acceptance, blockers and holds.
 
 For escalations, read the worker's output or PR review ledger and verify the
-finding against the affected code and actual deployment. Choose the smallest
+finding against the decision, affected code and actual deployment. Cite the
+decision and evidence to close a contradiction. If evidence undermines a premise,
+take it to the decision owner before changing course. Choose the smallest
 fix within the contract or record an accepted risk within your authority.
 Run caller commands with the installed Review Suite on the worker's recorded machine
 (`hc exec --on <machine>` when remote). Decide each deadlocked finding:
@@ -246,6 +257,7 @@ reasonably have chosen differently.
 Record calls implied by the request, existing behaviour or an obvious default
 without `flag`. Record other durable calls unflagged too. Implementation
 choices (schema, queries, tests, file layout, tooling, CI) are never flagged.
+These calls stay on the WorkRequest. Only the human changes lasting intent.
 If a call meets the flagging criteria and one option is clearly best, decide,
 flag it and keep going.
 

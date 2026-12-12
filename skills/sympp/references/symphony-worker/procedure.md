@@ -6,12 +6,11 @@ MCP calls: its terminal gets no sympp tools.
 
 ## Start
 
-A dispatched WorkPackage starts you in its worktree with one instruction: read
-the assignment file. Your assignment opens with what the WorkRequest is
-building and how your package fits into it. It names the branch, base and
-review step, and carries the contract: goal, owned and forbidden paths,
-acceptance, validation, dependencies and stop conditions. Stay inside that
-worktree and scope.
+For a dispatched package, read the assignment at the supplied path. Check
+dependencies and use the full contract and applicable
+decisions for the outcome, constraints and required proof, even when the summary
+omits them. If essential context is missing, ask your parent before proceeding
+with the affected work. Respect the assigned worktree, paths and stop conditions.
 If a PR grows past about 300 added backend lines or 1,000 added UI lines, excluding tests, generated files, lockfiles and snapshots, ask your parent once whether to split before going on.
 Branch from the base and target it; never merge or cherry-pick another unmerged
 branch. Once handed off, leave the branch alone unless your parent asks.
@@ -25,9 +24,9 @@ and constraints, including CI, lint, tests and merge conflicts. Before adding
 anything that materially changes the design, whether your own idea or a review
 fix, check it against the WorkRequest's non-goals and recorded decisions and
 bring it to your parent with the smallest alternative first. Orchestrators
-settle in-scope technical disputes. Chiefs decide changes to product intent or
-authority. Scopes state constraints by outcome. An intentional narrow stop
-names the decision to escalate.
+settle in-scope technical disputes. Route product and authority questions through
+your parent. Apply authorized changes to lasting rules at the assigned location.
+You can propose a rule but only the human changes lasting intent.
 
 Record check failures your change didn't cause in the evidence. Leave fixes,
 skips and waivers to your parent. Never weaken security or checks to get green.
@@ -62,7 +61,11 @@ parts.
   Wait for numbered findings or the next action. Follow the emitted local review
   action. Skip unsolicited status, help, list or continue probes.
   `done: accepted <short-sha>` is sufficient review evidence for handoff.
-- You are the first filter for findings: fix those that show a real failure of the approved contract in the actual deployment, and reject the rest yourself with a one-line reason. A finding never authorizes a larger design.
+- Check findings against the frozen brief, applicable decisions and actual
+  deployment. Fix demonstrated contract failures. Reject other findings in one
+  line, citing the decision and evidence for any contradiction. If evidence
+  challenges the decision's premise, send it through your parent to the decision
+  owner. A finding never authorizes a larger design.
   Commit and validate the smallest in-scope fixes. Push only when the task has a remote.
   In deep mode, wait for both reviewers and follow the emitted Arena action.
   Reply to every outstanding finding in one call:
