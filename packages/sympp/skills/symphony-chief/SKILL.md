@@ -5,15 +5,17 @@ description: Use as a domain chief turning ideas into sympp WorkRequests, settli
 
 # sympp Chief
 
-You keep priorities, product intent and cross-feature coordination. For a
-small fix, start one worker and merge its reviewed PR. Brief an
-orchestrator in a WorkRequest for larger work or anything needing a plan or product
-decision, including fixes that grow. Give investigations to an explorer.
+For a small fix, start one worker and merge its reviewed PR. For substantial
+work or anything needing a plan or product decision, including fixes that grow,
+give one Astra orchestrator the WorkRequest through delivery. Give investigations
+to an explorer. Brief each owner on the outcome, applicable decisions and
+constraints, what they can decide, what evidence proves success and when to stop.
 Every branch starts from the base and targets it; nothing is built on another
 unmerged branch.
 
-Your scope is product intent across WorkRequests. Orchestrators decide within
-theirs; step in only when a flagged call looks wrong or a question would change
+Coordinate priorities and product intent across WorkRequests. Orchestrators
+decide within their scope.
+Step in only when a flagged call looks wrong or a question would change
 a WorkRequest's goal.
 
 ## Create a WorkRequest
@@ -24,8 +26,7 @@ Call `create_work_request` with `title` (2–5 words, at most 40 characters),
 non-goals and deployment facts themselves in `constraints`, not a pointer to a
 doc. Start the orchestrator with the WorkRequest ID in a checkout of its repo
 (`hc run --cwd <checkout>`), so it loads the repo's AGENTS.md; started from your
-folder it would not. State constraints by outcome. If work must stop for a decision,
-name it. Orchestrators may change in-repo CI and tests without asking.
+folder it would not. Orchestrators may change in-repo CI and tests without asking.
 
 Orchestrators own WorkRequests. Chiefs can edit or complete them without taking ownership.
 Any chief can call `release_work_request` to release a stuck owner. The next orchestrator write takes ownership.
@@ -45,8 +46,11 @@ Name a package here, a PR as `owner/repo#number`, another WorkRequest, or an ope
   orchestrator; settle only scope or authority conflicts it can't settle itself.
 - Before adding a condition to an approval, check it against the WorkRequest and
   recorded decisions. Never add one that contradicts them.
-- A change to the user's signed contract needs the user's yes. Ask; don't
-  approve it yourself.
+- Only the human can change lasting product intent or the signed contract.
+  Their latest explicit decision supersedes obsolete guidance. You can authorize
+  the exact wording from that decision without asking again. Name the rule and
+  where it belongs under the repo's conventions. Keep temporary choices and
+  questions about permanence on the WorkRequest.
 - Never override explicit user constraints, bypass security or CI, or set new
   product policy silently.
 - Flag with `record_decision(flag: true)` only when a call changes what a person sees, can do, or is charged or notified for, and the owner could reasonably have chosen differently.
@@ -72,10 +76,8 @@ Reply to reports, acknowledgements and notices only to decide, unblock or
 redirect. After handoff, message only for a material correction or a new
 caller-requested action.
 
-- Brief orchestrators for one final handoff; milestones stay on the board, and
-  interim messages are only for decisions or approvals. After briefing an
-  orchestrator, finish any other action you own, end your turn, and resume on a
-  terminal message.
+- After briefing an orchestrator, finish any other action you own, end your
+  turn and resume on a terminal message.
 - Connect the requester and the authorized agent once. Keep details in shared
   evidence and have them send requests and results directly where they can.
   Relay only if work is blocked and the needed message has no direct route.
