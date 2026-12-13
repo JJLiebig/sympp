@@ -125,30 +125,20 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorkPackageDispatch do
   defp mint_review_id("none"), do: nil
   defp mint_review_id(_review_mode), do: "rvw_" <> Base.encode16(:crypto.strong_rand_bytes(8), case: :lower)
 
-  @doc """
-  The redacted assignment a worker reads: package contract, context and prior
-  progress. A product description or engineering scope that only
-  repeats the WorkRequest's or the package's goal is left out.
-  """
+  @doc "The current redacted contract and evidence for the worker and reviewers."
   @spec assignment(module(), WorkPackage.t()) :: {:ok, map()} | {:error, term()}
   def assignment(repo, %WorkPackage{} = work_package) do
-    with {:ok, state} <- PlanningRepository.get_state(repo, work_package.id),
-         {:ok, context} <- WorkRequestPayloads.worker_context(repo, work_package, work_package),
-         {:ok, progress} <- WorkerContext.virtual_file_payload(state, "progress.md"),
-         {:ok, handoff} <- WorkerContext.virtual_file_payload(state, "handoff.md") do
+    with {:ok, artifacts} <- PlanningRepository.list_artifacts(repo, work_package.id),
+         {:ok, context} <- WorkRequestPayloads.worker_context(repo, work_package, work_package) do
       work_package_payload =
         work_package
         |> WorkRequestPayloads.work_package()
-        |> put_distinct("product_description", work_package.product_description, get_in(context, ["parent_work_request", "goal"]))
         |> put_distinct("engineering_scope", work_package.engineering_scope, work_package.goal)
 
       {:ok,
        context
-       |> Map.merge(%{
-         "prior_progress" => progress,
-         "work_package" => work_package_payload,
-         "delivery_context" => handoff
-       })
+       |> Map.put("artifacts", Enum.map(artifacts, &WorkerContext.artifact_payload/1))
+       |> Map.put("work_package", work_package_payload)
        |> Redactor.json_safe()
        |> Redactor.redact_output()}
     end

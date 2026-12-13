@@ -1,5 +1,5 @@
 {
-  "mcp_contract_fingerprint": "ffb2264e64cdc1e4259eb550ecc6ce306e6e29be6477077ecdbf0c4926ce77a6",
+  "mcp_contract_fingerprint": "7dc2583e8c8c047bfa76ed4db9cf262769811ea92e2959b332c941f6d931de1c",
   "tool_sets": {
     "owner_gated_tools": [
       "move_work_request",

@@ -129,7 +129,8 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.ToolCatalog do
       "Move a WorkRequest and its open packages in the source repository to another repository. The owner or a chief can move it. GitHub-confirmed renames keep attached PRs. Resolve source PRs before importing. A move to the current repository changes nothing."
 
   defp description("edit_plan"),
-    do: "Edit a WorkRequest title, description or plan. Returns ordered receipts in applied. See the symphony-orchestrator skill for contract fields."
+    do:
+      "Edit a WorkRequest title, description, constraints or plan. Constraints replace the entire object. Returns ordered receipts in applied. See the symphony-orchestrator skill for contract fields."
 
   defp description("dispatch_work_package"),
     do:

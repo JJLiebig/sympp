@@ -8,9 +8,9 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackageLaunchTest do
     review_id = "rvw_test1234"
     package = %WorkPackage{id: "wp_test", title: "Review instructions", review_id: review_id, review_mode: "fast"}
     worktree = %{worktree_path: "/tmp/review", branch: "worker", base_branch: "integration"}
-    contract = %{"work_package" => %{"goal" => "Keep review concise"}}
+    contract = %{"parent_work_request" => %{}, "work_package" => %{"goal" => "Keep review concise"}}
 
-    assignment = WorkPackageLaunch.render_assignment(package, worktree, contract, [])
+    assignment = WorkPackageLaunch.render_assignment(package, worktree, contract, "/tmp/sympp-assignment.md")
 
     assert assignment =~ "review.py --id #{review_id} --mode fast --cd /tmp/review --review-brief="
     assert assignment =~ "Keep review concise"

@@ -13,20 +13,16 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkPackageLaunch do
   alias SymphonyElixir.SymphonyPlusPlus.MCP.{Config, WorktreeScope}
   alias SymphonyElixir.SymphonyPlusPlus.Ownership.Terminal
   alias SymphonyElixir.SymphonyPlusPlus.Planning.Actor
-  alias SymphonyElixir.SymphonyPlusPlus.Planning.Redactor
   alias SymphonyElixir.SymphonyPlusPlus.Planning.Repository, as: PlanningRepository
   alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.Repository, as: WorkPackageRepository
   alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.Service, as: WorkPackageService
   alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorkPackage
   alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorkPackageDispatch
-  alias SymphonyElixir.SymphonyPlusPlus.WorkRequests.DecisionLogEntry
+  alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorktreePath
   alias SymphonyElixir.SymphonyPlusPlus.WorkRequests.Service, as: WorkRequestService
 
   @agents ["codex", "claude"]
   @assignment_file "sympp-assignment.md"
-  @opening_words 80
-  @decisions_shown 5
-  @decision_chars 200
   @shell_safe ~r/\A[A-Za-z0-9_@%+=:,.\/-]+\z/
 
   @type hand_off :: %{
@@ -48,9 +44,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkPackageLaunch do
           {:ok, hand_off()} | {:error, term()} | {:tool_error, term()} | {:tool_error, String.t(), map()}
   def hand_off(%Config{} = config, %Terminal{} = terminal, %WorkPackage{} = work_package, agent, target_repo_root \\ nil) when agent in @agents do
     with {:ok, worktree} <- prepare_worktree(config, terminal, work_package, target_repo_root),
-         {:ok, assignment} <- WorkPackageDispatch.assignment(config.repo, worktree.work_package),
-         {:ok, decisions} <- WorkRequestService.list_decisions(config.repo, work_package.work_request_id),
-         {:ok, file} <- write_assignment(config.repo, worktree, assignment, decisions) do
+         {:ok, file} <- write_assignment(config.repo, worktree, :dispatch) do
       line = launch_line(work_package, worktree.worktree_path, file, agent)
       {:ok, %{worktree: worktree, assignment_file: file, launch_line: line}}
     end
@@ -114,16 +108,48 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkPackageLaunch do
       {:error, {:worktree_progress_failed, {:storage_failed, Exception.message(error)}}}
   end
 
-  defp write_assignment(repo, worktree, assignment, decisions) do
+  # The plan and its revision have committed. Never report a failed file write
+  # as a rolled-back edit, or publish an intermediate operation from the batch.
+  @spec refresh_assignments(module(), String.t(), [map()]) :: map()
+  def refresh_assignments(repo, request_id, applied) do
+    receipt = %{"applied" => applied}
+    all? = Enum.any?(applied, &(&1["op"] == "update_request"))
+    ids = MapSet.new(applied, &(&1["work_package_id"] || &1["from"]))
+
+    case WorkRequestService.list_work_packages(repo, request_id) do
+      {:ok, packages} ->
+        failed =
+          for package <- packages,
+              package.status in ["dispatched", "ready"],
+              is_binary(package.worktree_path),
+              all? or MapSet.member?(ids, package.id),
+              not refreshed?(repo, package),
+              do: package.id
+
+        if failed == [], do: receipt, else: Map.put(receipt, "assignment_refresh_failed", failed)
+
+      {:error, _reason} ->
+        Map.put(receipt, "assignment_refresh_failed", [request_id])
+    end
+  end
+
+  defp refreshed?(repo, package) do
+    with {:ok, branch} <- WorktreeScope.live_branch(package.worktree_path),
+         worktree = %{work_package: package, worktree_path: package.worktree_path, branch: branch},
+         {:ok, _file} <- write_assignment(repo, worktree, :refresh) do
+      true
+    else
+      _error -> false
+    end
+  end
+
+  defp write_assignment(repo, worktree, action) do
     case git_dir(worktree.worktree_path) do
       {:ok, git_dir} ->
         file = Path.join(git_dir, @assignment_file)
-        package = worktree.work_package
-        contents = render_assignment(package, worktree, assignment, decisions)
-
-        # A move can commit while an existing worktree is being checked.
-        # Publish only while the revision used for the assignment is current.
-        repo.transact(fn -> publish_assignment(repo, package, file, contents) end, mode: :immediate)
+        # Read both contracts under the same lock as publication. Request edits
+        # need not bump the package revision.
+        repo.transact(fn -> publish_assignment(repo, worktree, file, action) end, mode: :immediate)
 
       {:error, reason} ->
         {:error, {:assignment_write_failed, reason}}
@@ -137,19 +163,41 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkPackageLaunch do
         else: {:error, {:storage_failed, message}}
   end
 
-  defp publish_assignment(repo, %WorkPackage{id: id, contract_revision: revision}, file, contents) do
-    case WorkPackageRepository.get(repo, id) do
-      {:ok, %WorkPackage{contract_revision: ^revision}} ->
-        case File.write(file, contents) do
-          :ok -> {:ok, file}
-          {:error, reason} -> {:error, {:assignment_write_failed, reason}}
-        end
+  defp publish_assignment(repo, worktree, file, action) do
+    %{id: id, contract_revision: revision, worktree_path: path} = worktree.work_package
 
-      {:ok, %WorkPackage{}} ->
-        {:error, :stale_contract_revision}
+    with {:ok, %WorkPackage{contract_revision: ^revision, worktree_path: ^path} = package} <- WorkPackageRepository.get(repo, id),
+         true <- action == :dispatch or existing_assignment?(file, path),
+         {:ok, assignment} <- WorkPackageDispatch.assignment(repo, package) do
+      replace_file(file, render_assignment(package, worktree, assignment, file))
+    else
+      {:ok, %WorkPackage{}} -> {:error, :stale_contract_revision}
+      false -> {:error, :missing_assignment}
+      error -> error
+    end
+  end
 
-      error ->
-        error
+  # A checkout can be moved or replaced between dispatch and a later plan edit.
+  # Verify Git's reverse link before replacing another worktree's assignment.
+  defp existing_assignment?(file, path) do
+    with true <- File.regular?(file),
+         {:ok, link} <- File.read(Path.join(Path.dirname(file), "gitdir")) do
+      WorktreePath.same_existing_path?(Path.expand(String.trim(link), Path.dirname(file)), Path.join(path, ".git"))
+    else
+      _missing -> false
+    end
+  end
+
+  defp replace_file(file, contents) do
+    temp = file <> "." <> Base.url_encode64(:crypto.strong_rand_bytes(12))
+
+    with :ok <- File.write(temp, contents, [:exclusive]),
+         :ok <- File.rename(temp, file) do
+      {:ok, file}
+    else
+      {:error, reason} ->
+        File.rm(temp)
+        {:error, {:assignment_write_failed, reason}}
     end
   end
 
@@ -167,103 +215,54 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkPackageLaunch do
   end
 
   @doc false
-  @spec render_assignment(WorkPackage.t(), map(), map(), [DecisionLogEntry.t()]) :: String.t()
-  def render_assignment(%WorkPackage{} = work_package, worktree, assignment, decisions) do
+  @spec render_assignment(WorkPackage.t(), map(), map(), String.t()) :: String.t()
+  def render_assignment(%WorkPackage{} = work_package, worktree, assignment, file) do
+    {request, package} = Map.pop!(assignment, "parent_work_request")
+
     """
-    # WorkPackage #{work_package.id}: #{Redactor.redact_text(work_package.title)}
-
-    #{building(assignment)}
-
-    You are the worker for this sympp WorkPackage. Use the installed `sympp` skill and follow
-    `references/symphony-worker/procedure.md` in it.
-
-    - Work only in `#{worktree.worktree_path}`, on branch `#{worktree.branch}`, targeting `#{worktree.base_branch}`.
-    - Keep the PR small and within the contract. Branch from `#{worktree.base_branch}`; never merge or cherry-pick
-      another unmerged branch. Once handed off, leave the branch alone unless your parent asks.
-    - `main` moving never blocks work. Leave a ready branch alone until merge; merge `main` in or rebase only to
-      fix a conflict. If the PR's own diff is unchanged after that, its review still counts. If it changed, review
-      only what changed. Never restart a whole review because `main` moved.
-    #{review_step(work_package, worktree.worktree_path, assignment)}
-    - Make no sympp MCP calls. Message only your parent terminal: one final handoff with the PR URL,
-      seven-character head SHA, check and review results, and remaining risks, plus questions or blockers.
-      Never message any other chief or orchestrator, and never send status or acknowledgements. Keep messages short.
-    - Follow the worker procedure's decision and escalation rules. Never print or store secrets.
-
-    #{delivery_decisions(work_package, decisions)}
-
-    ## Assignment
+    ## WorkRequest
 
     ```toon
-    #{WorkerContext.encode_tool_payload(assignment)}
+    #{WorkerContext.encode_tool_payload(request)}
     ```
+
+    ## WorkPackage
+
+    ```toon
+    #{WorkerContext.encode_tool_payload(package)}
+    ```
+
+    Use the installed `sympp` skill and follow `references/symphony-worker/procedure.md`.
+    Work only in `#{worktree.worktree_path}` on `#{worktree.branch}`, targeting `#{work_package.base_branch}`.
+    Make no sympp MCP calls. Message only your parent for decisions, blockers and one final
+    handoff with the PR URL, seven-character head SHA, checks, review and remaining risks.
+    Never print or store secrets.
+
+    Review mode: `#{work_package.review_mode}`.
+    #{review_step(work_package, worktree.worktree_path, file)}
     """
   end
 
-  # What the WorkRequest is building, in its title and the opening paragraph of
-  # its description, and where the package sits in its plan. Both come from the
-  # redacted assignment.
-  defp building(assignment) do
-    parent = assignment["parent_work_request"] || %{}
-    group = get_in(assignment, ["work_package", "group"])
-    summary = [heading(parent["title"]), opening(parent["goal"])] |> Enum.reject(&(&1 == "")) |> Enum.join(" ")
-    placement = if is_binary(group), do: "This package is in #{group}.", else: ""
-
-    ["## What we're building", summary, placement]
-    |> Enum.reject(&(&1 == ""))
-    |> Enum.join("\n\n")
-  end
-
-  defp heading(title) when is_binary(title), do: if(String.trim(title) == "", do: "", else: "**#{String.trim(title)}.**")
-  defp heading(_title), do: ""
-
-  defp opening(text) when is_binary(text) do
-    paragraph = text |> String.trim() |> String.split(~r/\n\s*\n/, parts: 2) |> hd()
-    words = String.split(paragraph)
-    if length(words) > @opening_words, do: Enum.join(Enum.take(words, @opening_words), " ") <> "…", else: Enum.join(words, " ")
-  end
-
-  defp opening(_text), do: ""
-
-  # The review mode and the newest WorkRequest decisions, each cut short.
-  defp delivery_decisions(%WorkPackage{review_mode: mode}, decisions) do
-    shown = decisions |> Enum.take(-@decisions_shown) |> Enum.reverse()
-    older = length(decisions) - length(shown)
-
-    lines =
-      ["- Review mode: `#{mode}`."] ++
-        Enum.map(shown, &"- `#{&1.id}`: #{clip(&1.decision)}") ++
-        if(older > 0, do: ["- #{older} older #{if older == 1, do: "decision is", else: "decisions are"} not shown."], else: [])
-
-    pointer = if decisions == [], do: [], else: ["Your parent can read any decision in full with `read_work_request` (`view: \"decision\"`, `decision_id`)."]
-
-    Enum.join(["## Delivery decisions", Enum.join(lines, "\n")] ++ pointer, "\n\n")
-  end
-
-  defp clip(text) do
-    text = text |> Redactor.redact_text() |> String.split() |> Enum.join(" ")
-    if String.length(text) > @decision_chars, do: String.slice(text, 0, @decision_chars) <> "…", else: text
-  end
-
-  defp review_step(%WorkPackage{review_mode: "none"}, _worktree_path, _assignment),
+  defp review_step(%WorkPackage{review_mode: "none"}, _worktree_path, _file),
     do: "- No new factory-assigned Review Suite review. Preserve review obligations in the current contract and any existing review cycle."
 
-  defp review_step(%WorkPackage{review_mode: review_mode, review_id: review_id}, worktree_path, assignment) do
+  defp review_step(%WorkPackage{review_mode: review_mode, review_id: review_id}, worktree_path, file) do
     mode = WorkPackage.review_suite_mode(review_mode)
+    brief = "Read the current WorkRequest and WorkPackage in #{file} before reviewing the diff."
 
     """
     - Review with Review Suite (`review.py` from the installed review-suite skill) under the id sympp
-      minted for this package. For initial creation, pass the current contract as the frozen review brief:
+      minted for this package:
 
       ```sh
-      review.py --id #{review_id} --mode #{mode} --cd #{shell_arg(worktree_path)} --review-brief=#{shell_arg(WorkerContext.encode_tool_payload(assignment))}
+      review.py --id #{review_id} --mode #{mode} --cd #{shell_arg(worktree_path)} --review-brief=#{shell_arg(brief)}
       ```
 
       Wait for numbered findings or the next local review action. Never start it again while it runs.
       `done: accepted <short-sha>` for the current head completes the local review.
       After committing fixes, reply to all findings in one call:
       `review.py reply --id #{review_id} '[[[1,3],"fixed","abc1234","how"],[2,"rejected","why"]]'`.
-      Follow the worker procedure for validation flags and caller decisions. For a
-      contract change, follow the installed review procedure to update the frozen brief.\
+      Follow the worker procedure for validation flags and caller decisions.\
     """
   end
 

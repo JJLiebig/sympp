@@ -25,9 +25,8 @@ test('dispatch prepares and replays a scoped checkout at the current remote base
   const factory = processes.factory();
   const client = await factory.client();
   const wp = await workPackage(client, repo.origin, 'feature/owned');
-  // The assignment carries prior progress beyond the virtual document's 100-row cap.
-  for (let index = 1; index <= 101; index++) await client.call('set_blocker', {
-    work_package_id: wp, target: unknownRequest('prior'), active: true, summary: `Prior evidence ${index}`,
+  await client.call('set_blocker', {
+    work_package_id: wp, target: unknownRequest('prior'), active: true, summary: 'Superseded delivery terms',
   });
   const args = { work_package_id: wp, review_mode: 'fast', target_repo_root: repo.checkout };
   const refused = await client.call('dispatch_work_package', { ...args, target_repo_root: foreign.checkout });
@@ -48,7 +47,7 @@ test('dispatch prepares and replays a scoped checkout at the current remote base
   expect(await git(root, path, 'status', '--porcelain')).toBe('');
   const assignment = await readFile(file, 'utf8');
   expect(assignment).toContain(`--id ${reviewId} --mode fast --cd ${path}`);
-  for (const text of ['Prior evidence 1\n', 'Prior evidence 101', 'src/**', 'The agreed behavior is available.', 'Make no sympp MCP calls']) expect(assignment).toContain(text.trim());
+  for (const text of ['src/**', 'The agreed behavior is available.', 'Make no sympp MCP calls']) expect(assignment).toContain(text.trim());
 
   // Agents that read only the text content still see the whole launch line.
   expect((await client.tool('dispatch_work_package', args)).result.content[0].text).toContain(JSON.stringify(dispatched.launch_line));
@@ -64,11 +63,14 @@ test('dispatch prepares and replays a scoped checkout at the current remote base
   for (const text of ['Oldest decision stays out of the assignment.', `Review every package with deep mode. ${'Long rationale. '.repeat(20)}Tail beyond the cut.`, 'Decision 3.', 'Decision 4.', 'Decision 5.', 'Decision 6.']) {
     decided.push((await client.call('record_decision', { work_request_id: request, decision: text, rationale: 'Agreed with the operator.', scope_impact: 'Delivery only.' })).decision_log_entry.id);
   }
+  await client.call('edit_plan', { ops: [{ op: 'update_package', work_package_id: wp, expected_revision: 1,
+    patch: { acceptance_criteria: [`Apply ${decided[1]}`] } }] });
   const defaulted = await client.call('dispatch_work_package', { ...args, review_mode: undefined });
   expect([defaulted.replay, defaulted.worktree.path, defaulted.work_package.review_mode]).toEqual([true, path, 'deep']);
   const delivery = await readFile(defaulted.assignment_file, 'utf8');
-  for (const text of ['Review mode: `deep`.', `\`${decided[5]}\`: Decision 6.`, `\`${decided[1]}\`: Review every package with deep mode.`, '1 older decision is not shown.', '`read_work_request` (`view: "decision"`']) expect(delivery).toContain(text);
-  for (const text of ['Tail beyond the cut.', decided[0]]) expect(delivery).not.toContain(text);
+  for (const text of ['Review mode: `deep`.', 'Tail beyond the cut.', 'Agreed with the operator.', 'Delivery only.']) expect(delivery).toContain(text);
+  for (const id of decided.filter(id => id !== decided[1])) expect(delivery).not.toContain(id);
+  expect(delivery).not.toContain('Superseded delivery terms');
   // An explicit mode still wins over the default.
   const explicit = await client.call('dispatch_work_package', args);
   expect(explicit.work_package.review_mode).toBe('fast');

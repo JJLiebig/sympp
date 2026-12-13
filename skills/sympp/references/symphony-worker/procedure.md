@@ -56,16 +56,19 @@ parts.
   otherwise on CI. For a PR, wait with `gh pr checks --watch --fail-fast --interval 120`;
   if CI publishes an `Early failure` check, it carries the first failures while the job still runs.
   For other runs, use `gh run watch`.
-- Run one review at a time. If assigned a Review Suite id, start it once with its frozen brief.
+- Run one review at a time. If assigned a Review Suite id, start it once with the
+  assignment's command. It points to the current WorkRequest and WorkPackage in the
+  assignment, so don't copy them into a brief or restart the review when they change.
   To resume an interrupted cycle, run `review.py --id <id> --cd <worktree>`.
   Wait for numbered findings or the next action. Follow the emitted local review
   action. Skip unsolicited status, help, list or continue probes.
   `done: accepted <short-sha>` is sufficient review evidence for handoff.
-- Check findings against the frozen brief, applicable decisions and actual
-  deployment. Fix demonstrated contract failures. Reject other findings in one
-  line, citing the decision and evidence for any contradiction. If evidence
-  challenges the decision's premise, send it through your parent to the decision
-  owner. A finding never authorizes a larger design.
+- Check findings against the current WorkRequest and WorkPackage in the
+  assignment, applicable decisions and actual deployment. Fix demonstrated
+  contract failures. Reject other findings in one line, citing the decision and
+  evidence for any contradiction. If evidence challenges the decision's premise,
+  send it through your parent to the decision owner. A finding never authorizes a
+  larger design.
   Commit and validate the smallest in-scope fixes. Push only when the task has a remote.
   In deep mode, wait for both reviewers and follow the emitted Arena action.
   Reply to every outstanding finding in one call:

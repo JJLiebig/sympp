@@ -198,8 +198,11 @@ after the prerequisite eventually delivers.
 package's factory worktree, writes the worker's assignment file under that
 worktree's git dir, mints a Review Suite id (none for mode `none`) and returns a
 ready `hc run` launch line labelled `sympp.role=worker`. The assignment file
-shows the effective review mode and the WorkRequest's newest recorded decisions,
-each shortened. Dispatching a `dispatched` or `ready` package again reuses its
+shows the package's effective review mode and applicable
+decisions, and review reads the same file. In `edit_plan`, `update_request`
+accepts a replacement `constraints` object and refreshes existing active
+assignments, while package edits refresh only affected assignments.
+Dispatching a `dispatched` or `ready` package again reuses its
 worktree, and a `ready` package returns to `dispatched` and must requalify. With
 the same review mode it keeps the review id. With a different mode it stores the
 new mode and mints a fresh review id (none for mode `none`), because Review

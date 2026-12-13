@@ -23,11 +23,11 @@ Setting `base_branch` when moving a WorkRequest updates the base for the request
 and any moved WorkPackage that uses the previous base and has no prepared worktree
 or attached PR.
 
-Dispatch refreshes preserve an existing worker: message it to re-read the assignment.
+Plan edits automatically refresh affected existing assignments without manual
+re-dispatch. Review reads the current WorkRequest and WorkPackage through a
+stable path.
 Launch lines omit `--on` for the factory's Herdr machine name, which is also the
-dispatch default. Run that local form on the factory host. Initial Review Suite
-commands include the current contract as the frozen brief. Resuming a cycle
-preserves its existing brief and review obligations.
+dispatch default. Run that local form on the factory host.
 
 Finished goals archive by default after 3 days (72 hours), on the next retention pass.
 The existing integer-day setting remains configurable; normal ledger migrations

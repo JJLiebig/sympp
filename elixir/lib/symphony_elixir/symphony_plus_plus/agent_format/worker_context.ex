@@ -3,10 +3,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.AgentFormat.WorkerContext do
 
   alias SymphonyElixir.SymphonyPlusPlus.AgentFormat.Toon
   alias SymphonyElixir.SymphonyPlusPlus.Planning.Artifact
-  alias SymphonyElixir.SymphonyPlusPlus.Planning.ProgressEvent
   alias SymphonyElixir.SymphonyPlusPlus.Planning.Redactor
-  alias SymphonyElixir.SymphonyPlusPlus.Planning.State
-  alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorkPackage
 
   @redacted "[REDACTED]"
   @payload_key_limit 20
@@ -62,73 +59,8 @@ defmodule SymphonyElixir.SymphonyPlusPlus.AgentFormat.WorkerContext do
     |> encode_agent_payload()
   end
 
-  @doc "A package's progress or handoff for its assignment file."
-  @spec virtual_file_payload(State.t(), String.t()) :: {:ok, map()} | {:error, :unknown_virtual_file}
-  def virtual_file_payload(%State{} = state, "progress.md") do
-    payload =
-      state
-      |> base_payload("progress.md")
-      |> Map.put("progress_events", Enum.map(state.progress_events, &progress_event_payload/1))
-      |> Map.put("omitted", %{"progress_events" => state.progress_events_omitted_count || 0})
-      |> put_continuation(state.progress_events, state.progress_events_omitted_count)
-
-    {:ok, payload}
-  end
-
-  def virtual_file_payload(%State{} = state, "handoff.md") do
-    payload =
-      state
-      |> base_payload("handoff.md")
-      |> Map.put("acceptance", Enum.map(state.work_package.acceptance_criteria || [], &Redactor.redact_text/1))
-      |> Map.put("latest_progress", state.progress_events |> Enum.take(-3) |> Enum.map(&progress_summary_payload/1))
-      |> Map.put("artifacts", Enum.map(state.artifacts, &artifact_payload/1))
-      |> Map.put("omitted", %{
-        "progress_events" => state.progress_events_omitted_count || 0,
-        "artifacts" => state.artifacts_omitted_count || 0
-      })
-      |> put_continuation(state.artifacts, state.artifacts_omitted_count)
-
-    {:ok, payload}
-  end
-
-  def virtual_file_payload(%State{}, _file_name), do: {:error, :unknown_virtual_file}
-
-  defp base_payload(%State{work_package: %WorkPackage{} = work_package}, file_name) do
-    %{
-      "file" => file_name,
-      "work_package_id" => work_package.id,
-      "title" => Redactor.redact_text(work_package.title),
-      "status" => work_package.status
-    }
-  end
-
-  defp progress_event_payload(%ProgressEvent{} = event) do
-    %{
-      "id" => event.id,
-      "sequence" => event.sequence,
-      "idempotency_key" => idempotency_identity(event.idempotency_key),
-      "summary" => Redactor.redact_text(event.summary),
-      "status" => Redactor.redact_text(event.status),
-      "body" => Redactor.redact_text(event.body),
-      "actor_id" => Redactor.redact_text(event.actor_id),
-      "actor_type" => Redactor.redact_text(event.actor_type),
-      "created_at" => timestamp(event.created_at),
-      "payload" => progress_payload(event.payload || %{})
-    }
-  end
-
-  defp progress_summary_payload(%ProgressEvent{} = event) do
-    %{
-      "id" => event.id,
-      "sequence" => event.sequence,
-      "idempotency_key" => idempotency_identity(event.idempotency_key),
-      "summary" => Redactor.redact_text(event.summary),
-      "status" => Redactor.redact_text(event.status),
-      "created_at" => timestamp(event.created_at)
-    }
-  end
-
-  defp artifact_payload(%Artifact{} = artifact) do
+  @spec artifact_payload(Artifact.t()) :: map()
+  def artifact_payload(%Artifact{} = artifact) do
     %{
       "id" => artifact.id,
       "sequence" => artifact.sequence,
@@ -138,54 +70,6 @@ defmodule SymphonyElixir.SymphonyPlusPlus.AgentFormat.WorkerContext do
       "uri" => Redactor.redact_text(artifact.uri),
       "metadata" => payload_overview(artifact.metadata || %{})
     }
-  end
-
-  # Generated keys contain encoded payloads; fingerprint them without changing replay identity.
-  defp idempotency_identity(key) when is_binary(key) do
-    if String.contains?(key, ["mcp:", "operator:"]) do
-      "sha256:" <> Base.encode16(:crypto.hash(:sha256, key), case: :lower)
-    else
-      Redactor.redact_text(key)
-    end
-  end
-
-  defp idempotency_identity(nil), do: nil
-
-  defp put_continuation(payload, [first | _rest], omitted) when is_integer(omitted) and omitted > 0,
-    do: Map.put(payload, "next_before_sequence", first.sequence)
-
-  defp put_continuation(payload, _rows, _omitted), do: Map.put(payload, "next_before_sequence", nil)
-
-  # Only these existing observation fields are recoverable; arbitrary payloads stay summarized.
-  defp progress_payload(%{} = payload) do
-    fields =
-      case payload["type"] do
-        "branch" -> ~w(type source_tool branch head_sha)
-        "pr" -> ~w(type source_tool url repository number branch base_branch base_sha head_sha observed_at merged_at merge_commit_sha provider_reference)
-        _other -> ~w(head_sha)
-      end
-
-    observation = scalar_fields(payload, fields)
-
-    observation = if payload["type"] == "pr", do: pr_observation_states(payload, observation), else: observation
-    payload_overview(payload) |> Map.put("observation", agent_safe(observation))
-  end
-
-  defp progress_payload(payload), do: payload_overview(payload)
-
-  defp pr_observation_states(payload, observation) do
-    Enum.reduce(~w(check_summary review_state merge_state), observation, fn field, result ->
-      case payload[field] do
-        %{} = value -> Map.put(result, field, scalar_fields(value, ~w(status state conclusion decision merged draft mergeable mergeable_state)))
-        _other -> result
-      end
-    end)
-  end
-
-  defp scalar_fields(payload, fields) do
-    payload
-    |> Map.take(fields)
-    |> Map.filter(fn {_key, value} -> is_binary(value) or is_number(value) or is_boolean(value) or is_nil(value) end)
   end
 
   defp tool_agent_payload(%{"progress_event" => %{} = event} = payload) do
@@ -257,9 +141,6 @@ defmodule SymphonyElixir.SymphonyPlusPlus.AgentFormat.WorkerContext do
     ArgumentError ->
       Toon.encode(%{"format" => "compact_json_fallback", "json" => Jason.encode!(payload)})
   end
-
-  defp timestamp(%DateTime{} = timestamp), do: DateTime.to_iso8601(timestamp)
-  defp timestamp(nil), do: nil
 
   defp camel_to_snake(key) do
     key

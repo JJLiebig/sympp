@@ -310,6 +310,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.ToolCatalog.InputSchemas do
     schema(
       %{
         "op" => %{"const" => "update_request"},
+        "constraints" => object_schema(),
         "title" => task_title_schema(),
         "description" => markdown_string_schema("WorkRequest human-facing description in Markdown.")
       },
