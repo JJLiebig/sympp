@@ -67,7 +67,10 @@ test('plan edits are atomic, dispatch respects the effective graph and failed ha
   await orchestrator.reject('edit_plan', { ops: [correction, ...edit('Lost update').ops] }, 'revision_conflict');
   expect(await readFile(recovered.assignment_file, 'utf8')).toBe(assignment);
 
+  // Git detaches HEAD during conflict resolution. The same pointer must still work.
+  await git(root, recovered.worktree.path, 'checkout', '--detach');
   await orchestrator.call('edit_plan', { ops: [correction] });
+  await git(root, recovered.worktree.path, 'checkout', 'feat/client');
   for (const file of [recovered.assignment_file, other.assignment_file]) {
     const current = await readFile(file, 'utf8');
     for (const text of ['## WorkRequest', 'Corrected request', 'Current outcome', 'Current constraint', '## WorkPackage']) expect(current).toContain(text);
@@ -80,6 +83,12 @@ test('plan edits are atomic, dispatch respects the effective graph and failed ha
   expect(revised).not.toContain(secondary.goal);
   expect(revised).toContain(command);
   expect((await stat(other.assignment_file, { bigint: true })).ctimeNs).toBe(siblingBefore.ctimeNs);
+
+  await orchestrator.call('edit_plan', { ops: [{ op: 'set_dependency', from: sibling, to: client }] });
+  await orchestrator.call('edit_plan', { ops: [{ op: 'update_package', work_package_id: client, expected_revision: 3, patch: { title: 'Updated client' } }] });
+  const dependent = await readFile(other.assignment_file, 'utf8');
+  expect(dependent).toContain(client);
+  expect(dependent).not.toContain('Refined client scope');
 
   await orchestrator.call('edit_plan', { ops: [{ op: 'remove_dependency', from: api, to: client }] });
   expect((await orchestrator.call('dispatch_work_package', { work_package_id: api })).error.expected_repo).toBe('example/service');

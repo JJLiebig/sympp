@@ -313,7 +313,6 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkRequestPayloads do
   defp worker_dependency(%WorkPackage{} = work_package) do
     %{
       "id" => work_package.id,
-      "title" => Redactor.redact_text(work_package.title),
       "status" => work_package.status
     }
   end

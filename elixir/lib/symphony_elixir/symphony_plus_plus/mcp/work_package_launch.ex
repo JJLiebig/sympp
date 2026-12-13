@@ -134,13 +134,16 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkPackageLaunch do
   end
 
   defp refreshed?(repo, package) do
-    with {:ok, branch} <- WorktreeScope.live_branch(package.worktree_path),
-         worktree = %{work_package: package, worktree_path: package.worktree_path, branch: branch},
-         {:ok, _file} <- write_assignment(repo, worktree, :refresh) do
-      true
-    else
-      _error -> false
-    end
+    # Conflict rebases temporarily detach HEAD. The git-dir backlink, not
+    # the branch currently checked out, identifies the assignment.
+    branch =
+      case WorktreeScope.live_branch(package.worktree_path) do
+        {:ok, branch} -> branch
+        {:error, _reason} -> nil
+      end
+
+    worktree = %{work_package: package, worktree_path: package.worktree_path, branch: branch}
+    match?({:ok, _file}, write_assignment(repo, worktree, :refresh))
   end
 
   defp write_assignment(repo, worktree, action) do
@@ -217,6 +220,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkPackageLaunch do
   @doc false
   @spec render_assignment(WorkPackage.t(), map(), map(), String.t()) :: String.t()
   def render_assignment(%WorkPackage{} = work_package, worktree, assignment, file) do
+    branch = if worktree.branch, do: "`#{worktree.branch}`", else: "the assigned branch"
     {request, package} = Map.pop!(assignment, "parent_work_request")
 
     """
@@ -233,7 +237,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkPackageLaunch do
     ```
 
     Use the installed `sympp` skill and follow `references/symphony-worker/procedure.md`.
-    Work only in `#{worktree.worktree_path}` on `#{worktree.branch}`, targeting `#{work_package.base_branch}`.
+    Work only in `#{worktree.worktree_path}` on #{branch}, targeting `#{work_package.base_branch}`.
     Make no sympp MCP calls. Message only your parent for decisions, blockers and one final
     handoff with the PR URL, seven-character head SHA, checks, review and remaining risks.
     Never print or store secrets.
