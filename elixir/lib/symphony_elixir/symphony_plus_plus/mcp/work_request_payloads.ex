@@ -30,7 +30,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkRequestPayloads do
          {:ok, selected_decisions} <-
            selected_worker_decisions(
              repo,
-             work_request.id,
+             work_request,
              execution_graph.effective_edges,
              tree.dependency_edges,
              context_anchor,
@@ -61,7 +61,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkRequestPayloads do
     end
   end
 
-  defp selected_worker_decisions(repo, work_request_id, effective_edges, dependency_edges, context_anchor, work_package) do
+  defp selected_worker_decisions(repo, work_request, effective_edges, dependency_edges, context_anchor, work_package) do
     dependency_ids =
       effective_edges
       |> Enum.filter(&(&1.dependent_work_package_id == context_anchor.id))
@@ -75,22 +75,23 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkRequestPayloads do
       |> Enum.filter(&is_binary/1)
       |> MapSet.new()
 
-    with {:ok, decisions} <- WorkRequestService.list_decisions(repo, work_request_id) do
+    with {:ok, decisions} <- WorkRequestService.list_decisions(repo, work_request.id) do
       selected =
         Enum.filter(decisions, fn decision ->
           MapSet.member?(dependency_decision_ids, decision.id) or
-            work_package_references_decision?(work_package, decision.id)
+            references_decision?(work_request, work_package, decision.id)
         end)
 
       {:ok, Enum.map(selected, &worker_decision/1)}
     end
   end
 
-  defp work_package_references_decision?(%WorkPackage{} = work_package, decision_id) do
+  defp references_decision?(work_request, work_package, decision_id) do
     [
       work_package.title,
       work_package.goal,
-      work_package.product_description,
+      work_request.human_description,
+      work_request.constraints,
       work_package.engineering_scope,
       work_package.acceptance_criteria,
       work_package.validation_steps,
@@ -312,7 +313,6 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkRequestPayloads do
   defp worker_dependency(%WorkPackage{} = work_package) do
     %{
       "id" => work_package.id,
-      "title" => Redactor.redact_text(work_package.title),
       "status" => work_package.status
     }
   end

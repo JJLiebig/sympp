@@ -76,7 +76,7 @@ what the worker can decide. Include the substance of applicable decisions and
 constraints, the evidence that proves the outcome and the decision that would
 require a stop. Read the full decision when a summary leaves any of this out.
 Cite each applicable decision ID alongside its substance in acceptance so the
-assignment and frozen review brief include its rationale and scope.
+assignment and review include its rationale and scope.
 
 When the human changes lasting intent, include the authorized rule and its
 owning location in each affected contract. Update or remove the rule with the
@@ -94,9 +94,13 @@ An agreed correction can ship alone. Leave unchanged guidance alone.
 - To specify a contract review requirement, use `review` with a string
   `type` and optional `args` object containing non-secret provider arguments.
 
+Keep the brief current. Replace superseded guidance in the WorkRequest and
+affected packages. Keep only constraints the user set or delivery requires.
 `edit_plan(work_request_id, ops)` applies its ops atomically:
 
-- `update_request` takes a new `title` and/or `description` for the WorkRequest.
+- `update_request` takes a new `title`, `description` and/or `constraints` for the
+  WorkRequest. The `constraints` object replaces the current one, so include every
+  constraint that still applies. Changes refresh affected existing assignments.
   Omitted fields and existing package contracts stay unchanged.
 - `add_package` takes the contract fields directly. An optional `key` lets
   later ops in this call refer to it. `depends_on` takes IDs or earlier keys.
@@ -146,11 +150,10 @@ concurrency or billing, `fast` for low-risk changes, `normal` otherwise, and
 `claude`.
 
 Apply each recorded delivery decision to every package it covers, including
-packages already in flight. Dispatch again after a contract edit, to change an
-in-flight package's `review_mode`, or when a ready package needs more work.
-Re-dispatching reuses the worktree and writes a fresh assignment; a changed
-`review_mode` also starts a fresh review. Ask a running worker to reread it
-once. If the handoff fails, fix the `error` and retry.
+packages already in flight. Package edits refresh the affected assignment.
+Dispatch again to change an in-flight package's `review_mode` or when a ready
+package needs more work. Re-dispatching reuses the worktree. A changed
+`review_mode` starts a fresh review. If the handoff fails, fix the `error` and retry.
 
 ## Deliver
 

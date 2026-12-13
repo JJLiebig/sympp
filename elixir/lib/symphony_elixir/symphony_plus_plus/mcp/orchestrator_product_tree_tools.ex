@@ -17,6 +17,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorProductTreeTools do
     Config,
     ErrorDetails,
     ToolResult,
+    WorkPackageLaunch,
     WorkRequestScope
   }
 
@@ -84,7 +85,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorProductTreeTools do
              WorkRequestService.edit_plan(config.repo, work_request_id, ops, created_by)
            end) do
       WorkRequestService.notify_plan_changed()
-      {:ok, ToolResult.receipt_result(%{"applied" => applied})}
+      {:ok, ToolResult.receipt_result(WorkPackageLaunch.refresh_assignments(config.repo, work_request_id, applied))}
     else
       {:tool_error, reason} -> invalid_params_error(tool, reason)
       {:error, :not_found} -> not_found_error(tool)

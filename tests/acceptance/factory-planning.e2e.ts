@@ -2,7 +2,7 @@ import { expect } from 'e2e';
 import { execFile } from 'node:child_process';
 import { join, delimiter } from 'node:path';
 import { promisify } from 'node:util';
-import { readFile, writeFile } from 'node:fs/promises';
+import { readFile, stat, writeFile } from 'node:fs/promises';
 import { contract } from '../support/factory.js';
 import { head, pr, prUrl, test } from '../support/delivery.js';
 import { git, repository, githubOrigin } from '../support/worktree-git.js';
@@ -12,6 +12,7 @@ test('plan edits are atomic, dispatch respects the effective graph and failed ha
   await githubOrigin(root, repo, 'example/client');
   const orchestrator = await factory.client();
   const id = await orchestrator.request('Cross-repository rollout', 'main');
+  await orchestrator.call('edit_plan', { ops: [{ op: 'update_request', description: 'Original outcome', constraints: { old: 'Original constraint' } }] });
   const secondary = contract('Client implementation', {
     repo: 'example/client', base_branch: 'beta', branch_pattern: 'feat/client',
     goal: "Preserve the operator's $draft and `quoted` input.",
@@ -53,10 +54,41 @@ test('plan edits are atomic, dispatch respects the effective graph and failed ha
   // Run the assignment's real shell quoting against a harmless argv recorder.
   await writeFile(join(root, 'review.py'), '#!/usr/bin/env node\nconsole.log(JSON.stringify(process.argv.slice(2)));\n', { mode: 0o755 });
   const assignment = await readFile(recovered.assignment_file, 'utf8');
-  const brief = assignment.match(/```toon\n([\s\S]*?)\n```/)![1];
+  const brief = `Read the current WorkRequest and WorkPackage in ${recovered.assignment_file} before reviewing the diff.`;
+  expect(assignment).toContain(secondary.goal);
   const command = assignment.match(/```sh\n([\s\S]*?)\n\s*```/)![1];
   const { stdout } = await promisify(execFile)('sh', ['-c', command], { env: { PATH: `${root}${delimiter}${process.env.PATH}` } });
   expect(JSON.parse(stdout)).toEqual(['--id', recovered.work_package.review_id, '--mode', 'fast', '--cd', recovered.worktree.path, `--review-brief=${brief}`]);
+
+  const [sibling] = await orchestrator.addPackages([{ ...secondary, branch_pattern: 'feat/sibling' }]);
+  const other = await orchestrator.call('dispatch_work_package', { ...args, work_package_id: sibling, target_repo_root: repo.checkout });
+  const correction = { op: 'update_request', title: 'Corrected request', description: 'Current outcome',
+    constraints: { rule: 'Current constraint', password: 'private fixture value' } };
+  await orchestrator.reject('edit_plan', { ops: [correction, ...edit('Lost update').ops] }, 'revision_conflict');
+  expect(await readFile(recovered.assignment_file, 'utf8')).toBe(assignment);
+
+  // Git detaches HEAD during conflict resolution. The same pointer must still work.
+  await git(root, recovered.worktree.path, 'checkout', '--detach');
+  await orchestrator.call('edit_plan', { ops: [correction] });
+  await git(root, recovered.worktree.path, 'checkout', 'feat/client');
+  for (const file of [recovered.assignment_file, other.assignment_file]) {
+    const current = await readFile(file, 'utf8');
+    for (const text of ['## WorkRequest', 'Corrected request', 'Current outcome', 'Current constraint', '## WorkPackage']) expect(current).toContain(text);
+    for (const text of ['Original outcome', 'Original constraint', 'private fixture value']) expect(current).not.toContain(text);
+  }
+  const siblingBefore = await stat(other.assignment_file, { bigint: true });
+  await orchestrator.call('edit_plan', { ops: [{ op: 'update_package', work_package_id: client, expected_revision: 2, patch: { goal: 'Revised client scope' } }] });
+  const revised = await readFile(recovered.assignment_file, 'utf8');
+  expect(revised).toContain('Revised client scope');
+  expect(revised).not.toContain(secondary.goal);
+  expect(revised).toContain(command);
+  expect((await stat(other.assignment_file, { bigint: true })).ctimeNs).toBe(siblingBefore.ctimeNs);
+
+  await orchestrator.call('edit_plan', { ops: [{ op: 'set_dependency', from: sibling, to: client }] });
+  await orchestrator.call('edit_plan', { ops: [{ op: 'update_package', work_package_id: client, expected_revision: 3, patch: { title: 'Updated client' } }] });
+  const dependent = await readFile(other.assignment_file, 'utf8');
+  expect(dependent).toContain(client);
+  expect(dependent).not.toContain('Refined client scope');
 
   await orchestrator.call('edit_plan', { ops: [{ op: 'remove_dependency', from: api, to: client }] });
   expect((await orchestrator.call('dispatch_work_package', { work_package_id: api })).error.expected_repo).toBe('example/service');

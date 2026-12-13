@@ -6,7 +6,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.PlanEdit do
 
   Operations, each a map with an `"op"` key:
 
-    * `update_request` - changes the WorkRequest title and/or description;
+    * `update_request` - changes the WorkRequest title, description or constraints;
     * `add_package` - a new planned package: its contract, an optional `group`
       path, optional `depends_on` package references and an optional `key` that
       later operations in the same edit can use as a reference;
@@ -133,7 +133,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.PlanEdit do
   defp apply_op(%{"op" => "update_request"} = op, context) do
     attrs =
       op
-      |> Map.take(["title", "description"])
+      |> Map.take(["title", "description", "constraints"])
       |> Map.new(fn
         {"description", value} -> {"human_description", value}
         entry -> entry
