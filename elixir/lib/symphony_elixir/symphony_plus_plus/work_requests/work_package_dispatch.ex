@@ -133,16 +133,22 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorkPackageDispatch do
       work_package_payload =
         work_package
         |> WorkRequestPayloads.work_package()
+        |> Map.drop(~w(work_request_id inserted_at updated_at dispatched_at))
         |> put_distinct("engineering_scope", work_package.engineering_scope, work_package.goal)
+        |> omit_empty()
 
       {:ok,
        context
        |> Map.put("artifacts", Enum.map(artifacts, &WorkerContext.artifact_payload/1))
        |> Map.put("work_package", work_package_payload)
+       |> Map.update!("parent_work_request", &omit_empty/1)
+       |> omit_empty()
        |> Redactor.json_safe()
        |> Redactor.redact_output()}
     end
   end
+
+  defp omit_empty(fields), do: Map.reject(fields, fn {_key, value} -> value in [nil, "", [], %{}] end)
 
   defp put_distinct(payload, _key, value, value), do: payload
   defp put_distinct(payload, key, value, _repeated), do: Map.put(payload, key, value)

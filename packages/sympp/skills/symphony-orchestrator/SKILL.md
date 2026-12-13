@@ -94,6 +94,8 @@ An agreed correction can ship alone. Leave unchanged guidance alone.
 - To specify a contract review requirement, use `review` with a string
   `type` and optional `args` object containing non-secret provider arguments.
 
+Keep the brief current. Replace superseded guidance in the WorkRequest and
+affected packages. Keep only constraints the user set or delivery requires.
 `edit_plan(work_request_id, ops)` applies its ops atomically:
 
 - `update_request` takes a new `title`, `description` and/or `constraints` for the

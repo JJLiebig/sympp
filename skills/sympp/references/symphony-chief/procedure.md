@@ -18,9 +18,10 @@ a WorkRequest's goal.
 
 Call `create_work_request` with `title` (2–5 words, at most 40 characters),
 `repo` (remote URL or `owner/name`), `base_branch`, `description` and
-`work_type`; add `constraints` and `default_review_mode` when they matter. Put the
-non-goals and deployment facts themselves in `constraints`, not a pointer to a
-doc. Start the orchestrator with the WorkRequest ID in a checkout of its repo
+`work_type`; add `constraints` and `default_review_mode` when they matter.
+Keep the brief current. Replace superseded guidance and include only constraints
+the user set or delivery requires. State non-goals and deployment facts directly
+in `constraints`. Start the orchestrator with the WorkRequest ID in a checkout of its repo
 (`hc run --cwd <checkout>`), so it loads the repo's AGENTS.md; started from your
 folder it would not. Orchestrators may change in-repo CI and tests without asking.
 
