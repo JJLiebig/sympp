@@ -426,14 +426,11 @@ defmodule SymphonyElixir.SymphonyPlusPlus.HerdrCore do
   defp list_terminals(path, timeout) do
     task =
       Task.async(fn ->
+        # The task owns the port, so exiting closes it. An explicit close can
+        # race hc exiting after its reply and discard the completed lookup.
         port = Port.open({:spawn_executable, path}, [:binary, :exit_status, :hide, args: ["connect"]])
-
-        try do
-          Port.command(port, Jason.encode!(%{jsonrpc: "2.0", id: 1, method: "terminal.list", params: %{all: true}}) <> "\n")
-          list_response(port, "")
-        after
-          if Port.info(port), do: Port.close(port)
-        end
+        Port.command(port, Jason.encode!(%{jsonrpc: "2.0", id: 1, method: "terminal.list", params: %{all: true}}) <> "\n")
+        list_response(port, "")
       end)
 
     case Task.yield(task, timeout) || Task.shutdown(task, :brutal_kill) do
