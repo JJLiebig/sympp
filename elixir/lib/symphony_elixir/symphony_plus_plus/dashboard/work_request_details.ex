@@ -414,7 +414,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Dashboard.WorkRequestDetails do
   end
 
   defp preloaded_delivery_board_opts(work_packages, opts) do
-    product_tree_opts = Keyword.take(opts, [:product_trees_by_request, :lineage])
+    product_tree_opts = Keyword.take(opts, [:product_trees_by_request, :lineage, :include_live_signals?])
 
     delivery_opts =
       case Keyword.fetch(opts, :deliveries_by_slice_id) do

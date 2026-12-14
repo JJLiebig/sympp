@@ -3,6 +3,8 @@ Code.require_file("work_packages_case.exs", __DIR__)
 defmodule SymphonyElixir.SymphonyPlusPlus.WorktreeLifecyclePreMigrationTest do
   use SymphonyElixir.SymphonyPlusPlus.WorkPackagesCase
 
+  alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorktreeCleanupQueue
+
   test "prepare replay and cleanup backfill target roots for pre-migration worktree records", %{repo: repo} do
     fixture = TestSupport.git_repo_fixture!("main", prefix: "sympp-worktree-lifecycle")
     codex_home = Path.join(fixture.root, "codex-home")
@@ -28,9 +30,11 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorktreeLifecyclePreMigrationTest do
     assert {:ok, replayed_package} = Repository.get(repo, package.id)
     assert replayed_package.worktree_target_repo_root == Path.expand(fixture.repo_root)
 
-    assert {:ok, _legacy_row} = Repository.update(repo, package.id, %{worktree_target_repo_root: nil})
-    assert {:ok, cleaned} = WorktreeLifecycle.cleanup(repo, package.id, codex_home: codex_home)
-    assert cleaned.status == "cleaned"
+    ended = repo.update!(Ecto.Changeset.change(replayed_package, status: "ended", worktree_target_repo_root: nil))
+    assert :ok = WorktreeCleanupQueue.enqueue_terminal(repo, ended, codex_home: codex_home)
+    assert repo.get(WorktreeCleanupQueue.Entry, prepared.worktree_path)
+    assert :ok = WorktreeCleanupQueue.reconcile(repo, codex_home: codex_home)
+    refute repo.get(WorktreeCleanupQueue.Entry, prepared.worktree_path)
     refute File.exists?(prepared.worktree_path)
 
     assert {:ok, cleared} = Repository.get(repo, package.id)

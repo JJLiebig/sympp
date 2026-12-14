@@ -100,7 +100,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.Repository do
     # A close before registration could not enqueue cleanup for this path.
     MCPRepository.write(repo, fn ->
       with {:ok, current} <- get(repo, package.id),
-           true <- Lifecycle.in_flight?(current) || {:error, :stale_dispatch} do
+           true <- can_record_checkout?(current, package, attrs) || {:error, :stale_dispatch} do
         repo.update(changeset)
       end
     end)
@@ -109,6 +109,14 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.Repository do
     _error in Ecto.StaleEntryError -> {:error, :stale_contract_revision}
     error in Ecto.ConstraintError -> normalize_constraint_error(error)
     error in Exqlite.Error -> normalize_exqlite_error(error)
+  end
+
+  defp can_record_checkout?(current, _original, %{worktree_path: _path}), do: Lifecycle.in_flight?(current)
+
+  # Cleanup can still resolve the root of an existing pre-migration checkout.
+  defp can_record_checkout?(current, original, %{worktree_target_repo_root: _root}) do
+    is_binary(original.worktree_path) and current.worktree_path == original.worktree_path and
+      current.worktree_target_repo_root == original.worktree_target_repo_root
   end
 
   defp update_directly(repo, id, attrs) do

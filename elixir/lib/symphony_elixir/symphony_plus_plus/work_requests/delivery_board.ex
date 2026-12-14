@@ -346,6 +346,9 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.DeliveryBoard do
       |> activity_contexts_by_id(missing_ids(work_package_ids, preloaded_activity_contexts), loaded_progress_events)
       |> Map.merge(preloaded_activity_contexts)
 
+    # Atomic plan revisions use the ledger projection, without querying Herdr or Git for display fields.
+    live_signals? = Keyword.get(opts, :include_live_signals?, true)
+
     {:ok,
      %{
        work_packages: work_packages,
@@ -353,7 +356,8 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.DeliveryBoard do
        activity_contexts: activity_contexts,
        metadata_contexts: preloaded_metadata_contexts,
        observations: Observer.observations(repo, work_package_ids),
-       workers: Ownership.workers(repo, work_package_ids),
+       live_signals?: live_signals?,
+       workers: if(live_signals?, do: Ownership.workers(repo, work_package_ids), else: %{}),
        hidden_work_package_ids: hidden_work_package_ids
      }}
   rescue
@@ -725,7 +729,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.DeliveryBoard do
           branch: branch_summary(map_value(metadata, "branch")),
           pr: pr_summary(legacy_pr_metadata(metadata), delivery),
           worker_signal: Map.get(activity, :worker_signal),
-          repo_signal: FactoryRepos.repo_signal(work_package.repo),
+          repo_signal: if(context.live_signals?, do: FactoryRepos.repo_signal(work_package.repo), else: %{}),
           pr_signal: Signals.pr(metadata, delivery, observed_pr(context, work_package.id)),
           worker_terminal: Signals.worker_terminal(Map.get(Map.get(context, :workers, %{}), work_package.id)),
           observation_stale: observation_stale(context, work_package.id),

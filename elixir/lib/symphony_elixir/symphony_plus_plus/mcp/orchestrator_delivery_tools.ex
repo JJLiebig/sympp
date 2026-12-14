@@ -267,7 +267,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorDeliveryTools do
   end
 
   defp record_current_product_tree_revision(repo, work_request_id, tool, created_by) do
-    case Dashboard.work_request_detail(repo, work_request_id) do
+    case Dashboard.work_request_detail(repo, work_request_id, include_live_signals?: false) do
       {:ok, detail} -> record_product_tree_revision(repo, work_request_id, tool, created_by, detail)
       {:error, reason} = error -> if missing_product_tree_schema_error?(reason), do: {:ok, nil}, else: error
     end

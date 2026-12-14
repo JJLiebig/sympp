@@ -4,6 +4,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCPWriterTest do
   use SymphonyElixir.SymphonyPlusPlus.MCPCase
 
   alias SymphonyElixir.{FakeGitHubClient, GitHubPullRequestFixtures}
+  alias SymphonyElixir.SymphonyPlusPlus.{Dashboard, ProductTree}
   alias SymphonyElixir.SymphonyPlusPlus.GitHub.{DryClient, MergeReconciler, PullRequest}
   alias SymphonyElixir.SymphonyPlusPlus.MCP.{Repository, WorkPackageLaunch}
   alias SymphonyElixir.SymphonyPlusPlus.Planning.Actor
@@ -62,6 +63,33 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCPWriterTest do
     send(writer.pid, :release)
     Task.await(writer)
     assert Repo.reload!(request).human_description == request.human_description
+  end
+
+  test "recording a revision with a live worker does not call Herdr inside a transaction", %{request: request} do
+    claim(request)
+    {package, _metadata} = attached_pr(request)
+    {:ok, skipped} = Requests.add_work_package(Repo, request.id, %{title: "Skip", goal: "Drop"})
+    worker = %{"state" => "live", "labels" => %{"sympp.role" => "worker", "sympp.work_package_id" => package.id}}
+    terminals = %{"worker" => worker, "owner" => %{"state" => "live", "labels" => %{}}}
+    :ok = Ownership.observe_core(Repo, "test-core", nil, terminals, [package.id], DateTime.utc_now())
+    parent = self()
+    previous = Application.get_env(:symphony_elixir, :sympp_herdr_core)
+    on_exit(fn -> Application.put_env(:symphony_elixir, :sympp_herdr_core, previous) end)
+
+    Application.put_env(:symphony_elixir, :sympp_herdr_core, fn ->
+      if Repo.in_transaction?(), do: send(parent, :herdr_in_transaction)
+      {:ok, %{core_id: "test-core", terminals: terminals}}
+    end)
+
+    assert %{"result" => %{"isError" => false}} = edit_description(request.id)
+    refute_received :herdr_in_transaction
+
+    assert {:ok, detail} = Dashboard.work_request_detail(Repo, request.id)
+    expected = detail.product_tree |> Jason.encode!() |> Jason.decode!() |> Map.drop(["latest_revision", "execution_graph"])
+    assert {:ok, %{latest_revision: %{tree_snapshot: ^expected}}} = ProductTree.tree_for_work_request(Repo, request.id)
+
+    assert %{"result" => %{"isError" => false}} = call("close_work_package", %{"work_package_id" => skipped.id, "outcome" => "skipped"})
+    refute_received :herdr_in_transaction
   end
 
   test "an attached merged PR and concurrent identical package closes survive a competing writer", %{request: request} do
