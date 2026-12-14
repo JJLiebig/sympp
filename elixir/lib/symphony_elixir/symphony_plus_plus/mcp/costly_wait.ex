@@ -3,10 +3,10 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.CostlyWait do
 
   import Ecto.Query, only: [from: 2]
 
-  alias SymphonyElixir.SymphonyPlusPlus.{BranchPattern, Ownership}
+  alias SymphonyElixir.SymphonyPlusPlus.{BranchPattern, OperationalLineage, Ownership}
   alias SymphonyElixir.SymphonyPlusPlus.Ownership.Terminal
   alias SymphonyElixir.SymphonyPlusPlus.ProductTree.DependencyEdge
-  alias SymphonyElixir.SymphonyPlusPlus.WorkRequests.{OperatorReport, WorkRequest}
+  alias SymphonyElixir.SymphonyPlusPlus.WorkRequests.{DeliveryResolution, OperatorReport, WorkRequest}
 
   @hour 3_600
 
@@ -19,6 +19,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.CostlyWait do
       gates = %{
         now: now,
         deliveries: deliveries,
+        successors: successors(repo, deliveries),
         edges: edges(repo, request.id),
         resumed: resumed(request)
       }
@@ -77,7 +78,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.CostlyWait do
          [edge | rest] <- gates.edges[{row.id, id}],
          inputs = deps.inputs ++ (get_in(source.work_package, [:dependency_signal, :inputs]) || []),
          starts = [edge, row.package.inserted_at, source.package.dispatched_at | rest],
-         dates = starts ++ other_deliveries(inputs, gates.deliveries) ++ cleared(row, source, gates),
+         dates = starts ++ other_deliveries(inputs, gates) ++ cleared(row, source, gates),
          true <- Enum.all?(dates, &is_struct(&1, DateTime)),
          seconds when seconds > 0 <- DateTime.diff(gates.now, Enum.max(dates, DateTime)) do
       [{id, seconds}]
@@ -93,14 +94,36 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.CostlyWait do
       "dependency_cycle" not in row.merge_eligibility.reason_codes
   end
 
-  # A replacement chain may have delivered later than its original ending.
-  # Without a direct timestamp for that resolution, skip this estimate.
-  defp other_deliveries(inputs, deliveries) do
-    for %{work_package_id: id, status: "satisfied"} <- inputs do
-      case deliveries[id] do
-        %{outcome: outcome, recorded_at: at} when outcome in ["pr_merged", "completed_no_pr"] -> at
-        _unknown -> nil
+  defp successors(repo, deliveries) do
+    retired =
+      for {id, delivery} <- deliveries, delivery.outcome in ["superseded", "skipped"] do
+        %{id: id, work_request_id: delivery.work_request_id}
       end
+
+    OperationalLineage.delivery_successors(repo, retired)
+  end
+
+  defp other_deliveries(inputs, gates) do
+    for %{work_package_id: id, status: "satisfied"} <- inputs, date <- delivery_dates(id, gates), do: date
+  end
+
+  # Only walk inputs already resolved by the execution graph. All successors
+  # must have delivered, and the latest record bounds the start of the wait.
+  defp delivery_dates(id, gates) do
+    case gates.deliveries[id] do
+      %{outcome: outcome, recorded_at: at} when outcome in ["superseded", "skipped"] ->
+        with {:ok, successors} <- gates.successors,
+             [_ | _] = ids <- DeliveryResolution.successor_ids(id, gates.deliveries, successors) do
+          [at | Enum.flat_map(ids, &delivery_dates(&1, gates))]
+        else
+          _unavailable -> [nil]
+        end
+
+      %{recorded_at: at} ->
+        [at]
+
+      _missing ->
+        [nil]
     end
   end
 

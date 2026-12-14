@@ -62,7 +62,8 @@ test('oversize package contracts and live lists continue within the budget', asy
 test('the owner and chief see the costliest sole prerequisite across the whole request', async ({ delivery: { factory, provider, restart } }) => {
   const author = await factory.client();
   const id = await author.request('Downstream waits');
-  const [delivered] = await author.addPackages([contract('Already delivered')]);
+  const [delivered, original] = await author.addPackages([contract('Already delivered'), contract('Retired interface')]);
+  await close(author, original, 'superseded', { successor_work_package_id: delivered, rationale: 'Use the shared base interface.' });
   await close(author, delivered);
   const [api, other, ...clients] = await author.addPackages([
     contract('API', { branch_pattern: 'feature/delivery-801' }),
@@ -74,6 +75,7 @@ test('the owner and chief see the costliest sole prerequisite across the whole r
     ...clients.slice(0, 7).map((client) => depend(client, api, 'API schema')),
     ...clients.slice(4).map((client) => depend(client, other, 'Shared type definitions')),
     depend(clients[0], delivered, 'Base interface'),
+    depend(clients[2], original, 'Original interface'),
   ] });
   for (const work_package_id of [api, other]) await author.call('dispatch_work_package', { work_package_id });
   provider.set(801, pr(801, head('a')));
@@ -103,6 +105,7 @@ test('the owner and chief see the costliest sole prerequisite across the whole r
   await owner.call('edit_plan', { ops: [
     { op: 'update_package', work_package_id: clients[1], expected_revision: 1, patch: { group: 'Clients' } },
     { op: 'remove_dependency', from: clients[0], to: delivered },
+    depend(clients[3], api, 'Updated description of the same API schema'),
   ] });
   await chief.call('ask', { work_request_id: id, question: 'Which update cadence do you prefer?' });
   const { payload, text } = await read(owner, id, 'overview');

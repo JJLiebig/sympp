@@ -259,7 +259,13 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.PlanEdit do
   end
 
   defp update_edge(edge, :ok, attrs, context) do
-    case edge |> DependencyEdge.update_changeset(attrs) |> context.repo.update() |> ok_or_error() do
+    # Revising the explanation does not change when this edge began blocking.
+    changeset =
+      edge
+      |> DependencyEdge.update_changeset(attrs)
+      |> Ecto.Changeset.force_change(:updated_at, edge.updated_at)
+
+    case changeset |> context.repo.update() |> ok_or_error() do
       :ok -> {:cont, :ok}
       error -> {:halt, error}
     end
