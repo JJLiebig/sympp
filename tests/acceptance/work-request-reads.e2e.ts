@@ -65,12 +65,16 @@ test('the owner and chief see the costliest sole prerequisite across the whole r
   const [delivered] = await author.addPackages([contract('Already delivered')]);
   await close(author, delivered);
   const [api, other, ...clients] = await author.addPackages([
-    contract('API', { key: 'api', branch_pattern: 'feature/delivery-801' }),
-    contract('Other', { key: 'other' }),
-    ...Array.from({ length: 7 }, (_, i) => contract(`Client ${i}`, { depends_on: i < 4 ? ['api'] : ['api', 'other'] })),
-    ...Array.from({ length: 2 }, (_, i) => contract(`Secondary ${i}`, { depends_on: ['other'] })),
+    contract('API', { branch_pattern: 'feature/delivery-801' }),
+    contract('Other'),
+    ...Array.from({ length: 9 }, (_, i) => contract(`Client ${i}`)),
   ]);
-  await author.call('edit_plan', { ops: [{ op: 'set_dependency', from: clients[0], to: delivered, reason: 'Requires the delivered interface.' }] });
+  const depend = (from: string, to: string, reason: string) => ({ op: 'set_dependency', from, to, reason, blocked_step: 'Generate client bindings' });
+  await author.call('edit_plan', { ops: [
+    ...clients.slice(0, 7).map((client) => depend(client, api, 'API schema')),
+    ...clients.slice(4).map((client) => depend(client, other, 'Shared type definitions')),
+    depend(clients[0], delivered, 'Base interface'),
+  ] });
   for (const work_package_id of [api, other]) await author.call('dispatch_work_package', { work_package_id });
   provider.set(801, pr(801, head('a')));
   await sync(author, api, 801, head('a'));
