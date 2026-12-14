@@ -50,7 +50,7 @@ Name a package here, a PR as `owner/repo#number`, another WorkRequest, or an ope
   choices and questions about permanence on the WorkRequest.
 - Only a chief can grant one EXCEPTION after CONTINUE. Name the one necessary
   blocking fix in `approve_review(work_package_id, decision: "EXCEPTION", reason)`.
-  Have the orchestrator run `review.py --id <returned review> --convergence-decision exception --reason "<same reason>"`.
+  Send the returned receipt to the owning orchestrator verbatim.
   Otherwise split or redesign.
 - Never override explicit user constraints, bypass security or CI, or set new
   product policy silently.

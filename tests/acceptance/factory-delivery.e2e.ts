@@ -196,9 +196,15 @@ test('a review continuation belongs to the owner and only a chief can grant a fi
   await owner.reject('approve_review', proceed, 'review_changed');
   await owner.reject('approve_review', exception, 'chief_only');
   await chief.reject('approve_review', { ...exception, reason: ' ' }, 'missing_reason');
-  expect(await chief.call('approve_review', exception)).toMatchObject({ review: leaf, head: last.head, decision: last.decision });
+  await chief.reject('approve_review', { ...exception, reason: 'Remove raw_secret_fixture' }, 'sensitive_reason');
+  const { result } = await chief.tool('approve_review', { ...exception, reason: `  ${last.reason}  ` });
+  expect(result.structuredContent).toEqual(last);
+  expect(result.content[0].text).toContain(last.reason);
+  const retry = await chief.call('approve_review', exception);
+  expect(retry).toEqual(last);
+  await chief.reject('approve_review', { ...exception, reason: 'Another fix' }, 'review_changed');
   await owner.reject('dispatch_work_package', { ...args, review_mode: 'none' }, 'review_in_progress');
-  const used = { ...continued, accepted_findings_heads: 5, exception_used: true, decisions: [first, last] };
+  const used = { ...continued, accepted_findings_heads: 5, exception_used: true, decisions: [first, retry] };
   await linked({ ...pause, next_action: 'split_or_redesign', convergence: used });
   await chief.reject('approve_review', exception, 'review_changed');
   await factory.tick('sweep');

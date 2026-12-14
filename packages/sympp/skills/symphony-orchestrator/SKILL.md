@@ -218,7 +218,9 @@ If you can name the requirement and why continuing beats a split or redesign,
 as owner call `approve_review(work_package_id, decision: "CONTINUE", reason)`,
 then run `review.py --id <returned review> --convergence-decision continue` on
 the worker’s machine. Otherwise split or redesign. One further blocking fix
-requires a chief’s EXCEPTION. Keep all review and CI gates.
+requires a chief’s EXCEPTION. On the worker’s machine, pass the chief’s receipt
+values unchanged to `review.py --id <receipt.review> --convergence-decision exception --reason "<receipt.reason>"`.
+Quote for the shell so the reason stays exact. Keep all review and CI gates.
 Settle technical questions yourself. Take material design changes outside the
 contract or authority conflicts to the chief before approving work.
 

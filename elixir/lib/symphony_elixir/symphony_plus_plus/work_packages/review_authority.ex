@@ -34,7 +34,11 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewAuthority do
   defp approval(%{"status" => "convergence_pause", "evidence_id" => review, "convergence" => pause}, decision, reason) do
     with %{"recommendations" => [^decision], "paused_head" => head, "decisions" => used} when is_binary(head) and head != "" <- pause,
          true <- next?(used, decision) do
-      {:ok, used, receipt(decision, review, head, reason)}
+      if decision == "EXCEPTION" and Redactor.redact_text(reason) != reason do
+        {:error, :sensitive_reason}
+      else
+        {:ok, used, receipt(decision, review, head, reason)}
+      end
     end
   end
 
@@ -77,7 +81,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewAuthority do
 
     cond do
       is_list(expected) and approved == expected ++ [receipt] ->
-        {:ok, Map.take(receipt, ~w(review head decision))}
+        {:ok, approval_result(receipt, reason)}
 
       approved == expected or (expected == :consumed and approved == []) ->
         append(repo, id, Actor.from_terminal(terminal), receipt, reason, expected == :consumed)
@@ -86,6 +90,9 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewAuthority do
         {:error, :review_changed}
     end
   end
+
+  defp approval_result(%{"decision" => "EXCEPTION"} = receipt, reason), do: receipt |> Map.take(~w(review head decision)) |> Map.put("reason", reason)
+  defp approval_result(receipt, _reason), do: Map.take(receipt, ~w(review head decision))
 
   defp append(repo, id, actor, receipt, reason, consumed) do
     attrs = %{
@@ -96,7 +103,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewAuthority do
     }
 
     with {:ok, event} <- Repository.append_audit_progress_event_for_work_package(repo, actor, id, attrs) do
-      result = Map.take(receipt, ~w(review head decision))
+      result = approval_result(receipt, reason)
 
       if consumed do
         {:ok, Map.merge(result, %{"already_consumed" => true, "reason" => event.payload["reason"], "actor_id" => event.actor_id, "next_action" => "sync_pr"})}
