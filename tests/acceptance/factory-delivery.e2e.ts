@@ -256,19 +256,22 @@ test('only the owner can confirm a consumed continuation and a later exception s
     }
     expect((await sync(owner, wp, number, head('c'))).work_package.status).toBe('ready');
 
-    const last = { decision: 'EXCEPTION', review: id, head: head('d'), reason: 'Recover the missing rollback on timeout.' };
+    const leaf = 'rvw_successor0119';
+    const branch = 'feature/delivery-119';
+    const linked = (value: object) => review.cycles({ [id]: { review: id, branch, superseded_by: { review: leaf } }, [leaf]: { ...value, review: leaf, branch } });
+    const last = { decision: 'EXCEPTION', review: leaf, head: head('d'), reason: 'Recover the missing rollback on timeout.' };
     const exception = { work_package_id: wp, decision: last.decision, reason: last.reason };
     const used = { ...continued, exception_used: true, decisions: [first, last] };
-    await review.answer({ ...passed, convergence: used });
+    await linked({ ...passed, convergence: used });
     await chief.reject('approve_review', exception, 'review_changed');
     expect((await sync(owner, wp, number, head('c'))).work_package.status).toBe('dispatched');
-    await review.answer({ review: id, status: 'convergence_pause', convergence: { ...continued, paused_head: last.head, recommendations: ['EXCEPTION'] } });
+    await linked({ status: 'convergence_pause', convergence: { ...continued, paused_head: last.head, recommendations: ['EXCEPTION'] } });
     await sync(owner, wp, number, head('c'));
     expect(await board()).toMatchObject({ next_actor: 'chief', next_action: 'approve_review' });
     expect(await chief.call('approve_review', exception)).toMatchObject({ head: last.head, decision: last.decision });
-    await review.answer({ ...passed, accepted_head: head('d'), convergence: used });
+    await linked({ ...passed, accepted_head: head('d'), convergence: used });
     expect((await sync(owner, wp, number, head('c'))).work_package.status).toBe('dispatched');
-    await review.answer({ ...passed, convergence: used });
+    await linked({ ...passed, convergence: used });
     expect((await sync(owner, wp, number, head('c'))).work_package.status).toBe('ready');
   }
 });

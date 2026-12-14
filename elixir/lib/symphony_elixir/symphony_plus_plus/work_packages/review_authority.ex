@@ -135,10 +135,10 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewAuthority do
   defp consistent?({true, true}, [%{"decision" => "CONTINUE"}, %{"decision" => "EXCEPTION"}]), do: true
   defp consistent?(_flags, _decisions), do: false
 
-  # Early decisions identified the budget, not the historical head. Bind these
-  # to the cycle reporting them without borrowing today's accepted or paused head.
-  defp normalize(%{"decision" => "CONTINUE", "reason" => "budget_exhausted"} = item, [review | _]) when map_size(item) == 2,
-    do: %{"decision" => "CONTINUE", "review" => review}
+  # Successors carry this legacy decision unchanged. The dispatch review is the
+  # stable identity across the verified chain. No historical head was reported.
+  defp normalize(%{"decision" => "CONTINUE", "reason" => "budget_exhausted"} = item, chain) when map_size(item) == 2,
+    do: %{"decision" => "CONTINUE", "review" => List.last(chain)}
 
   defp normalize(%{"decision" => decision, "review" => review, "head" => head} = item, chain) when is_binary(head) do
     if review in chain and Regex.match?(~r/\A[0-9a-f]{40}\z/, head), do: receipt(decision, review, head, item["reason"])
