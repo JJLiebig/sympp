@@ -117,7 +117,7 @@ deliveryTest('ask resolution clears only its dependent blocker and only a chief 
   const ask = (await chief.call('ask', { work_request_id: id, work_package_id: affected, question: 'Change scope?' })).ask.id;
   const other = (await chief.call('ask', { work_request_id: id, work_package_id: sibling, question: 'Keep scope?' })).ask.id;
   for (const [work_package_id, targetId] of [[affected, ask], [sibling, other]]) {
-    await owner.call('set_blocker', { work_package_id, target: { kind: 'ask', id: targetId }, active: true, summary: 'Await choice.' });
+    await owner.call('set_blocker', { work_package_id, target: { kind: 'ask', id: targetId }, active: true, summary: 'scope confirmation', blocked_step: 'Delivery' });
   }
   await owner.call('resolve_ask', { ask_id: ask, to: 'answered', answer: 'Keep scope.' });
   await factory.tick('sweep');
@@ -133,12 +133,13 @@ deliveryTest('typed blockers refuse cycles through request and successor depende
   const other = await peer.request('Prerequisite delivery');
   const [original, dependent, replacement] = await owner.addPackages([contract('Prerequisite'), contract('Dependent'), contract('Replacement')]);
   const [foreign] = await peer.addPackages([contract('Shared prerequisite')]);
-  const declare = (work_package_id: string, kind: string, id: string) => ({ work_package_id, target: { kind, id }, active: true, summary: 'Required before delivery.' });
+  const declare = (work_package_id: string, kind: string, id: string) => ({ work_package_id, target: { kind, id }, active: true, summary: 'the shared schema', blocked_step: 'Client build' });
   await owner.call('set_blocker', declare(dependent, 'work_package', original));
   await owner.reject('set_blocker', declare(original, 'work_package', dependent), 'blocker_cycle');
-  await owner.call('set_report', { parking: { targets: [{ kind: 'work_request', id: other }] } });
+  const parking = (id: string) => ({ targets: [{ kind: 'work_request', id }], summary: 'the shared schema', blocked_step: 'Integration' });
+  await owner.call('set_report', { parking: parking(other) });
   await peer.reject('set_blocker', declare(foreign, 'work_request', request), 'blocker_cycle');
-  await peer.reject('set_report', { parking: { targets: [{ kind: 'work_request', id: request }] } }, 'blocker_cycle');
+  await peer.reject('set_report', { parking: parking(request) }, 'blocker_cycle');
   await owner.call('close_work_package', { work_package_id: original, outcome: 'superseded', successor_work_package_id: replacement, rationale: 'The replacement covers the same acceptance.' });
   await owner.reject('set_blocker', declare(replacement, 'work_package', original), 'blocker_cycle');
 });

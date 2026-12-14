@@ -5,23 +5,31 @@ import { blockerActive, close, head, pr, prUrl, row, sync, test } from '../suppo
 const plan = async (client: Client, request: string) => (await client.call('read_work_request', { work_request_id: request, view: 'plan' })).plan;
 const stacking = async (client: Client, request: string, id: string): Promise<string[]> =>
   (await client.board(request)).work_packages.find((entry: any) => entry.id === id).waiting_for ?? [];
-const depend = (client: Client, from: string, to: string, extra: object = {}) =>
-  client.call('edit_plan', { ops: [{ op: 'set_dependency', from, to, ...extra }] });
+const dependency = (from: string, to: string, reason: string, blocked_step: string) => ({ op: 'set_dependency', from, to, reason, blocked_step });
 const add = (title: string, key: string, patch: object = {}) => ({ op: 'add_package', key, ...contract(title, patch) });
 
 test('retired prerequisite chains dispatch only after canonical delivery', async ({ delivery: { factory } }) => {
   const orchestrator = await factory.client();
   const request = await orchestrator.request('Dependency delivery');
-  // Dependencies may name packages added earlier in the same edit by key.
+  const first = add('Direct prerequisite', 'direct');
+  const second = add('Direct dependent', 'next');
+  const invalid = await orchestrator.reject('edit_plan', { ops: [first, { ...second, depends_on: ['direct'] }] }, 'invalid_field');
+  expect(invalid.next_action).toContain('set_dependency');
+  const edge = dependency('next', 'direct', 'the API schema', 'Generating bindings');
+  for (const field of ['reason', 'blocked_step']) {
+    const failure = await orchestrator.reject('edit_plan', { ops: [first, second, { ...edge, [field]: '  ' }] }, 'invalid_field');
+    expect(failure).toMatchObject({ op_index: 2, field });
+  }
+  expect((await plan(orchestrator, request)).work_packages).toEqual([]);
+
   const edited = await orchestrator.call('edit_plan', { ops: [
-    add('Direct prerequisite', 'direct'), add('Direct dependent', 'next', { depends_on: ['direct'] }),
-    add('Replacement attempt', 'successor'), add('Final replacement', 'final'), add('Cancelled scope', 'cancelled'),
+    first, second, add('Replacement attempt', 'successor'), add('Final replacement', 'final'), add('Cancelled scope', 'cancelled'), edge,
   ] });
   const [direct, next, successor, final, cancelled] = edited.applied.map((op: any) => op.work_package_id);
   const delivered = 'wait for delivered closure (merged PR or completed without a PR) of';
   expect((await orchestrator.reject('dispatch_work_package', { work_package_id: next }, 'unmet_work_package_dependencies')).next_action)
     .toBe(`${delivered} ${direct}, then dispatch`);
-  await depend(orchestrator, next, cancelled, { reason: 'Initially required scope.' });
+  await orchestrator.call('edit_plan', { ops: [dependency(next, cancelled, 'locale tables', 'Translation')] });
   // Unstarted scope is skipped, never abandoned; a successor belongs to the same request.
   expect((await orchestrator.reject('close_work_package', { work_package_id: cancelled, outcome: 'abandoned', rationale: 'Dropped.' }, 'ending_not_allowed')).state).toBe('planned');
   await orchestrator.call('close_work_package', { work_package_id: cancelled, outcome: 'skipped' });
@@ -33,14 +41,14 @@ test('retired prerequisite chains dispatch only after canonical delivery', async
     .toMatchObject({ target: { kind: 'work_package', id: cancelled }, state: 'impossible', next_action: 'replan' });
   await orchestrator.call('edit_plan', { ops: [{ op: 'remove_dependency', from: next, to: cancelled }] });
   // Retiring scope is not completion; only the delivered end of the chain satisfies it.
-  await orchestrator.call('set_blocker', { work_package_id: direct, target: unknownRequest('old-attempt'), active: true, summary: 'This attempt is blocked.' });
+  await orchestrator.call('set_blocker', { work_package_id: direct, target: unknownRequest('old-attempt'), active: true, summary: 'the draft schema', blocked_step: 'Validation' });
   await close(orchestrator, direct, 'superseded', { successor_work_package_id: successor, rationale: 'A replacement owns the same scope.' });
   expect(await blockerActive(orchestrator, direct)).toBe(false);
   await close(orchestrator, successor, 'superseded', { successor_work_package_id: final, rationale: 'The final attempt owns the same scope.' });
   expect((await orchestrator.reject('dispatch_work_package', { work_package_id: next }, 'unmet_work_package_dependencies')).next_action)
     .toBe(`${delivered} ${final} (successor of ${successor}), then dispatch`);
   expect((await plan(orchestrator, request)).dependencies.find((edge: any) => edge.from === next))
-    .toMatchObject({ to: direct, outcome: 'superseded', waiting_for: [final], delivered: false });
+    .toMatchObject({ to: direct, reason: expect.stringMatching(/Generating bindings.*API schema/), outcome: 'superseded', waiting_for: [final], delivered: false });
   await close(orchestrator, final);
   expect((await plan(orchestrator, request)).dependencies.find((edge: any) => edge.from === next))
     .toMatchObject({ to: direct, outcome: 'superseded', delivered: true });
@@ -54,8 +62,8 @@ test('external closeout retains order violations through reconciliation', async 
   // Dispatch happened before the orchestrator discovered the dependency.
   const mergeTime = new Date().toISOString();
   await orchestrator.call('dispatch_work_package', { work_package_id: ui });
-  await depend(orchestrator, ui, backend, { reason: 'Prerequisite must deliver first.' });
-  await orchestrator.call('set_blocker', { work_package_id: ui, target: unknownRequest('merge-order'), active: true, summary: 'External merge bypassed this blocker.' });
+  await orchestrator.call('edit_plan', { ops: [dependency(ui, backend, 'the API endpoint', 'Live integration')] });
+  await orchestrator.call('set_blocker', { work_package_id: ui, target: unknownRequest('merge-order'), active: true, summary: 'a merge decision', blocked_step: 'Release' });
   provider.set(204, pr(204, head('d')));
   expect((await sync(orchestrator, ui, 204, head('d'))).pr_sync.readiness_reasons).toContain('dependency_not_delivered');
   expect((await row(orchestrator, request, ui)).merge_eligibility.eligible).toBe(false);

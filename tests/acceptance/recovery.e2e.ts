@@ -100,7 +100,7 @@ test('STDIO protocol errors and batches cannot smuggle identity across requests'
   expect((await candidate.rawRequest('initialize', initialize)).error.data.reason).toBe('already_initialized');
   const batchTool = (id: number, name: string, args: object = {}, meta?: object) => ({ jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: args, ...(meta ? { _meta: meta } : {}) } });
   const owner = { herdr: herdr(orchestrator.terminal!) };
-  const blocker = (key: string) => ({ work_package_id: first, target: unknownRequest(key), active: true, summary: key });
+  const blocker = (key: string) => ({ work_package_id: first, target: unknownRequest(key), active: true, summary: key, blocked_step: 'Import' });
   // Each request carries its own identity: a batch cannot lend one request's terminal to another.
   const denied = await candidate.rawPayload([
     [{ jsonrpc: '2.0', id: 920, method: 'tools/list' }],
@@ -113,10 +113,10 @@ test('STDIO protocol errors and batches cannot smuggle identity across requests'
   expect(denied[0].error.data.reason).toBe('request_must_be_object');
   expect(denied[1].error.data.code).toBe('read_only_outside_herdr');
   expect(denied[2].error.data.code).toBe('owned_by_other_terminal');
-  expect(denied[3].result.structuredContent.blocker.summary).toBe('batch-owner');
+  expect(denied[3].result.structuredContent.blocker.summary).toContain('batch-owner');
   expect(denied[4].error.data.code).toBe('read_only_outside_herdr');
   expect(denied[5].error.data.code).toBe('not_found');
-  const summaries = (await orchestrator.inspect(`/api/v1/sympp/operator/work-packages/${first}`)).progress.map((entry: any) => entry.summary);
+  const summaries = (await orchestrator.inspect(`/api/v1/sympp/operator/work-packages/${first}`)).progress.map((entry: any) => entry.summary).join(' ');
   expect(summaries).toContain('batch-owner');
   for (const key of ['batch-before', 'batch-other', 'batch-after']) expect(summaries).not.toContain(key);
   // A following response is the barrier: blank/CRLF lines and notifications

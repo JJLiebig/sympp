@@ -146,6 +146,10 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorProductTreeTools do
   defp op_error_reason(reason), do: reason_text(reason)
 
   defp op_error_details({:invalid_op, ops}), do: {%{"allowed_ops" => ops}, "Set op to one of the allowed ops."}
+
+  defp op_error_details({:invalid_field, "depends_on"}),
+    do: {%{"field" => "depends_on"}, "Replace depends_on with a set_dependency op per prerequisite in this edit. Use keys for new packages and include reason and blocked_step."}
+
   defp op_error_details({:invalid_field, field}), do: {%{"field" => field}, "Give #{field} a valid value."}
   defp op_error_details({:duplicate_key, key}), do: {%{"key" => key}, "Use a key not already used by an earlier add_package."}
 

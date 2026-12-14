@@ -46,7 +46,7 @@ test('ownership lets every terminal read any request but refuses writes to anoth
   // A package of another WorkRequest is unknown to this plan, whichever op names it.
   for (const op of [
     { op: 'update_package', work_package_id: otherWp, expected_revision: 1, patch: { title: 'Stolen' } },
-    { op: 'set_dependency', from: ownWp, to: otherWp, reason: 'Foreign endpoint' },
+    { op: 'set_dependency', from: ownWp, to: otherWp, reason: 'Foreign endpoint', blocked_step: 'Client generation' },
   ]) {
     const refused = await orchestrator.reject('edit_plan', { work_request_id: own, ops: [op] }, 'unknown_work_package');
     expect(refused.work_package_ref).toBe(otherWp);
@@ -193,19 +193,20 @@ test('package documents stay redacted and blocker history is attributed to the o
   const own = (args: object) => ({ work_package_id: wp, ...args });
   const progressBefore = (await orchestrator.inspect(`/api/v1/sympp/operator/work-packages/${wp}`)).progress;
   for (const [args, reason] of [
-    [{ target: unknownRequest('no-summary'), active: true }, 'missing_summary'],
+    [{ target: unknownRequest('no-summary'), active: true, blocked_step: 'Final sync' }, 'missing_summary'],
+    [{ target: unknownRequest('no-step'), active: true, summary: 'Client API', blocked_step: '  ' }, 'missing_blocked_step'],
     [{ target: unknownRequest('not-boolean'), active: 'yes', summary: 'Invalid state' }, 'invalid_active'],
-    [{ target: unknownRequest('forged'), active: true, summary: 'Cannot forge audit identity', id: 'caller-progress-id', created_at: '2000-01-01T00:00:00Z', actor_id: 'forged-worker' }, 'unexpected_argument'],
+    [{ target: unknownRequest('forged'), active: true, summary: 'Cannot forge audit identity', blocked_step: 'Audit', id: 'caller-progress-id', created_at: '2000-01-01T00:00:00Z', actor_id: 'forged-worker' }, 'unexpected_argument'],
   ] as const) await orchestrator.reject('set_blocker', own(args), reason);
   expect((await orchestrator.inspect(`/api/v1/sympp/operator/work-packages/${wp}`)).progress).toEqual(progressBefore);
-  const redacted = await orchestrator.tool('set_blocker', own({ target: unknownRequest('redacted'), active: true, summary: 'Recorded blocker sk-synthetic-progress-token' }));
+  const redacted = await orchestrator.tool('set_blocker', own({ target: unknownRequest('redacted'), active: true, summary: 'Recorded blocker sk-synthetic-progress-token', blocked_step: 'Audit' }));
   expect(redacted.result.structuredContent.blocker.summary).toContain('[REDACTED]');
   const history = (await orchestrator.inspect(`/api/v1/sympp/operator/work-packages/${wp}`)).progress;
   const audit = history.find((entry: any) => entry.summary === redacted.result.structuredContent.blocker.summary);
   expect(Date.parse(audit.created_at)).toBeGreaterThan(Date.parse('2026-01-01T00:00:00Z'));
   // Blocker history is attributed to the terminal that wrote it.
   expect(audit.actor.id).toBe(orchestrator.address);
-  expect(history.some((entry: any) => entry.summary === 'Cannot forge audit identity')).toBe(false);
+  expect(history.some((entry: any) => entry.summary.includes('Cannot forge audit identity'))).toBe(false);
   // The package view is readable by every trusted caller and stays redacted.
   const reader = await factory.client(null);
   const packageView = await reader.tool('read_work_request', { work_request_id: request, view: 'package', work_package_id: wp });
@@ -215,7 +216,7 @@ test('package documents stay redacted and blocker history is attributed to the o
   expect(redacted.result.content[0].text).not.toContain('sk-synthetic-progress-token');
   // Another terminal cannot change this request's blockers.
   const peer = await factory.client();
-  await peer.reject('set_blocker', own({ target: unknownRequest('foreign'), active: true, summary: 'Refused' }), 'owned_by_other_terminal');
+  await peer.reject('set_blocker', own({ target: unknownRequest('foreign'), active: true, summary: 'Refused', blocked_step: 'Audit' }), 'owned_by_other_terminal');
 });
 
 test('asks and decisions preserve provenance and redact their responses', async ({ processes }) => {
@@ -232,7 +233,9 @@ test('asks and decisions preserve provenance and redact their responses', async 
   const first = asked.ask.id;
   expect(asked.ask.asked_by).toBe(chief.address);
   expect(JSON.stringify(asked)).not.toContain('raw_secret_synthetic');
-  await orchestrator.call('set_report', { parking: { targets: [{ kind: 'ask', id: first }] } });
+  const parking = { targets: [{ kind: 'ask', id: first }], summary: 'the scope decision' };
+  await orchestrator.reject('set_report', { parking }, 'invalid_operator_report_parking');
+  await orchestrator.call('set_report', { parking: { ...parking, blocked_step: 'Planning' } });
   const readReport = async () => (await orchestrator.inspect('/api/v1/sympp/operator/dashboard/hydrated'))
     .work_request_details.find((detail: any) => detail.work_request.id === request).work_request.operator_report;
   const before = await readReport();
