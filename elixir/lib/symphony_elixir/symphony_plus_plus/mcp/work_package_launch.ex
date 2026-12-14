@@ -154,7 +154,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkPackageLaunch do
         file = Path.join(git_dir, @assignment_file)
         # Read both contracts under the same lock as publication. Request edits
         # need not bump the package revision.
-        repo.transact(fn -> publish_assignment(repo, worktree, file, action) end, mode: :immediate)
+        Repository.write(repo, fn -> publish_assignment(repo, worktree, file, action) end)
 
       {:error, reason} ->
         {:error, {:assignment_write_failed, reason}}

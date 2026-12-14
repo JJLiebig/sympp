@@ -164,6 +164,16 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCPWriterTest do
     assert File.regular?(file)
     assert is_binary(line)
     assert File.dir?(Repo.reload!(package).worktree_path)
+
+    {:ok, refresh} =
+      Repository.write(Repo, fn ->
+        task = Task.async(fn -> WorkPackageLaunch.refresh_assignments(Repo, request.id, [%{"op" => "update_request"}]) end)
+        pid = task.pid
+        assert_receive {:lock_requested, ^pid}, 5_000
+        {:ok, task}
+      end)
+
+    refute Map.has_key?(Task.await(refresh), "assignment_refresh_failed")
   end
 
   defp claim(request), do: assert({:ok, _, :acquired} = Ownership.acquire(Repo, request.id, test_terminal("owner")))
