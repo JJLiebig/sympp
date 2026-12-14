@@ -15,28 +15,39 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewAuthority do
 
   @spec approve(module(), Terminal.t(), map()) :: {:ok, map()} | {:error, term()}
   def approve(repo, terminal, %{"work_package_id" => id, "decision" => decision, "reason" => reason}) do
+    reason = String.trim(reason)
+
     with %WorkPackage{} = package <- repo.get(WorkPackage, id),
          :ok <- authorize(repo, package, terminal, decision),
-         {:ok, %{"status" => "convergence_pause", "evidence_id" => review, "convergence" => pause}} <- Qualification.read_review(repo, package),
-         %{"recommendations" => [^decision], "paused_head" => head, "decisions" => used} when is_binary(head) and head != "" <- pause,
-         true <- next?(used, decision) do
-      receipt = receipt(decision, review, head, String.trim(reason))
-
-      persist(repo, package, terminal, used, receipt, String.trim(reason))
+         {:ok, review} <- Qualification.read_review(repo, package),
+         {:ok, expected, receipt} <- approval(review, decision, reason) do
+      persist(repo, package, terminal, expected, receipt, reason)
     else
       {:error, reason} -> {:error, reason}
       _unavailable -> {:error, :review_changed}
     end
   end
 
-  defp persist(repo, package, terminal, used, receipt, reason) do
+  defp approval(%{"convergence" => %{"decisions" => [%{"decision" => "CONTINUE"} = receipt]}}, "CONTINUE", _reason),
+    do: {:ok, :consumed, receipt}
+
+  defp approval(%{"status" => "convergence_pause", "evidence_id" => review, "convergence" => pause}, decision, reason) do
+    with %{"recommendations" => [^decision], "paused_head" => head, "decisions" => used} when is_binary(head) and head != "" <- pause,
+         true <- next?(used, decision) do
+      {:ok, used, receipt(decision, review, head, reason)}
+    end
+  end
+
+  defp approval(_review, _decision, _reason), do: :unavailable
+
+  defp persist(repo, package, terminal, expected, receipt, reason) do
     repo.transaction(
       fn ->
         with ^package <- repo.get(WorkPackage, package.id),
              true <- Lifecycle.in_flight?(package),
              :ok <- authorize(repo, package, terminal, receipt["decision"]),
-             :ok <- record(repo, package.id, terminal, used, receipt, reason) do
-          Map.take(receipt, ~w(review head decision))
+             {:ok, result} <- record(repo, package.id, terminal, expected, receipt, reason) do
+          result
         else
           {:error, error} -> repo.rollback(error)
           _changed -> repo.rollback(:review_changed)
@@ -61,26 +72,37 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewAuthority do
   defp next?([%{"decision" => "CONTINUE"}], "EXCEPTION"), do: true
   defp next?(_used, _decision), do: false
 
-  defp record(repo, id, terminal, used, receipt, reason) do
+  defp record(repo, id, terminal, expected, receipt, reason) do
     approved = approvals(repo, id)
 
     cond do
-      approved == used ++ [receipt] ->
-        :ok
+      is_list(expected) and approved == expected ++ [receipt] ->
+        {:ok, Map.take(receipt, ~w(review head decision))}
 
-      approved == used ->
-        attrs = %{
-          "status" => @status,
-          "summary" => "Approved review " <> receipt["decision"],
-          "payload" => %{"receipt" => receipt, "reason" => Redactor.redact_text(reason)},
-          "idempotency_key" => "review_approved:" <> receipt["decision"]
-        }
-
-        actor = Actor.from_terminal(terminal)
-        with {:ok, _event} <- Repository.append_audit_progress_event_for_work_package(repo, actor, id, attrs), do: :ok
+      approved == expected or (expected == :consumed and approved == []) ->
+        append(repo, id, Actor.from_terminal(terminal), receipt, reason, expected == :consumed)
 
       true ->
         {:error, :review_changed}
+    end
+  end
+
+  defp append(repo, id, actor, receipt, reason, consumed) do
+    attrs = %{
+      "status" => @status,
+      "summary" => if(consumed, do: "Confirmed consumed review CONTINUE", else: "Approved review " <> receipt["decision"]),
+      "payload" => %{"receipt" => receipt, "reason" => Redactor.redact_text(reason), "already_consumed" => consumed},
+      "idempotency_key" => "review_approved:" <> receipt["decision"]
+    }
+
+    with {:ok, event} <- Repository.append_audit_progress_event_for_work_package(repo, actor, id, attrs) do
+      result = Map.take(receipt, ~w(review head decision))
+
+      if consumed do
+        {:ok, Map.merge(result, %{"already_consumed" => true, "reason" => event.payload["reason"], "actor_id" => event.actor_id, "next_action" => "sync_pr"})}
+      else
+        {:ok, result}
+      end
     end
   end
 
@@ -91,11 +113,11 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewAuthority do
   end
 
   @doc "Keep only public decision identity. Never store a provider-supplied reason."
-  @spec convergence(term()) :: map() | nil
-  def convergence(%{} = data) do
+  @spec convergence(term(), [String.t()]) :: map() | nil
+  def convergence(%{} = data, chain) do
     decisions =
       case Map.get(data, "decisions", []) do
-        values when is_list(values) and length(values) <= 2 -> Enum.map(values, &normalize/1)
+        values when is_list(values) and length(values) <= 2 -> Enum.map(values, &normalize(&1, chain))
         _invalid -> :invalid
       end
 
@@ -104,7 +126,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewAuthority do
     data |> Map.take(~w(accepted_findings_heads recommendations paused_head)) |> Map.put("decisions", used)
   end
 
-  def convergence(_absent), do: nil
+  def convergence(_absent, _chain), do: nil
 
   # Older cycles do not report either flag.
   defp consistent?({nil, nil}, []), do: true
@@ -113,8 +135,16 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewAuthority do
   defp consistent?({true, true}, [%{"decision" => "CONTINUE"}, %{"decision" => "EXCEPTION"}]), do: true
   defp consistent?(_flags, _decisions), do: false
 
-  defp normalize(%{"decision" => decision, "review" => review, "head" => head} = item), do: receipt(decision, review, head, item["reason"])
-  defp normalize(_invalid), do: nil
+  # Early decisions identified the budget, not the historical head. Bind these
+  # to the cycle reporting them without borrowing today's accepted or paused head.
+  defp normalize(%{"decision" => "CONTINUE", "reason" => "budget_exhausted"} = item, [review | _]) when map_size(item) == 2,
+    do: %{"decision" => "CONTINUE", "review" => review}
+
+  defp normalize(%{"decision" => decision, "review" => review, "head" => head} = item, chain) when is_binary(head) do
+    if review in chain and Regex.match?(~r/\A[0-9a-f]{40}\z/, head), do: receipt(decision, review, head, item["reason"])
+  end
+
+  defp normalize(_invalid, _chain), do: nil
 
   defp receipt(decision, review, head, reason) do
     fields = %{"decision" => decision, "review" => review, "head" => head}
@@ -165,7 +195,8 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewAuthority do
     if is_list(used) and Enum.take(approved, length(used)) == used and (review["done"] != true or used == approved) do
       result
     else
-      {:ok, Map.merge(review, %{"status" => "unauthorized_review_decision", "next_action" => "split_or_redesign", "done" => false})}
+      action = if approved == [] and match?([%{"decision" => "CONTINUE"}], used), do: "approve_review", else: "split_or_redesign"
+      {:ok, Map.merge(review, %{"status" => "unauthorized_review_decision", "next_action" => action, "done" => false})}
     end
   end
 

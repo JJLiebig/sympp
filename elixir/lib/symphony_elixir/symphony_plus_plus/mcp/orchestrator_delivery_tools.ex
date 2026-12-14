@@ -55,7 +55,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorDeliveryTools do
         {:error, -32_003, "Forbidden", %{"tool" => tool, "reason" => Atom.to_string(reason)}}
 
       {:error, :review_changed} ->
-        {:error, -32_009, "No matching review pause", %{"tool" => tool, "reason" => "review_changed", "next_action" => "Check the latest review. Split or redesign if no further fix is allowed."}}
+        {:error, -32_009, "No matching review decision", %{"tool" => tool, "reason" => "review_changed", "next_action" => "Refresh with sync_pr and check the review on the board."}}
 
       {:error, reason} ->
         orchestrator_error(reason, tool)
