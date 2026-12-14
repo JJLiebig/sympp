@@ -153,6 +153,63 @@ test('linked review successors gate sync and the board without rewriting dispatc
   expect((await row(orchestrator, request, wp)).merge_eligibility.eligible).toBe(false);
 });
 
+test('a review continuation belongs to the owner and only a chief can grant a final blocking fix', async ({ watched: { factory, provider } }) => {
+  const owner = await factory.client();
+  const other = await factory.client();
+  const chief = await factory.client('chief', { 'sympp.role': 'chief' });
+  const request = await owner.request('Converge on the required fix');
+  const branch = 'feature/delivery-117';
+  const [wp] = await owner.addPackages([contract('One fix', { branch_pattern: branch })]);
+  const args = { work_package_id: wp, review_mode: 'normal' };
+  const id = (await owner.call('dispatch_work_package', args)).work_package.review_id;
+  const review = await installReviewSuite(factory.home);
+  const initial = { continue_used: false, exception_used: false, accepted_findings_heads: 2 };
+  await review.answer({ review: id, branch, status: 'awaiting_reply', convergence: initial });
+  await owner.reject('dispatch_work_package', { ...args, review_mode: 'deep' }, 'review_in_progress');
+  provider.set(117, pr(117, head('c')));
+  const first = { decision: 'CONTINUE', review: id, head: head('a') };
+  const proceed = { work_package_id: wp, decision: first.decision, reason: 'Finish the required atomic write in this patch.' };
+  const pause = { review: id, branch, status: 'convergence_pause', done: false, next_action: 'caller_decision',
+    convergence: { ...initial, accepted_findings_heads: 3, paused_head: first.head, recommendations: ['CONTINUE'] } };
+  await review.answer(pause);
+  await other.reject('approve_review', proceed, 'review_owner_required');
+  await chief.reject('approve_review', proceed, 'review_owner_required');
+  const continued = { ...initial, accepted_findings_heads: 4, continue_used: true, decisions: [first] };
+  const passed = { review: id, branch, done: true, status: 'done', accepted_head: head('c'), convergence: continued };
+  // A standalone decision, even on a passing review at the PR head, grants nothing.
+  await review.answer(passed);
+  expect((await sync(owner, wp, 117, head('c'))).work_package.status).toBe('dispatched');
+  await factory.tick('sweep');
+  expect(await row(owner, request, wp)).toMatchObject({
+    review_signal: { status: 'unauthorized_review_decision', next_action: 'split_or_redesign' }, merge_eligibility: { eligible: false },
+  });
+  await review.answer(pause);
+  expect(await owner.call('approve_review', proceed)).toMatchObject(first);
+  expect(await owner.call('approve_review', proceed)).toMatchObject(first);
+  const leaf = 'rvw_upgrade0001';
+  const linked = (value: object) => review.cycles({ [id]: { review: id, branch, superseded_by: { review: leaf } }, [leaf]: { ...value, review: leaf } });
+  const last = { decision: 'EXCEPTION', review: leaf, head: head('b'), reason: 'Roll back the partial write on timeout.' };
+  const exception = { work_package_id: wp, decision: last.decision, reason: last.reason };
+  await linked({ ...pause, convergence: { ...continued, paused_head: last.head, recommendations: ['EXCEPTION'] } });
+  await owner.reject('approve_review', proceed, 'review_changed');
+  await owner.reject('approve_review', exception, 'chief_only');
+  await chief.reject('approve_review', { ...exception, reason: ' ' }, 'missing_reason');
+  expect(await chief.call('approve_review', exception)).toMatchObject({ review: leaf, head: last.head, decision: last.decision });
+  await owner.reject('dispatch_work_package', { ...args, review_mode: 'none' }, 'review_in_progress');
+  const used = { ...continued, accepted_findings_heads: 5, exception_used: true, decisions: [first, last] };
+  await linked({ ...pause, next_action: 'split_or_redesign', convergence: used });
+  await chief.reject('approve_review', exception, 'review_changed');
+  await factory.tick('sweep');
+  expect((await row(owner, request, wp)).review_signal.next_action).toBe('split_or_redesign');
+  await linked({ ...passed, convergence: { ...used, decisions: [first, { ...last, reason: 'Another fix' }] } });
+  expect((await sync(owner, wp, 117, head('c'))).work_package.status).toBe('dispatched');
+  await linked({ ...passed, convergence: used });
+  await factory.tick('sweep');
+  expect((await row(owner, request, wp)).merge_eligibility.eligible).toBe(true);
+  await linked({ ...passed, convergence: { ...used, decisions: [first, { ...last, head: head('d') }] } });
+  expect((await sync(owner, wp, 117, head('c'))).work_package.status).toBe('dispatched');
+});
+
 test('manual closeout refuses wrong head or repository and incomplete merge evidence', async ({ delivery: { factory, provider } }) => {
   const orchestrator = await factory.client();
   const request = await orchestrator.request('Untrusted delivery evidence');

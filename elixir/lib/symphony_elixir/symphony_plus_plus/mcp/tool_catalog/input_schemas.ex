@@ -109,6 +109,17 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.ToolCatalog.InputSchemas do
     |> Map.put("additionalProperties", true)
   end
 
+  defp tool_schema("approve_review") do
+    schema(
+      %{
+        "work_package_id" => string_schema(),
+        "decision" => string_enum_schema(~w(CONTINUE EXCEPTION)),
+        "reason" => described_string_schema("CONTINUE: which requirement needs the change and why continue? EXCEPTION: name the one blocking fix.")
+      },
+      ~w(work_package_id decision reason)
+    )
+  end
+
   defp tool_schema("sync_pr") do
     schema(
       %{

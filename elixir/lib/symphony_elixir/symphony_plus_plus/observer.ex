@@ -48,7 +48,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Observer do
   alias SymphonyElixir.SymphonyPlusPlus.Planning.Actor
   alias SymphonyElixir.SymphonyPlusPlus.Planning.Repository, as: PlanningRepository
   alias SymphonyElixir.SymphonyPlusPlus.{Repo, RepoIdentity, ReviewStatus}
-  alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.{Lifecycle, Qualification, Stacking, WorkPackage}
+  alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.{Lifecycle, Qualification, ReviewAuthority, Stacking, WorkPackage}
   alias SymphonyElixir.SymphonyPlusPlus.WorkRequests.{BlockerObservations, Wakes, WorkRequest}
 
   @terminal_interval_ms 15_000
@@ -558,6 +558,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Observer do
     do: from(package in query, where: package.id == ^id and package.work_request_id == ^request_id)
 
   defp store_review_progress(repo, observation, review) do
+    review = ReviewAuthority.verify(repo, observation.work_package_id, review)
     attrs = Observation.review_attributes(observation, review)
 
     if Ecto.Changeset.change(observation, attrs).changes != %{} do
@@ -576,6 +577,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Observer do
   end
 
   defp observe_package(repo, %{package: package, observation: observation, github: github, pr: pr} = item, review, stacks) do
+    review = ReviewAuthority.verify(repo, package.id, review)
     previous_pr = observation && observation.pr
     changed? = item.fresh? and snapshot_changed?(previous_pr, pr, item.attached)
 

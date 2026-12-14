@@ -53,6 +53,10 @@ Name a package here, a PR as `owner/repo#number`, another WorkRequest, or an ope
   You can approve wording that preserves the decision without asking again.
   Name the rule and where it belongs under the repo's conventions. Keep temporary
   choices and questions about permanence on the WorkRequest.
+- Only a chief can grant one EXCEPTION after CONTINUE. Name the one necessary
+  blocking fix in `approve_review(work_package_id, decision: "EXCEPTION", reason)`.
+  Have the orchestrator run `review.py --id <returned review> --convergence-decision exception --reason "<same reason>"`.
+  Otherwise split or redesign.
 - Never override explicit user constraints, bypass security or CI, or set new
   product policy silently.
 - Flag with `record_decision(flag: true)` only when a call changes what a person sees, can do, or is charged or notified for, and the owner could reasonably have chosen differently.

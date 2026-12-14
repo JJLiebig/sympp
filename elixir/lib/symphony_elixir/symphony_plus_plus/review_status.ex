@@ -22,6 +22,8 @@ defmodule SymphonyElixir.SymphonyPlusPlus.ReviewStatus do
 
   alias SymphonyElixir.SymphonyPlusPlus.HerdrCore
 
+  alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewAuthority
+
   @read_timeout_ms 30_000
   @max_output_bytes 256_000
   @script_path ".agents/skills/review-suite/plugins/review-suite/scripts/review.py"
@@ -168,6 +170,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.ReviewStatus do
       "mode" => text(payload["mode"]),
       "status" => observed_status(payload),
       "provider_status" => text(payload["status"]),
+      "convergence" => ReviewAuthority.convergence(payload["convergence"]),
       "done" => payload["done"] == true,
       "accepted_head" => text(payload["accepted_head"]),
       "reviewed_head" => text(payload["reviewed_head"]),

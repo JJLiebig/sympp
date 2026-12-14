@@ -168,6 +168,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.DeliveryBoard.Signals do
       reviewed_head: reviewed_head(observation),
       validation: observation |> map_value("validation") |> Sanitizer.redacted_json(),
       provider_status: observation |> map_value("provider_status") |> bounded_string(),
+      decision: review_decision(observation),
       next_action: if(status != "ended", do: observation |> map_value("next_action") |> bounded_string()),
       round: observation |> map_value("round") |> integer_value(),
       steps: map_value(observation, "steps"),
@@ -216,6 +217,9 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.DeliveryBoard.Signals do
   end
 
   def review(%WorkPackage{}, _metadata, _observation), do: %{status: "unavailable"}
+
+  defp review_decision(%{"status" => "convergence_pause", "convergence" => %{"recommendations" => [decision]}}) when decision in ["CONTINUE", "EXCEPTION"], do: decision
+  defp review_decision(_review), do: nil
 
   # The head Review Suite actually reviewed, shown only when the review was
   # carried to another head (a merge or rebase with an unchanged patch).
@@ -425,7 +429,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.DeliveryBoard.Signals do
         {"awaiting_reply", true} -> {"awaiting_reply", "orchestrator", "inspect_worker"}
         {"awaiting_reply", false} -> {"awaiting_reply", "worker", "reply_to_review"}
         {"deadlock", _idle} -> {"deadlock", "orchestrator", "resolve_review_deadlock"}
-        {"convergence_pause", _idle} -> {"convergence_pause", "orchestrator", "resolve_review_convergence"}
+        {status, _idle} when status in ["convergence_pause", "unauthorized_review_decision"] -> convergence_activity(review)
         {"fast_cap", _idle} -> {"fast_cap", "orchestrator", "restart_mode"}
         _other -> nil
       end
@@ -433,6 +437,10 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.DeliveryBoard.Signals do
   end
 
   defp review_activity(_summary, _review), do: nil
+
+  defp convergence_activity(%{status: status, next_action: "split_or_redesign"}), do: {status, "orchestrator", "split_or_redesign"}
+  defp convergence_activity(%{decision: "EXCEPTION"}), do: {"convergence_pause", "chief", "approve_review"}
+  defp convergence_activity(_review), do: {"convergence_pause", "orchestrator", "resolve_review_convergence"}
 
   # A worker that is idle or has exited can't act on failing CI or findings.
   defp worker_idle?(terminal), do: match?(%{status: status} when status in ["idle", "finished"], terminal) or match?(%{state: "finished"}, terminal)
