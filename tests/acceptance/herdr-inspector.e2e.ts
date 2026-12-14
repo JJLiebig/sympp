@@ -9,7 +9,7 @@ test('compiled inspector binds and pins actual request detail without stealing f
   const { client, factory, provider } = candidate;
   const request = await client.request('Bound inspector request');
   const [wp, left, right] = (await client.addPackages([contract('Inspector findings'), contract('Inspector API'), contract('Inspector UI')]));
-  await client.call('edit_plan', { ops: [left, right].map((from) => ({ op: 'set_dependency', from, to: wp, reason: 'Findings must land before follow-up work.' })) });
+  await client.call('edit_plan', { ops: [left, right].map((from) => ({ op: 'set_dependency', from, to: wp, reason: 'confirmed findings', blocked_step: 'Remediation' })) });
   await client.call('dispatch_work_package', { work_package_id: wp });
   const otherClient = await factory.client();
   const other = await otherClient.request('Other inspector request');
@@ -57,7 +57,7 @@ test('compiled inspector binds and pins actual request detail without stealing f
     await client.call('dispatch_work_package', { work_package_id: left });
     provider.set(403, pr(403, head('b')));
     await sync(client, left, 403, head('b'));
-    await client.call('edit_plan', { ops: [{ op: 'set_dependency', from: left, to: wp, reason: 'Findings must land before follow-up work.' }] });
+    await client.call('edit_plan', { ops: [{ op: 'set_dependency', from: left, to: wp, reason: 'confirmed findings', blocked_step: 'Remediation' }] });
     await press('j');
     await expect.poll(() => cardBadge(host.screen, 'Inspector API')).toBe('Qualified');
     provider.set(402, pr(402, head('a'), { state: 'MERGED', mergedAt: new Date().toISOString(), mergeCommit: { oid: head('f') } }));

@@ -14,7 +14,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.BlockerTools do
     case arguments["active"] do
       active when is_boolean(active) ->
         config.repo
-        |> Blockers.set(Actor.from_terminal(terminal), arguments["work_package_id"], blocker_input(arguments, active), active, arguments["summary"])
+        |> Blockers.set(Actor.from_terminal(terminal), arguments["work_package_id"], blocker_input(arguments, active), active, arguments["summary"], arguments["blocked_step"])
         |> result()
 
       _other ->

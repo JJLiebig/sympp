@@ -18,10 +18,10 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.Blockers do
   @type repo :: module()
 
   @doc "Declares a typed blocker or clears one. Clearing can name the stored id, which holds without a target need."
-  @spec set(repo(), Actor.t() | nil, String.t(), map() | String.t(), boolean(), String.t() | nil) ::
+  @spec set(repo(), Actor.t() | nil, String.t(), map() | String.t(), boolean(), String.t() | nil, String.t() | nil) ::
           {:ok, map(), :changed | :unchanged} | {:error, term()}
-  def set(repo, actor, work_package_id, input, active, summary) when is_boolean(active) do
-    with {:ok, summary} <- summary(active, summary),
+  def set(repo, actor, work_package_id, input, active, summary, blocked_step \\ nil) when is_boolean(active) do
+    with {:ok, summary} <- summary(active, summary, blocked_step),
          {:ok, blocker} <- declaration(actor, input, active, summary) do
       snapshots = BlockerTarget.initial_snapshot(if(active, do: [blocker.target], else: []))
       transact(repo, fn -> set_in_transaction(repo, actor, work_package_id, blocker, snapshots) end)
@@ -155,9 +155,15 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.Blockers do
   defp require_open(%WorkPackage{status: "ended"}), do: {:error, :work_package_ended}
   defp require_open(%WorkPackage{}), do: :ok
 
-  defp summary(true, summary), do: text(summary, :missing_summary)
-  defp summary(false, nil), do: {:ok, nil}
-  defp summary(false, summary), do: text(summary, :invalid_summary)
+  defp summary(true, summary, blocked_step) do
+    with {:ok, missing} <- text(summary, :missing_summary),
+         {:ok, step} <- text(blocked_step, :missing_blocked_step) do
+      {:ok, BlockerTarget.justification(missing, step)}
+    end
+  end
+
+  defp summary(false, nil, _step), do: {:ok, nil}
+  defp summary(false, summary, _step), do: text(summary, :invalid_summary)
 
   defp text(value, reason) when is_binary(value) do
     case value |> String.trim() |> Redactor.redact_text() do

@@ -152,7 +152,14 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.ToolCatalog.InputSchemas do
         "eta" => nullable_text,
         "parking" => %{
           "oneOf" => [
-            schema(%{"targets" => %{"type" => "array", "minItems" => 1, "items" => blocker_target_schema()}}, ["targets"]),
+            schema(
+              %{
+                "targets" => %{"type" => "array", "minItems" => 1, "items" => blocker_target_schema()},
+                "summary" => described_string_schema("What is missing from these targets."),
+                "blocked_step" => blocked_step_schema()
+              },
+              ["targets", "summary", "blocked_step"]
+            ),
             schema(%{"hold" => described_string_schema("An explicit operator or chief hold. Set by a chief.")}, ["hold"]),
             %{"type" => "null"}
           ]
@@ -174,7 +181,8 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.ToolCatalog.InputSchemas do
         "target" => blocker_target_schema(),
         "blocker_id" => described_string_schema("Listed blocker id. Clears that blocker with active: false; use it for holds without a target."),
         "active" => boolean_schema() |> Map.put("description", "true declares or updates the blocker; false clears it."),
-        "summary" => described_string_schema("What blocks the package. Required when active is true.")
+        "summary" => described_string_schema("What is missing. Both summary and blocked_step are required when active."),
+        "blocked_step" => blocked_step_schema()
       },
       ["work_package_id", "active"]
     )
@@ -273,6 +281,8 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.ToolCatalog.InputSchemas do
     |> Map.put("additionalProperties", true)
   end
 
+  defp blocked_step_schema, do: described_string_schema("The concrete step that cannot start without this input. Gate only that step.")
+
   defp blocker_target_schema do
     schema(
       %{
@@ -327,8 +337,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.ToolCatalog.InputSchemas do
         "acceptance_criteria" => string_array_schema(),
         "validation_steps" => string_array_schema(),
         "stop_conditions" => string_array_schema(),
-        "key" => string_schema(),
-        "depends_on" => string_array_schema()
+        "key" => string_schema()
       },
       ["op", "title", "goal", "acceptance_criteria", "validation_steps", "stop_conditions"]
     )
@@ -353,9 +362,10 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.ToolCatalog.InputSchemas do
         "op" => %{"const" => "set_dependency"},
         "from" => described_string_schema("Depends on to."),
         "to" => string_schema(),
-        "reason" => string_schema()
+        "reason" => described_string_schema("The input missing from the prerequisite."),
+        "blocked_step" => blocked_step_schema()
       },
-      ["op", "from", "to"]
+      ["op", "from", "to", "reason", "blocked_step"]
     )
   end
 

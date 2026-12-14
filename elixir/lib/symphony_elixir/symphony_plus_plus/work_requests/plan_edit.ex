@@ -8,12 +8,11 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.PlanEdit do
 
     * `update_request` - changes the WorkRequest title, description or constraints;
     * `add_package` - a new planned package: its contract, an optional `group`
-      path, optional `depends_on` package references and an optional `key` that
-      later operations in the same edit can use as a reference;
+      path and an optional `key` that later operations in the same edit can reference;
     * `update_package` - `work_package_id`, `expected_revision` and a contract
       `patch` (which may set or clear `group`);
     * `set_dependency` - `from` depends on `to`; creates the dependency or
-      updates its `reason`. `from` dispatches only once `to` has delivered;
+      updates its justification (`reason` and `blocked_step`);
     * `remove_dependency` - removes the dependency of `from` on `to`.
 
   A package reference is a WorkPackage id in this WorkRequest or the `key` of
@@ -144,15 +143,15 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.PlanEdit do
     end
   end
 
+  defp apply_op(%{"op" => "add_package", "depends_on" => refs}, _context) when refs not in [nil, []],
+    do: {:error, {:invalid_field, "depends_on"}}
+
   defp apply_op(%{"op" => "add_package"} = op, context) do
     contract = Map.drop(op, ["op", "key", "depends_on"])
 
     with {:ok, key} <- optional_key(op, context),
-         {:ok, prerequisite_refs} <- string_list(op, "depends_on"),
          :ok <- require_complete_contract(contract),
-         {:ok, prerequisite_ids} <- resolve_all(prerequisite_refs, context),
-         {:ok, work_package} <- Repository.add_work_package(context.repo, context.work_request_id, contract),
-         :ok <- add_dependencies(work_package.id, prerequisite_ids, context) do
+         {:ok, work_package} <- Repository.add_work_package(context.repo, context.work_request_id, contract) do
       context = if key, do: put_in(context, [:keys, key], work_package.id), else: context
 
       receipt =
@@ -180,11 +179,12 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.PlanEdit do
   defp apply_op(%{"op" => "set_dependency"} = op, context) do
     with {:ok, from_ref} <- required_string(op, "from"),
          {:ok, to_ref} <- required_string(op, "to"),
-         {:ok, reason} <- optional_string(op, "reason"),
+         {:ok, reason} <- required_string(op, "reason"),
+         {:ok, step} <- required_string(op, "blocked_step"),
          {:ok, from} <- resolve(from_ref, context),
          {:ok, to} <- resolve(to_ref, context),
          :ok <- require_distinct(from, to),
-         :ok <- set_dependency(from, to, reason, context) do
+         :ok <- set_dependency(from, to, BlockerTarget.justification(reason, step), context) do
       {:ok, context, %{"op" => "set_dependency", "from" => from, "to" => to}}
     end
   end
@@ -206,17 +206,6 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.PlanEdit do
       {:error, :stale_status} -> {:error, {:revision_conflict, work_package.status, work_package.contract_revision}}
       result -> result
     end
-  end
-
-  defp add_dependencies(work_package_id, prerequisite_ids, context) do
-    Enum.reduce_while(prerequisite_ids, :ok, fn prerequisite_id, :ok ->
-      with :ok <- require_distinct(work_package_id, prerequisite_id),
-           :ok <- set_dependency(work_package_id, prerequisite_id, nil, context) do
-        {:cont, :ok}
-      else
-        error -> {:halt, error}
-      end
-    end)
   end
 
   defp set_dependency(from, to, reason, context) do
@@ -244,9 +233,9 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.PlanEdit do
       "target_kind" => "work_package",
       "target_id" => to,
       "kind" => "depends_on",
-      "created_by" => context.created_by
+      "created_by" => context.created_by,
+      "reason" => reason
     }
-    |> put_present("reason", reason)
     |> DependencyEdge.create_changeset()
     |> Ecto.Changeset.put_change(:blocker_state, state)
     |> context.repo.insert()
@@ -254,7 +243,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.PlanEdit do
   end
 
   defp write_dependency(edges, _from, _to, reason, context) do
-    attrs = put_present(%{}, "reason", reason)
+    attrs = %{"reason" => reason}
     Enum.reduce_while(edges, :ok, &update_edge(&1, &2, attrs, context))
   end
 
@@ -291,19 +280,6 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.PlanEdit do
 
   defp put_present(map, _key, nil), do: map
   defp put_present(map, key, value), do: Map.put(map, key, value)
-
-  defp resolve_all(refs, context) do
-    Enum.reduce_while(refs, {:ok, []}, fn ref, {:ok, ids} ->
-      case resolve(ref, context) do
-        {:ok, id} -> {:cont, {:ok, [id | ids]}}
-        error -> {:halt, error}
-      end
-    end)
-    |> case do
-      {:ok, ids} -> {:ok, ids |> Enum.reverse() |> Enum.uniq()}
-      error -> error
-    end
-  end
 
   defp resolve(ref, context) do
     case Map.fetch(context.keys, ref) do
@@ -388,14 +364,6 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.PlanEdit do
       nil -> {:ok, nil}
       value when is_binary(value) -> if filled_string?(value), do: {:ok, String.trim(value)}, else: {:error, {:invalid_field, field}}
       _value -> {:error, {:invalid_field, field}}
-    end
-  end
-
-  defp string_list(op, field) do
-    case Map.get(op, field) do
-      nil -> {:ok, []}
-      values when is_list(values) -> if string_list?(values), do: {:ok, Enum.map(values, &String.trim/1)}, else: {:error, {:invalid_field, field}}
-      _values -> {:error, {:invalid_field, field}}
     end
   end
 
