@@ -3,10 +3,15 @@ Code.require_file("../../support/symphony_plus_plus/mcp_case.exs", __DIR__)
 defmodule SymphonyElixir.SymphonyPlusPlus.MCPWriterTest do
   use SymphonyElixir.SymphonyPlusPlus.MCPCase
 
+  alias SymphonyElixir.GitHubPullRequestFixtures
+  alias SymphonyElixir.SymphonyPlusPlus.GitHub.{DryClient, MergeReconciler, PullRequest}
   alias SymphonyElixir.SymphonyPlusPlus.MCP.{HTTPStateStore, Repository}
+  alias SymphonyElixir.SymphonyPlusPlus.Planning.Actor
+  alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.{Qualification, WorkPackageDelivery, WorkPackageDispatch}
+  alias SymphonyElixir.SymphonyPlusPlus.WorkRequests.Repository, as: Requests
 
   setup %{repo: repo} do
-    request = create_work_request!(repo, %{title: "Original"})
+    request = create_work_request!(repo, %{title: "Original", repo: "nextide/repo"})
     assert {:ok, _, :acquired} = Ownership.acquire(repo, request.id, test_terminal("owner"))
     :ok = Repository.ensure_migrated(repo)
     %{rows: [[path]]} = repo.query!("SELECT file FROM pragma_database_list WHERE name = 'main'")
@@ -56,10 +61,37 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCPWriterTest do
     assert Repo.reload!(request).human_description == request.human_description
   end
 
+  test "an attached merged PR and concurrent identical package closes survive a competing writer", %{request: request} do
+    {:ok, merged} = Requests.add_work_package(Repo, request.id, %{title: "PR", goal: "Merge", acceptance_criteria: ["Close when merged"]})
+    {:ok, skipped} = Requests.add_work_package(Repo, request.id, %{title: "Skip", goal: "Drop"})
+    {:ok, %{work_package: package}} = WorkPackageDispatch.dispatch(Repo, request.id, merged.id, review_mode: "none")
+    {:ok, ref} = PullRequest.parse_number(11, request.repo)
+    {:ok, payload} = PullRequest.metadata(GitHubPullRequestFixtures.metadata(11, "abc1234"), ref, nil)
+    :ok = Qualification.record_pr(Repo, Actor.from_terminal(test_terminal("owner")), package, payload)
+    metadata = GitHubPullRequestFixtures.metadata(11, "abc1234", merged?: true)
+    close = fn -> call("close_work_package", %{"work_package_id" => skipped.id, "outcome" => "skipped"}) end
+    MCPHarness.observe_lock_requests()
+
+    {:ok, [merge, first, second]} =
+      Repository.write(Repo, fn ->
+        tasks = [Task.async(fn -> MergeReconciler.reconcile_work_package(Repo, package.id, client: DryClient, metadata: metadata) end), Task.async(close), Task.async(close)]
+        Enum.each(tasks, &MCPHarness.assert_lock_requested/1)
+        {:ok, tasks}
+      end)
+
+    assert {:ok, %{status: "merged"}} = Task.await(merge)
+    assert %{outcome: "pr_merged"} = Repo.get_by!(WorkPackageDelivery, work_package_id: package.id)
+    for task <- [first, second], do: assert(%{"result" => %{"isError" => false}} = Task.await(task))
+    assert %{outcome: "skipped"} = Repo.get_by!(WorkPackageDelivery, work_package_id: skipped.id)
+    assert %{"error" => %{"data" => %{"code" => "delivery_outcome_conflict"}}} = call("close_work_package", %{"work_package_id" => package.id, "outcome" => "skipped"})
+  end
+
   defp edit_description(id), do: call("edit_plan", id, %{"ops" => [%{"op" => "update_request", "description" => "Updated"}]})
 
-  defp call(name, id, args) do
-    params = %{"name" => name, "arguments" => Map.put(args, "work_request_id", id)}
+  defp call(name, id, args), do: call(name, Map.put(args, "work_request_id", id))
+
+  defp call(name, args) do
+    params = %{"name" => name, "arguments" => args}
     MCPHarness.request(%{"jsonrpc" => "2.0", "id" => 1, "method" => "tools/call", "params" => params}, repo: Repo, terminal: "owner")
   end
 end

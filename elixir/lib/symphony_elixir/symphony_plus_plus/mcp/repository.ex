@@ -16,7 +16,12 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.Repository do
   # another process could otherwise invalidate. Keep provider calls outside.
   @spec write(module(), (-> {:ok, result} | {:error, term()})) :: {:ok, result} | {:error, term()} when result: term()
   def write(repo, fun) do
-    HTTPStateStore.with_ledger_writer(repo, fn -> repo.transact(fun, mode: :immediate) end)
+    with_writer(repo, fn -> repo.transact(fun, mode: :immediate) end)
+  end
+
+  @spec with_writer(module(), (-> result)) :: result | {:error, term()} when result: term()
+  def with_writer(repo, fun) do
+    HTTPStateStore.with_ledger_writer(repo, fun)
   rescue
     error in Exqlite.Error ->
       if String.downcase(error.message) in ["database is locked", "database table is locked", "database is busy"],
