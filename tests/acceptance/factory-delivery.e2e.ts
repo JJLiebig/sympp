@@ -221,14 +221,14 @@ test('only the owner can confirm a consumed continuation and a later exception s
     contract('Current review', { branch_pattern: 'feature/delivery-118' }), contract('Legacy review', { branch_pattern: 'feature/delivery-119' }),
   ]);
   const review = await installReviewSuite(factory.home);
-  for (const [wp, number] of [[current, 118], [legacy, 119]] as const) {
+  for (const [wp, number, sha] of [[current, 118, head('b')], [legacy, 119, head('c')]] as const) {
     const args = { work_package_id: wp, review_mode: 'normal' };
     const id = (await owner.call('dispatch_work_package', args)).work_package.review_id;
     const confirm = { work_package_id: wp, decision: 'CONTINUE', reason: 'Finish the rollback required for atomic writes.' };
     const first = wp === current ? { decision: 'CONTINUE', review: id, head: head('a') } : { decision: 'CONTINUE', reason: 'budget_exhausted' };
     const continued = { continue_used: true, exception_used: false, decisions: [first] };
-    const passed = { review: id, status: 'done', done: true, accepted_head: head('c'), convergence: continued };
-    provider.set(number, pr(number, head('c')));
+    const passed = { review: id, status: 'done', done: true, accepted_head: sha, convergence: continued };
+    provider.set(number, pr(number, sha));
     if (wp === current) {
       for (const invalid of [{ ...first, head: 'bad' }, { ...first, review: 'rvw_unrelated' }, { decision: 'CONTINUE', reason: 'other' }]) {
         await review.answer({ ...passed, convergence: { ...continued, decisions: [invalid] } });
@@ -236,7 +236,7 @@ test('only the owner can confirm a consumed continuation and a later exception s
       }
     }
     await review.answer(passed);
-    const blocked = await sync(owner, wp, number, head('c'));
+    const blocked = await sync(owner, wp, number, sha);
     expect(blocked.work_package.status).toBe('dispatched');
     expect(blocked.pr_sync.next_action).toContain('approve_review');
     const board = async () => (await owner.board(request)).work_packages.find((entry: any) => entry.id === wp);
@@ -254,7 +254,7 @@ test('only the owner can confirm a consumed continuation and a later exception s
       expect((await board()).merge_eligibility.eligible).toBe(true);
       continue;
     }
-    expect((await sync(owner, wp, number, head('c'))).work_package.status).toBe('ready');
+    expect((await sync(owner, wp, number, sha)).work_package.status).toBe('ready');
 
     const leaf = 'rvw_successor0119';
     const branch = 'feature/delivery-119';
@@ -264,15 +264,15 @@ test('only the owner can confirm a consumed continuation and a later exception s
     const used = { ...continued, exception_used: true, decisions: [first, last] };
     await linked({ ...passed, convergence: used });
     await chief.reject('approve_review', exception, 'review_changed');
-    expect((await sync(owner, wp, number, head('c'))).work_package.status).toBe('dispatched');
+    expect((await sync(owner, wp, number, sha)).work_package.status).toBe('dispatched');
     await linked({ status: 'convergence_pause', convergence: { ...continued, paused_head: last.head, recommendations: ['EXCEPTION'] } });
-    await sync(owner, wp, number, head('c'));
+    await sync(owner, wp, number, sha);
     expect(await board()).toMatchObject({ next_actor: 'chief', next_action: 'approve_review' });
     expect(await chief.call('approve_review', exception)).toMatchObject({ head: last.head, decision: last.decision });
     await linked({ ...passed, accepted_head: head('d'), convergence: used });
-    expect((await sync(owner, wp, number, head('c'))).work_package.status).toBe('dispatched');
+    expect((await sync(owner, wp, number, sha)).work_package.status).toBe('dispatched');
     await linked({ ...passed, convergence: used });
-    expect((await sync(owner, wp, number, head('c'))).work_package.status).toBe('ready');
+    expect((await sync(owner, wp, number, sha)).work_package.status).toBe('ready');
   }
 });
 
