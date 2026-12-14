@@ -88,6 +88,12 @@ contract, `request` reads the brief and constraints, and `ask` and
 `decision` read individual entries by ID. `flagged_decisions` includes
 acknowledged calls.
 
+For owners and chiefs, the first page of the overview and `board` highlights
+the dependency with the most combined waiting time. Each planned package
+counts from dispatch of its sole remaining prerequisite or the later time
+it became otherwise ready. The note requires at least one hour of waiting
+and two combined task-hours. Explicit holds suppress it.
+
 Pass `next_cursor` as `cursor` with the same view and IDs to read the next
 page. Oversize documents return ordered `chunk` strings. Concatenate them and
 parse the result as JSON. Start the read again if its cursor expires after a

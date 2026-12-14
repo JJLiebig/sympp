@@ -1,6 +1,7 @@
 import { expect } from 'e2e';
 import { contract, type Client } from '../support/factory.js';
-import { test } from '../support/delivery.js';
+import { close, head, pr, sync, test } from '../support/delivery.js';
+import { DatabaseSync } from 'node:sqlite';
 
 const pageLimit = 17_500;
 
@@ -61,4 +62,80 @@ test('oversize package contracts and live lists continue within the budget', asy
     if (view === 'plan') expect(links.map((edge: any) => [edge.from, edge.to]).sort())
       .toEqual(ids.slice(1).map((id, index) => [id, ids[index]]).sort());
   }
+});
+
+test('the owner and chief see the costliest sole prerequisite across the whole request', async ({ delivery: { factory, provider, restart } }) => {
+  const author = await factory.client();
+  const id = await author.request('Downstream waits');
+  const [delivered, original] = await author.addPackages([contract('Already delivered'), contract('Retired interface')]);
+  await close(author, original, 'superseded', { successor_work_package_id: delivered, rationale: 'Use the shared base interface.' });
+  await close(author, delivered);
+  const [api, other, ...clients] = await author.addPackages([
+    contract('API', { branch_pattern: 'feature/delivery-801' }),
+    contract('Other'),
+    ...Array.from({ length: 9 }, (_, i) => contract(`Client ${i}`)),
+  ]);
+  const depend = (from: string, to: string, reason: string) => ({ op: 'set_dependency', from, to, reason, blocked_step: 'Generate client bindings' });
+  await author.call('edit_plan', { ops: [
+    ...clients.slice(0, 7).map((client) => depend(client, api, 'API schema')),
+    ...clients.slice(4).map((client) => depend(client, other, 'Shared type definitions')),
+    depend(clients[0], delivered, 'Base interface'),
+    depend(clients[2], original, 'Original interface'),
+  ] });
+  for (const work_package_id of [api, other]) await author.call('dispatch_work_package', { work_package_id });
+  provider.set(801, pr(801, head('a')));
+  await sync(author, api, 801, head('a'));
+  expect((await read(author, id, 'overview')).payload.note).toBeUndefined();
+
+  // Two older waits cost six task-hours. Seven packages depend on the API,
+  // but only four could start if it delivered. Age only the stopped candidate.
+  await factory.stop();
+  const db = new DatabaseSync(factory.database);
+  try {
+    db.exec(`UPDATE sympp_work_packages SET inserted_at = datetime('now', '-4 hours');
+      UPDATE sympp_work_package_deliveries SET recorded_at = datetime('now', '-4 hours');
+      UPDATE sympp_product_tree_dependency_edges SET updated_at = datetime('now', '-4 hours');`);
+    db.prepare("UPDATE sympp_work_packages SET dispatched_at = datetime('now', '-2 hours') WHERE id = ?").run(api);
+    db.prepare("UPDATE sympp_work_packages SET dispatched_at = datetime('now', '-3 hours') WHERE id = ?").run(other);
+  } finally { db.close(); }
+  const recovered = await restart();
+  const owner = await recovered.client(author.terminal);
+  owner.workRequest = id;
+  const chief = await recovered.client(undefined, { 'sympp.role': 'chief' });
+  await owner.call('set_report', { brief: 'Still progressing.' });
+  await owner.call('dispatch_work_package', { work_package_id: api, review_mode: 'fast' });
+  provider.set(801, pr(801, head('b')));
+  await sync(owner, api, 801, head('b'));
+  await owner.addPackages([contract('Unrelated work')]);
+  await owner.call('edit_plan', { ops: [
+    { op: 'update_package', work_package_id: clients[1], expected_revision: 1, patch: { group: 'Clients' } },
+    { op: 'remove_dependency', from: clients[0], to: delivered },
+    depend(clients[3], api, 'Updated description of the same API schema'),
+  ] });
+  await chief.call('ask', { work_request_id: id, question: 'Which update cadence do you prefer?' });
+  const { payload, text } = await read(owner, id, 'overview');
+  expect(payload.note).toContain(api);
+  expect(payload.note).toContain('4 planned packages');
+  expect(payload.note).toContain('8 estimated task-hours');
+  expect(text).toContain(payload.note);
+  expect(payload.work_packages[0].id).toBe(api);
+  const board = await read(chief, id, 'board');
+  expect(board.payload.note).toBe(payload.note);
+  expect(board.text).toContain(payload.note);
+  expect(board.payload.delivery_board.work_packages[0].head_sha).toBe(head('b'));
+  expect((await read(await recovered.client(), id, 'overview')).payload.note).toBeUndefined();
+  expect((await read(owner, id, 'plan')).payload.note).toBeUndefined();
+
+  // Removing the other prerequisite does not backdate the newly unblocked wait.
+  await owner.call('edit_plan', { ops: [{ op: 'remove_dependency', from: clients[4], to: other }] });
+  expect((await read(owner, id, 'overview')).payload.note).toContain('8 estimated task-hours');
+  provider.set(801, pr(801, head('b'), { state: 'MERGED', mergedAt: new Date().toISOString(), mergeCommit: { oid: head('c') } }));
+  await sync(owner, api, 801, head('b'));
+  const next = await read(owner, id, 'overview');
+  expect(next.payload.note).toContain(other);
+  expect(next.payload.note).toContain('6 estimated task-hours');
+  await chief.call('set_report', { work_request_id: id, parking: { hold: 'Wait for sign-off.' } });
+  expect((await read(owner, id, 'board')).payload.note).toBeUndefined();
+  await chief.call('set_report', { work_request_id: id, parking: null });
+  expect((await read(chief, id, 'overview')).payload.note).toBeUndefined();
 });

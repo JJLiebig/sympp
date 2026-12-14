@@ -248,7 +248,13 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.PlanEdit do
   end
 
   defp update_edge(edge, :ok, attrs, context) do
-    case edge |> DependencyEdge.update_changeset(attrs) |> context.repo.update() |> ok_or_error() do
+    # Revising the explanation does not change when this edge began blocking.
+    changeset =
+      edge
+      |> DependencyEdge.update_changeset(attrs)
+      |> Ecto.Changeset.force_change(:updated_at, edge.updated_at)
+
+    case changeset |> context.repo.update() |> ok_or_error() do
       :ok -> {:cont, :ok}
       error -> {:halt, error}
     end
@@ -256,9 +262,33 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.PlanEdit do
 
   defp remove_dependency(from, to, context) do
     case dependency_edges(context, from, to) do
-      [] -> {:error, {:dependency_not_found, from, to}}
-      edges -> Enum.each(edges, fn edge -> context.repo.delete!(edge) end)
+      [] ->
+        {:error, {:dependency_not_found, from, to}}
+
+      edges ->
+        Enum.each(edges, fn edge -> context.repo.delete!(edge) end)
+        record_release(context, from, to)
     end
+  end
+
+  # Once an edge disappears, the remaining edges still need to reflect
+  # when this prerequisite stopped blocking dispatch. A delivered package
+  # stopped blocking at delivery, not when someone tidied up the plan.
+  defp record_release(%{repo: repo, work_request_id: id}, dependent, removed) do
+    released =
+      case Phase.delivery_records(repo, [removed])[removed] do
+        %{outcome: outcome, recorded_at: at} when outcome in ["pr_merged", "completed_no_pr"] -> at
+        _unmet_or_unknown -> DateTime.utc_now(:microsecond)
+      end
+
+    remaining =
+      from(edge in DependencyEdge,
+        where: edge.work_request_id == ^id and edge.updated_at < ^released,
+        where: (edge.kind == "depends_on" and edge.source_id == ^dependent) or (edge.kind == "blocks" and edge.target_id == ^dependent)
+      )
+
+    repo.update_all(remaining, set: [updated_at: released])
+    :ok
   end
 
   # A dependency of `from` on `to` is stored as `from depends_on to`, or in
