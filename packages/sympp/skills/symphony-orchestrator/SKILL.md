@@ -106,8 +106,8 @@ affected packages. Keep only constraints the user set or delivery requires.
   later ops in this call refer to it.
 - `update_package` takes `work_package_id`, `expected_revision` and a `patch`.
   Send only the fields you change, such as `{"group":"Platform"}`.
-- `set_dependency` and `remove_dependency` take `from` and `to`. The package
-  named by `from` depends on `to`. Use IDs or earlier keys. For `set_dependency`,
+- In `set_dependency` and `remove_dependency`, `from` waits on `to`.
+  Use IDs or earlier keys. For `set_dependency`,
   name the missing input in `reason` and the step that cannot start in `blocked_step`.
   If only final integration needs it, gate that step and start independent work now.
 
@@ -293,9 +293,9 @@ caller-requested action.
 
 ## Report
 
-- Use `set_blocker` for a package wait or `set_report` with `parking.targets` for a request-wide wait.
+- Set `target` in `set_blocker` for a package wait or `parking.targets` in `set_report` for a request-wide wait.
   Name a package here, a PR as `owner/repo#number`, another WorkRequest, or an open ask.
-  Include the missing input in `summary` and the step it prevents in `blocked_step` alongside `target` or `targets`.
+  Alongside `target` or `targets`, give the missing input in `summary` and the step it prevents in `blocked_step`.
 - Use `brief` and `eta` for milestones. Replan impossible blockers and have a chief record explicit holds.
 - Write `brief` for the owner in plain words: what people will get, how far
   along it is, and what comes next — one sentence, two at most. Name the
