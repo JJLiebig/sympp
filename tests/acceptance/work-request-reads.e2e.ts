@@ -44,7 +44,13 @@ test('oversize package contracts and live lists continue within the budget', asy
   expect(page.payload.next_cursor).toBeUndefined();
   expect(JSON.parse(chunks.join('')).work_package).toMatchObject({ id: ids[0], goal, revision: 1 });
 
+  await close(orchestrator, ids[0]);
+  const ready = await read(orchestrator, request, 'board');
+  expect(ready.payload.delivery_board.work_packages[0]).toMatchObject({ id: ids[1], next_action: 'dispatch_work_package' });
+  await orchestrator.call('dispatch_work_package', { work_package_id: ids[1] });
+
   for (const view of ['overview', 'plan', 'board']) {
+    const blockers = [];
     const all = [];
     const links = [];
     let cursor: string | undefined;
@@ -53,12 +59,15 @@ test('oversize package contracts and live lists continue within the budget', asy
       const rows = (payload.plan ?? payload.delivery_board ?? payload).work_packages;
       all.push(...rows.map((row: any) => row.id));
       links.push(...(payload.plan?.dependencies ?? []));
+      blockers.push(...(payload.delivery_board?.blockers ?? []));
       cursor = payload.next_cursor;
       if (i === 0) expect(cursor).toBeTruthy();
       if (!cursor) break;
     }
     expect(cursor).toBeUndefined();
-    expect(all).toEqual(ids);
+    expect(all).toEqual(ids.slice(1));
+    if (view === 'board') expect(blockers.map((b) => [b.work_package_id, b.target.id, b.state]))
+      .toEqual(ids.slice(2).map((id, index) => [id, ids[index + 1], 'waiting']));
     if (view === 'plan') expect(links.map((edge: any) => [edge.from, edge.to]).sort())
       .toEqual(ids.slice(1).map((id, index) => [id, ids[index]]).sort());
   }

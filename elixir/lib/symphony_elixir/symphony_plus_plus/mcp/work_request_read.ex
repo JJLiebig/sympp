@@ -234,7 +234,9 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkRequestRead do
           blocker <- Enum.sort_by(blockers, & &1.id),
           do: Map.put(blocker, :work_package_id, row.id)
 
-    Enum.map(request_blockers ++ package_blockers, fn blocker ->
+    (request_blockers ++ package_blockers)
+    |> Enum.reject(&(&1.state == "cleared"))
+    |> Enum.map(fn blocker ->
       blocker
       |> Map.take([:id, :target, :summary, :state, :unknown, :next_action, :hold, :work_package_id])
       |> Map.update(:summary, nil, &preview(&1, 140))

@@ -376,7 +376,7 @@ test('the watcher clears merged PR blockers and wakes a busy orchestrator for im
 
   const declaration = { work_package_id: wp, target: { kind: 'pr', id: 'Example/Client#971' }, active: true, summary: 'the client API', blocked_step: 'Client build' };
   expect((await orchestrator.call('set_blocker', declaration)).blocker).toMatchObject({ id: 'pr:example/client#971', target: target(971), state: 'waiting', unknown: false });
-  await orchestrator.call('set_report', { parking: { targets: [target(972)], summary: 'the release tag', blocked_step: 'Packaging' } });
+  await orchestrator.call('set_report', { parking: { targets: [target(971), target(972)], summary: 'the release tag', blocked_step: 'Packaging' } });
   provider.unreadable.add(971);
   await factory.tick('sweep');
   expect(provider.sent).toEqual([]);
@@ -398,9 +398,12 @@ test('the watcher clears merged PR blockers and wakes a busy orchestrator for im
   expect(await blockerActive(reader, wp)).toBe(false);
   const read = await reader.call('read_work_request', { work_request_id: request });
   expect(read.work_request.next_action).toBe('replan');
+  expect(read.blockers).toMatchObject([{ target: target(972), state: 'impossible' }]);
+  expect((await row(reader, request, wp)).blockers).toMatchObject([
+    { target: target(971), summary: expect.stringMatching(/Client build.*client API/), state: 'cleared' },
+  ]);
   expect((await reader.board(request)).blockers).toMatchObject([
     { target: target(972), summary: expect.stringMatching(/Packaging.*release tag/), state: 'impossible', next_action: 'replan' },
-    { target: target(971), work_package_id: wp, summary: expect.stringMatching(/Client build.*client API/), state: 'cleared', next_action: 'dispatch' },
   ]);
   await restored.tick('sweep');
   expect(provider.sent).toEqual([wake]);
