@@ -51,6 +51,13 @@ test('active list shows reported progress and only current holds', async ({ proc
   expect(written).toEqual(expect.any(String));
   await chief.call('ask', { work_request_id, question: 'Approve rollout?' });
   await chief.call('set_report', { work_request_id, parking: { hold: 'Wait for sign-off.' } });
+  const other = await (await factory.client()).request('Plan follow-up');
+  await chief.call('set_report', { work_request_id: other, brief: 'Planning.', parking: { hold: 'Wait for budget.' } });
+  const mixed = await chief.call('list_work_requests');
+  const inactive = mixed.work_requests.find((row: any) => row.id === other);
+  expect(inactive.brief).toBeUndefined();
+  expect(inactive.brief_written_at).toBeUndefined();
+  expect(inactive.hold).toBeUndefined();
   const { result } = await chief.tool('list_work_requests', { phase: 'active' });
   expect(result.structuredContent.work_requests[0]).toMatchObject({
     id: work_request_id, brief: 'Queries halved. [REDACTED]', brief_written_at: written, open_asks: 1, hold: 'Wait for sign-off.',

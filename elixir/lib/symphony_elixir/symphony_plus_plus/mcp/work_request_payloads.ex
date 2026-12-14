@@ -137,9 +137,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkRequestPayloads do
          |> put_phase(summary)
          |> optional_put("owner_status", WorkRequest.owner_status(work_request, summary.phase))
          |> optional_put("open_asks", open_asks[work_request.id])
-         |> optional_put("brief", preview(work_request.report["brief"]["text"], 320))
-         |> optional_put("brief_written_at", work_request.report["brief"]["written_at"])
-         |> optional_put("hold", current_hold(work_request.report["parking"]))
+         |> put_active_report(summary.phase, work_request.report)
        end)}
     end
   end
@@ -158,6 +156,15 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkRequestPayloads do
       {:ok, put_phase(payload, summary)}
     end
   end
+
+  defp put_active_report(card, "active", report) do
+    card
+    |> optional_put("brief", preview(report["brief"]["text"], 320))
+    |> optional_put("brief_written_at", report["brief"]["written_at"])
+    |> optional_put("hold", current_hold(report["parking"]))
+  end
+
+  defp put_active_report(card, _phase, _report), do: card
 
   defp current_hold(%{"resumed_at" => nil, "hold" => hold}), do: preview(hold, 140)
   defp current_hold(%{"resumed_at" => nil, "reason" => reason}), do: preview(reason, 140)

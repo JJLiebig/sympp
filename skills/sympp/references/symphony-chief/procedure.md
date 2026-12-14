@@ -15,10 +15,10 @@ Step in only when a flagged call looks wrong or a question would change
 a WorkRequest's goal.
 
 For routine status, start with `list_work_requests(phase: "active")` and follow
-`next_cursor` through the last page. Summarize each outcome, latest reported
-progress, current holds and decisions the human needs to make. Stop there
-unless a fact is missing or conflicting or you need to act. Use
-`read_work_request` only for the affected request.
+`next_cursor` through the last page. Give one short line per request covering
+the outcome, latest reported progress, current holds and decisions the human
+needs to make. Stop there. Use `read_work_request` only for a request that
+needs action or where a missing or conflicting fact could change the answer.
 
 ## Create a WorkRequest
 
