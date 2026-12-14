@@ -66,8 +66,8 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorWorkRequestTools do
     end
   end
 
-  defp call_tool("read_work_request", config, _terminal, arguments, _opts) do
-    case WorkRequestRead.call(config.repo, arguments) do
+  defp call_tool("read_work_request", config, terminal, arguments, _opts) do
+    case WorkRequestRead.call(config.repo, arguments, terminal) do
       {:ok, result} -> {:ok, result}
       {:tool_error, reason} -> {:error, -32_602, "Invalid params", %{"tool" => "read_work_request", "reason" => reason}}
       {:error, :not_found} -> not_found_error("read_work_request")

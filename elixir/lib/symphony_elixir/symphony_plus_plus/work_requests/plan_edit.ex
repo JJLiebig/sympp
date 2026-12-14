@@ -267,8 +267,15 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.PlanEdit do
 
   defp remove_dependency(from, to, context) do
     case dependency_edges(context, from, to) do
-      [] -> {:error, {:dependency_not_found, from, to}}
-      edges -> Enum.each(edges, fn edge -> context.repo.delete!(edge) end)
+      [] ->
+        {:error, {:dependency_not_found, from, to}}
+
+      edges ->
+        Enum.each(edges, fn edge -> context.repo.delete!(edge) end)
+        # A deleted edge leaves no timestamp. A remaining prerequisite can
+        # only be the sole reason for waiting from this change onward.
+        context.repo.update_all(from(package in WorkPackage, where: package.id == ^from and package.status == "planned"), set: [updated_at: DateTime.utc_now(:microsecond)])
+        :ok
     end
   end
 

@@ -6,8 +6,10 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkRequestRead do
 
   alias SymphonyElixir.SymphonyPlusPlus.{Asks, Ownership, ProductTree}
   alias SymphonyElixir.SymphonyPlusPlus.Asks.Ask
+  alias SymphonyElixir.SymphonyPlusPlus.MCP.CostlyWait
   alias SymphonyElixir.SymphonyPlusPlus.MCP.{ToolCatalog, WorkRequestPayloads, WorkRequestReadPage, WorkRequestScope}
   alias SymphonyElixir.SymphonyPlusPlus.Observer.ReviewRefresh
+  alias SymphonyElixir.SymphonyPlusPlus.Ownership.Terminal
   alias SymphonyElixir.SymphonyPlusPlus.Planning.Redactor
   alias SymphonyElixir.SymphonyPlusPlus.ProductTree.ExecutionGraph
   alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.{Lifecycle, WorkPackage, WorkPackageDelivery}
@@ -24,16 +26,16 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkRequestRead do
   @overview_bytes 4_096
   @flagged_page_size 12
   @package_fields ~w(id title goal group status kind repo base_branch branch_pattern allowed_file_globs forbidden_file_globs acceptance_criteria validation_steps review stop_conditions)
-  @package_row_fields ~w(id work_request_id sequence title group status contract_revision updated_at owner_id review_mode)a
+  @package_row_fields ~w(id work_request_id sequence title group status contract_revision updated_at dispatched_at owner_id review_mode)a
   @delivery_fields ~w(work_request_id work_package_id outcome legacy_status successor_work_package_id recorded_at pr_merged_at)a
 
-  @spec call(module(), map()) :: {:ok, map()} | {:error, term()} | {:tool_error, String.t()}
-  def call(repo, arguments) do
+  @spec call(module(), map(), Terminal.t() | nil) :: {:ok, map()} | {:error, term()} | {:tool_error, String.t()}
+  def call(repo, arguments, terminal) do
     with {:ok, view} <- view(arguments),
          {:ok, id} <- required_argument(arguments, "work_request_id"),
          {:ok, cursor} <- optional_string_argument(arguments, "cursor"),
          {:ok, request} <- WorkRequestScope.scoped_work_request(repo, id) do
-      read(repo, request, view, cursor, arguments)
+      read(repo, request, view, cursor, arguments, terminal)
     end
   rescue
     error in Exqlite.Error ->
@@ -44,21 +46,21 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkRequestRead do
         else: {:error, {:storage_failed, message}}
   end
 
-  defp read(repo, request, view, cursor, _arguments) when view in @live_views do
+  defp read(repo, request, view, cursor, _arguments, terminal) when view in @live_views do
     # The board needs fresh review evidence. An overview at intake would
     # otherwise cache an empty review scope until the next sweep.
     if view == "board" and is_nil(request.archived_at), do: ReviewRefresh.request(repo, {:request, request.id}, true)
 
     snapshot(repo, fn ->
       with {:ok, current} <- WorkRequestService.get(repo, request.id) do
-        read_live(repo, current, view, cursor)
+        read_live(repo, current, view, cursor, terminal)
       end
     end)
   end
 
-  defp read(repo, request, "flagged_decisions", cursor, _arguments), do: flagged_decisions(repo, request.id, cursor)
+  defp read(repo, request, "flagged_decisions", cursor, _arguments, _terminal), do: flagged_decisions(repo, request.id, cursor)
 
-  defp read(repo, request, view, cursor, arguments) do
+  defp read(repo, request, view, cursor, arguments, _terminal) do
     with {:ok, payload, subject} <- snapshot(repo, fn -> document(repo, request, view, arguments) end) do
       WorkRequestReadPage.document(payload, {request.id, view, subject}, cursor)
     end
@@ -78,7 +80,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkRequestRead do
     end
   end
 
-  defp read_live(repo, request, view, cursor) do
+  defp read_live(repo, request, view, cursor, terminal) do
     packages = packages(repo, request.id)
     deliveries = deliveries(repo, request.id)
     {ended, live} = Enum.split_with(packages, &Lifecycle.ended?/1)
@@ -92,16 +94,23 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkRequestRead do
         |> put_present("owner_status", WorkRequest.owner_status(request, phase))
 
       payload = %{"work_request" => work_request, "ended" => ended_counts(ended, deliveries)}
-      read_live_view(repo, request, view, payload, {packages, live, deliveries}, cursor)
+      read_live_view(repo, request, view, payload, {packages, live, deliveries}, cursor, terminal)
     end
   end
 
-  defp read_live_view(repo, request, "plan", payload, {packages, live, deliveries}, cursor) do
+  defp read_live_view(repo, request, "plan", payload, {packages, live, deliveries}, cursor, _terminal) do
     plan(repo, request, payload, packages, live, deliveries, cursor)
   end
 
-  defp read_live_view(repo, request, view, payload, {packages, live, deliveries}, cursor) do
+  defp read_live_view(repo, request, view, payload, {packages, live, deliveries}, cursor, terminal) do
     with {:ok, rows} <- live_board(repo, request, packages, live, deliveries) do
+      payload =
+        if is_nil(cursor) and payload["work_request"]["phase"] == "active" do
+          put_present(payload, "note", CostlyWait.note(repo, request, terminal, rows, deliveries))
+        else
+          payload
+        end
+
       case view do
         "overview" -> overview(repo, request, payload, rows, cursor)
         "board" -> board(request, payload, rows, cursor)
@@ -346,7 +355,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkRequestRead do
              work_package_contexts: ended_contexts,
              deliveries_by_slice_id: Map.new(deliveries, fn {id, delivery} -> {{request.id, id}, delivery} end)
            ) do
-      {:ok, for(row <- board.work_packages, package = live_by_id[row.id], do: Map.put(row, :review_mode, package.review_mode))}
+      {:ok, for(row <- board.work_packages, package = live_by_id[row.id], do: Map.put(row, :package, package))}
     end
   end
 
@@ -449,7 +458,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkRequestRead do
     |> put_present("current_head_sha", if(pr[:current_head_sha] != pr[:head_sha], do: pr[:current_head_sha]))
     |> put_present("ci", ci(pr, summary))
     |> put_present("review", review(summary))
-    |> put_present("review_mode", if(action in ["run_launch_line", "inspect_worker"], do: row.review_mode))
+    |> put_present("review_mode", if(action in ["run_launch_line", "inspect_worker"], do: row.package.review_mode))
   end
 
   defp merge_eligibility(_row, "archived"), do: %{eligible: false, reason_codes: ["work_request_archived"], next_action: "restore"}
