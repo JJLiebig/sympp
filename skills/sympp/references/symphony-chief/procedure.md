@@ -14,7 +14,15 @@ decide within their scope.
 Step in only when a flagged call looks wrong or a question would change
 a WorkRequest's goal.
 
+For routine status, start with `list_work_requests(phase: "active")` and follow
+`next_cursor` through the last page. Summarize each outcome, latest reported
+progress, current holds and decisions the human needs to make. Stop there
+unless a fact is missing or conflicting or you need to act. Use
+`read_work_request` only for the affected request.
+
 ## Create a WorkRequest
+
+Title each new WorkRequest for the outcome the user wants.
 
 Call `create_work_request` with `title` (2–5 words, at most 40 characters),
 `repo` (remote URL or `owner/name`), `base_branch`, `description` and
