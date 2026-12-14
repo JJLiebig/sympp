@@ -69,7 +69,7 @@ limit then applies at once.
 The board does not create requests. Start one from a trusted local MCP session.
 
 An optional orchestrator report gives the goal a brief, free-text ETA and request-wide
-waits. `read_work_request` shows each blocker as waiting, cleared or impossible.
+waits. `read_work_request` lists only waiting or impossible blockers.
 On the board and in the Herdr panel, a package with an open blocker shows a red
 Blocked label in its status column. Hovering it lists what still blocks the
 package, and clicking it opens the first blocker (a PR in the browser, or the
