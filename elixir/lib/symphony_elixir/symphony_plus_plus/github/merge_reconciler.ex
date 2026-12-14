@@ -60,7 +60,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.GitHub.MergeReconciler do
 
       case merged_payload_validation(work_package, payload) do
         :ok ->
-          persist_verified_merge(repo, work_package, progress_events, payload, metadata)
+          persist_verified_merge(repo, work_package, pr_payload, payload, metadata)
 
         {:error, reason, extras} ->
           {:ok, skipped_result(work_package, payload, reason, extras)}
@@ -72,9 +72,19 @@ defmodule SymphonyElixir.SymphonyPlusPlus.GitHub.MergeReconciler do
 
   # Preserve the snapshot and artifact even if the later merge transition
   # fails. Queue all three writes together after the provider read.
-  defp persist_verified_merge(repo, work_package, progress_events, payload, metadata) do
+  defp persist_verified_merge(repo, work_package, pr_payload, payload, metadata) do
     Repository.with_writer(repo, fn ->
-      reconcile_verified_terminal_merge(repo, work_package, progress_events, payload, metadata)
+      with {:ok, current} <- WorkPackageRepository.get(repo, work_package.id),
+           true <- terminal_candidate?(repo, current),
+           {:ok, events} <- PlanningRepository.list_progress_events(repo, current.id),
+           {:ok, context} <- terminal_pr_context(events, pr_payload),
+           true <- PullRequestProgress.same_pr?(payload, context.ref),
+           true <- current.repo == work_package.repo and current.base_branch == work_package.base_branch do
+        reconcile_verified_terminal_merge(repo, current, events, payload, metadata)
+      else
+        false -> {:ok, error_result(work_package, payload, :not_merge_ready)}
+        {:error, reason} -> {:error, reason}
+      end
     end)
     |> normalize_busy()
   end
@@ -249,8 +259,17 @@ defmodule SymphonyElixir.SymphonyPlusPlus.GitHub.MergeReconciler do
     with {:ok, _event} <- append_merge_evidence(repo, work_package, payload, metadata),
          {:ok, _delivery} <- DeliveryReconciler.reconcile_work_package(repo, work_package.id),
          {:ok, %WorkPackage{} = updated} <- WorkPackageRepository.get(repo, work_package.id) do
-      if Lifecycle.ended?(updated), do: {:ok, updated}, else: {:error, :stale_status}
+      if Lifecycle.ended?(updated) and matching_merge?(repo, updated, payload), do: {:ok, updated}, else: {:error, :stale_status}
     end
+  end
+
+  defp matching_merge?(repo, package, payload) do
+    repo.get_by(WorkPackageDelivery,
+      work_package_id: package.id,
+      outcome: "pr_merged",
+      pr_url: payload["url"],
+      merge_commit_sha: payload["merge_commit_sha"]
+    ) != nil
   end
 
   defp append_sync_snapshot(repo, %WorkPackage{} = work_package, payload) do
