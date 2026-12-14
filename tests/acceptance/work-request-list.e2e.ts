@@ -1,5 +1,6 @@
 import { expect } from 'e2e';
 import { DatabaseSync } from 'node:sqlite';
+import { contract } from '../support/factory.js';
 import { test } from '../support/authority.js';
 
 test('repository-filtered pagination reaches the oldest request without losing tied rows', async ({ processes }) => {
@@ -30,4 +31,42 @@ test('repository-filtered pagination reaches the oldest request without losing t
   expect(first.work_requests.map((row: any) => row.id)).toEqual(ordered.slice(0, 2));
   expect(next.work_requests.map((row: any) => row.id)).toEqual(ordered.slice(2));
   expect(next.next_cursor).toBeUndefined();
+});
+
+test('active list shows reported progress and only current holds', async ({ processes }) => {
+  const factory = processes.factory();
+  const owner = await factory.client();
+  const chief = await factory.client(undefined, { 'sympp.role': 'chief' });
+  const work_request_id = await owner.request('Reduce checkout latency');
+  const [work_package_id] = await owner.addPackages([contract('Reduce query count')]);
+  await owner.call('dispatch_work_package', { work_package_id });
+  const active = async () => (await chief.call('list_work_requests', { phase: 'active' })).work_requests[0];
+  const initial = await active();
+  expect(initial.id).toBe(work_request_id);
+  expect(initial.brief).toBeUndefined();
+  expect(initial.brief_written_at).toBeUndefined();
+  await owner.call('set_report', { brief: 'Queries halved. sk-synthetic-progress-token' });
+  const { work_request } = await chief.call('read_work_request', { work_request_id });
+  const written = work_request.operator_report.brief.written_at;
+  expect(written).toEqual(expect.any(String));
+  await chief.call('ask', { work_request_id, question: 'Approve rollout?' });
+  await chief.call('set_report', { work_request_id, parking: { hold: 'Wait for sign-off.' } });
+  const other = await (await factory.client()).request('Plan follow-up');
+  await chief.call('set_report', { work_request_id: other, brief: 'Planning.', parking: { hold: 'Wait for budget.' } });
+  const mixed = await chief.call('list_work_requests');
+  const inactive = mixed.work_requests.find((row: any) => row.id === other);
+  expect(inactive.brief).toBeUndefined();
+  expect(inactive.brief_written_at).toBeUndefined();
+  expect(inactive.hold).toBeUndefined();
+  const { result } = await chief.tool('list_work_requests', { phase: 'active' });
+  expect(result.structuredContent.work_requests[0]).toMatchObject({
+    id: work_request_id, brief: 'Queries halved. [REDACTED]', brief_written_at: written, open_asks: 1, hold: 'Wait for sign-off.',
+  });
+  expect(result.content[0].text).toContain('Queries halved.');
+  expect(result.content[0].text).toContain('Wait for sign-off.');
+  expect(JSON.stringify(result)).not.toContain('sk-synthetic-progress-token');
+  await chief.call('set_report', { work_request_id, parking: null });
+  const resumed = await active();
+  expect(resumed.hold).toBeUndefined();
+  expect(resumed.brief_written_at).toBe(written);
 });

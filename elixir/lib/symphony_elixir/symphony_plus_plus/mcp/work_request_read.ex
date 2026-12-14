@@ -3,6 +3,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkRequestRead do
 
   import Ecto.Query, only: [from: 2]
   import SymphonyElixir.SymphonyPlusPlus.MCP.ToolArguments, only: [optional_string_argument: 2, required_argument: 2]
+  import SymphonyElixir.SymphonyPlusPlus.MCP.WorkRequestPayloads, only: [clip: 2, preview: 2]
 
   alias SymphonyElixir.SymphonyPlusPlus.{Asks, Ownership, ProductTree}
   alias SymphonyElixir.SymphonyPlusPlus.Asks.Ask
@@ -574,26 +575,4 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkRequestRead do
 
   defp put_present(map, _key, nil), do: map
   defp put_present(map, key, value), do: Map.put(map, key, value)
-
-  defp preview(nil, _max_bytes), do: nil
-
-  defp preview(text, max_bytes) do
-    text |> Redactor.redact_text() |> String.split() |> Enum.join(" ") |> clip(max_bytes)
-  end
-
-  defp clip(nil, _max_bytes), do: nil
-
-  defp clip(text, max_bytes) do
-    if byte_size(text) > max_bytes do
-      text
-      |> binary_part(0, max_bytes - 3)
-      |> :unicode.characters_to_binary()
-      |> case do
-        {:incomplete, prefix, _trailing} -> prefix <> "…"
-        prefix -> prefix <> "…"
-      end
-    else
-      text
-    end
-  end
 end

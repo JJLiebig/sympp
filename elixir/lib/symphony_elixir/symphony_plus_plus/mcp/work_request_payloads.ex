@@ -137,6 +137,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkRequestPayloads do
          |> put_phase(summary)
          |> optional_put("owner_status", WorkRequest.owner_status(work_request, summary.phase))
          |> optional_put("open_asks", open_asks[work_request.id])
+         |> put_active_report(summary.phase, work_request.report)
        end)}
     end
   end
@@ -155,6 +156,19 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkRequestPayloads do
       {:ok, put_phase(payload, summary)}
     end
   end
+
+  defp put_active_report(card, "active", report) do
+    card
+    |> optional_put("brief", preview(report["brief"]["text"], 320))
+    |> optional_put("brief_written_at", report["brief"]["written_at"])
+    |> optional_put("hold", current_hold(report["parking"]))
+  end
+
+  defp put_active_report(card, _phase, _report), do: card
+
+  defp current_hold(%{"resumed_at" => nil, "hold" => hold}), do: preview(hold, 140)
+  defp current_hold(%{"resumed_at" => nil, "reason" => reason}), do: preview(reason, 140)
+  defp current_hold(_parking), do: nil
 
   defp optional_put(map, _key, nil), do: map
   defp optional_put(map, key, value), do: Map.put(map, key, value)
@@ -348,5 +362,29 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkRequestPayloads do
     payload
     |> Jason.encode!()
     |> Jason.decode!()
+  end
+
+  @spec preview(String.t() | nil, pos_integer()) :: String.t() | nil
+  def preview(nil, _max_bytes), do: nil
+
+  def preview(text, max_bytes) do
+    text |> Redactor.redact_text() |> String.split() |> Enum.join(" ") |> clip(max_bytes)
+  end
+
+  @spec clip(String.t() | nil, pos_integer()) :: String.t() | nil
+  def clip(nil, _max_bytes), do: nil
+
+  def clip(text, max_bytes) do
+    if byte_size(text) > max_bytes do
+      text
+      |> binary_part(0, max_bytes - 3)
+      |> :unicode.characters_to_binary()
+      |> case do
+        {:incomplete, prefix, _trailing} -> prefix <> "…"
+        prefix -> prefix <> "…"
+      end
+    else
+      text
+    end
   end
 end
