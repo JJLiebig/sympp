@@ -7,8 +7,8 @@ defmodule SymphonyElixir.SymphonyPlusPlus.HerdrCoreTest do
 
   @moduletag skip: match?({:win32, _}, :os.type())
 
-  test "a worker can publish, replace and clear a preview after discovery through one list per refresh" do
-    dir = Path.join(System.tmp_dir!(), "sympp-preview-#{System.unique_integer([:positive])}")
+  setup do
+    dir = Path.join(System.tmp_dir!(), "sympp-herdr-#{System.unique_integer([:positive])}")
     File.mkdir_p!(dir)
     command = Path.join(dir, "hc")
     data = Path.join(dir, "terminals.json")
@@ -22,6 +22,29 @@ defmodule SymphonyElixir.SymphonyPlusPlus.HerdrCoreTest do
       File.rm_rf!(dir)
     end)
 
+    Application.put_env(:symphony_elixir, :sympp_herdr_core, command)
+    %{command: command, data: data, cache_key: cache_key}
+  end
+
+  test "a client exiting immediately after a complete reply preserves the roster, but a truncated reply does not", %{command: command} do
+    File.write!(command, """
+    #!/bin/sh
+    case "$1" in
+      server) echo '{"core":{"id":"test-core"}}' ;;
+      connect) read -r request && exec cat "$0.reply" ;;
+    esac
+    """)
+
+    File.chmod!(command, 0o755)
+    reply = Jason.encode!(%{jsonrpc: "2.0", id: 1, result: %{terminals: [%{address: "t2", state: "live"}]}})
+    File.write!(command <> ".reply", reply)
+    assert :unavailable = HerdrCore.refresh()
+
+    File.write!(command <> ".reply", reply <> "\n")
+    assert {:ok, %{core_id: "test-core", terminals: %{"t2" => %{"state" => "live"}}}} = HerdrCore.refresh()
+  end
+
+  test "a worker can publish, replace and clear a preview after discovery through one list per refresh", %{command: command, data: data, cache_key: cache_key} do
     File.write!(command, """
     #!/usr/bin/env python3
     import json, pathlib, sys
@@ -38,7 +61,6 @@ defmodule SymphonyElixir.SymphonyPlusPlus.HerdrCoreTest do
     """)
 
     File.chmod!(command, 0o755)
-    Application.put_env(:symphony_elixir, :sympp_herdr_core, command)
     worker = %WorkedOn{terminal_key: "test-core/t1", display_address: "test-host/t1", state: "live"}
     :ok = DashboardPubSub.subscribe()
 
