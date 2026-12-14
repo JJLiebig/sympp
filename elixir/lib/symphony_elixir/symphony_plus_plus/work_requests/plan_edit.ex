@@ -272,11 +272,28 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.PlanEdit do
 
       edges ->
         Enum.each(edges, fn edge -> context.repo.delete!(edge) end)
-        # A deleted edge leaves no timestamp. A remaining prerequisite can
-        # only be the sole reason for waiting from this change onward.
-        context.repo.update_all(from(package in WorkPackage, where: package.id == ^from and package.status == "planned"), set: [updated_at: DateTime.utc_now(:microsecond)])
-        :ok
+        record_release(context, from, to)
     end
+  end
+
+  # Once an edge disappears, the remaining edges still need to reflect
+  # when this prerequisite stopped blocking dispatch. A delivered package
+  # stopped blocking at delivery, not when someone tidied up the plan.
+  defp record_release(%{repo: repo, work_request_id: id}, dependent, removed) do
+    released =
+      case Phase.delivery_records(repo, [removed])[removed] do
+        %{outcome: outcome, recorded_at: at} when outcome in ["pr_merged", "completed_no_pr"] -> at
+        _unmet_or_unknown -> DateTime.utc_now(:microsecond)
+      end
+
+    remaining =
+      from(edge in DependencyEdge,
+        where: edge.work_request_id == ^id and edge.updated_at < ^released,
+        where: (edge.kind == "depends_on" and edge.source_id == ^dependent) or (edge.kind == "blocks" and edge.target_id == ^dependent)
+      )
+
+    repo.update_all(remaining, set: [updated_at: released])
+    :ok
   end
 
   # A dependency of `from` on `to` is stored as `from depends_on to`, or in

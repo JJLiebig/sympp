@@ -26,7 +26,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkRequestRead do
   @overview_bytes 4_096
   @flagged_page_size 12
   @package_fields ~w(id title goal group status kind repo base_branch branch_pattern allowed_file_globs forbidden_file_globs acceptance_criteria validation_steps review stop_conditions)
-  @package_row_fields ~w(id work_request_id sequence title group status contract_revision updated_at dispatched_at owner_id review_mode)a
+  @package_row_fields ~w(id work_request_id sequence title group status contract_revision inserted_at updated_at dispatched_at owner_id review_mode)a
   @delivery_fields ~w(work_request_id work_package_id outcome legacy_status successor_work_package_id recorded_at pr_merged_at)a
 
   @spec call(module(), map(), Terminal.t() | nil) :: {:ok, map()} | {:error, term()} | {:tool_error, String.t()}

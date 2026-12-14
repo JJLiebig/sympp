@@ -1,6 +1,6 @@
 import { expect } from 'e2e';
 import { contract, type Client } from '../support/factory.js';
-import { head, pr, sync, test } from '../support/delivery.js';
+import { close, head, pr, sync, test } from '../support/delivery.js';
 import { DatabaseSync } from 'node:sqlite';
 
 const pageLimit = 17_500;
@@ -62,12 +62,15 @@ test('oversize package contracts and live lists continue within the budget', asy
 test('the owner and chief see the costliest sole prerequisite across the whole request', async ({ delivery: { factory, provider, restart } }) => {
   const author = await factory.client();
   const id = await author.request('Downstream waits');
+  const [delivered] = await author.addPackages([contract('Already delivered')]);
+  await close(author, delivered);
   const [api, other, ...clients] = await author.addPackages([
     contract('API', { key: 'api', branch_pattern: 'feature/delivery-801' }),
     contract('Other', { key: 'other' }),
     ...Array.from({ length: 7 }, (_, i) => contract(`Client ${i}`, { depends_on: i < 4 ? ['api'] : ['api', 'other'] })),
     ...Array.from({ length: 2 }, (_, i) => contract(`Secondary ${i}`, { depends_on: ['other'] })),
   ]);
+  await author.call('edit_plan', { ops: [{ op: 'set_dependency', from: clients[0], to: delivered, reason: 'Requires the delivered interface.' }] });
   for (const work_package_id of [api, other]) await author.call('dispatch_work_package', { work_package_id });
   provider.set(801, pr(801, head('a')));
   await sync(author, api, 801, head('a'));
@@ -78,8 +81,9 @@ test('the owner and chief see the costliest sole prerequisite across the whole r
   await factory.stop();
   const db = new DatabaseSync(factory.database);
   try {
-    db.exec(`UPDATE sympp_work_packages SET updated_at = datetime('now', '-4 hours');
-      UPDATE sympp_product_tree_dependency_edges SET inserted_at = datetime('now', '-4 hours');`);
+    db.exec(`UPDATE sympp_work_packages SET inserted_at = datetime('now', '-4 hours');
+      UPDATE sympp_work_package_deliveries SET recorded_at = datetime('now', '-4 hours');
+      UPDATE sympp_product_tree_dependency_edges SET updated_at = datetime('now', '-4 hours');`);
     db.prepare("UPDATE sympp_work_packages SET dispatched_at = datetime('now', '-2 hours') WHERE id = ?").run(api);
     db.prepare("UPDATE sympp_work_packages SET dispatched_at = datetime('now', '-3 hours') WHERE id = ?").run(other);
   } finally { db.close(); }
@@ -92,6 +96,11 @@ test('the owner and chief see the costliest sole prerequisite across the whole r
   provider.set(801, pr(801, head('b')));
   await sync(owner, api, 801, head('b'));
   await owner.addPackages([contract('Unrelated work')]);
+  await owner.call('edit_plan', { ops: [
+    { op: 'update_package', work_package_id: clients[1], expected_revision: 1, patch: { group: 'Clients' } },
+    { op: 'remove_dependency', from: clients[0], to: delivered },
+  ] });
+  await chief.call('ask', { work_request_id: id, question: 'Which update cadence do you prefer?' });
   const { payload, text } = await read(owner, id, 'overview');
   expect(payload.note).toContain(api);
   expect(payload.note).toContain('4 planned packages');

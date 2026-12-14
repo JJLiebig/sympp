@@ -3,7 +3,6 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.CostlyWait do
 
   import Ecto.Query, only: [from: 2]
 
-  alias SymphonyElixir.SymphonyPlusPlus.Asks.Ask
   alias SymphonyElixir.SymphonyPlusPlus.{BranchPattern, Ownership}
   alias SymphonyElixir.SymphonyPlusPlus.Ownership.Terminal
   alias SymphonyElixir.SymphonyPlusPlus.ProductTree.DependencyEdge
@@ -21,7 +20,6 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.CostlyWait do
         now: now,
         deliveries: deliveries,
         edges: edges(repo, request.id),
-        asks: asks(repo, request.id),
         resumed: resumed(request)
       }
 
@@ -48,7 +46,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.CostlyWait do
     repo.all(
       from(edge in DependencyEdge,
         where: edge.work_request_id == ^id and edge.kind in ["depends_on", "blocks"],
-        select: {edge.kind, edge.source_id, edge.target_id, edge.inserted_at}
+        select: {edge.kind, edge.source_id, edge.target_id, edge.updated_at}
       )
     )
     |> Enum.group_by(
@@ -58,11 +56,6 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.CostlyWait do
       end,
       &elem(&1, 3)
     )
-  end
-
-  defp asks(repo, id) do
-    repo.all(from(ask in Ask, where: ask.work_request_id == ^id, select: {ask.work_package_id, ask.resolved_at}))
-    |> Enum.group_by(&elem(&1, 0), &elem(&1, 1))
   end
 
   defp resumed(request) do
@@ -83,7 +76,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.CostlyWait do
          true <- get_in(source.work_package, [:dependency_signal, :unmet_work_package_ids]) in [nil, []],
          [edge | rest] <- gates.edges[{row.id, id}],
          inputs = deps.inputs ++ (get_in(source.work_package, [:dependency_signal, :inputs]) || []),
-         starts = [edge, row.package.updated_at, source.package.dispatched_at | rest],
+         starts = [edge, row.package.inserted_at, source.package.dispatched_at | rest],
          dates = starts ++ other_deliveries(inputs, gates.deliveries) ++ cleared(row, source, gates),
          true <- Enum.all?(dates, &is_struct(&1, DateTime)),
          seconds when seconds > 0 <- DateTime.diff(gates.now, Enum.max(dates, DateTime)) do
@@ -112,9 +105,8 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.CostlyWait do
   end
 
   defp cleared(row, source, gates) do
-    releases = for id <- [nil, row.id, source.id], at <- Map.get(gates.asks, id, []), do: at
     blockers = for item <- [row, source], at = item.work_package.blocker_state.latest_gate_at, do: at
-    gates.resumed ++ releases ++ blockers
+    gates.resumed ++ blockers
   end
 
   defp message(nil, _sources), do: nil
