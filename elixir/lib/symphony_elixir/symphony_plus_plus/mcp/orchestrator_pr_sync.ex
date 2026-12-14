@@ -1,8 +1,6 @@
 defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorPRSync do
   @moduledoc false
 
-  import Ecto.Query, only: [from: 2]
-
   import SymphonyElixir.SymphonyPlusPlus.MCP.ToolArguments, only: [optional_string_argument: 2]
 
   alias SymphonyElixir.SymphonyPlusPlus.BaseBranch
@@ -104,8 +102,8 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorPRSync do
     {review_result, pr_facts} = Map.pop!(pr_facts, :review_result)
 
     Repository.write(repo, fn ->
-      with :ok <- lock_package(repo, work_package),
-           {:ok, current} <- WorkPackageRepository.get(repo, work_package.id),
+      with {:ok, current} <- WorkPackageRepository.get(repo, work_package.id),
+           :ok <- require_current_dispatch(current, work_package, review_result),
            :ok <- require_handoff(repo, current, payload),
            {:ok, candidate_head} <- Qualification.candidate_head(repo, current),
            :ok <- Qualification.record_pr(repo, actor, current, payload, review_result),
@@ -232,12 +230,15 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorPRSync do
     if Lifecycle.in_flight?(package), do: :ok, else: {:error, :invalid_work_package_status}
   end
 
-  defp lock_package(repo, work_package) do
-    query = from(package in WorkPackage, where: package.id == ^work_package.id and package.contract_revision == ^work_package.contract_revision)
+  # The immediate transaction holds the writer. Redispatch can replace the
+  # review without changing the contract while the provider read is in flight.
+  defp require_current_dispatch(current, checked, review) do
+    fields = [:review_mode, :review_id, :launch_machine]
 
-    case repo.update_all(query, set: [id: work_package.id]) do
-      {1, _rows} -> :ok
-      {0, _rows} -> {:error, :stale_contract_revision}
+    cond do
+      current.contract_revision != checked.contract_revision -> {:error, :stale_contract_revision}
+      review != :deferred and Map.take(current, fields) != Map.take(checked, fields) -> {:error, :review_changed}
+      true -> :ok
     end
   end
 

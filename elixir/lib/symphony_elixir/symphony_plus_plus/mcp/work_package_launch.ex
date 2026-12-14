@@ -10,7 +10,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkPackageLaunch do
 
   alias SymphonyElixir.SymphonyPlusPlus.AgentFormat.WorkerContext
   alias SymphonyElixir.SymphonyPlusPlus.HerdrCore
-  alias SymphonyElixir.SymphonyPlusPlus.MCP.{Config, WorktreeScope}
+  alias SymphonyElixir.SymphonyPlusPlus.MCP.{Config, Repository, WorktreeScope}
   alias SymphonyElixir.SymphonyPlusPlus.Ownership.Terminal
   alias SymphonyElixir.SymphonyPlusPlus.Planning.Actor
   alias SymphonyElixir.SymphonyPlusPlus.Planning.Repository, as: PlanningRepository
@@ -74,7 +74,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkPackageLaunch do
     end
   end
 
-  defp append_audit(repo, %Terminal{} = terminal, work_package_id, result) do
+  defp append_audit(repo, %Terminal{} = terminal, id, result) do
     fingerprint =
       :sha256
       |> :crypto.hash([to_string(result.status), "\0", to_string(result.worktree_path), "\0", to_string(result.branch)])
@@ -85,11 +85,11 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkPackageLaunch do
     attrs = %{
       "summary" => if(result.status == "already_prepared", do: "WorkPackage worktree already prepared", else: "Prepared WorkPackage worktree"),
       "status" => result.status,
-      "idempotency_key" => "worktree_lifecycle:dispatch_work_package:#{work_package_id}:#{fingerprint}",
+      "idempotency_key" => "worktree_lifecycle:dispatch_work_package:#{id}:#{fingerprint}",
       "payload" => %{
         "type" => "worktree_lifecycle",
         "source_tool" => "dispatch_work_package",
-        "work_package_id" => work_package_id,
+        "work_package_id" => id,
         # Local paths stay out of the shared ledger history.
         "worktree_path" => "[REDACTED]",
         "target_repo_root" => "[REDACTED]",
@@ -99,7 +99,9 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkPackageLaunch do
       }
     }
 
-    case PlanningRepository.append_audit_progress_event_for_work_package(repo, actor, work_package_id, attrs) do
+    append = fn -> PlanningRepository.append_audit_progress_event_for_work_package(repo, actor, id, attrs) end
+
+    case Repository.with_writer(repo, append) do
       {:ok, event} -> {:ok, event}
       {:error, reason} -> {:error, {:worktree_progress_failed, reason}}
     end

@@ -3,9 +3,9 @@ Code.require_file("../../support/symphony_plus_plus/mcp_case.exs", __DIR__)
 defmodule SymphonyElixir.SymphonyPlusPlus.MCPWriterTest do
   use SymphonyElixir.SymphonyPlusPlus.MCPCase
 
-  alias SymphonyElixir.GitHubPullRequestFixtures
+  alias SymphonyElixir.{FakeGitHubClient, GitHubPullRequestFixtures}
   alias SymphonyElixir.SymphonyPlusPlus.GitHub.{DryClient, MergeReconciler, PullRequest}
-  alias SymphonyElixir.SymphonyPlusPlus.MCP.Repository
+  alias SymphonyElixir.SymphonyPlusPlus.MCP.{Repository, WorkPackageLaunch}
   alias SymphonyElixir.SymphonyPlusPlus.Planning.Actor
   alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.{Qualification, WorkPackageDelivery, WorkPackageDispatch}
   alias SymphonyElixir.SymphonyPlusPlus.WorkRequests.Repository, as: Requests
@@ -102,6 +102,68 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCPWriterTest do
     assert %{"result" => %{"isError" => false}} = Task.await(close)
     assert {:ok, %{status: "error", reason: "not_merge_ready"}} = Task.await(merge)
     assert %{outcome: "abandoned"} = Repo.get_by!(WorkPackageDelivery, work_package_id: package.id)
+  end
+
+  test "a waiting open PR sync cannot qualify a package using the previous dispatch review", %{request: request} do
+    claim(request)
+    {package, _metadata} = attached_pr(request)
+    previous = Application.get_env(:symphony_elixir, :sympp_github_client)
+    Application.put_env(:symphony_elixir, :sympp_github_client, FakeGitHubClient)
+
+    on_exit(fn ->
+      if previous do
+        Application.put_env(:symphony_elixir, :sympp_github_client, previous)
+      else
+        Application.delete_env(:symphony_elixir, :sympp_github_client)
+      end
+    end)
+
+    MCPHarness.observe_lock_requests()
+
+    {:ok, {dispatch, sync}} =
+      Repository.write(Repo, fn ->
+        dispatch = Task.async(fn -> WorkPackageDispatch.dispatch(Repo, request.id, package.id, review_mode: "fast") end)
+        MCPHarness.assert_lock_requested(dispatch)
+
+        sync =
+          Task.async(fn ->
+            metadata = GitHubPullRequestFixtures.metadata(11, "abc1234") |> Map.put("check_summary", %{"status" => "passing"})
+            FakeGitHubClient.put_response(request.repo, 11, metadata)
+            call("sync_pr", request.id, %{"work_package_id" => package.id, "number" => 11})
+          end)
+
+        MCPHarness.assert_lock_requested(sync)
+        {:ok, {dispatch, sync}}
+      end)
+
+    assert {:ok, %{work_package: %{review_id: review_id}}} = Task.await(dispatch)
+    assert is_binary(review_id)
+    assert %{"error" => %{"data" => %{"code" => "review_changed"}}} = Task.await(sync)
+    assert %{status: "dispatched", review_id: ^review_id} = Repo.reload!(package)
+  end
+
+  test "dispatch handoff can finish after a local writer without losing the prepared checkout" do
+    fixture = TestSupport.git_repo_fixture!("main")
+    previous = System.get_env("CODEX_HOME")
+    System.put_env("CODEX_HOME", Path.join(fixture.root, "codex-home"))
+    on_exit(fn -> restore_env("CODEX_HOME", previous) end)
+    request = create_work_request!(Repo, %{repo: fixture.repo_root})
+    {:ok, planned} = Requests.add_work_package(Repo, request.id, %{title: "Checkout", goal: "Prepare", acceptance_criteria: ["Available"]})
+    {:ok, %{work_package: package}} = WorkPackageDispatch.dispatch(Repo, request.id, planned.id, review_mode: "none", launch_machine: "testbox")
+    MCPHarness.observe_lock_requests()
+
+    {:ok, handoff} =
+      Repository.write(Repo, fn ->
+        task = Task.async(fn -> WorkPackageLaunch.hand_off(Config.default(repo: Repo), test_terminal("owner"), package, "codex", fixture.repo_root) end)
+        pid = task.pid
+        assert_receive {:lock_requested, ^pid}, 10_000
+        {:ok, task}
+      end)
+
+    assert {:ok, %{assignment_file: file, launch_line: line}} = Task.await(handoff)
+    assert File.regular?(file)
+    assert is_binary(line)
+    assert File.dir?(Repo.reload!(package).worktree_path)
   end
 
   defp claim(request), do: assert({:ok, _, :acquired} = Ownership.acquire(Repo, request.id, test_terminal("owner")))

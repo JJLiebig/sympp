@@ -3,6 +3,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.Repository do
 
   alias Ecto.Changeset
   alias SymphonyElixir.SymphonyPlusPlus.DashboardPubSub
+  alias SymphonyElixir.SymphonyPlusPlus.MCP.Repository, as: MCPRepository
   alias SymphonyElixir.SymphonyPlusPlus.Repo.Migrations
   alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorkPackage
 
@@ -91,10 +92,12 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.Repository do
   @spec record_prepared_worktree(repo(), WorkPackage.t(), map()) ::
           {:ok, WorkPackage.t()} | {:error, error() | :stale_contract_revision}
   def record_prepared_worktree(repo, %WorkPackage{} = package, attrs) do
-    package
-    |> WorkPackage.update_changeset(attrs)
-    |> Changeset.optimistic_lock(:contract_revision, &Function.identity/1)
-    |> repo.update()
+    changeset =
+      package
+      |> WorkPackage.update_changeset(attrs)
+      |> Changeset.optimistic_lock(:contract_revision, &Function.identity/1)
+
+    MCPRepository.with_writer(repo, fn -> repo.update(changeset) end)
     |> notify_dashboard(repo)
   rescue
     _error in Ecto.StaleEntryError -> {:error, :stale_contract_revision}
