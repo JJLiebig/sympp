@@ -207,8 +207,16 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorPRSync do
     if PullRequestProgress.merged?(payload) do
       require_merged_handoff(repo, package, payload)
     else
-      with :ok <- require_unowned(repo, package.id), do: require_in_flight(package)
+      with {:ok, events} <- PlanningRepository.list_progress_events(repo, package.id),
+           :ok <- require_unowned(repo, package.id, events),
+           :ok <- require_in_flight(package) do
+        require_fresh_snapshot(events, payload)
+      end
     end
+  end
+
+  defp require_fresh_snapshot(events, payload) do
+    if PullRequestProgress.newer_manual_snapshot?(events, payload), do: {:error, :stale_pr_snapshot}, else: :ok
   end
 
   defp require_merged_handoff(repo, %WorkPackage{} = package, payload) do
@@ -242,9 +250,9 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorPRSync do
     end
   end
 
-  defp require_unowned(repo, work_package_id) do
+  defp require_unowned(repo, id, events) do
     # A stale/missing observation never authorizes accepting over an existing claim.
-    runtime = WorkPackageActivity.context(repo, work_package_id).runtime_state
+    runtime = WorkPackageActivity.contexts(repo, [id], %{id => events})[id].runtime_state
     if runtime.active? or runtime.stale?, do: {:error, :active_runtime}, else: :ok
   end
 end

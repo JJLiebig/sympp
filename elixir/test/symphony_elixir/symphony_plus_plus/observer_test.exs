@@ -1,7 +1,9 @@
 defmodule SymphonyElixir.SymphonyPlusPlus.ObserverTest do
   use ExUnit.Case, async: false
 
+  alias SymphonyElixir.GitHubPullRequestFixtures
   alias SymphonyElixir.SymphonyPlusPlus.GitHub.PullRequestProgress
+  alias SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorPRSync
   alias SymphonyElixir.SymphonyPlusPlus.Observer
   alias SymphonyElixir.SymphonyPlusPlus.Observer.Observation
   alias SymphonyElixir.SymphonyPlusPlus.Ownership
@@ -18,6 +20,28 @@ defmodule SymphonyElixir.SymphonyPlusPlus.ObserverTest do
   alias SymphonyElixir.WorkPackageFactory
 
   @repo_name "nextide/repo"
+
+  defmodule SyncClient do
+    @behaviour SymphonyElixir.SymphonyPlusPlus.GitHub.Client
+
+    @impl true
+    def fetch_pull_request(%{number: 941}, _opts) do
+      {:ok, Map.put(GitHubPullRequestFixtures.metadata(941, "head-a"), "check_summary", %{"status" => Process.get(:ci)})}
+    end
+
+    # Stacking reads the other PR after capturing this sync's provider snapshot.
+    def fetch_pull_request(%{number: 942}, _opts) do
+      if owner = Process.get(:pause_at_stacking) do
+        send(owner, {:snapshot_read, self()})
+
+        receive do
+          :resume -> :ok
+        end
+      end
+
+      {:ok, GitHubPullRequestFixtures.metadata(942, "head-b", merged?: true)}
+    end
+  end
 
   setup_all do
     database_path = WorkPackageFactory.database_path()
@@ -37,6 +61,57 @@ defmodule SymphonyElixir.SymphonyPlusPlus.ObserverTest do
   end
 
   describe "GitHub" do
+    test "overlapping manual syncs keep the newer CI result in either write order", %{repo: repo} do
+      previous = Application.fetch_env(:symphony_elixir, :sympp_github_client)
+      Application.put_env(:symphony_elixir, :sympp_github_client, SyncClient)
+
+      on_exit(fn ->
+        case previous do
+          {:ok, client} -> Application.put_env(:symphony_elixir, :sympp_github_client, client)
+          :error -> Application.delete_env(:symphony_elixir, :sympp_github_client)
+        end
+      end)
+
+      package = package!(repo, "WP-MANUAL-SYNC")
+      attach!(repo, package!(repo, "WP-STACKING"), 942)
+      actor = %Actor{id: "t1", type: "orchestrator", idempotency_scope: "terminal:core/t1"}
+      owner = self()
+
+      sync = fn ci ->
+        Process.put(:ci, ci)
+        OrchestratorPRSync.sync(repo, actor, package, %{"number" => 941})
+      end
+
+      pause = fn ci ->
+        task =
+          Task.async(fn ->
+            Process.put(:pause_at_stacking, owner)
+            sync.(ci)
+          end)
+
+        pid = task.pid
+        assert_receive {:snapshot_read, ^pid}, 5_000
+        task
+      end
+
+      resume = fn task ->
+        send(task.pid, :resume)
+        Task.await(task)
+      end
+
+      older = pause.("passing")
+      assert {:ok, %{status: "dispatched", readiness_reasons: ["ci_not_green"]}} = sync.("failing")
+      assert {:error, :stale_pr_snapshot} = resume.(older)
+      assert repo.reload!(package).status == "dispatched"
+      assert {:ok, %{payload: %{"check_summary" => %{"status" => "failing"}}}} = current_pr(repo, package.id)
+
+      older = pause.("passing")
+      newer = pause.("failing")
+      assert {:ok, %{status: "ready"}} = resume.(older)
+      assert {:ok, %{status: "dispatched", readiness_reasons: ["ci_not_green"]}} = resume.(newer)
+      assert {:ok, %{status: "ready"}} = sync.("passing")
+    end
+
     test "a PR attachment closes the pre-PR display read window", %{repo: repo} do
       package = package!(repo, "WP-OBS-REVIEW-ATTACH", branch_pattern: "agent/example", review_mode: "fast", review_id: "review-attach")
       :ok = sweep(repo, %{{:branch, "nextide", "repo", "agent/example", "main"} => {:ok, nil}})
