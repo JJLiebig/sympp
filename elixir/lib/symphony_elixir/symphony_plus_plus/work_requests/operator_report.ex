@@ -103,10 +103,10 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.OperatorReport do
   defp public_field(field), do: field
 
   @spec blockers(map() | nil) :: [map()]
-  def blockers(%{"parking" => %{"resumed_at" => nil, "targets" => targets}}) do
+  def blockers(%{"parking" => %{"resumed_at" => nil, "targets" => targets} = parking}) do
     Enum.map(targets, fn %{"state" => state} = entry ->
       target = Map.take(entry, ["kind", "id"])
-      BlockerTarget.present(target, state, nil) |> Map.put(:id, BlockerTarget.id(target))
+      BlockerTarget.present(target, state, parking["summary"]) |> Map.put(:id, BlockerTarget.id(target))
     end)
   end
 
@@ -166,11 +166,13 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.OperatorReport do
   end
 
   defp normalize_field("parking", %{"targets" => [_ | _] = targets} = parking) when not is_map_key(parking, "hold") do
-    with normalized <- Enum.map(targets, &BlockerTarget.normalize/1),
+    with {:ok, missing} <- normalize_text(parking["summary"]),
+         {:ok, step} <- normalize_text(parking["blocked_step"]),
+         normalized <- Enum.map(targets, &BlockerTarget.normalize/1),
          true <- Enum.all?(normalized, &match?({:ok, _}, &1)) do
-      {:ok, %{"targets" => normalized |> Enum.map(&elem(&1, 1)) |> Enum.uniq()}}
+      {:ok, %{"targets" => normalized |> Enum.map(&elem(&1, 1)) |> Enum.uniq(), "summary" => BlockerTarget.justification(missing, step)}}
     else
-      false -> :error
+      _invalid -> :error
     end
   end
 

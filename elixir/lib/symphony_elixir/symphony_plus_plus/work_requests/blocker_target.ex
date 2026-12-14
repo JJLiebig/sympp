@@ -11,6 +11,9 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.BlockerTarget do
   @type target :: %{required(String.t()) => String.t()}
   @type state :: String.t()
 
+  @spec justification(String.t(), String.t()) :: String.t()
+  def justification(missing, step), do: "#{step} requires #{missing}"
+
   @spec normalize(term()) :: {:ok, target()} | {:error, :invalid_blocker_target}
   def normalize(%{"kind" => "pr", "id" => value}) when is_binary(value) and byte_size(value) <= 240 do
     with [repo, number] <- String.split(String.trim(value), "#", parts: 2),

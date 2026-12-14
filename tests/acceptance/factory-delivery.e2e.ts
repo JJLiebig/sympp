@@ -234,7 +234,7 @@ test('typed no-PR closeout resolves blockers and cannot reactivate retired work'
   const request = await orchestrator.request('No code needed');
   const [wp] = await orchestrator.addPackages([contract('Findings')]);
   await orchestrator.call('dispatch_work_package', { work_package_id: wp });
-  const blocker = { work_package_id: wp, target: unknownRequest('prerequisite'), active: true, summary: 'A prerequisite remains.' };
+  const blocker = { work_package_id: wp, target: unknownRequest('prerequisite'), active: true, summary: 'the audit report', blocked_step: 'Publishing' };
   await orchestrator.call('set_blocker', blocker);
   await orchestrator.reject('close_work_package', { work_package_id: wp, outcome: 'pr_merged' }, 'invalid_outcome');
   await orchestrator.reject('close_work_package', { work_package_id: wp, outcome: 'completed_no_pr' }, 'missing_evidence');
@@ -251,7 +251,7 @@ test('blocked handoff accepts new PR and head observations without reviving an o
   const request = await orchestrator.request('Replacement PR observation');
   const [wp] = (await orchestrator.addPackages([contract('Changing candidate')]));
   await orchestrator.call('dispatch_work_package', { work_package_id: wp });
-  await orchestrator.call('set_blocker', { work_package_id: wp, target: unknownRequest('scope'), active: true, summary: 'Resolve scope before accepting handoff.' });
+  await orchestrator.call('set_blocker', { work_package_id: wp, target: unknownRequest('scope'), active: true, summary: 'scope confirmation', blocked_step: 'Handoff' });
   provider.set(103, pr(103, head('a')));
   await sync(orchestrator, wp, 103, head('a'));
   provider.set(104, pr(104, head('b')));
@@ -276,7 +276,7 @@ test('orchestrator integration holds gate a ready PR without reopening work or c
   expect(before.status).toBe('ready');
   expect(before.merge_eligibility.eligible).toBe(true);
   const metadata = (await orchestrator.inspect(`/api/v1/sympp/operator/work-packages/${wp}`)).metadata;
-  const hold = { work_package_id: wp, target: unknownRequest('integration-authority'), active: true, summary: 'Integration requires a final human decision.' };
+  const hold = { work_package_id: wp, target: unknownRequest('integration-authority'), active: true, summary: 'a final decision', blocked_step: 'Integration' };
   await orchestrator.reject('set_blocker', { ...hold, target: { kind: 'pr', id: 'Example/Service#801' } }, 'blocker_cycle');
   expect((await orchestrator.call('set_blocker', hold)).changed).toBe(true);
   const held = await row(orchestrator, request, wp);
@@ -304,9 +304,9 @@ test('the watcher clears merged PR blockers and wakes a busy orchestrator for im
   observe(971, 'OPEN');
   observe(972, 'OPEN');
 
-  const declaration = { work_package_id: wp, target: { kind: 'pr', id: 'Example/Client#971' }, active: true, summary: 'Wait for the shared change.' };
+  const declaration = { work_package_id: wp, target: { kind: 'pr', id: 'Example/Client#971' }, active: true, summary: 'the client API', blocked_step: 'Client build' };
   expect((await orchestrator.call('set_blocker', declaration)).blocker).toMatchObject({ id: 'pr:example/client#971', target: target(971), state: 'waiting', unknown: false });
-  await orchestrator.call('set_report', { parking: { targets: [target(972)] } });
+  await orchestrator.call('set_report', { parking: { targets: [target(972)], summary: 'the release tag', blocked_step: 'Packaging' } });
   provider.unreadable.add(971);
   await factory.tick('sweep');
   expect(provider.sent).toEqual([]);
@@ -329,8 +329,8 @@ test('the watcher clears merged PR blockers and wakes a busy orchestrator for im
   const read = await reader.call('read_work_request', { work_request_id: request });
   expect(read.work_request.next_action).toBe('replan');
   expect((await reader.board(request)).blockers).toMatchObject([
-    { target: target(972), state: 'impossible', next_action: 'replan' },
-    { target: target(971), work_package_id: wp, summary: declaration.summary, state: 'cleared', next_action: 'dispatch' },
+    { target: target(972), summary: expect.stringMatching(/Packaging.*release tag/), state: 'impossible', next_action: 'replan' },
+    { target: target(971), work_package_id: wp, summary: expect.stringMatching(/Client build.*client API/), state: 'cleared', next_action: 'dispatch' },
   ]);
   await restored.tick('sweep');
   expect(provider.sent).toEqual([wake]);
@@ -371,7 +371,7 @@ test('attached PRs cannot create blocker cycles, including a PR discovered after
   const [first, second, late] = await orchestrator.addPackages([974, 975, 976]
     .map((number) => contract(`Package ${number}`, { branch_pattern: `feature/delivery-${number}` })));
   const declare = (work_package_id: string, number: number) => ({
-    work_package_id, target: { kind: 'pr', id: `example/service#${number}` }, active: true, summary: 'The prerequisite PR must merge.',
+    work_package_id, target: { kind: 'pr', id: `example/service#${number}` }, active: true, summary: 'the upstream API', blocked_step: 'Integration',
   });
   for (const [id, number, sha] of [[first, 974, head('a')], [second, 975, head('b')], [late, 976, head('c')]] as const) {
     await orchestrator.call('dispatch_work_package', { work_package_id: id });
@@ -383,7 +383,7 @@ test('attached PRs cannot create blocker cycles, including a PR discovered after
   expect((await orchestrator.call('set_blocker', declare(first, 975))).blocker.state).toBe('impossible');
   provider.set(975, pr(975, head('b')));
   await orchestrator.reject('set_blocker', declare(second, 974), 'blocker_cycle');
-  await orchestrator.reject('edit_plan', { ops: [{ op: 'set_dependency', from: second, to: first }] }, 'blocker_cycle');
+  await orchestrator.reject('edit_plan', { ops: [{ op: 'set_dependency', from: second, to: first, reason: 'the upstream API', blocked_step: 'Integration' }] }, 'blocker_cycle');
   expect((await orchestrator.call('set_blocker', declare(late, 976))).blocker.state).toBe('waiting');
   await sync(orchestrator, late, 976, head('c'));
   provider.unreadable.add(976);

@@ -27,7 +27,7 @@ test('dispatch prepares and replays a scoped checkout at the current remote base
   const client = await factory.client();
   const wp = await workPackage(client, repo.origin, 'feature/owned');
   await client.call('set_blocker', {
-    work_package_id: wp, target: unknownRequest('prior'), active: true, summary: 'Superseded delivery terms',
+    work_package_id: wp, target: unknownRequest('prior'), active: true, summary: 'new delivery terms', blocked_step: 'Handoff',
   });
   const args = { work_package_id: wp, review_mode: 'fast', target_repo_root: repo.checkout };
   const refused = await client.call('dispatch_work_package', { ...args, target_repo_root: foreign.checkout });

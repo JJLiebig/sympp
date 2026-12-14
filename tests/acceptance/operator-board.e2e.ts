@@ -7,7 +7,7 @@ test('operator sees planned work, checks, merge readiness and delivery on the bo
   const { client, provider } = candidate;
   const request = await client.request('Browser delivery');
   const [first, second] = await client.addPackages([contract('Service prerequisite'), contract('Dependent findings')]);
-  await client.call('edit_plan', { ops: [{ op: 'set_dependency', from: second, to: first, reason: 'The service must land first.' }] });
+  await client.call('edit_plan', { ops: [{ op: 'set_dependency', from: second, to: first, reason: 'service logs', blocked_step: 'Analysis' }] });
   await app.open('/sympp/board');
   const goal = browser.locator(`[data-goal="${request}"]`);
   await screen.getByText('Not started', { exact: false, visible: true }).tap();
@@ -50,7 +50,7 @@ test('operator attention differs from explicit blockers and settings/archive act
   const ask = (await chief.call('ask', { work_request_id: request, question: 'Approve the bounded scope?' })).ask.id;
   await app.open('/sympp/board');
   await expect(browser.locator('title')).toHaveText(/^\(1\)\s/);
-  await client.call('set_blocker', { work_package_id: wp, target: unknownRequest('schema'), active: true, summary: 'Required schema missing.' });
+  await client.call('set_blocker', { work_package_id: wp, target: unknownRequest('schema'), active: true, summary: 'the service schema', blocked_step: 'Validation' });
   await client.call('resolve_ask', { ask_id: ask, to: 'withdrawn' });
   await browser.reload();
   await expect(browser.locator('title')).toHaveText(/^(?!\(\d+\))\S/);

@@ -28,8 +28,8 @@ test('plan edits are atomic, dispatch respects the effective graph and failed ha
   expect(await orchestrator.readPackage(id, client)).toMatchObject({ repo: 'example/client', base_branch: 'beta' });
   expect(await orchestrator.readPackage(id, api)).toMatchObject({ repo: 'example/service', base_branch: 'main' });
   await orchestrator.call('edit_plan', { ops: [
-    { op: 'set_dependency', from: api, to: client },
-    { op: 'set_dependency', from: client, to: api },
+    { op: 'set_dependency', from: api, to: client, reason: 'client fixtures', blocked_step: 'Server contract tests' },
+    { op: 'set_dependency', from: client, to: api, reason: 'the API schema', blocked_step: 'Client generation' },
   ] });
   await orchestrator.reject('dispatch_work_package', { work_package_id: client }, 'execution_graph_cycle');
   await orchestrator.call('edit_plan', { ops: [{ op: 'remove_dependency', from: client, to: api }] });
@@ -85,7 +85,7 @@ test('plan edits are atomic, dispatch respects the effective graph and failed ha
   expect(revised).toContain(command);
   expect((await stat(other.assignment_file, { bigint: true })).ctimeNs).toBe(siblingBefore.ctimeNs);
 
-  await orchestrator.call('edit_plan', { ops: [{ op: 'set_dependency', from: sibling, to: client }] });
+  await orchestrator.call('edit_plan', { ops: [{ op: 'set_dependency', from: sibling, to: client, reason: 'client bindings', blocked_step: 'Integration' }] });
   await orchestrator.call('edit_plan', { ops: [{ op: 'update_package', work_package_id: client, expected_revision: 3, patch: { title: 'Updated client' } }] });
   const dependent = await readFile(other.assignment_file, 'utf8');
   expect(dependent).toContain(client);

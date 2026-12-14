@@ -512,7 +512,13 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCPHTTPEndpointTest do
     [package_id] = added_package_ids(sliced)
 
     progress =
-      tool_call_request("progress", "set_blocker", %{"work_package_id" => package_id, "target" => %{"kind" => "work_request", "id" => "wr_missing"}, "active" => true, "summary" => "Waiting"})
+      tool_call_request("progress", "set_blocker", %{
+        "work_package_id" => package_id,
+        "target" => %{"kind" => "work_request", "id" => "wr_missing"},
+        "active" => true,
+        "summary" => "the upstream guide",
+        "blocked_step" => "Publication"
+      })
       |> with_terminal("t1")
       |> post_json(headers)
 
