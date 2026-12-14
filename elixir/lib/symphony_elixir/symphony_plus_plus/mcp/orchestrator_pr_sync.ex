@@ -20,7 +20,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorPRSync do
   alias SymphonyElixir.SymphonyPlusPlus.Planning.Actor
   alias SymphonyElixir.SymphonyPlusPlus.Planning.Repository, as: PlanningRepository
   alias SymphonyElixir.SymphonyPlusPlus.{RepoIdentity, ReviewStatus}
-  alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.{Lifecycle, Qualification, Stacking, WorkPackage}
+  alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.{Lifecycle, Qualification, ReviewAuthority, Stacking, WorkPackage}
   alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.Repository, as: WorkPackageRepository
   alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorkPackageActivity
 
@@ -137,6 +137,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorPRSync do
     result = %{status: updated.status, head_sha: payload["head_sha"], readiness_reasons: Qualification.decision_reasons(decision)}
 
     cond do
+      pr_facts.review_blocked? -> Map.put(result, :next_action, "Unauthorized review decision. Split or redesign.")
       match?([_ | _], pr_facts.stacked_on) -> Map.put(result, :next_action, Stacking.next_action(pr_facts.stacked_on))
       pr_facts.review == :unknown -> Map.put(result, :next_action, "review state unknown: check #{review_machine(updated)}")
       waits_for_ci?(result.readiness_reasons, pr_facts) -> Map.put(result, :next_action, @ci_wait_next_action)
@@ -156,6 +157,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorPRSync do
     merged? = PullRequestProgress.merged?(payload)
     pr_state = metadata |> Map.get("state") |> normalize_state()
     review_result = if merged?, do: :deferred, else: Qualification.read_review(repo, work_package)
+    review_result = ReviewAuthority.verify(repo, work_package.id, review_result)
     review = if review_result in [:none, :deferred], do: :none, else: ReviewStatus.state(review_result, payload["head_sha"])
 
     %{
@@ -163,6 +165,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorPRSync do
       pr_draft?: Map.get(metadata, "draft") == true,
       ci_status: get_in(payload, ["check_summary", "status"]),
       review: review,
+      review_blocked?: match?({:ok, %{"status" => "unauthorized_review_decision"}}, review_result),
       review_result: review_result,
       head_sha: payload["head_sha"],
       stacked_on: if(merged? or pr_state != "open", do: [], else: stacking(repo, work_package, metadata, payload))

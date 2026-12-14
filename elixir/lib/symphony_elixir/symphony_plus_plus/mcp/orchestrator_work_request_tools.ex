@@ -232,6 +232,15 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorWorkRequestTools do
 
   defp launch_next_action(_agent, false), do: "Run launch_line."
 
+  defp dispatch_work_package_error(:review_in_progress) do
+    {:error, -32_009, "Keep the current review",
+     %{
+       "tool" => "dispatch_work_package",
+       "reason" => "review_in_progress",
+       "next_action" => "Reuse the current review mode and machine. Check the live review and resolve any pause before upgrading with --restart-mode."
+     }}
+  end
+
   defp dispatch_work_package_error({:invalid_work_package_status, status} = reason) do
     {:error, -32_009, WorkPackageDispatch.error_message(reason),
      %{"tool" => "dispatch_work_package", "reason" => "invalid_work_package_status", "state" => status, "next_action" => dispatch_next_action(status)}}

@@ -154,8 +154,11 @@ concurrency or billing, `fast` for low-risk changes, `normal` otherwise, and
 Apply each recorded delivery decision to every package it covers, including
 packages already in flight. Package edits refresh the affected assignment.
 Dispatch again to change an in-flight package's `review_mode` or when a ready
-package needs more work. Re-dispatching reuses the worktree. A changed
-`review_mode` starts a fresh review. If the handoff fails, fix the `error` and retry.
+package needs more work. Re-dispatching reuses the worktree. After a counted
+fix, keep the same mode and machine. Upgrade the current cycle with
+`review.py --id <current review> --restart-mode base|deep --reason "<why>"` after
+resolving any pause. The fix count carries over. If the handoff fails, fix the
+`error` and retry.
 
 ## Deliver
 
@@ -210,11 +213,12 @@ Run caller commands with the installed Review Suite on the worker's recorded mac
 closes it and review advances when ready. Reopen only on new evidence.
 
 Follow the emitted Action at the fast-mode cap; escalate to normal if real
-issues remain. At a convergence pause, challenge the approach and record
-`review.py --id <id> --convergence-decision continue|replan|reslice`
-(choose one). Continue is a one-time allowance; replan or reslice when the
-approach needs to change. Follow the emitted next step and use the installed
-Review Suite recovery procedure if needed.
+issues remain. At a convergence pause, challenge whether the change is needed.
+If you can name the requirement and why continuing beats a split or redesign,
+as owner call `approve_review(work_package_id, decision: "CONTINUE", reason)`,
+then run `review.py --id <returned review> --convergence-decision continue` on
+the worker’s machine. Otherwise split or redesign. One further blocking fix
+requires a chief’s EXCEPTION. Keep all review and CI gates.
 Settle technical questions yourself. Take material design changes outside the
 contract or authority conflicts to the chief before approving work.
 

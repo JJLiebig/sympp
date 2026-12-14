@@ -32,6 +32,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.ToolCatalog do
     "move_work_request",
     "edit_plan",
     "dispatch_work_package",
+    "approve_review",
     "sync_pr",
     "close_work_package",
     "record_decision",
@@ -135,6 +136,9 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.ToolCatalog do
   defp description("dispatch_work_package"),
     do:
       "Dispatch a planned WorkPackage with a review mode (default: the WorkRequest's default_review_mode): prepares its factory worktree, writes the worker's assignment file and returns launch_line, the hc run command that starts the worker. Calling it again for a dispatched or ready package reuses the worktree; the same review mode keeps the review id, and another mode, including the default when review_mode is omitted, switches the package to that mode with a new review id."
+
+  defp description("approve_review"),
+    do: "Approve a paused review on its current head. Only the owning orchestrator can CONTINUE. Only a chief can grant one further EXCEPTION."
 
   defp description("sync_pr"),
     do: "The factory watches dispatched packages' PRs, CI, reviews and merges on its own. Use sync_pr to attach a PR it can't find (fork or upstream), or to refresh and qualify now."

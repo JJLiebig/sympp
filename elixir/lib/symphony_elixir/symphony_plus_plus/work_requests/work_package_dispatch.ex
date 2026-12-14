@@ -22,6 +22,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorkPackageDispatch do
   alias SymphonyElixir.SymphonyPlusPlus.Planning.Repository, as: PlanningRepository
   alias SymphonyElixir.SymphonyPlusPlus.ProductTree.ExecutionGraph
   alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.Lifecycle
+  alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewAuthority
   alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorkPackage
   alias SymphonyElixir.SymphonyPlusPlus.WorkRequests.Phase
   alias SymphonyElixir.SymphonyPlusPlus.WorkRequests.Repository
@@ -46,7 +47,11 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorkPackageDispatch do
     # inside SQLite while the current dispatch still needs to execute queries.
     lock = {{__MODULE__, LedgerNamespace.key(Config.default(repo: repo))}, self()}
 
-    :global.trans(lock, fn -> dispatch_locked(repo, work_request_id, work_package_id, opts) end, [node()])
+    # Resolve the current cycle before taking a database write lock.
+    with {:ok, package} <- Repository.get_work_package(repo, work_request_id, work_package_id),
+         :ok <- ReviewAuthority.replay(repo, package, opts[:review_mode], opts[:launch_machine] || package.launch_machine) do
+      :global.trans(lock, fn -> dispatch_locked(repo, work_request_id, work_package_id, Keyword.put(opts, :checked, package)) end, [node()])
+    end
   end
 
   defp dispatch_locked(repo, work_request_id, work_package_id, opts) do
@@ -75,6 +80,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorkPackageDispatch do
     with {:ok, %WorkRequest{} = work_request} <- Repository.get(repo, work_request_id),
          :ok <- Phase.require_writable(work_request),
          {:ok, %WorkPackage{} = work_package} <- Repository.get_work_package(repo, work_request_id, work_package_id),
+         :ok <- ReviewAuthority.require_current(repo, work_package, opts[:checked], opts),
          {:ok, dispatched, replay?} <- dispatch_package(repo, work_request, work_package, review_mode, opts) do
       {:ok, %{work_request: work_request, work_package: dispatched, replay?: replay?}}
     end

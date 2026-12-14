@@ -31,6 +31,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorDeliveryTools do
   alias SymphonyElixir.SymphonyPlusPlus.ProductTree
   alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.Lifecycle
   alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.Repository, as: WorkPackageRepository
+  alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewAuthority
   alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorkPackage
   alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorkPackageDelivery
   alias SymphonyElixir.SymphonyPlusPlus.WorkRequests.DeliveryCloseout
@@ -39,12 +40,28 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorDeliveryTools do
 
   @typep mcp_tool_result :: {:ok, map()} | {:error, integer(), String.t(), map()}
 
-  @tools ["sync_pr", "close_work_package"]
+  @tools ["approve_review", "sync_pr", "close_work_package"]
 
   @spec tools() :: [String.t()]
   def tools, do: @tools
 
   @spec call(String.t(), Config.t(), Terminal.t() | nil, map()) :: mcp_tool_result()
+  def call("approve_review" = tool, %Config{} = config, %Terminal{} = terminal, arguments) do
+    case ReviewAuthority.approve(config.repo, terminal, arguments) do
+      {:ok, receipt} ->
+        {:ok, ToolResult.receipt_result(receipt)}
+
+      {:error, reason} when reason in [:chief_only, :review_owner_required] ->
+        {:error, -32_003, "Forbidden", %{"tool" => tool, "reason" => Atom.to_string(reason)}}
+
+      {:error, :review_changed} ->
+        {:error, -32_009, "No matching review pause", %{"tool" => tool, "reason" => "review_changed", "next_action" => "Check the latest review. Split or redesign if no further fix is allowed."}}
+
+      {:error, reason} ->
+        orchestrator_error(reason, tool)
+    end
+  end
+
   def call("sync_pr", %Config{} = config, %Terminal{} = terminal, arguments) do
     with {:ok, work_request_id} <- required_argument(arguments, "work_request_id"),
          {:ok, work_package_id} <- required_argument(arguments, "work_package_id"),

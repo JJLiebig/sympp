@@ -89,9 +89,9 @@ parts.
   or validation finishes later.
   For local tasks without a PR or remote, ask your parent for any required
   waivers. Neither a missing remote nor a provider error authorizes a waiver.
-- Send deadlock lines, fast-mode cap or convergence pauses to your parent with
-  evidence and a recommendation. Your parent owns those decisions. Follow the
-  recorded decision or the installed Review Suite recovery procedure as applicable.
+- Send deadlocks, fast-mode caps and convergence pauses to your parent with the
+  review ID, evidence and recommendation. Wait for their decision. Never grant
+  yourself another fix or start a fresh review to reset the count.
 - `main` moving never blocks work. Leave a ready branch alone until merge;
   merge `main` in or rebase only to fix a conflict. If the PR's own diff is
   unchanged after that, its review still counts. If it changed, review only
