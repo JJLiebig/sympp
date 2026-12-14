@@ -5,7 +5,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.Repository do
   alias SymphonyElixir.SymphonyPlusPlus.DashboardPubSub
   alias SymphonyElixir.SymphonyPlusPlus.MCP.Repository, as: MCPRepository
   alias SymphonyElixir.SymphonyPlusPlus.Repo.Migrations
-  alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorkPackage
+  alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.{Lifecycle, WorkPackage}
 
   import Ecto.Query, only: [from: 2]
 
@@ -90,14 +90,20 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.Repository do
 
   @doc false
   @spec record_prepared_worktree(repo(), WorkPackage.t(), map()) ::
-          {:ok, WorkPackage.t()} | {:error, error() | :stale_contract_revision}
+          {:ok, WorkPackage.t()} | {:error, error() | :stale_contract_revision | :stale_dispatch}
   def record_prepared_worktree(repo, %WorkPackage{} = package, attrs) do
     changeset =
       package
       |> WorkPackage.update_changeset(attrs)
       |> Changeset.optimistic_lock(:contract_revision, &Function.identity/1)
 
-    MCPRepository.with_writer(repo, fn -> repo.update(changeset) end)
+    # A close before registration could not enqueue cleanup for this path.
+    MCPRepository.write(repo, fn ->
+      with {:ok, current} <- get(repo, package.id),
+           true <- Lifecycle.in_flight?(current) || {:error, :stale_dispatch} do
+        repo.update(changeset)
+      end
+    end)
     |> notify_dashboard(repo)
   rescue
     _error in Ecto.StaleEntryError -> {:error, :stale_contract_revision}

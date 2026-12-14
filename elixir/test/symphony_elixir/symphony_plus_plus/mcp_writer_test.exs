@@ -143,14 +143,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCPWriterTest do
   end
 
   test "dispatch handoff can finish after a local writer without losing the prepared checkout" do
-    fixture = TestSupport.git_repo_fixture!("main")
-    previous = System.get_env("CODEX_HOME")
-    System.put_env("CODEX_HOME", Path.join(fixture.root, "codex-home"))
-    on_exit(fn -> restore_env("CODEX_HOME", previous) end)
-    request = create_work_request!(Repo, %{repo: fixture.repo_root})
-    {:ok, planned} = Requests.add_work_package(Repo, request.id, %{title: "Checkout", goal: "Prepare", acceptance_criteria: ["Available"]})
-    {:ok, %{work_package: package}} = WorkPackageDispatch.dispatch(Repo, request.id, planned.id, review_mode: "none", launch_machine: "testbox")
-    MCPHarness.observe_lock_requests()
+    {fixture, request, package} = checkout_dispatch()
 
     {:ok, handoff} =
       Repository.write(Repo, fn ->
@@ -174,6 +167,52 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCPWriterTest do
       end)
 
     refute Map.has_key?(Task.await(refresh), "assignment_refresh_failed")
+  end
+
+  test "a close ahead of registration rolls back the prepared Git checkout" do
+    {fixture, _request, package} = checkout_dispatch()
+    before = TestSupport.git_output!(fixture.repo_root, ["worktree", "list", "--porcelain"])
+    close = fn -> call("close_work_package", %{"work_package_id" => package.id, "outcome" => "abandoned", "rationale" => "Cancelled"}) end
+    {ending, result} = handoff_after(fixture, package, close)
+    assert %{"result" => %{"isError" => false}} = ending
+    assert {:error, {:worktree_record_failed, :stale_dispatch}} = result
+    assert %{status: "ended", worktree_path: nil} = Repo.reload!(package)
+    assert TestSupport.git_output!(fixture.repo_root, ["worktree", "list", "--porcelain"]) == before
+  end
+
+  test "a handoff cannot publish a replacement review with the prior launch line" do
+    {fixture, request, package} = checkout_dispatch()
+    replay = fn -> WorkPackageDispatch.dispatch(Repo, request.id, package.id, review_mode: "fast", launch_machine: "another") end
+    {dispatch, result} = handoff_after(fixture, package, replay)
+    assert {:ok, %{work_package: %{review_mode: "fast"}}} = dispatch
+    assert {:error, :stale_dispatch} = result
+  end
+
+  defp handoff_after(fixture, package, prior) do
+    {:ok, {writer, handoff}} =
+      Repository.write(Repo, fn ->
+        writer = Task.async(prior)
+        MCPHarness.assert_lock_requested(writer)
+        handoff = Task.async(fn -> WorkPackageLaunch.hand_off(Config.default(repo: Repo), test_terminal("owner"), package, "codex", fixture.repo_root) end)
+        pid = handoff.pid
+        assert_receive {:lock_requested, ^pid}, 10_000
+        {:ok, {writer, handoff}}
+      end)
+
+    {Task.await(writer), Task.await(handoff)}
+  end
+
+  defp checkout_dispatch do
+    fixture = TestSupport.git_repo_fixture!("main")
+    previous = System.get_env("CODEX_HOME")
+    System.put_env("CODEX_HOME", Path.join(fixture.root, "codex-home"))
+    on_exit(fn -> restore_env("CODEX_HOME", previous) end)
+    request = create_work_request!(Repo, %{repo: fixture.repo_root})
+    {:ok, planned} = Requests.add_work_package(Repo, request.id, %{title: "Checkout", goal: "Prepare", acceptance_criteria: ["Available"]})
+    {:ok, %{work_package: package}} = WorkPackageDispatch.dispatch(Repo, request.id, planned.id, review_mode: "none", launch_machine: "testbox")
+    claim(request)
+    MCPHarness.observe_lock_requests()
+    {fixture, request, package}
   end
 
   defp claim(request), do: assert({:ok, _, :acquired} = Ownership.acquire(Repo, request.id, test_terminal("owner")))

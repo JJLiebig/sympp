@@ -103,6 +103,12 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorkPackageDispatch do
   defp dispatch_package(_repo, _work_request, %WorkPackage{status: status}, _review_mode, _opts),
     do: {:error, {:invalid_work_package_status, status}}
 
+  @spec same_review?(WorkPackage.t(), WorkPackage.t()) :: boolean()
+  def same_review?(left, right) do
+    fields = [:review_mode, :review_id, :launch_machine]
+    Map.take(left, fields) == Map.take(right, fields)
+  end
+
   # Review Suite accepts a caller-supplied id matching `rvw_[a-z0-9]{8,32}`.
   defp mint_review_id("none"), do: nil
   defp mint_review_id(_review_mode), do: "rvw_" <> Base.encode16(:crypto.strong_rand_bytes(8), case: :lower)

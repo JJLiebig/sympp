@@ -16,6 +16,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackagesCase do
         alias SymphonyElixir.SymphonyPlusPlus.Repo
 
         def get(schema, id), do: Repo.get(schema, id)
+        defdelegate transact(fun, opts), to: Repo
         def update(_changeset), do: raise(%Exqlite.Error{message: "database is locked"})
       end
 

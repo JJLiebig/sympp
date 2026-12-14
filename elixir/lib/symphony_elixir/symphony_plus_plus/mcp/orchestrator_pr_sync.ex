@@ -22,6 +22,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorPRSync do
   alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.{Lifecycle, Qualification, ReviewAuthority, Stacking, WorkPackage}
   alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.Repository, as: WorkPackageRepository
   alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorkPackageActivity
+  alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorkPackageDispatch
 
   @ci_wait_next_action ~s(wait for CI, or sync_pr with ci_override: "<why CI can be skipped for this head>")
 
@@ -233,11 +234,9 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorPRSync do
   # The immediate transaction holds the writer. Redispatch can replace the
   # review without changing the contract while the provider read is in flight.
   defp require_current_dispatch(current, checked, review) do
-    fields = [:review_mode, :review_id, :launch_machine]
-
     cond do
       current.contract_revision != checked.contract_revision -> {:error, :stale_contract_revision}
-      review != :deferred and Map.take(current, fields) != Map.take(checked, fields) -> {:error, :review_changed}
+      review != :deferred and not WorkPackageDispatch.same_review?(current, checked) -> {:error, :review_changed}
       true -> :ok
     end
   end

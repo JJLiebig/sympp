@@ -14,6 +14,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkPackageLaunch do
   alias SymphonyElixir.SymphonyPlusPlus.Ownership.Terminal
   alias SymphonyElixir.SymphonyPlusPlus.Planning.Actor
   alias SymphonyElixir.SymphonyPlusPlus.Planning.Repository, as: PlanningRepository
+  alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.Lifecycle
   alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.Repository, as: WorkPackageRepository
   alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.Service, as: WorkPackageService
   alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorkPackage
@@ -44,7 +45,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkPackageLaunch do
           {:ok, hand_off()} | {:error, term()} | {:tool_error, term()} | {:tool_error, String.t(), map()}
   def hand_off(%Config{} = config, %Terminal{} = terminal, %WorkPackage{} = work_package, agent, target_repo_root \\ nil) when agent in @agents do
     with {:ok, worktree} <- prepare_worktree(config, terminal, work_package, target_repo_root),
-         {:ok, file} <- write_assignment(config.repo, worktree, :dispatch) do
+         {:ok, file} <- write_assignment(config.repo, worktree, {:dispatch, work_package}) do
       line = launch_line(work_package, worktree.worktree_path, file, agent)
       {:ok, %{worktree: worktree, assignment_file: file, launch_line: line}}
     end
@@ -172,14 +173,23 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkPackageLaunch do
     %{id: id, contract_revision: revision, worktree_path: path} = worktree.work_package
 
     with {:ok, %WorkPackage{contract_revision: ^revision, worktree_path: ^path} = package} <- WorkPackageRepository.get(repo, id),
-         true <- action == :dispatch or existing_assignment?(file, path),
+         true <- Lifecycle.in_flight?(package),
+         :ok <- require_assignment_target(action, package, file),
          {:ok, assignment} <- WorkPackageDispatch.assignment(repo, package) do
       replace_file(file, render_assignment(package, worktree, assignment, file))
     else
       {:ok, %WorkPackage{}} -> {:error, :stale_contract_revision}
-      false -> {:error, :missing_assignment}
+      false -> {:error, :stale_dispatch}
       error -> error
     end
+  end
+
+  defp require_assignment_target({:dispatch, original}, current, _file) do
+    if WorkPackageDispatch.same_review?(original, current), do: :ok, else: {:error, :stale_dispatch}
+  end
+
+  defp require_assignment_target(:refresh, current, file) do
+    if existing_assignment?(file, current.worktree_path), do: :ok, else: {:error, :missing_assignment}
   end
 
   # A checkout can be moved or replaced between dispatch and a later plan edit.
