@@ -67,8 +67,8 @@ test('oversize package contracts and live lists continue within the budget', asy
 test('overview distinguishes gated steps from independent work after dispatch', async ({ watched: { factory, provider } }) => {
   const owner = await factory.client();
   const request = await owner.request('Client rollout');
-  const [api, client, docs, audit, independent] = await owner.addPackages([
-    contract('Endpoint'), contract('Client'), contract('Examples'), contract('Audit'), contract('Cleanup'),
+  const [original, api, client, docs, audit, independent] = await owner.addPackages([
+    contract('Legacy endpoint'), contract('Endpoint'), contract('Client'), contract('Examples'), contract('Audit'), contract('Cleanup'),
   ]);
   for (const [index, work_package_id] of [client, docs, audit, independent].entries()) {
     await owner.call('dispatch_work_package', { work_package_id });
@@ -77,8 +77,9 @@ test('overview distinguishes gated steps from independent work after dispatch', 
   }
   await factory.tick('terminals');
   await owner.call('edit_plan', { ops: [client, docs].map((from) => ({
-    op: 'set_dependency', from, to: api, blocked_step: 'Live verification', reason: 'the new endpoint',
+    op: 'set_dependency', from, to: original, blocked_step: 'Live verification', reason: 'the new endpoint',
   })) });
+  await close(owner, original, 'superseded', { successor_work_package_id: api, rationale: 'Use the shared endpoint.' });
   const target = unknownRequest('audit-input');
   await owner.call('set_blocker', { work_package_id: audit, target, active: true, blocked_step: 'Sign-off', summary: 'the audit report' });
   provider.set(803, pr(803, head('c')));
@@ -97,6 +98,7 @@ test('overview distinguishes gated steps from independent work after dispatch', 
     { id: independent, next_action: 'wait' },
   ]);
   expect(before.work_packages[4].waiting_for).toBeUndefined();
+  expect((await owner.board()).work_packages.find((entry: any) => entry.id === client).waiting_for).toEqual([api]);
 
   await close(owner, api);
   await owner.call('set_blocker', { work_package_id: audit, target, active: false, summary: 'Report received.' });

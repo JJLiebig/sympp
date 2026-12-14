@@ -559,7 +559,10 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.DeliveryBoard.Signals do
 
     for %{prerequisite_work_package_id: id, waiting_for: waiting, reason: reason} <- edges do
       target = %{"kind" => "work_package", "id" => id}
-      BlockerTarget.present(target, BlockerTarget.dependency_state(waiting), bounded_string(reason)) |> Map.put(:id, BlockerTarget.id(target))
+
+      BlockerTarget.present(target, BlockerTarget.dependency_state(waiting), bounded_string(reason))
+      |> Map.put(:id, BlockerTarget.id(target))
+      |> Map.put(:waiting_for, Enum.map(waiting, & &1.work_package_id))
     end
   end
 
