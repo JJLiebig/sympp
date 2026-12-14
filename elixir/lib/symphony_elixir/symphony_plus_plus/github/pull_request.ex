@@ -125,6 +125,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.GitHub.PullRequest do
        |> Map.put("review_state", review_state)
        |> Map.put("merge_state", merge_state)
        |> Map.put("observed_at", DateTime.utc_now(:microsecond) |> DateTime.to_iso8601())
+       |> Map.put("observation_order", System.unique_integer([:monotonic, :positive]))
        |> Map.put("provider_reference", provider_reference)}
     else
       {:error, {:provider_head_mismatch, _expected, _actual}} = error -> error

@@ -2,13 +2,14 @@ defmodule SymphonyElixir.SymphonyPlusPlus.ObserverTest do
   use ExUnit.Case, async: false
 
   alias SymphonyElixir.GitHubPullRequestFixtures
-  alias SymphonyElixir.SymphonyPlusPlus.GitHub.PullRequestProgress
+  alias SymphonyElixir.SymphonyPlusPlus.GitHub.{PullRequest, PullRequestProgress}
   alias SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorPRSync
   alias SymphonyElixir.SymphonyPlusPlus.Observer
   alias SymphonyElixir.SymphonyPlusPlus.Observer.Observation
   alias SymphonyElixir.SymphonyPlusPlus.Ownership
   alias SymphonyElixir.SymphonyPlusPlus.Ownership.WorkedOn
   alias SymphonyElixir.SymphonyPlusPlus.Planning.Actor
+  alias SymphonyElixir.SymphonyPlusPlus.Planning.ProgressEvent
   alias SymphonyElixir.SymphonyPlusPlus.Planning.Repository, as: PlanningRepository
   alias SymphonyElixir.SymphonyPlusPlus.Repo
   alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.Qualification
@@ -61,6 +62,22 @@ defmodule SymphonyElixir.SymphonyPlusPlus.ObserverTest do
   end
 
   describe "GitHub" do
+    test "manual reads in the same clock tick retain their order even when CI recovers" do
+      {:ok, ref} = PullRequest.parse_number(941, @repo_name)
+      metadata = GitHubPullRequestFixtures.metadata(941, "head-a")
+
+      [pass, failure, recovery] =
+        for status <- ["passing", "failing", "passing"] do
+          {:ok, payload} = PullRequest.provider_snapshot(Map.put(metadata, "check_summary", %{"status" => status}), ref, nil)
+          %ProgressEvent{actor_type: "chief", payload: Map.put(payload, "observed_at", "2026-12-14T16:00:00.001000Z")}
+        end
+
+      assert PullRequestProgress.newer_manual_snapshot?([failure], pass.payload)
+      refute PullRequestProgress.newer_manual_snapshot?([pass], failure.payload)
+      assert PullRequestProgress.newer_manual_snapshot?([recovery], failure.payload)
+      refute PullRequestProgress.newer_manual_snapshot?([failure], recovery.payload)
+    end
+
     test "overlapping manual syncs keep the newer CI result in either write order", %{repo: repo} do
       previous = Application.fetch_env(:symphony_elixir, :sympp_github_client)
       Application.put_env(:symphony_elixir, :sympp_github_client, SyncClient)

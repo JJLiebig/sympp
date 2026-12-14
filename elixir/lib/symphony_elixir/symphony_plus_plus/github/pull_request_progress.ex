@@ -37,11 +37,23 @@ defmodule SymphonyElixir.SymphonyPlusPlus.GitHub.PullRequestProgress do
          timestamp when is_binary(timestamp) <- previous["observed_at"],
          {:ok, recorded, _offset} <- DateTime.from_iso8601(timestamp),
          {:ok, incoming, _offset} <- DateTime.from_iso8601(payload["observed_at"]) do
-      DateTime.after?(recorded, incoming)
+      case DateTime.compare(recorded, incoming) do
+        :gt -> true
+        :lt -> false
+        :eq -> later_in_tick?(previous, payload)
+      end
     else
       _no_comparable_snapshot -> false
     end
   end
+
+  # Windows can stamp two reads in the same millisecond. Only compare the
+  # singleton's local counters within that tick, never across clock times.
+  defp later_in_tick?(%{"observation_order" => previous}, %{"observation_order" => incoming})
+       when is_integer(previous) and is_integer(incoming),
+       do: previous > incoming
+
+  defp later_in_tick?(_previous, _incoming), do: false
 
   defp same_observed_pr?(previous, payload) do
     previous_ref = pr_ref(previous)
