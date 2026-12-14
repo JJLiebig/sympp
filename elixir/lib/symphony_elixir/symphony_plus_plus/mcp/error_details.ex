@@ -5,6 +5,10 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.ErrorDetails do
 
   @lifecycle_detail_fields ["state", "allowed_authoring_states", "current_contract_revision"]
 
+  @spec ledger_busy(String.t()) :: {:error, integer(), String.t(), map()}
+  def ledger_busy(tool),
+    do: {:error, -32_000, "Ledger busy", %{"tool" => tool, "reason" => "database_busy", "remediation" => "Another ledger writer held the lock. Retry the call."}}
+
   @spec lifecycle_error(String.t(), atom(), map()) :: {:error, integer(), String.t(), map()}
   def lifecycle_error(tool, reason, details \\ %{}) do
     data =

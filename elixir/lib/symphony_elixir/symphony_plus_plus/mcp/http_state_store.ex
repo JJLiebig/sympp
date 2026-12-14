@@ -22,6 +22,18 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.HTTPStateStore do
     end
   end
 
+  @spec with_ledger_writer(module(), (-> result)) :: result | {:error, {:storage_failed, atom()}} when result: term()
+  def with_ledger_writer(repo, fun) do
+    case ensure_started() do
+      :ok ->
+        key = LedgerNamespace.key(Config.default(repo: repo))
+        with_lock({:ledger_writer, key}, fun)
+
+      {:error, reason} ->
+        {:error, {:storage_failed, reason}}
+    end
+  end
+
   @spec get(Config.t(), String.t(), String.t()) :: Server.t() | nil
   def get(%Config{} = config, client_key, state_key) when is_binary(client_key) and is_binary(state_key) do
     GenServer.call(__MODULE__, {:get, store_key(config, client_key, state_key)})

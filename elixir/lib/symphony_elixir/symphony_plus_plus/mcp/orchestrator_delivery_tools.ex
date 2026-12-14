@@ -365,6 +365,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorDeliveryTools do
   defp allowed_close_outcomes("ended"), do: nil
   defp allowed_close_outcomes(status), do: Enum.filter(WorkPackageDelivery.close_outcomes(), &(status in Lifecycle.ending_sources(&1)))
 
+  defp orchestrator_error(:database_busy, "sync_pr" = tool), do: ErrorDetails.ledger_busy(tool)
   defp orchestrator_error(:database_busy, tool), do: service_error(:database_busy, tool)
   defp orchestrator_error({:storage_failed, _reason} = reason, tool), do: service_error(reason, tool)
   defp orchestrator_error({:migration_failed, _reason} = reason, tool), do: service_error(reason, tool)

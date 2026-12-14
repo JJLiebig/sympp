@@ -17,6 +17,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorPRSync do
     PullRequestProgress
   }
 
+  alias SymphonyElixir.SymphonyPlusPlus.MCP.Repository
   alias SymphonyElixir.SymphonyPlusPlus.Planning.Actor
   alias SymphonyElixir.SymphonyPlusPlus.Planning.Repository, as: PlanningRepository
   alias SymphonyElixir.SymphonyPlusPlus.{RepoIdentity, ReviewStatus}
@@ -102,7 +103,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorPRSync do
   defp persist(repo, actor, work_package, payload, pr_facts, override) do
     {review_result, pr_facts} = Map.pop!(pr_facts, :review_result)
 
-    repo.transaction(fn ->
+    Repository.write(repo, fn ->
       with :ok <- lock_package(repo, work_package),
            {:ok, current} <- WorkPackageRepository.get(repo, work_package.id),
            :ok <- require_handoff(repo, current, payload),
@@ -112,9 +113,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorPRSync do
            pr_facts = put_no_ci(repo, pr_facts, payload),
            {:ok, decision} <- decide(repo, current, pr_facts, candidate_head, payload),
            {:ok, updated} <- Qualification.apply_decision(repo, actor, current, decision, payload["head_sha"]) do
-        result(updated, payload, decision, pr_facts)
-      else
-        {:error, reason} -> repo.rollback(reason)
+        {:ok, result(updated, payload, decision, pr_facts)}
       end
     end)
     |> DashboardPubSub.broadcast_changed_on_success()

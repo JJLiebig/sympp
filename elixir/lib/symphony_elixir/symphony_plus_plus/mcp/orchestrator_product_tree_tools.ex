@@ -16,6 +16,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorProductTreeTools do
   alias SymphonyElixir.SymphonyPlusPlus.MCP.{
     Config,
     ErrorDetails,
+    Repository,
     ToolResult,
     WorkPackageLaunch,
     WorkRequestScope
@@ -178,7 +179,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorProductTreeTools do
   defp op_error_details(_reason), do: {%{}, "Fix the operation and resend the whole edit."}
 
   defp mutate_product_tree(repo, work_request_id, tool, created_by, mutation_fun) do
-    run_orchestrator_transaction(repo, fn ->
+    Repository.write(repo, fn ->
       with :ok <- require_unarchived_in_transaction(repo, work_request_id),
            {:ok, result} <- mutation_fun.(),
            {:ok, _revision} <- record_current_product_tree_revision(repo, work_request_id, tool, created_by) do
@@ -248,17 +249,6 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorProductTreeTools do
 
   defp product_tree_revision_reason("edit_plan"), do: "Plan edited through MCP."
 
-  defp run_orchestrator_transaction(repo, fun) do
-    case repo.transaction(fn -> rollback_orchestrator_transaction_result(repo, fun.()) end) do
-      {:ok, result} -> {:ok, result}
-      {:error, {:error, reason}} -> {:error, reason}
-      {:error, reason} -> {:error, reason}
-    end
-  end
-
-  defp rollback_orchestrator_transaction_result(_repo, {:ok, result}), do: result
-  defp rollback_orchestrator_transaction_result(repo, {:error, reason}), do: repo.rollback({:error, reason})
-
   defp optional_put(attrs, _key, nil), do: attrs
   defp optional_put(attrs, key, value), do: Map.put(attrs, key, value)
 
@@ -289,6 +279,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorProductTreeTools do
     })
   end
 
+  defp orchestrator_error(:database_busy, "edit_plan" = tool), do: ErrorDetails.ledger_busy(tool)
   defp orchestrator_error(:database_busy, tool), do: service_error(:database_busy, tool)
   defp orchestrator_error({:storage_failed, _reason} = reason, tool), do: service_error(reason, tool)
   defp orchestrator_error({:migration_failed, _reason} = reason, tool), do: service_error(reason, tool)

@@ -2,13 +2,27 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.Repository do
   @moduledoc false
 
   alias Ecto.Adapters.SQL
+  alias SymphonyElixir.SymphonyPlusPlus.MCP.HTTPStateStore
   alias SymphonyElixir.SymphonyPlusPlus.Repo.MigrationFileLock
   alias SymphonyElixir.SymphonyPlusPlus.Repo.Migrations
 
   @cache_table __MODULE__
-  @cache_owner SymphonyElixir.SymphonyPlusPlus.MCP.HTTPStateStore
+  @cache_owner HTTPStateStore
 
   @type error :: :database_busy | {:migration_failed, term()}
+
+  # Queue local writers before checkout so SQLite lock waits cannot starve the
+  # current writer or readers. Reserve the write before reading a snapshot that
+  # another process could otherwise invalidate. Keep provider calls outside.
+  @spec write(module(), (-> {:ok, result} | {:error, term()})) :: {:ok, result} | {:error, term()} when result: term()
+  def write(repo, fun) do
+    HTTPStateStore.with_ledger_writer(repo, fn -> repo.transact(fun, mode: :immediate) end)
+  rescue
+    error in Exqlite.Error ->
+      if String.downcase(error.message) in ["database is locked", "database table is locked", "database is busy"],
+        do: {:error, :database_busy},
+        else: reraise(error, __STACKTRACE__)
+  end
 
   @spec ensure_migrated(module()) :: :ok | {:error, error()}
   def ensure_migrated(repo) when is_atom(repo) do
