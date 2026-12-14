@@ -75,7 +75,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.ReviewStatus do
   end
 
   defp follow(_context, %{"superseded_by" => _invalid}, _visited), do: :unknown
-  defp follow(_context, payload, _visited), do: {:ok, normalize(payload)}
+  defp follow(_context, payload, visited), do: {:ok, normalize(payload, visited)}
 
   defp fetch({runner, machine, clock, deadline}, review_id) do
     remaining_ms = deadline - clock.()
@@ -165,13 +165,13 @@ defmodule SymphonyElixir.SymphonyPlusPlus.ReviewStatus do
 
   def snapshot(review, nil), do: review
 
-  defp normalize(payload) do
+  defp normalize(payload, visited) do
     %{
       "evidence_id" => text(payload["review"]),
       "mode" => text(payload["mode"]),
       "status" => observed_status(payload),
       "provider_status" => text(payload["status"]),
-      "convergence" => ReviewAuthority.convergence(payload["convergence"]),
+      "convergence" => ReviewAuthority.convergence(payload["convergence"], visited),
       "done" => payload["done"] == true,
       "accepted_head" => text(payload["accepted_head"]),
       "reviewed_head" => text(payload["reviewed_head"]),

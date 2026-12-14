@@ -183,7 +183,7 @@ test('a review continuation belongs to the owner and only a chief can grant a fi
   expect((await sync(owner, wp, 117, head('c'))).work_package.status).toBe('dispatched');
   await factory.tick('sweep');
   expect(await row(owner, request, wp)).toMatchObject({
-    review_signal: { status: 'unauthorized_review_decision', next_action: 'split_or_redesign' }, merge_eligibility: { eligible: false },
+    review_signal: { status: 'unauthorized_review_decision', decision: 'CONTINUE', next_action: 'approve_review' }, merge_eligibility: { eligible: false },
   });
   await review.answer(pause);
   expect(await owner.call('approve_review', proceed)).toMatchObject(first);
@@ -210,6 +210,70 @@ test('a review continuation belongs to the owner and only a chief can grant a fi
   expect((await row(owner, request, wp)).merge_eligibility.eligible).toBe(true);
   await linked({ ...passed, convergence: { ...used, decisions: [first, { ...last, head: head('d') }] } });
   expect((await sync(owner, wp, 117, head('c'))).work_package.status).toBe('dispatched');
+});
+
+test('only the owner can confirm a consumed continuation and a later exception still needs a chief', async ({ watched: { factory, provider } }) => {
+  const owner = await factory.client();
+  const other = await factory.client();
+  const chief = await factory.client('chief', { 'sympp.role': 'chief' });
+  const request = await owner.request('Recover existing decisions');
+  const [current, legacy] = await owner.addPackages([
+    contract('Current review', { branch_pattern: 'feature/delivery-118' }), contract('Legacy review', { branch_pattern: 'feature/delivery-119' }),
+  ]);
+  const review = await installReviewSuite(factory.home);
+  for (const [wp, number, sha] of [[current, 118, head('b')], [legacy, 119, head('c')]] as const) {
+    const args = { work_package_id: wp, review_mode: 'normal' };
+    const id = (await owner.call('dispatch_work_package', args)).work_package.review_id;
+    const confirm = { work_package_id: wp, decision: 'CONTINUE', reason: 'Finish the rollback required for atomic writes.' };
+    const first = wp === current ? { decision: 'CONTINUE', review: id, head: head('a') } : { decision: 'CONTINUE', reason: 'budget_exhausted' };
+    const continued = { continue_used: true, exception_used: false, decisions: [first] };
+    const passed = { review: id, status: 'done', done: true, accepted_head: sha, convergence: continued };
+    provider.set(number, pr(number, sha));
+    if (wp === current) {
+      for (const invalid of [{ ...first, head: 'bad' }, { ...first, review: 'rvw_unrelated' }, { decision: 'CONTINUE', reason: 'other' }]) {
+        await review.answer({ ...passed, convergence: { ...continued, decisions: [invalid] } });
+        await owner.reject('approve_review', confirm, 'review_changed');
+      }
+    }
+    await review.answer(passed);
+    const blocked = await sync(owner, wp, number, sha);
+    expect(blocked.work_package.status).toBe('dispatched');
+    expect(blocked.pr_sync.next_action).toContain('approve_review');
+    const board = async () => (await owner.board(request)).work_packages.find((entry: any) => entry.id === wp);
+    expect(await board()).toMatchObject({
+      next_actor: 'orchestrator', next_action: 'approve_review', review: { decision: 'CONTINUE' }, merge_eligibility: { eligible: false },
+    });
+    await other.reject('approve_review', confirm, 'review_owner_required');
+    await chief.reject('approve_review', confirm, 'review_owner_required');
+    const receipt = await owner.call('approve_review', confirm);
+    expect(receipt).toMatchObject({ review: id, decision: 'CONTINUE', reason: confirm.reason, actor_id: owner.address, already_consumed: true, next_action: 'sync_pr' });
+    expect(receipt.head).toBe(wp === current ? head('a') : undefined);
+    await owner.reject('approve_review', { ...confirm, reason: 'Replace prior decision' }, 'review_changed');
+    if (wp === current) {
+      await factory.tick('sweep');
+      expect((await board()).merge_eligibility.eligible).toBe(true);
+      continue;
+    }
+    expect((await sync(owner, wp, number, sha)).work_package.status).toBe('ready');
+
+    const leaf = 'rvw_successor0119';
+    const branch = 'feature/delivery-119';
+    const linked = (value: object) => review.cycles({ [id]: { review: id, branch, superseded_by: { review: leaf } }, [leaf]: { ...value, review: leaf, branch } });
+    const last = { decision: 'EXCEPTION', review: leaf, head: head('d'), reason: 'Recover the missing rollback on timeout.' };
+    const exception = { work_package_id: wp, decision: last.decision, reason: last.reason };
+    const used = { ...continued, exception_used: true, decisions: [first, last] };
+    await linked({ ...passed, convergence: used });
+    await chief.reject('approve_review', exception, 'review_changed');
+    expect((await sync(owner, wp, number, sha)).work_package.status).toBe('dispatched');
+    await linked({ status: 'convergence_pause', convergence: { ...continued, paused_head: last.head, recommendations: ['EXCEPTION'] } });
+    await sync(owner, wp, number, sha);
+    expect(await board()).toMatchObject({ next_actor: 'chief', next_action: 'approve_review' });
+    expect(await chief.call('approve_review', exception)).toMatchObject({ head: last.head, decision: last.decision });
+    await linked({ ...passed, accepted_head: head('d'), convergence: used });
+    expect((await sync(owner, wp, number, sha)).work_package.status).toBe('dispatched');
+    await linked({ ...passed, convergence: used });
+    expect((await sync(owner, wp, number, sha)).work_package.status).toBe('ready');
+  }
 });
 
 test('manual closeout refuses wrong head or repository and incomplete merge evidence', async ({ delivery: { factory, provider } }) => {

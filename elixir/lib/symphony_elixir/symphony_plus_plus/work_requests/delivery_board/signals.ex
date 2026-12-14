@@ -218,6 +218,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.DeliveryBoard.Signals do
 
   def review(%WorkPackage{}, _metadata, _observation), do: %{status: "unavailable"}
 
+  defp review_decision(%{"status" => "unauthorized_review_decision", "next_action" => "approve_review"}), do: "CONTINUE"
   defp review_decision(%{"status" => "convergence_pause", "convergence" => %{"recommendations" => [decision]}}) when decision in ["CONTINUE", "EXCEPTION"], do: decision
   defp review_decision(_review), do: nil
 
@@ -438,6 +439,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.DeliveryBoard.Signals do
 
   defp review_activity(_summary, _review), do: nil
 
+  defp convergence_activity(%{status: "unauthorized_review_decision", next_action: "approve_review"}), do: {"unauthorized_review_decision", "orchestrator", "approve_review"}
   defp convergence_activity(%{status: status, next_action: "split_or_redesign"}), do: {status, "orchestrator", "split_or_redesign"}
   defp convergence_activity(%{decision: "EXCEPTION"}), do: {"convergence_pause", "chief", "approve_review"}
   defp convergence_activity(_review), do: {"convergence_pause", "orchestrator", "resolve_review_convergence"}

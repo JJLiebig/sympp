@@ -137,7 +137,8 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorPRSync do
     result = %{status: updated.status, head_sha: payload["head_sha"], readiness_reasons: Qualification.decision_reasons(decision)}
 
     cond do
-      pr_facts.review_blocked? -> Map.put(result, :next_action, "Unauthorized review decision. Split or redesign.")
+      pr_facts.review_action == "approve_review" -> Map.put(result, :next_action, "Owner: confirm the consumed CONTINUE with approve_review, then sync_pr.")
+      pr_facts.review_action == "split_or_redesign" -> Map.put(result, :next_action, "Unauthorized review decision. Split or redesign.")
       match?([_ | _], pr_facts.stacked_on) -> Map.put(result, :next_action, Stacking.next_action(pr_facts.stacked_on))
       pr_facts.review == :unknown -> Map.put(result, :next_action, "review state unknown: check #{review_machine(updated)}")
       waits_for_ci?(result.readiness_reasons, pr_facts) -> Map.put(result, :next_action, @ci_wait_next_action)
@@ -165,12 +166,15 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorPRSync do
       pr_draft?: Map.get(metadata, "draft") == true,
       ci_status: get_in(payload, ["check_summary", "status"]),
       review: review,
-      review_blocked?: match?({:ok, %{"status" => "unauthorized_review_decision"}}, review_result),
+      review_action: review_action(review_result),
       review_result: review_result,
       head_sha: payload["head_sha"],
       stacked_on: if(merged? or pr_state != "open", do: [], else: stacking(repo, work_package, metadata, payload))
     }
   end
+
+  defp review_action({:ok, %{"status" => "unauthorized_review_decision", "next_action" => action}}), do: action
+  defp review_action(_result), do: nil
 
   # CI that reports nothing counts as known only in a repository that has never
   # reported checks; read in the transaction that decides. A repository whose
