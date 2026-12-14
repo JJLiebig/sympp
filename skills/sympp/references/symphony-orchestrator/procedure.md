@@ -73,6 +73,9 @@ require a stop. Read the full decision when a summary leaves any of this out.
 Cite each applicable decision ID alongside its substance in acceptance so the
 assignment and review include its rationale and scope.
 
+Replace superseded instructions in `validation_steps` and keep all checks still
+required. Record results in the PR or a linked test report.
+
 When the human changes lasting intent, include the authorized rule and its
 owning location in each affected contract. Update or remove the rule with the
 behaviour in the same PR when possible, otherwise in the same delivery wave.
@@ -104,7 +107,8 @@ affected packages. Keep only constraints the user set or delivery requires.
 - In `set_dependency` and `remove_dependency`, `from` waits on `to`.
   Use IDs or earlier keys. For `set_dependency`,
   name the missing input in `reason` and the step that cannot start in `blocked_step`.
-  If only final integration needs it, gate that step and start independent work now.
+  If only final integration needs it, finish independent work first. Then
+  use `set_dependency` only if the input is still missing.
 
 Use `applied` for the receipt of each operation in order. Add and update
 receipts include the package ID and revision.
@@ -297,12 +301,14 @@ caller-requested action.
 - Set `target` in `set_blocker` for a package wait or `parking.targets` in `set_report` for a request-wide wait.
   Name a package here, a PR as `owner/repo#number`, another WorkRequest, or an open ask.
   Alongside `target` or `targets`, give the missing input in `summary` and the step it prevents in `blocked_step`.
-- Use `brief` and `eta` for milestones. Replan impossible blockers and have a chief record explicit holds.
+- Update the WorkRequest subtitle (`set_report.brief`) when progress, a blocker
+  or the outcome changes what the owner needs to know. Keep timing in `eta`.
+  Replan impossible blockers and have a chief record explicit holds.
 - Write `brief` for the owner in plain words: what people will get, how far
   along it is, and what comes next — one sentence, two at most. Name the
   feature the way a user would, not the code. When the goal has a measurable
   target, report where that measure stands and when it was measured instead of
-  PR or package counts. Leave out file paths, IDs, PR numbers, commits and tool
-  names.
+  PR or package counts. Leave out file paths, IDs, PR numbers, commits, tool
+  names and technical logs.
 - Handle silent workers, failing checks and stuck tasks before asking anyone.
   Review rounds, CI and dependencies never need the human.
