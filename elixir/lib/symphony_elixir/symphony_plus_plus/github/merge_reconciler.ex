@@ -4,6 +4,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.GitHub.MergeReconciler do
   alias SymphonyElixir.SymphonyPlusPlus.DashboardPubSub
   alias SymphonyElixir.SymphonyPlusPlus.GitHub.{Client, DefaultClient, PullRequest}
   alias SymphonyElixir.SymphonyPlusPlus.GitHub.{PullRequestArtifact, PullRequestProgress}
+  alias SymphonyElixir.SymphonyPlusPlus.MCP.Repository
   alias SymphonyElixir.SymphonyPlusPlus.OfflineSandbox
   alias SymphonyElixir.SymphonyPlusPlus.Planning.ProgressEvent
   alias SymphonyElixir.SymphonyPlusPlus.Planning.Repository, as: PlanningRepository
@@ -58,13 +59,39 @@ defmodule SymphonyElixir.SymphonyPlusPlus.GitHub.MergeReconciler do
       payload = Map.put(payload, "source_tool", "sync_pr")
 
       case merged_payload_validation(work_package, payload) do
-        :ok -> reconcile_verified_terminal_merge(repo, work_package, progress_events, payload, metadata)
-        {:error, reason, extras} -> {:ok, skipped_result(work_package, payload, reason, extras)}
+        :ok ->
+          persist_verified_merge(repo, work_package, pr_payload, payload, metadata)
+
+        {:error, reason, extras} ->
+          {:ok, skipped_result(work_package, payload, reason, extras)}
       end
     else
       {:error, reason} -> {:ok, error_result(work_package, %{}, reason)}
     end
   end
+
+  # Preserve the snapshot and artifact even if the later merge transition
+  # fails. Queue all three writes together after the provider read.
+  defp persist_verified_merge(repo, work_package, pr_payload, payload, metadata) do
+    Repository.with_writer(repo, fn ->
+      with {:ok, current} <- WorkPackageRepository.get(repo, work_package.id),
+           true <- terminal_candidate?(repo, current),
+           {:ok, events} <- PlanningRepository.list_progress_events(repo, current.id),
+           {:ok, context} <- terminal_pr_context(events, pr_payload),
+           true <- PullRequestProgress.same_pr?(payload, context.ref),
+           true <- current.repo == work_package.repo and current.base_branch == work_package.base_branch do
+        reconcile_verified_terminal_merge(repo, current, events, payload, metadata)
+      else
+        false -> {:ok, error_result(work_package, payload, :not_merge_ready)}
+        {:error, reason} -> {:error, reason}
+      end
+    end)
+    |> normalize_busy()
+  end
+
+  defp normalize_busy({:ok, %{reason: "database_busy"}}), do: {:error, :database_busy}
+  defp normalize_busy({:ok, %{delivery_error: "database_busy"}}), do: {:error, :database_busy}
+  defp normalize_busy(result), do: result
 
   defp reconcile_verified_terminal_merge(repo, %WorkPackage{status: "ended"} = work_package, progress_events, payload, metadata) do
     with :ok <- PullRequest.validate_merge_evidence(payload),
@@ -224,30 +251,25 @@ defmodule SymphonyElixir.SymphonyPlusPlus.GitHub.MergeReconciler do
   end
 
   defp transition_merged_transaction(repo, %WorkPackage{} = work_package, payload, metadata) do
-    repo
-    |> transaction_with_rollback(fn -> persist_merged_transition(repo, work_package, payload, metadata) end)
-    |> normalize_transaction_result()
+    repo.transact(fn -> persist_merged_transition(repo, work_package, payload, metadata) end, mode: :immediate)
     |> DashboardPubSub.broadcast_changed_on_success()
   end
-
-  defp transaction_with_rollback(repo, fun) do
-    repo.transaction(fn ->
-      case fun.() do
-        {:ok, value} -> value
-        {:error, reason} -> repo.rollback(reason)
-      end
-    end)
-  end
-
-  defp normalize_transaction_result({:ok, value}), do: {:ok, value}
-  defp normalize_transaction_result({:error, reason}), do: {:error, reason}
 
   defp persist_merged_transition(repo, %WorkPackage{} = work_package, payload, metadata) do
     with {:ok, _event} <- append_merge_evidence(repo, work_package, payload, metadata),
          {:ok, _delivery} <- DeliveryReconciler.reconcile_work_package(repo, work_package.id),
          {:ok, %WorkPackage{} = updated} <- WorkPackageRepository.get(repo, work_package.id) do
-      if Lifecycle.ended?(updated), do: {:ok, updated}, else: {:error, :stale_status}
+      if Lifecycle.ended?(updated) and matching_merge?(repo, updated, payload), do: {:ok, updated}, else: {:error, :stale_status}
     end
+  end
+
+  defp matching_merge?(repo, package, payload) do
+    repo.get_by(WorkPackageDelivery,
+      work_package_id: package.id,
+      outcome: "pr_merged",
+      pr_url: payload["url"],
+      merge_commit_sha: payload["merge_commit_sha"]
+    ) != nil
   end
 
   defp append_sync_snapshot(repo, %WorkPackage{} = work_package, payload) do
@@ -374,6 +396,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.GitHub.MergeReconciler do
     "operator:" <> Base.url_encode64(:erlang.term_to_binary(payload), padding: false)
   end
 
+  defp error_reason({:delivery_reconciliation_failed, "database_busy"}), do: "database_busy"
   defp error_reason(reason) when is_atom(reason), do: Atom.to_string(reason)
   defp error_reason({reason, status}) when is_atom(reason) and is_integer(status), do: "#{reason}:#{status}"
   defp error_reason({reason, _detail}) when is_atom(reason), do: Atom.to_string(reason)

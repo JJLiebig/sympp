@@ -21,6 +21,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorDeliveryTools do
     Config,
     ErrorDetails,
     OrchestratorPRSync,
+    Repository,
     ToolResult,
     WorkRequestPayloads,
     WorkRequestScope
@@ -122,10 +123,8 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorDeliveryTools do
 
   defp same_close?(_existing, _attrs), do: false
 
-  # A concurrent identical close that committed first is still this close: the
-  # later one fails with a conflict, or with a busy ledger when its read went
-  # stale, and then finds the ending already recorded. A busy ledger with no
-  # ending yet is retried a few times before it is reported.
+  # A concurrent identical close that committed first is still this close.
+  # Recheck the recorded ending before retrying an external writer conflict.
   defp record_close(repo, work_request_id, work_package_id, attrs, terminal, attempts \\ 3) do
     case closeout(repo, work_request_id, work_package_id, attrs, terminal) do
       {:ok, {delivery, cleanup_work_package, closeout_context}} ->
@@ -155,13 +154,6 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorDeliveryTools do
     mutate_product_tree(repo, work_request_id, "close_work_package", terminal_name(terminal), fn ->
       DeliveryCloseout.record_in_transaction(repo, work_request_id, work_package_id, attrs)
     end)
-  rescue
-    error in Exqlite.Error -> if busy?(error), do: {:error, :database_busy}, else: reraise(error, __STACKTRACE__)
-  end
-
-  defp busy?(%Exqlite.Error{message: message}) do
-    message = String.downcase(message)
-    String.contains?(message, "busy") or String.contains?(message, "locked")
   end
 
   defp close_outcome(arguments) do
@@ -265,36 +257,17 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorDeliveryTools do
 
   defp terminal_name(%Terminal{display_address: address}), do: address
 
-  defp run_orchestrator_transaction(repo, fun, notify?) do
-    result =
-      case repo.transaction(fn -> rollback_orchestrator_transaction_result(repo, fun.()) end) do
-        {:ok, result} -> {:ok, result}
-        {:error, {:tool_error, reason}} -> {:tool_error, reason}
-        {:error, {:error, reason}} -> {:error, reason}
-        {:error, reason} -> {:error, reason}
-      end
-
-    if notify?, do: DashboardPubSub.broadcast_changed_on_success(result), else: result
-  end
-
-  defp rollback_orchestrator_transaction_result(_repo, {:ok, result}), do: result
-  defp rollback_orchestrator_transaction_result(repo, {:error, reason}), do: repo.rollback({:error, reason})
-
   defp mutate_product_tree(repo, work_request_id, tool, created_by, mutation_fun) do
-    run_orchestrator_transaction(
-      repo,
-      fn ->
-        with {:ok, result} <- mutation_fun.(),
-             {:ok, _revision} <- record_current_product_tree_revision(repo, work_request_id, tool, created_by) do
-          {:ok, result}
-        end
-      end,
-      false
-    )
+    Repository.write(repo, fn ->
+      with {:ok, result} <- mutation_fun.(),
+           {:ok, _revision} <- record_current_product_tree_revision(repo, work_request_id, tool, created_by) do
+        {:ok, result}
+      end
+    end)
   end
 
   defp record_current_product_tree_revision(repo, work_request_id, tool, created_by) do
-    case Dashboard.work_request_detail(repo, work_request_id) do
+    case Dashboard.work_request_detail(repo, work_request_id, include_live_signals?: false) do
       {:ok, detail} -> record_product_tree_revision(repo, work_request_id, tool, created_by, detail)
       {:error, reason} = error -> if missing_product_tree_schema_error?(reason), do: {:ok, nil}, else: error
     end
@@ -365,12 +338,16 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorDeliveryTools do
   defp allowed_close_outcomes("ended"), do: nil
   defp allowed_close_outcomes(status), do: Enum.filter(WorkPackageDelivery.close_outcomes(), &(status in Lifecycle.ending_sources(&1)))
 
+  defp orchestrator_error(:database_busy, tool) when tool in ["sync_pr", "close_work_package"], do: ErrorDetails.ledger_busy(tool)
   defp orchestrator_error(:database_busy, tool), do: service_error(:database_busy, tool)
   defp orchestrator_error({:storage_failed, _reason} = reason, tool), do: service_error(reason, tool)
   defp orchestrator_error({:migration_failed, _reason} = reason, tool), do: service_error(reason, tool)
 
   defp orchestrator_error({:provider_head_mismatch, expected, actual}, tool),
     do: {:error, -32_602, "Invalid params", %{"tool" => tool, "reason" => "provider_head_mismatch", "expected_head_sha" => expected, "actual_head_sha" => actual}}
+
+  defp orchestrator_error(:review_changed, "sync_pr" = tool),
+    do: {:error, -32_009, "Precondition Failed", %{"tool" => tool, "reason" => "review_changed", "next_action" => "sync_pr"}}
 
   defp orchestrator_error(:ci_failing, tool),
     do: {:error, -32_009, "Precondition Failed", %{"tool" => tool, "reason" => "ci_failing", "next_action" => "fix the failing checks, then sync_pr"}}

@@ -10,10 +10,11 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkPackageLaunch do
 
   alias SymphonyElixir.SymphonyPlusPlus.AgentFormat.WorkerContext
   alias SymphonyElixir.SymphonyPlusPlus.HerdrCore
-  alias SymphonyElixir.SymphonyPlusPlus.MCP.{Config, WorktreeScope}
+  alias SymphonyElixir.SymphonyPlusPlus.MCP.{Config, Repository, WorktreeScope}
   alias SymphonyElixir.SymphonyPlusPlus.Ownership.Terminal
   alias SymphonyElixir.SymphonyPlusPlus.Planning.Actor
   alias SymphonyElixir.SymphonyPlusPlus.Planning.Repository, as: PlanningRepository
+  alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.Lifecycle
   alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.Repository, as: WorkPackageRepository
   alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.Service, as: WorkPackageService
   alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorkPackage
@@ -44,7 +45,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkPackageLaunch do
           {:ok, hand_off()} | {:error, term()} | {:tool_error, term()} | {:tool_error, String.t(), map()}
   def hand_off(%Config{} = config, %Terminal{} = terminal, %WorkPackage{} = work_package, agent, target_repo_root \\ nil) when agent in @agents do
     with {:ok, worktree} <- prepare_worktree(config, terminal, work_package, target_repo_root),
-         {:ok, file} <- write_assignment(config.repo, worktree, :dispatch) do
+         {:ok, file} <- write_assignment(config.repo, worktree, {:dispatch, work_package}) do
       line = launch_line(work_package, worktree.worktree_path, file, agent)
       {:ok, %{worktree: worktree, assignment_file: file, launch_line: line}}
     end
@@ -74,7 +75,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkPackageLaunch do
     end
   end
 
-  defp append_audit(repo, %Terminal{} = terminal, work_package_id, result) do
+  defp append_audit(repo, %Terminal{} = terminal, id, result) do
     fingerprint =
       :sha256
       |> :crypto.hash([to_string(result.status), "\0", to_string(result.worktree_path), "\0", to_string(result.branch)])
@@ -85,11 +86,11 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkPackageLaunch do
     attrs = %{
       "summary" => if(result.status == "already_prepared", do: "WorkPackage worktree already prepared", else: "Prepared WorkPackage worktree"),
       "status" => result.status,
-      "idempotency_key" => "worktree_lifecycle:dispatch_work_package:#{work_package_id}:#{fingerprint}",
+      "idempotency_key" => "worktree_lifecycle:dispatch_work_package:#{id}:#{fingerprint}",
       "payload" => %{
         "type" => "worktree_lifecycle",
         "source_tool" => "dispatch_work_package",
-        "work_package_id" => work_package_id,
+        "work_package_id" => id,
         # Local paths stay out of the shared ledger history.
         "worktree_path" => "[REDACTED]",
         "target_repo_root" => "[REDACTED]",
@@ -99,7 +100,9 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkPackageLaunch do
       }
     }
 
-    case PlanningRepository.append_audit_progress_event_for_work_package(repo, actor, work_package_id, attrs) do
+    append = fn -> PlanningRepository.append_audit_progress_event_for_work_package(repo, actor, id, attrs) end
+
+    case Repository.with_writer(repo, append) do
       {:ok, event} -> {:ok, event}
       {:error, reason} -> {:error, {:worktree_progress_failed, reason}}
     end
@@ -152,7 +155,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkPackageLaunch do
         file = Path.join(git_dir, @assignment_file)
         # Read both contracts under the same lock as publication. Request edits
         # need not bump the package revision.
-        repo.transact(fn -> publish_assignment(repo, worktree, file, action) end, mode: :immediate)
+        Repository.write(repo, fn -> publish_assignment(repo, worktree, file, action) end)
 
       {:error, reason} ->
         {:error, {:assignment_write_failed, reason}}
@@ -170,14 +173,23 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkPackageLaunch do
     %{id: id, contract_revision: revision, worktree_path: path} = worktree.work_package
 
     with {:ok, %WorkPackage{contract_revision: ^revision, worktree_path: ^path} = package} <- WorkPackageRepository.get(repo, id),
-         true <- action == :dispatch or existing_assignment?(file, path),
+         true <- Lifecycle.in_flight?(package),
+         :ok <- require_assignment_target(action, package, file),
          {:ok, assignment} <- WorkPackageDispatch.assignment(repo, package) do
       replace_file(file, render_assignment(package, worktree, assignment, file))
     else
       {:ok, %WorkPackage{}} -> {:error, :stale_contract_revision}
-      false -> {:error, :missing_assignment}
+      false -> {:error, :stale_dispatch}
       error -> error
     end
+  end
+
+  defp require_assignment_target({:dispatch, original}, current, _file) do
+    if WorkPackageDispatch.same_review?(original, current), do: :ok, else: {:error, :stale_dispatch}
+  end
+
+  defp require_assignment_target(:refresh, current, file) do
+    if existing_assignment?(file, current.worktree_path), do: :ok, else: {:error, :missing_assignment}
   end
 
   # A checkout can be moved or replaced between dispatch and a later plan edit.

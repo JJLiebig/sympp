@@ -186,6 +186,11 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorWorkRequestTools do
     })
   end
 
+  defp hand_off_failed_payload(dispatch, {:error, reason}) when reason in [:stale_dispatch, {:worktree_record_failed, :stale_dispatch}] do
+    dispatched_payload(dispatch)
+    |> Map.merge(%{"error" => %{"reason" => "stale_dispatch"}, "next_action" => "read_work_request"})
+  end
+
   defp hand_off_failed_payload(%{work_package: work_package} = dispatch, error) do
     {:error, _code, _message, data} =
       case error do

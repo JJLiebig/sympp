@@ -16,7 +16,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorkPackageDispatch do
   alias SymphonyElixir.SymphonyPlusPlus.BranchPattern
   alias SymphonyElixir.SymphonyPlusPlus.CreateWork
   alias SymphonyElixir.SymphonyPlusPlus.DashboardPubSub
-  alias SymphonyElixir.SymphonyPlusPlus.MCP.{Config, LedgerNamespace}
+  alias SymphonyElixir.SymphonyPlusPlus.MCP.Repository, as: MCPRepository
   alias SymphonyElixir.SymphonyPlusPlus.MCP.WorkRequestPayloads
   alias SymphonyElixir.SymphonyPlusPlus.Planning.Redactor
   alias SymphonyElixir.SymphonyPlusPlus.Planning.Repository, as: PlanningRepository
@@ -42,36 +42,12 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorkPackageDispatch do
           {:ok, dispatch_result()} | {:error, term()}
   def dispatch(repo, work_request_id, work_package_id, opts)
       when is_atom(repo) and is_binary(work_request_id) and is_binary(work_package_id) and is_list(opts) do
-    # SQLite permits only one writer per ledger. Queue dispatches before checking
-    # out connections, rather than making competing BEGIN IMMEDIATE calls wait
-    # inside SQLite while the current dispatch still needs to execute queries.
-    lock = {{__MODULE__, LedgerNamespace.key(Config.default(repo: repo))}, self()}
-
     # Resolve the current cycle before taking a database write lock.
     with {:ok, package} <- Repository.get_work_package(repo, work_request_id, work_package_id),
          :ok <- ReviewAuthority.replay(repo, package, opts[:review_mode], opts[:launch_machine] || package.launch_machine) do
-      :global.trans(lock, fn -> dispatch_locked(repo, work_request_id, work_package_id, Keyword.put(opts, :checked, package)) end, [node()])
+      MCPRepository.write(repo, fn -> dispatch_transaction(repo, work_request_id, work_package_id, Keyword.put(opts, :checked, package)) end)
+      |> DashboardPubSub.broadcast_changed_on_success()
     end
-  end
-
-  defp dispatch_locked(repo, work_request_id, work_package_id, opts) do
-    repo.transaction(
-      fn ->
-        case dispatch_transaction(repo, work_request_id, work_package_id, opts) do
-          {:ok, result} -> result
-          {:error, reason} -> repo.rollback(reason)
-        end
-      end,
-      mode: :immediate
-    )
-    |> DashboardPubSub.broadcast_changed_on_success()
-  rescue
-    error in Exqlite.Error ->
-      if String.downcase(error.message) in ["database is locked", "database is busy"] do
-        {:error, :database_busy}
-      else
-        reraise error, __STACKTRACE__
-      end
   end
 
   defp dispatch_transaction(repo, work_request_id, work_package_id, opts) do
@@ -126,6 +102,12 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorkPackageDispatch do
 
   defp dispatch_package(_repo, _work_request, %WorkPackage{status: status}, _review_mode, _opts),
     do: {:error, {:invalid_work_package_status, status}}
+
+  @spec same_review?(WorkPackage.t(), WorkPackage.t()) :: boolean()
+  def same_review?(left, right) do
+    fields = [:review_mode, :review_id, :launch_machine]
+    Map.take(left, fields) == Map.take(right, fields)
+  end
 
   # Review Suite accepts a caller-supplied id matching `rvw_[a-z0-9]{8,32}`.
   defp mint_review_id("none"), do: nil

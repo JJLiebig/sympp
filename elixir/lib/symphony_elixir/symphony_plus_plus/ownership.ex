@@ -23,7 +23,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Ownership do
 
   alias SymphonyElixir.SymphonyPlusPlus.Dashboard.Inputs
   alias SymphonyElixir.SymphonyPlusPlus.{DashboardPubSub, HerdrCore, Id, OperatorAudit}
-  alias SymphonyElixir.SymphonyPlusPlus.MCP.ClientLeases
+  alias SymphonyElixir.SymphonyPlusPlus.MCP.{ClientLeases, HTTPStateStore}
   alias SymphonyElixir.SymphonyPlusPlus.Ownership.{Terminal, WorkedOn}
   alias SymphonyElixir.SymphonyPlusPlus.WorkRequests.WorkRequest
 
@@ -96,10 +96,14 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Ownership do
   end
 
   defp acquire_with_lock(repo, work_request_id, terminal, finished_owner_id, retry? \\ true) do
-    repo.transaction(
-      fn -> acquire_in_transaction(repo, work_request_id, terminal, finished_owner_id) end,
-      mode: :immediate
-    )
+    acquire = fn -> acquire_in_transaction(repo, work_request_id, terminal, finished_owner_id) end
+
+    # A caller already holding a transaction must not wait behind its own writer.
+    if repo.in_transaction?() do
+      {:ok, acquire.()}
+    else
+      HTTPStateStore.with_ledger_writer(repo, fn -> repo.transaction(acquire, mode: :immediate) end)
+    end
     |> case do
       {:ok, {:occupied, row}} -> {:error, {:owned_by_other_terminal, refusal(row)}}
       {:ok, {:error, reason}} -> {:error, reason}

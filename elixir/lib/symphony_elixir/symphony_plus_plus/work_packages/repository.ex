@@ -3,8 +3,9 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.Repository do
 
   alias Ecto.Changeset
   alias SymphonyElixir.SymphonyPlusPlus.DashboardPubSub
+  alias SymphonyElixir.SymphonyPlusPlus.MCP.Repository, as: MCPRepository
   alias SymphonyElixir.SymphonyPlusPlus.Repo.Migrations
-  alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorkPackage
+  alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.{Lifecycle, WorkPackage}
 
   import Ecto.Query, only: [from: 2]
 
@@ -89,17 +90,33 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.Repository do
 
   @doc false
   @spec record_prepared_worktree(repo(), WorkPackage.t(), map()) ::
-          {:ok, WorkPackage.t()} | {:error, error() | :stale_contract_revision}
+          {:ok, WorkPackage.t()} | {:error, error() | :stale_contract_revision | :stale_dispatch}
   def record_prepared_worktree(repo, %WorkPackage{} = package, attrs) do
-    package
-    |> WorkPackage.update_changeset(attrs)
-    |> Changeset.optimistic_lock(:contract_revision, &Function.identity/1)
-    |> repo.update()
+    changeset =
+      package
+      |> WorkPackage.update_changeset(attrs)
+      |> Changeset.optimistic_lock(:contract_revision, &Function.identity/1)
+
+    # A close before registration could not enqueue cleanup for this path.
+    MCPRepository.write(repo, fn ->
+      with {:ok, current} <- get(repo, package.id),
+           true <- can_record_checkout?(current, package, attrs) || {:error, :stale_dispatch} do
+        repo.update(changeset)
+      end
+    end)
     |> notify_dashboard(repo)
   rescue
     _error in Ecto.StaleEntryError -> {:error, :stale_contract_revision}
     error in Ecto.ConstraintError -> normalize_constraint_error(error)
     error in Exqlite.Error -> normalize_exqlite_error(error)
+  end
+
+  defp can_record_checkout?(current, _original, %{worktree_path: _path}), do: Lifecycle.in_flight?(current)
+
+  # Cleanup can still resolve the root of an existing pre-migration checkout.
+  defp can_record_checkout?(current, original, %{worktree_target_repo_root: _root}) do
+    is_binary(original.worktree_path) and current.worktree_path == original.worktree_path and
+      current.worktree_target_repo_root == original.worktree_target_repo_root
   end
 
   defp update_directly(repo, id, attrs) do
