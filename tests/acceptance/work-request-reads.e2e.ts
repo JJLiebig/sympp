@@ -1,6 +1,6 @@
 import { expect } from 'e2e';
-import { contract, type Client } from '../support/factory.js';
-import { close, head, pr, sync, test } from '../support/delivery.js';
+import { contract, type Client, unknownRequest } from '../support/factory.js';
+import { close, head, pr, prUrl, sync, test } from '../support/delivery.js';
 import { DatabaseSync } from 'node:sqlite';
 
 const pageLimit = 17_500;
@@ -62,6 +62,51 @@ test('oversize package contracts and live lists continue within the budget', asy
     if (view === 'plan') expect(links.map((edge: any) => [edge.from, edge.to]).sort())
       .toEqual(ids.slice(1).map((id, index) => [id, ids[index]]).sort());
   }
+});
+
+test('overview distinguishes gated steps from independent work after dispatch', async ({ watched: { factory, provider } }) => {
+  const owner = await factory.client();
+  const request = await owner.request('Client rollout');
+  const [original, api, client, docs, audit, independent] = await owner.addPackages([
+    contract('Legacy endpoint'), contract('Endpoint'), contract('Client'), contract('Examples'), contract('Audit'), contract('Cleanup'),
+  ]);
+  for (const [index, work_package_id] of [client, docs, audit, independent].entries()) {
+    await owner.call('dispatch_work_package', { work_package_id });
+    provider.terminal({ address: `w${index}`, state: 'live', status: index === 1 ? 'working' : 'idle',
+      labels: { 'sympp.role': 'worker', 'sympp.work_package_id': work_package_id } });
+  }
+  await factory.tick('terminals');
+  await owner.call('edit_plan', { ops: [client, docs].map((from) => ({
+    op: 'set_dependency', from, to: original, blocked_step: 'Live verification', reason: 'the new endpoint',
+  })) });
+  await close(owner, original, 'superseded', { successor_work_package_id: api, rationale: 'Use the shared endpoint.' });
+  const target = unknownRequest('audit-input');
+  await owner.call('set_blocker', { work_package_id: audit, target, active: true, blocked_step: 'Sign-off', summary: 'the audit report' });
+  provider.set(803, pr(803, head('c')));
+  await sync(owner, client, 803, head('c'));
+
+  const overview = async () => (await read(owner, request, 'overview')).payload;
+  const before = await overview();
+  expect(before.next_cursor).toBeUndefined();
+  const wait = { status: 'dispatched', next_actor: 'worker', next_action: 'wait', waiting_for: [api],
+    waiting_reason: expect.stringMatching(/Live verification.*new endpoint/) };
+  expect(before.work_packages).toMatchObject([
+    { id: api, next_action: 'dispatch_work_package' },
+    { id: client, ...wait, pr_url: prUrl(803) },
+    { id: docs, ...wait },
+    { id: audit, waiting_for: [target.id], unknown: true, waiting_reason: expect.stringMatching(/Sign-off.*audit report/) },
+    { id: independent, next_action: 'wait' },
+  ]);
+  expect(before.work_packages[4].waiting_for).toBeUndefined();
+  expect((await owner.board()).work_packages.find((entry: any) => entry.id === client).waiting_for).toEqual([api]);
+
+  await close(owner, api);
+  await owner.call('set_blocker', { work_package_id: audit, target, active: false, summary: 'Report received.' });
+  await sync(owner, client, 803, head('c'));
+  const after = await overview();
+  expect(after.work_packages[0]).toMatchObject({ id: client, status: 'ready', next_action: 'merge_pr' });
+  expect(after.work_packages[1]).toMatchObject({ id: docs, status: 'dispatched', next_action: 'wait' });
+  expect(after.work_packages.some((entry: any) => entry.waiting_for || entry.waiting_reason)).toBe(false);
 });
 
 test('the owner and chief see the costliest sole prerequisite across the whole request', async ({ delivery: { factory, provider, restart } }) => {

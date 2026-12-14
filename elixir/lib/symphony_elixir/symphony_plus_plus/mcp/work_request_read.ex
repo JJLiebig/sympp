@@ -425,13 +425,38 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkRequestRead do
   end
 
   defp overview_row(row, phase) do
-    {action, _actor} = activity(row, phase)
+    {action, actor} = activity(row, phase)
     stage = row.operational_state.activity_signal["stage"]
 
     %{"id" => row.id, "title" => preview(row.title, 70), "status" => row.raw_status, "next_action" => preview(action, 140)}
     |> put_present("stage", if(stage != row.raw_status, do: stage))
     |> put_present("pr_url", pr(row)[:url])
+    |> put_step_wait(row, actor)
   end
+
+  # A dependency can gate one step while the dispatched worker continues.
+  # Keep the lifecycle action and show one target with its own justification.
+  defp put_step_wait(overview, %{raw_status: "dispatched", work_package: %{blockers: blockers}}, actor) do
+    waits =
+      for %{state: "waiting", target: %{"id" => target}} = blocker <- blockers,
+          id <- Map.get(blocker, :waiting_for, [target]),
+          do: {id, blocker}
+
+    case waits do
+      [{id, blocker} | rest] ->
+        overview
+        |> put_present("next_actor", actor)
+        |> Map.put("waiting_for", [id])
+        |> put_present("waiting_reason", preview(blocker.summary, 120))
+        |> put_present("unknown", if(blocker.unknown, do: true))
+        |> put_present("more_prerequisites", if(rest != [], do: length(rest)))
+
+      [] ->
+        overview
+    end
+  end
+
+  defp put_step_wait(overview, _row, _actor), do: overview
 
   defp board_row(row, phase) do
     {action, actor} = activity(row, phase)
@@ -529,7 +554,11 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkRequestRead do
   end
 
   defp put_prerequisite(%{"waiting_for" => _} = row, _summary), do: row
-  defp put_prerequisite(row, summary), do: put_waiting_for(row, get_in(summary, [:dependency_signal, :unmet_work_package_ids]) || [])
+
+  defp put_prerequisite(row, summary) do
+    ids = Enum.flat_map(summary[:blockers] || [], &Map.get(&1, :waiting_for, []))
+    put_waiting_for(row, Enum.uniq(ids))
+  end
 
   defp put_waiting_for(row, []), do: row
 
