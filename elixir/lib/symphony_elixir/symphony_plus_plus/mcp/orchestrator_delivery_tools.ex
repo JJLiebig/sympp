@@ -49,7 +49,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorDeliveryTools do
   def call("approve_review" = tool, %Config{} = config, %Terminal{} = terminal, arguments) do
     case ReviewAuthority.approve(config.repo, terminal, arguments) do
       {:ok, receipt} ->
-        {:ok, ToolResult.tool_result(receipt)}
+        {:ok, ToolResult.receipt_result(receipt)}
 
       {:error, reason} when reason in [:chief_only, :review_owner_required] ->
         {:error, -32_003, "Forbidden", %{"tool" => tool, "reason" => Atom.to_string(reason)}}

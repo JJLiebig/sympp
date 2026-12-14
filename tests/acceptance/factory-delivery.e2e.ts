@@ -166,6 +166,8 @@ test('a review continuation belongs to the owner and only a chief can grant a fi
   const initial = { continue_used: false, exception_used: false, accepted_findings_heads: 2 };
   await review.answer({ review: id, branch, status: 'awaiting_reply', convergence: initial });
   await owner.reject('dispatch_work_package', { ...args, review_mode: 'deep' }, 'review_in_progress');
+  await review.cycles({ [id]: { review: id, branch, convergence: initial, superseded_by: { review: 'rvw_missing0001' } } });
+  await owner.reject('dispatch_work_package', { ...args, review_mode: 'none' }, 'review_in_progress');
   provider.set(117, pr(117, head('c')));
   const first = { decision: 'CONTINUE', review: id, head: head('a') };
   const proceed = { work_package_id: wp, decision: first.decision, reason: 'Finish the required atomic write in this patch.' };

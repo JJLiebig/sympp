@@ -4,7 +4,7 @@ import { join, delimiter } from 'node:path';
 import { promisify } from 'node:util';
 import { readFile, stat, writeFile } from 'node:fs/promises';
 import { contract } from '../support/factory.js';
-import { head, pr, prUrl, test } from '../support/delivery.js';
+import { head, installReviewSuite, pr, prUrl, test } from '../support/delivery.js';
 import { git, repository, githubOrigin } from '../support/worktree-git.js';
 
 test('plan edits are atomic, dispatch respects the effective graph and failed handoffs recover within scope', async ({ watched: { root, factory, provider } }) => {
@@ -46,6 +46,7 @@ test('plan edits are atomic, dispatch respects the effective graph and failed ha
   expect(failed.launch_line).toBeUndefined();
   expect((await orchestrator.board(id)).work_packages.find((item: any) => item.id === client))
     .toMatchObject({ status: 'dispatched', next_action: 'run_launch_line' });
+  await (await installReviewSuite(factory.home)).cycles({});
   const recovered = await orchestrator.call('dispatch_work_package', { ...args, target_repo_root: repo.checkout, machine: 'factory' });
   expect(recovered.work_package.review_id).toBe(failed.work_package.review_id);
   expect(await git(root, recovered.worktree.path, 'branch', '--show-current')).toBe('feat/client');

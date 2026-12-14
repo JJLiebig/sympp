@@ -2,6 +2,7 @@ import { expect } from 'e2e';
 import { access, mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { test, snapshot } from '../support/authority.js';
+import { installReviewSuite } from '../support/delivery.js';
 import { Client, contract, unknownRequest } from '../support/factory.js';
 import { git, githubOrigin, repository, workPackage } from '../support/worktree-git.js';
 import { requestPath } from '../support/retention-history.js';
@@ -65,6 +66,7 @@ test('dispatch prepares and replays a scoped checkout at the current remote base
   }
   await client.call('edit_plan', { ops: [{ op: 'update_package', work_package_id: wp, expected_revision: 1,
     patch: { acceptance_criteria: [`Apply ${decided[1]}`] } }] });
+  await (await installReviewSuite(factory.home)).cycles({});
   const defaulted = await client.call('dispatch_work_package', { ...args, review_mode: undefined });
   expect([defaulted.replay, defaulted.worktree.path, defaulted.work_package.review_mode]).toEqual([true, path, 'deep']);
   const delivery = await readFile(defaulted.assignment_file, 'utf8');

@@ -63,6 +63,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.ReviewStatus do
         follow(context, payload, [review_id | visited])
       else
         false -> :unknown
+        :not_started when visited != [] -> :unknown
         result -> result
       end
     end
