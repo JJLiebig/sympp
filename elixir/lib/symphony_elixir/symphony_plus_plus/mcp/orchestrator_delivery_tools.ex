@@ -375,6 +375,9 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorDeliveryTools do
   defp orchestrator_error(:ci_failing, tool),
     do: {:error, -32_009, "Precondition Failed", %{"tool" => tool, "reason" => "ci_failing", "next_action" => "fix the failing checks, then sync_pr"}}
 
+  defp orchestrator_error(:stale_pr_snapshot, "sync_pr" = tool),
+    do: {:error, -32_009, "Precondition Failed", %{"tool" => tool, "reason" => "stale_pr_snapshot", "next_action" => "sync_pr"}}
+
   defp orchestrator_error(:work_request_archived, tool),
     do: ErrorDetails.lifecycle_error(tool, :work_request_archived, %{"state" => "archived"})
 
