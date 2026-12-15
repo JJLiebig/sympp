@@ -104,7 +104,10 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkRequestPayloads do
   # common technical labels. Check ranges against existing rows only.
   @number ~S"[#D]?[1-9][0-9]{0,18}\b(?!/D?[0-9])"
   @item "#{@number}(?:\\s*[-–—]\\s*#{@number})?"
-  @list "#{@item}(?:\\s*,\\s*#{@item})*(?:,?\\s+(?:and|&)\\s+#{@item})?"
+  # A comma can also start the next clause ("..., 2 seconds ..."). Only
+  # continue a comma list up to another separator or the end of the citation.
+  @separator ~S"\s*(?:$|[,;:!?)]|\.(?![0-9])|and\b|&)"
+  @list "#{@item}(?:\\s*,\\s*#{@item}(?=#{@separator}))*(?:,?\\s+(?:and|&)\\s+#{@item})?"
   @reference ~r/(?<![\w-])wrd_[\w-]+|(?i:\bdecision\s+#{@item}|\bdecisions\s+#{@list})/u
 
   defp references(text) when is_binary(text) do
