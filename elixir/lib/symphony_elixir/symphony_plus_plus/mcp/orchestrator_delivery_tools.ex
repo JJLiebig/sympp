@@ -23,6 +23,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorDeliveryTools do
     OrchestratorPRSync,
     Repository,
     ToolResult,
+    WorkPackageLaunch,
     WorkRequestPayloads,
     WorkRequestScope
   }
@@ -50,8 +51,8 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorDeliveryTools do
   @spec call(String.t(), Config.t(), Terminal.t() | nil, map()) :: mcp_tool_result()
   def call("approve_review" = tool, %Config{} = config, %Terminal{} = terminal, arguments) do
     case ReviewAuthority.approve(config.repo, terminal, arguments) do
-      {:ok, receipt} ->
-        {:ok, ToolResult.receipt_result(receipt)}
+      {:ok, {package, receipt}} ->
+        {:ok, ToolResult.receipt_result(WorkPackageLaunch.refresh_assignment(config.repo, package, receipt))}
 
       {:error, reason} when reason in [:chief_only, :review_owner_required] ->
         {:error, -32_003, "Forbidden", %{"tool" => tool, "reason" => Atom.to_string(reason)}}

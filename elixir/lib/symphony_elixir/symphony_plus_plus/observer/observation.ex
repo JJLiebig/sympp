@@ -50,7 +50,15 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Observer.Observation do
   @doc false
   @spec review_payload(review_result() | :deferred, t() | nil) :: map() | nil
   def review_payload({:ok, review}, observation), do: ReviewStatus.snapshot(review, observation && observation.review)
+  # Missing cycles cannot qualify a PR or erase earlier findings.
+  def review_payload(:not_started, %__MODULE__{review: %{"status" => "not_started"} = missing}), do: missing
+  def review_payload(:not_started, %__MODULE__{review: %{} = review}), do: %{"status" => "not_started", "last_known" => review}
   def review_payload(:not_started, _observation), do: %{"status" => "not_started"}
   def review_payload(:none, _observation), do: nil
   def review_payload(result, observation) when result in [:unknown, :deferred], do: observation && observation.review
+
+  @doc false
+  @spec last_review(t() | nil) :: map() | nil
+  def last_review(%__MODULE__{review: %{"status" => "not_started"} = review}), do: review["last_known"]
+  def last_review(observation), do: observation && observation.review
 end

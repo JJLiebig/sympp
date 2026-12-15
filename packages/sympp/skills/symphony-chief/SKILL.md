@@ -66,8 +66,9 @@ Name a package here, a PR as `owner/repo#number`, another WorkRequest, or an ope
   choices and questions about permanence on the WorkRequest.
 - Before granting an EXCEPTION, read `read_work_request` with `view: "package"`
   and `work_package_id` for approved scope and cited decisions.
-  Only a chief can grant one EXCEPTION after CONTINUE. Name the one necessary
-  blocking fix in `approve_review(work_package_id, decision: "EXCEPTION", reason)`.
+  Only a chief can grant one corrective revision after CONTINUE, within scope.
+  In `approve_review(work_package_id, decision: "EXCEPTION", approved_outcome, consequence, reason)`
+  name the approved outcome or safeguard, a reachable failure and effect, and the fix.
   Send the returned receipt to the owning orchestrator verbatim.
   Otherwise split or redesign.
 - Never override explicit user constraints, bypass security or CI, or set new

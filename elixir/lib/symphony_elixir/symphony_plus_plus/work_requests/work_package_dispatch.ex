@@ -43,10 +43,17 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorkPackageDispatch do
   def dispatch(repo, work_request_id, work_package_id, opts)
       when is_atom(repo) and is_binary(work_request_id) and is_binary(work_package_id) and is_list(opts) do
     # Resolve the current cycle before taking a database write lock.
-    with {:ok, package} <- Repository.get_work_package(repo, work_request_id, work_package_id),
-         :ok <- ReviewAuthority.replay(repo, package, opts[:review_mode], opts[:launch_machine] || package.launch_machine) do
-      MCPRepository.write(repo, fn -> dispatch_transaction(repo, work_request_id, work_package_id, Keyword.put(opts, :checked, package)) end)
+    with {:ok, package} <- Repository.get_work_package(repo, work_request_id, work_package_id) do
+      machine = opts[:launch_machine] || package.launch_machine
+      review = ReviewAuthority.read_for_replay(repo, package, opts[:review_mode], machine)
+      opts = Keyword.put(opts, :checked, {package, review})
+
+      MCPRepository.write(repo, fn -> dispatch_transaction(repo, work_request_id, work_package_id, opts) end)
       |> DashboardPubSub.broadcast_changed_on_success()
+      |> case do
+        {:ok, :review_in_progress} -> {:error, :review_in_progress}
+        result -> result
+      end
     end
   end
 
@@ -127,6 +134,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorkPackageDispatch do
 
       {:ok,
        context
+       |> Map.put("review_decisions", ReviewAuthority.evidence(repo, work_package.id))
        |> Map.put("artifacts", Enum.map(artifacts, &WorkerContext.artifact_payload/1))
        |> Map.put("work_package", work_package_payload)
        |> Map.update!("parent_work_request", &omit_empty/1)

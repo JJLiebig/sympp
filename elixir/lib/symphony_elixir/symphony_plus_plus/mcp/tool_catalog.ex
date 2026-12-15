@@ -135,7 +135,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.ToolCatalog do
 
   defp description("dispatch_work_package"),
     do:
-      "Dispatch a planned WorkPackage with a review mode (default: the WorkRequest's default_review_mode): prepares its factory worktree, writes the worker's assignment file and returns launch_line, the hc run command that starts the worker. Calling it again for a dispatched or ready package reuses the worktree; the same review mode keeps the review id, and another mode, including the default when review_mode is omitted, switches the package to that mode with a new review id."
+      "Dispatch a planned WorkPackage using review_mode or the WorkRequest's default_review_mode. Prepare the worktree, write the assignment and return launch_line for hc run. Replaying a dispatched or ready package reuses the worktree. Only an unused review (no pending work, counted fixes or approvals) allows a mode or machine change. Changing mode starts a new review ID. Changing only the machine keeps the ID."
 
   defp description("approve_review"),
     do: "Approve a paused review on its current head. Only the owning orchestrator can CONTINUE. Only a chief can grant one further EXCEPTION."

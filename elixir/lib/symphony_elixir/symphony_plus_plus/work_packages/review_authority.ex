@@ -6,22 +6,24 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewAuthority do
 
   import Ecto.Query, only: [from: 2]
 
+  alias SymphonyElixir.SymphonyPlusPlus.Observer.Observation
   alias SymphonyElixir.SymphonyPlusPlus.Ownership
   alias SymphonyElixir.SymphonyPlusPlus.Ownership.Terminal
   alias SymphonyElixir.SymphonyPlusPlus.Planning.{Actor, ProgressEvent, Redactor, Repository}
-  alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.{Lifecycle, Qualification, WorkPackage}
+  alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.{Lifecycle, Qualification, WorkPackage, WorkPackageDispatch}
 
   @status "review_approved"
 
-  @spec approve(module(), Terminal.t(), map()) :: {:ok, map()} | {:error, term()}
-  def approve(repo, terminal, %{"work_package_id" => id, "decision" => decision, "reason" => reason}) do
+  @spec approve(module(), Terminal.t(), map()) :: {:ok, {WorkPackage.t(), map()}} | {:error, term()}
+  def approve(repo, terminal, %{"work_package_id" => id, "decision" => decision, "reason" => reason} = args) do
     reason = String.trim(reason)
 
     with %WorkPackage{} = package <- repo.get(WorkPackage, id),
          :ok <- authorize(repo, package, terminal, decision),
          {:ok, review} <- Qualification.read_review(repo, package),
          {:ok, expected, receipt} <- approval(review, decision, reason) do
-      persist(repo, package, terminal, expected, receipt, reason)
+      evidence = args |> Map.take(~w(approved_outcome consequence)) |> Map.put("reason", reason) |> Redactor.redact_output()
+      persist(repo, package, terminal, expected, receipt, evidence)
     else
       {:error, reason} -> {:error, reason}
       _unavailable -> {:error, :review_changed}
@@ -44,14 +46,14 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewAuthority do
 
   defp approval(_review, _decision, _reason), do: :unavailable
 
-  defp persist(repo, package, terminal, expected, receipt, reason) do
+  defp persist(repo, package, terminal, expected, receipt, evidence) do
     repo.transaction(
       fn ->
         with ^package <- repo.get(WorkPackage, package.id),
              true <- Lifecycle.in_flight?(package),
              :ok <- authorize(repo, package, terminal, receipt["decision"]),
-             {:ok, result} <- record(repo, package.id, terminal, expected, receipt, reason) do
-          result
+             {:ok, result} <- record(repo, package.id, terminal, expected, receipt, evidence) do
+          {package, result}
         else
           {:error, error} -> repo.rollback(error)
           _changed -> repo.rollback(:review_changed)
@@ -76,15 +78,15 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewAuthority do
   defp next?([%{"decision" => "CONTINUE"}], "EXCEPTION"), do: true
   defp next?(_used, _decision), do: false
 
-  defp record(repo, id, terminal, expected, receipt, reason) do
+  defp record(repo, id, terminal, expected, receipt, evidence) do
     approved = approvals(repo, id)
 
     cond do
       is_list(expected) and approved == expected ++ [receipt] ->
-        {:ok, approval_result(receipt, reason)}
+        {:ok, approval_result(receipt, evidence["reason"])}
 
       approved == expected or (expected == :consumed and approved == []) ->
-        append(repo, id, Actor.from_terminal(terminal), receipt, reason, expected == :consumed)
+        append(repo, id, Actor.from_terminal(terminal), receipt, evidence, expected == :consumed)
 
       true ->
         {:error, :review_changed}
@@ -94,16 +96,16 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewAuthority do
   defp approval_result(%{"decision" => "EXCEPTION"} = receipt, reason), do: receipt |> Map.take(~w(review head decision)) |> Map.put("reason", reason)
   defp approval_result(receipt, _reason), do: Map.take(receipt, ~w(review head decision))
 
-  defp append(repo, id, actor, receipt, reason, consumed) do
+  defp append(repo, id, actor, receipt, evidence, consumed) do
     attrs = %{
       "status" => @status,
       "summary" => if(consumed, do: "Confirmed consumed review CONTINUE", else: "Approved review " <> receipt["decision"]),
-      "payload" => %{"receipt" => receipt, "reason" => Redactor.redact_text(reason), "already_consumed" => consumed},
+      "payload" => Map.merge(evidence, %{"receipt" => receipt, "already_consumed" => consumed}),
       "idempotency_key" => "review_approved:" <> receipt["decision"]
     }
 
     with {:ok, event} <- Repository.append_audit_progress_event_for_work_package(repo, actor, id, attrs) do
-      result = approval_result(receipt, reason)
+      result = approval_result(receipt, evidence["reason"])
 
       if consumed do
         {:ok, Map.merge(result, %{"already_consumed" => true, "reason" => event.payload["reason"], "actor_id" => event.actor_id, "next_action" => "sync_pr"})}
@@ -113,11 +115,13 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewAuthority do
     end
   end
 
-  defp approvals(repo, id) do
+  @spec evidence(module(), String.t()) :: [map()]
+  def evidence(repo, id) do
     from(event in ProgressEvent, where: event.work_package_id == ^id and event.status == @status, order_by: event.sequence, select: event.payload)
     |> repo.all()
-    |> Enum.map(& &1["receipt"])
   end
+
+  defp approvals(repo, id), do: Enum.map(evidence(repo, id), & &1["receipt"])
 
   @doc "Keep only public decision identity. Never store a provider-supplied reason."
   @spec convergence(term(), [String.t()]) :: map() | nil
@@ -161,38 +165,69 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewAuthority do
       else: fields
   end
 
-  @doc "A different mode or review host must not start a fresh allowance."
-  @spec replay(module(), WorkPackage.t(), String.t(), String.t() | nil) :: :ok | {:error, :review_in_progress}
-  def replay(_repo, %WorkPackage{status: "ended"}, _mode, _machine), do: :ok
-  def replay(_repo, %WorkPackage{review_id: nil}, _mode, _machine), do: :ok
-  def replay(_repo, %WorkPackage{review_mode: mode, launch_machine: machine}, mode, machine), do: :ok
+  @doc "Read the provider outside the ledger lock only when a replay would replace the review."
+  @spec read_for_replay(module(), WorkPackage.t(), String.t(), String.t() | nil) :: Observation.review_result()
+  def read_for_replay(_repo, %WorkPackage{status: "ended"}, _mode, _machine), do: :none
+  def read_for_replay(_repo, %WorkPackage{review_mode: mode, launch_machine: machine}, mode, machine), do: :none
+  def read_for_replay(repo, package, _mode, _machine), do: Qualification.read_review(repo, package)
 
-  def replay(repo, package, _mode, _machine) do
-    if unused?(Qualification.read_review(repo, package)) do
-      :ok
-    else
-      {:error, :review_in_progress}
+  @doc "Check dispatch identity and the latest recorded evidence inside the ledger write."
+  @spec require_current(module(), WorkPackage.t(), {WorkPackage.t(), Observation.review_result()}, keyword()) ::
+          :ok | {:ok, :review_in_progress} | {:error, term()}
+  def require_current(repo, package, {checked, review}, opts) do
+    machine = opts[:launch_machine] || package.launch_machine
+    replacing = package.review_mode != opts[:review_mode] or package.launch_machine != machine
+
+    cond do
+      not replacing -> :ok
+      not WorkPackageDispatch.same_review?(package, checked) -> {:error, :review_in_progress}
+      approvals(repo, package.id) != [] -> {:error, :review_in_progress}
+      is_nil(package.review_id) -> :ok
+      unused?(repo, package.id, review) -> clear_previous_review(repo, package.id)
+      true -> refuse_reset(repo, package.id, review)
     end
   end
 
-  @doc "Check the reviewed dispatch again inside the ledger write."
-  @spec require_current(module(), WorkPackage.t(), WorkPackage.t(), keyword()) :: :ok | {:error, :review_in_progress}
-  def require_current(repo, package, checked, opts) do
-    replacing = package.review_mode != opts[:review_mode] or package.launch_machine != opts[:launch_machine]
-    same = package.review_id == checked.review_id and package.launch_machine == checked.launch_machine
+  # An old observation must not block recovery of the newly reserved cycle.
+  defp clear_previous_review(repo, id) do
+    now = DateTime.utc_now(:microsecond)
+    query = from(o in Observation, where: o.work_package_id == ^id and not is_nil(o.review))
+    repo.update_all(query, set: [review: nil, observed_at: now, updated_at: now])
+    :ok
+  end
 
-    if replacing and (not same or approvals(repo, package.id) != []) do
-      {:error, :review_in_progress}
-    else
-      :ok
+  # A refused replay may be the first read of a cycle, before a PR or sweep.
+  # Commit that observation without changing dispatch, even if the cycle disappears next.
+  defp refuse_reset(repo, id, {:ok, _review} = result) do
+    observation = repo.get(Observation, id) || %Observation{work_package_id: id}
+    attrs = Observation.review_attributes(observation, verify(repo, id, result))
+
+    with {:ok, _saved} <- repo.insert_or_update(Ecto.Changeset.change(observation, Map.put(attrs, :observed_at, DateTime.utc_now(:microsecond)))) do
+      {:ok, :review_in_progress}
     end
   end
 
-  defp unused?(:not_started), do: true
-  defp unused?({:ok, %{"status" => "convergence_pause"}}), do: false
-  defp unused?({:ok, %{"convergence" => %{"accepted_findings_heads" => 0, "decisions" => []}}}), do: true
-  defp unused?({:ok, review}), do: is_nil(review["convergence"])
-  defp unused?(_unavailable), do: false
+  defp refuse_reset(_repo, _id, _unavailable), do: {:error, :review_in_progress}
+
+  @doc "The provider omits convergence before the first counted fix, even with live findings."
+  @spec unused?(module(), String.t(), term()) :: boolean()
+  def unused?(repo, id, :not_started) do
+    review = Observation.last_review(repo.get(Observation, id))
+    is_nil(review) or unused_snapshot?(review)
+  end
+
+  def unused?(_repo, _id, :none), do: true
+  def unused?(_repo, _id, {:ok, review}), do: unused_snapshot?(review)
+  def unused?(_repo, _id, _result), do: false
+
+  defp unused_snapshot?(%{"status" => "passed", "done" => true} = review) do
+    clear = fn counts -> Enum.all?(~w(open replied not_addressed deadlock), &((counts || %{})[&1] in [nil, 0])) end
+
+    clear.(review["comments"]) and clear.(review["deslop_comments"]) and
+      (is_nil(review["convergence"]) or match?(%{"accepted_findings_heads" => 0, "decisions" => []}, review["convergence"]))
+  end
+
+  defp unused_snapshot?(_review), do: false
 
   @spec verify(module(), String.t(), term()) :: term()
   def verify(repo, id, {:ok, review} = result) do
