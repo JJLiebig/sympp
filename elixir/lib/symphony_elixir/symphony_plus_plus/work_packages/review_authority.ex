@@ -258,7 +258,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewAuthority do
     linked = linked?(previous, review)
     count = fn cycle -> get_in(cycle, ["convergence", "accepted_findings_heads"]) || 0 end
 
-    count.(review) < count.(previous) or (not clear?(previous) and (restarted or branch_changed or not linked))
+    not linked or branch_changed or count.(review) < count.(previous) or (not clear?(previous) and restarted)
   end
 
   # Older observations only identified the leaf.
@@ -266,6 +266,19 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewAuthority do
   defp linked?(previous, review), do: previous["evidence_id"] in chain(review)
 
   defp chain(review), do: Enum.reverse([review["evidence_id"] | Map.get(review, "predecessors", [])])
+
+  @spec require_branch(Observation.t() | nil, term(), String.t() | nil) :: :ok | {:error, :pr_reference_mismatch}
+  def require_branch(_observation, result, _branch) when result in [:none, :deferred], do: :ok
+
+  def require_branch(observation, result, branch) do
+    review =
+      case result do
+        {:ok, current} -> current
+        _missing -> Observation.last_review(observation)
+      end
+
+    if review["branch"] in [nil, branch], do: :ok, else: {:error, :pr_reference_mismatch}
+  end
 
   @spec verify(module(), String.t(), term()) :: term()
   def verify(repo, id, result) do

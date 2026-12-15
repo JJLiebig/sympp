@@ -5,7 +5,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.ObserverTest do
   alias SymphonyElixir.SymphonyPlusPlus.GitHub.{PullRequest, PullRequestProgress}
   alias SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorPRSync
   alias SymphonyElixir.SymphonyPlusPlus.Observer
-  alias SymphonyElixir.SymphonyPlusPlus.Observer.Observation
+  alias SymphonyElixir.SymphonyPlusPlus.Observer.{Observation, ReviewRefresh}
   alias SymphonyElixir.SymphonyPlusPlus.Ownership
   alias SymphonyElixir.SymphonyPlusPlus.Ownership.WorkedOn
   alias SymphonyElixir.SymphonyPlusPlus.Planning.Actor
@@ -206,6 +206,45 @@ defmodule SymphonyElixir.SymphonyPlusPlus.ObserverTest do
 
       assert %WorkPackage{status: "ready"} = repo.get!(WorkPackage, package.id)
       assert %Observation{pr: %{"number" => 938}, pr_absent: false, review: ^review, stale: []} = repo.get!(Observation, package.id)
+    end
+
+    test "discovery cannot bind another branch at the accepted head", %{repo: repo} do
+      package = package!(repo, "WP-BRANCH", branch_pattern: "agent/example", review_mode: "fast", review_id: "original")
+      review = %{"branch" => "agent/original", "done" => true, "status" => "passed", "accepted_head" => "head-a"}
+      snapshot = fn [entry] -> %{entry => {:ok, pr(945, "head-a")}} end
+
+      :ok = Observer.sweep(repo, snapshot: snapshot, review: fn "original", _ -> {:ok, review} end)
+      assert {:error, :missing_attached_pr} = current_pr(repo, package.id)
+      assert repo.reload!(package).status == "dispatched"
+    end
+
+    test "discovery reads the cycle after a queued display refresh completes", %{repo: repo} do
+      package = package!(repo, "WP-QUEUE", branch_pattern: "agent/example", review_mode: "fast", review_id: "original")
+      branch = {:branch, "nextide", "repo", "agent/example", "main"}
+      :ok = sweep(repo, %{branch => {:ok, nil}})
+      owner = self()
+
+      override_env(:sympp_review_command, fn "python3", _args, _timeout ->
+        send(owner, {:reading, self()})
+
+        receive do
+          {:respond, response} -> response
+        end
+      end)
+
+      coordinator = start_supervised!({ReviewRefresh, []})
+      :ok = ReviewRefresh.demand(:all)
+      assert_receive {:reading, display}, 5_000
+      :erlang.trace(coordinator, true, [:receive])
+      task = Task.async(fn -> Observer.sweep(repo, snapshot: fn [^branch] -> %{branch => {:ok, pr(946, "head-a")}} end) end)
+      assert_receive {:trace, ^coordinator, :receive, {:"$gen_call", _, {:sweep, _}}}, 5_000
+      send(display, {:respond, {:ok, {Jason.encode!(%{error: "unknown review cycle id"}), 2}}})
+      assert_receive {:reading, discovery}, 5_000
+      pending = %{review: "original", status: "awaiting_reply", comments: %{open: 1}}
+      send(discovery, {:respond, {:ok, {Jason.encode!(pending), 0}}})
+      :ok = Task.await(task)
+      assert %Observation{pr_absent: false, review: %{"comments" => %{"open" => 1}}} = repo.get!(Observation, package.id)
+      refute ReviewAuthority.unused?(repo, package.id, :not_started)
     end
 
     test "discovery retains findings a display read saw before the cycle vanished", %{repo: repo} do

@@ -109,6 +109,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorPRSync do
            :ok <- require_current_dispatch(repo, current, work_package, observation, result),
            :ok <- require_handoff(repo, current, payload),
            review_result = ReviewAuthority.verify(repo, current.id, result),
+           :ok <- ReviewAuthority.require_branch(observation, review_result, payload["branch"]),
            pr_facts = with_review(pr_facts, review_result),
            {:ok, candidate_head} <- Qualification.candidate_head(repo, current),
            :ok <- Qualification.record_pr(repo, actor, current, payload, review_result),
@@ -116,7 +117,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorPRSync do
            pr_facts = put_no_ci(repo, pr_facts, payload),
            {:ok, decision} <- decide(repo, current, pr_facts, candidate_head, payload),
            {:ok, updated} <- Qualification.apply_decision(repo, actor, current, decision, payload["head_sha"]) do
-        {:ok, result(updated, payload, decision, pr_facts)}
+        {:ok, result(updated, payload, decision, pr_facts, review_action(review_result))}
       end
     end)
     |> DashboardPubSub.broadcast_changed_on_success()
@@ -135,12 +136,12 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorPRSync do
       else: Qualification.decide(repo, current, pr_facts, candidate_head)
   end
 
-  defp result(updated, payload, decision, pr_facts) do
+  defp result(updated, payload, decision, pr_facts, action) do
     result = %{status: updated.status, head_sha: payload["head_sha"], readiness_reasons: Qualification.decision_reasons(decision)}
 
     cond do
-      pr_facts.review_action == "approve_review" -> Map.put(result, :next_action, "Owner: confirm the consumed CONTINUE with approve_review, then sync_pr.")
-      pr_facts.review_action == "split_or_redesign" -> Map.put(result, :next_action, "Unauthorized review decision. Split or redesign.")
+      action == "approve_review" -> Map.put(result, :next_action, "Owner: confirm the consumed CONTINUE with approve_review, then sync_pr.")
+      action == "split_or_redesign" -> Map.put(result, :next_action, "Unauthorized review decision. Split or redesign.")
       match?([_ | _], pr_facts.stacked_on) -> Map.put(result, :next_action, Stacking.next_action(pr_facts.stacked_on))
       pr_facts.review == :unknown -> Map.put(result, :next_action, "review state unknown: check #{review_machine(updated)}")
       waits_for_ci?(result.readiness_reasons, pr_facts) -> Map.put(result, :next_action, @ci_wait_next_action)
@@ -172,7 +173,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorPRSync do
 
   defp with_review(facts, result) do
     state = if result in [:none, :deferred], do: :none, else: ReviewStatus.state(result, facts.head_sha)
-    Map.merge(facts, %{review: state, review_action: review_action(result)})
+    Map.put(facts, :review, state)
   end
 
   defp review_action({:ok, %{"status" => "unauthorized_review_decision", "next_action" => action}}), do: action

@@ -358,10 +358,9 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Observer do
         Map.merge(item, %{github: result, github_failure: github_failure(result, read_at), fresh?: fresh?, pr: current_pr(item, result, item.observation && item.observation.pr, opts)})
       end)
 
-    # A pre-PR display read can commit while GitHub discovers the first PR.
-    watched = Enum.map(watched, &before_review(repo, &1))
     to_read = for %{package: package} = item <- watched, reviewed?(package) and not pre_pr?(item), do: package
-    reviews = review_results(repo, to_read, opts)
+    {reviews, versions} = review_results(repo, to_read, opts)
+    watched = Enum.map(watched, &before_review(versions, &1))
 
     apply_signals = fn ->
       changes = safely(fn -> BlockerObservations.publish(repo, blockers, results) end, [])
@@ -374,14 +373,14 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Observer do
     plan_observations(repo, watched, reviews, round, apply_signals)
   end
 
-  defp before_review(repo, %{fresh?: true, observation: %Observation{pr_absent: true, observed_at: at}} = item) do
-    case repo.get(Observation, item.package.id) do
+  defp before_review(versions, %{fresh?: true, observation: %Observation{pr_absent: true, observed_at: at}} = item) do
+    case versions[item.package.id] do
       %Observation{observed_at: ^at} = current -> %{item | observation: current}
       _changed -> item
     end
   end
 
-  defp before_review(_repo, item), do: item
+  defp before_review(_versions, item), do: item
 
   defp plan_observations(repo, watched, reviews, round, apply_signals) do
     {settled, waiting, read} = watched |> Enum.flat_map(&view/1) |> Stacking.prepare(round)
@@ -517,22 +516,19 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Observer do
     end
   end
 
-  defp review_results(_repo, [], _opts), do: %{}
-
-  defp review_results(Repo, packages, []) do
-    if Process.whereis(ReviewRefresh) do
-      Repo |> review_groups(packages, []) |> ReviewRefresh.sweep() |> reviews_by_package()
+  defp review_results(repo, packages, opts) do
+    if repo == Repo and not Keyword.has_key?(opts, :review) and Process.whereis(ReviewRefresh) do
+      reads = repo |> review_groups(packages, opts) |> ReviewRefresh.sweep()
+      versions = Enum.reduce(reads, %{}, fn {_, _, observations}, acc -> Map.merge(acc, observations) end)
+      {reviews_by_package(for {ids, result, _} <- reads, do: {ids, result}), versions}
     else
-      Repo |> review_reads(packages, []) |> reviews_by_package()
+      versions = observations(repo, Enum.map(packages, & &1.id))
+      {reviews_by_package(review_reads(repo, packages, opts)), versions}
     end
   end
 
-  defp review_results(repo, packages, opts), do: repo |> review_reads(packages, opts) |> reviews_by_package()
-
   defp reviews_by_package(reads) do
-    reads
-    |> Enum.flat_map(fn {ids, result} -> Enum.map(ids, &{&1, result}) end)
-    |> Map.new()
+    for {ids, result} <- reads, id <- ids, into: %{}, do: {id, result}
   end
 
   # Share a cycle read among packages on the same route. A timeout is unknown.
@@ -788,7 +784,8 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Observer do
     else
       changed? = item.fresh? and snapshot_changed?(item.observation && item.observation.pr, pr, item.attached)
 
-      with {:ok, payload} <- payload(pr),
+      with :ok <- ReviewAuthority.require_branch(item.observation, review, pr["branch"]),
+           {:ok, payload} <- payload(pr),
            {:ok, candidate_head} <- Qualification.candidate_head(repo, current),
            :ok <- record_change(repo, current, payload, changed?) do
         qualify(repo, current, payload, changed?, facts(current, pr, review, stacked_on), candidate_head)

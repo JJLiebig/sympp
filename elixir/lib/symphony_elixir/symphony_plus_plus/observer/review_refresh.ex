@@ -65,7 +65,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Observer.ReviewRefresh do
   def advance, do: GenServer.cast(__MODULE__, :advance)
 
   @doc false
-  @spec sweep(%{{String.t(), String.t() | nil} => [String.t()]}) :: [{[String.t()], ReviewStatus.result()}]
+  @spec sweep(%{{String.t(), String.t() | nil} => [String.t()]}) :: [{[String.t()], ReviewStatus.result(), map()}]
   def sweep(groups) when map_size(groups) == 0, do: []
   def sweep(groups), do: GenServer.call(__MODULE__, {:sweep, groups}, :infinity)
 
@@ -184,6 +184,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Observer.ReviewRefresh do
 
     case Enum.split_while(state.queued, fn {cycle, _job} -> MapSet.member?(active, cycle) end) do
       {blocked, [{{review_id, route}, _kind} = job | rest]} ->
+        job = capture_observations(job)
         task = Task.async(ReviewStatus, :read, [review_id, route])
         timer = Process.send_after(self(), {:read_timeout, task.ref}, @review_timeout_ms)
         start_reads(%{state | queued: blocked ++ rest, running: Map.put(running, task.ref, {job, task.pid, timer})})
@@ -194,6 +195,13 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Observer.ReviewRefresh do
   end
 
   defp start_reads(state), do: state
+
+  # A display read ahead of this sweep may have published evidence while
+  # the sweep was queued. Capture its version just before the provider read.
+  defp capture_observations({cycle, {:sweep, batch, ids}}),
+    do: {cycle, {:sweep, batch, ids, Observer.observations(Repo, ids)}}
+
+  defp capture_observations(job), do: job
 
   defp finish_read(state, ref, result) do
     {{{_cycle, job}, _pid, timer}, running} = Map.pop!(state.running, ref)
@@ -210,9 +218,9 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Observer.ReviewRefresh do
     %{state | reads: reads, waiters: waiting}
   end
 
-  defp complete_read(state, {:sweep, batch, ids}, result) do
+  defp complete_read(state, {:sweep, batch, ids, observations}, result) do
     {from, remaining, results} = Map.fetch!(state.sweeps, batch)
-    results = [{ids, result} | results]
+    results = [{ids, result, observations} | results]
 
     sweeps =
       if remaining == 1 do

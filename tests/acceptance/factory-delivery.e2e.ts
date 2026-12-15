@@ -153,7 +153,16 @@ test('linked review successors gate sync and the board without rewriting dispatc
     status: 'ready', merge_eligibility: { eligible: true },
     review_signal: { evidence_id: latest, mode: 'deep' },
   });
+  // A previously accepted ancestor cannot take the place of its clean successor.
+  await review.cycles({ [reviewId]: { ...completed, review: reviewId } });
+  await factory.tick('sweep');
+  expect(await row(orchestrator, request, wp)).toMatchObject({
+    observation_stale: ['review'], merge_eligibility: { eligible: false }, review_signal: { evidence_id: latest },
+  });
+  await review.cycles({ [reviewId]: predecessor, [successor]: intermediate, [latest]: completed });
+  await sync(orchestrator, wp, 112, head('a'));
   const loseHost = async () => {
+    expect((await row(orchestrator, request, wp)).merge_eligibility.eligible).toBe(true);
     await review.answer({}, 1);
     expect((await orchestrator.call('sync_pr', { work_package_id: wp, url: prUrl(112) })).pr_sync.readiness_reasons).toContain('review_unknown');
     expect(await row(orchestrator, request, wp)).toMatchObject({
@@ -165,10 +174,12 @@ test('linked review successors gate sync and the board without rewriting dispatc
     [latest]: { ...completed, superseded_by: { review: correction } }, [correction]: { branch, ...cycle, review: correction } });
   const pending = { status: 'awaiting_reply', comments: { open: 1 } };
   const held = async () => {
+    const calls = await review.calls();
     const entry = (await orchestrator.board(request)).work_packages.find((item: any) => item.id === wp);
     expect(entry.merge_eligibility.eligible).toBe(false);
     expect(entry.next_action).not.toBe('merge_pr');
     expect((await row(orchestrator, request, wp)).review_signal).toMatchObject({ evidence_id: correction, comments: { open: 1 } });
+    expect(await review.calls()).toEqual(calls);
   };
   await loseHost();
   await linked(pending);
@@ -177,6 +188,14 @@ test('linked review successors gate sync and the board without rewriting dispatc
   await linked(completed);
   await factory.tick('sweep');
   expect((await row(orchestrator, request, wp)).merge_eligibility.eligible).toBe(true);
+
+  // With a healthy host, no stale marker can stand in for the review check.
+  await linked(pending);
+  await orchestrator.reject('dispatch_work_package', { work_package_id: wp, review_mode: 'none' }, 'review_in_progress');
+  await held();
+  expect((await row(orchestrator, request, wp)).merge_eligibility.reason_codes).toContain('review_not_done');
+  await linked(completed);
+  await factory.tick('sweep');
 
   await loseHost();
   const receipt = { review: correction, decision: 'CONTINUE', head: head('a') };
@@ -248,9 +267,12 @@ test('an open finding or a counted fix survives replacement PRs and missing revi
   await owner.reject('dispatch_work_package', { ...args, review_mode: 'none' }, 'review_in_progress');
   // The replay refusal can be the first evidence, before a PR or a sweep.
   await review.cycles({});
+  provider.set(124, pr(124, head('a')));
+  await owner.reject('sync_pr', { work_package_id: wp, url: prUrl(124) }, 'pr_reference_mismatch');
   await owner.reject('dispatch_work_package', { ...args, review_mode: 'deep' }, 'review_in_progress');
   // A clean resolution releases the old cycle. A failed launch of the new one is recoverable.
   await review.answer({ review: id, branch, started_at, status: 'done', done: true, accepted_head: head('a') });
+  await owner.reject('sync_pr', { work_package_id: wp, url: prUrl(124) }, 'pr_reference_mismatch');
   await owner.call('dispatch_work_package', { ...args, review_mode: 'deep' });
   await review.cycles({});
   const current = (await owner.call('dispatch_work_package', args)).work_package.review_id;
