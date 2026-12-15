@@ -264,10 +264,10 @@ test('an open finding or a counted fix survives replacement PRs and missing revi
   const started_at = '2026-01-02T01:00:00Z';
   const pending = { review: id, branch, started_at, status: 'awaiting_reply', comments: { open: 1 } };
   await review.answer(pending);
-  await owner.reject('dispatch_work_package', { ...args, review_mode: 'none' }, 'review_in_progress');
-  // The replay refusal can be the first evidence, before a PR or a sweep.
-  await review.cycles({});
   provider.set(124, pr(124, head('a')));
+  // Even a refused first attachment can be the only witness to a finding.
+  await owner.reject('sync_pr', { work_package_id: wp, url: prUrl(124) }, 'pr_reference_mismatch');
+  await review.cycles({});
   await owner.reject('sync_pr', { work_package_id: wp, url: prUrl(124) }, 'pr_reference_mismatch');
   await owner.reject('dispatch_work_package', { ...args, review_mode: 'deep' }, 'review_in_progress');
   // A clean resolution releases the old cycle. A failed launch of the new one is recoverable.
@@ -277,6 +277,11 @@ test('an open finding or a counted fix survives replacement PRs and missing revi
   await review.cycles({});
   const current = (await owner.call('dispatch_work_package', args)).work_package.review_id;
   expect(current).not.toBe(id);
+  // A refused replay can also be the first evidence, before a PR or sweep.
+  await review.answer({ ...pending, review: current });
+  await owner.reject('dispatch_work_package', { ...args, review_mode: 'none' }, 'review_in_progress');
+  await review.cycles({});
+  await owner.reject('dispatch_work_package', { ...args, review_mode: 'deep' }, 'review_in_progress');
   provider.set(121, pr(121, head('a')));
   const clean = { review: current, branch, started_at, done: true, status: 'done', accepted_head: head('a') };
   const paused = await review.pause(clean);

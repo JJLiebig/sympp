@@ -56,7 +56,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewAuthority do
              :ok <- authorize(repo, package, terminal, receipt["decision"]),
              true <- Observation.current?(repo, package.id, observation),
              false <- regressed?(Observation.last_review(observation), review),
-             :ok <- remember(repo, package.id, observation, {:ok, review}),
+             :ok <- remember(repo, package.id, observation, verify_decisions(repo, package.id, {:ok, review})),
              {:ok, result} <- record(repo, package.id, terminal, expected, receipt, evidence) do
           {package, result}
         else
@@ -204,7 +204,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewAuthority do
     current = continuous(previous, result)
     available = match?({:ok, _}, current) or (clear?(previous) and approvals(repo, id) == [] and current == result)
 
-    with :ok <- remember(repo, id, observation, current) do
+    with :ok <- remember(repo, id, observation, verify_decisions(repo, id, current)) do
       if not replacing and available, do: :ok, else: {:ok, :review_in_progress}
     end
   end
@@ -213,7 +213,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewAuthority do
   # reporting a new acceptance. Only a sweep or sync checks the whole PR.
   defp remember(repo, id, observation, result) do
     observation = observation || %Observation{work_package_id: id}
-    attrs = Observation.review_attributes(observation, verify_decisions(repo, id, result))
+    attrs = Observation.review_attributes(observation, result)
 
     stale = if attrs.review["done"] == true and attrs.review != observation.review, do: ["review"], else: attrs.stale
     attrs = %{attrs | stale: Enum.uniq(observation.stale ++ stale)}
@@ -267,17 +267,23 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewAuthority do
 
   defp chain(review), do: Enum.reverse([review["evidence_id"] | Map.get(review, "predecessors", [])])
 
-  @spec require_branch(Observation.t() | nil, term(), String.t() | nil) :: :ok | {:error, :pr_reference_mismatch}
-  def require_branch(_observation, result, _branch) when result in [:none, :deferred], do: :ok
+  @doc "A branch refusal commits verified review evidence alone, even on the first discovery."
+  @spec require_branch(module(), String.t(), Observation.t() | nil, term(), String.t() | nil, String.t() | nil) ::
+          :ok | {:ok, :pr_reference_mismatch} | {:error, term()}
+  def require_branch(_repo, _id, _observation, result, _branch, _attached) when result in [:none, :deferred], do: :ok
 
-  def require_branch(observation, result, branch) do
+  def require_branch(repo, id, observation, result, branch, attached) do
     review =
       case result do
         {:ok, current} -> current
         _missing -> Observation.last_review(observation)
       end
 
-    if review["branch"] in [nil, branch], do: :ok, else: {:error, :pr_reference_mismatch}
+    if review["branch"] in [nil, branch] and attached in [nil, branch] do
+      :ok
+    else
+      with :ok <- remember(repo, id, observation, result), do: {:ok, :pr_reference_mismatch}
+    end
   end
 
   @spec verify(module(), String.t(), term()) :: term()

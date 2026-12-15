@@ -107,20 +107,24 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorPRSync do
     Repository.write(repo, fn ->
       with {:ok, current} <- WorkPackageRepository.get(repo, work_package.id),
            :ok <- require_current_dispatch(repo, current, work_package, observation, result),
-           :ok <- require_handoff(repo, current, payload),
-           review_result = ReviewAuthority.verify(repo, current.id, result),
-           :ok <- ReviewAuthority.require_branch(observation, review_result, payload["branch"]),
-           pr_facts = with_review(pr_facts, review_result),
+           {:ok, attached} <- require_handoff(repo, current, payload),
+           review = ReviewAuthority.verify(repo, current.id, result),
+           :ok <- ReviewAuthority.require_branch(repo, current.id, observation, review, payload["branch"], attached),
+           pr_facts = with_review(pr_facts, review),
            {:ok, candidate_head} <- Qualification.candidate_head(repo, current),
-           :ok <- Qualification.record_pr(repo, actor, current, payload, review_result),
+           :ok <- Qualification.record_pr(repo, actor, current, payload, review),
            {:ok, current} <- put_ci_override(repo, current, override, payload),
            pr_facts = put_no_ci(repo, pr_facts, payload),
            {:ok, decision} <- decide(repo, current, pr_facts, candidate_head, payload),
            {:ok, updated} <- Qualification.apply_decision(repo, actor, current, decision, payload["head_sha"]) do
-        {:ok, result(updated, payload, decision, pr_facts, review_action(review_result))}
+        {:ok, result(updated, payload, decision, pr_facts, review_action(review))}
       end
     end)
     |> DashboardPubSub.broadcast_changed_on_success()
+    |> case do
+      {:ok, :pr_reference_mismatch} -> {:error, :pr_reference_mismatch}
+      result -> result
+    end
   end
 
   defp put_ci_override(repo, current, %{} = override, payload) do
@@ -160,6 +164,13 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorPRSync do
   defp pr_facts(repo, work_package, metadata, payload, observation) do
     merged? = PullRequestProgress.merged?(payload)
     pr_state = metadata |> Map.get("state") |> normalize_state()
+
+    observation =
+      if observation && observation.pr_absent do
+        Observation.before_review(observation, repo.get(Observation, work_package.id))
+      else
+        observation
+      end
 
     %{
       pr_state: pr_state,
@@ -208,23 +219,21 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorPRSync do
 
   defp require_handoff(repo, package, payload) do
     if PullRequestProgress.merged?(payload) do
-      require_merged_handoff(repo, package, payload)
+      with :ok <- require_merged_handoff(repo, package, payload), do: {:ok, nil}
     else
       with {:ok, events} <- PlanningRepository.list_progress_events(repo, package.id),
            :ok <- require_unowned(repo, package.id, events),
            :ok <- require_in_flight(package),
-           :ok <- require_review_branch(package, events, payload) do
-        require_fresh_snapshot(events, payload)
+           :ok <- require_fresh_snapshot(events, payload) do
+        {:ok, attached_branch(events)}
       end
     end
   end
 
-  defp require_review_branch(%WorkPackage{review_id: nil}, _events, _payload), do: :ok
-
-  defp require_review_branch(_package, events, %{"branch" => current}) do
+  defp attached_branch(events) do
     case PullRequestProgress.current_pr_state(events) do
-      {:ok, %{payload: %{"branch" => branch}}} when branch != current -> {:error, :pr_reference_mismatch}
-      _first_or_same -> :ok
+      {:ok, %{payload: previous}} -> previous["branch"]
+      _first -> nil
     end
   end
 

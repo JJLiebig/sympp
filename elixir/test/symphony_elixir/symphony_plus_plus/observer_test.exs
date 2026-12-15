@@ -28,6 +28,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.ObserverTest do
 
     @impl true
     def fetch_pull_request(%{number: 941}, _opts) do
+      if refresh = Process.get(:display_refresh), do: refresh.()
       {:ok, Map.put(GitHubPullRequestFixtures.metadata(941, "head-a"), "check_summary", %{"status" => Process.get(:ci)})}
     end
 
@@ -216,6 +217,33 @@ defmodule SymphonyElixir.SymphonyPlusPlus.ObserverTest do
       :ok = Observer.sweep(repo, snapshot: snapshot, review: fn "original", _ -> {:ok, review} end)
       assert {:error, :missing_attached_pr} = current_pr(repo, package.id)
       assert repo.reload!(package).status == "dispatched"
+    end
+
+    test "a wrong branch cannot discard the only evidence of a live cycle", %{repo: repo} do
+      package = package!(repo, "WP-MISSING", branch_pattern: "agent/example", review_mode: "fast", review_id: "original")
+      pending = %{"evidence_id" => "original", "branch" => "agent/original", "status" => "awaiting_reply", "comments" => %{"open" => 1}}
+      snapshot = fn [entry] -> %{entry => {:ok, pr(945, "head-a")}} end
+
+      for result <- [{:ok, pending}, :not_started] do
+        :ok = Observer.sweep(repo, snapshot: snapshot, review: fn "original", _ -> result end)
+        assert {:error, :missing_attached_pr} = current_pr(repo, package.id)
+        refute ReviewAuthority.unused?(repo, package.id, :not_started)
+      end
+    end
+
+    test "a display commit during GitHub lookup cannot discard the first finding from sync", %{repo: repo} do
+      package = package!(repo, "WP-SYNC-DISPLAY", branch_pattern: "agent/example", review_mode: "fast", review_id: "original")
+      :ok = sweep(repo, %{{:branch, "nextide", "repo", "agent/example", "main"} => {:ok, nil}})
+      displayed = repo.get!(Observation, package.id)
+      Process.put(:display_refresh, fn -> Observer.record_display_review(repo, [displayed], :not_started) end)
+      Process.put(:ci, "passing")
+      override_env(:sympp_github_client, SyncClient)
+      pending = %{review: "original", status: "awaiting_reply", comments: %{open: 1}}
+      override_env(:sympp_review_command, fn _, _, _ -> {:ok, {Jason.encode!(pending), 0}} end)
+
+      actor = %Actor{id: "t1", type: "orchestrator", idempotency_scope: "terminal:core/t1"}
+      assert {:ok, %{status: "dispatched"}} = OrchestratorPRSync.sync(repo, actor, package, %{"number" => 941})
+      refute ReviewAuthority.unused?(repo, package.id, :not_started)
     end
 
     test "discovery reads the cycle after a queued display refresh completes", %{repo: repo} do

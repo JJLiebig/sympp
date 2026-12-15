@@ -360,7 +360,11 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Observer do
 
     to_read = for %{package: package} = item <- watched, reviewed?(package) and not pre_pr?(item), do: package
     {reviews, versions} = review_results(repo, to_read, opts)
-    watched = Enum.map(watched, &before_review(versions, &1))
+
+    watched =
+      Enum.map(watched, fn item ->
+        %{item | observation: Observation.before_review(item.observation, versions[item.package.id])}
+      end)
 
     apply_signals = fn ->
       changes = safely(fn -> BlockerObservations.publish(repo, blockers, results) end, [])
@@ -372,15 +376,6 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Observer do
 
     plan_observations(repo, watched, reviews, round, apply_signals)
   end
-
-  defp before_review(versions, %{fresh?: true, observation: %Observation{pr_absent: true, observed_at: at}} = item) do
-    case versions[item.package.id] do
-      %Observation{observed_at: ^at} = current -> %{item | observation: current}
-      _changed -> item
-    end
-  end
-
-  defp before_review(_versions, item), do: item
 
   defp plan_observations(repo, watched, reviews, round, apply_signals) do
     {settled, waiting, read} = watched |> Enum.flat_map(&view/1) |> Stacking.prepare(round)
@@ -637,6 +632,9 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Observer do
     stacked_on = Map.get(stacks, package.id, [])
 
     case repo.transact(fn -> publish(repo, item, review, stacked_on) end, mode: :immediate) do
+      {:ok, :pr_reference_mismatch} ->
+        DashboardPubSub.broadcast_changed()
+
       {:ok, {changed?, merge}} ->
         if changed?, do: DashboardPubSub.broadcast_changed()
         if merge, do: record_merge(repo, package, merge)
@@ -784,7 +782,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Observer do
     else
       changed? = item.fresh? and snapshot_changed?(item.observation && item.observation.pr, pr, item.attached)
 
-      with :ok <- ReviewAuthority.require_branch(item.observation, review, pr["branch"]),
+      with :ok <- ReviewAuthority.require_branch(repo, current.id, item.observation, review, pr["branch"], nil),
            {:ok, payload} <- payload(pr),
            {:ok, candidate_head} <- Qualification.candidate_head(repo, current),
            :ok <- record_change(repo, current, payload, changed?) do

@@ -66,6 +66,11 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Observer.Observation do
   def last_review(%__MODULE__{review: %{"status" => "not_started"} = missing}), do: missing["last_known"]
   def last_review(observation), do: observation && observation.review
 
+  @doc "Adopt display progress during GitHub lookup only if the full observation is unchanged."
+  @spec before_review(t() | nil, t() | nil) :: t() | nil
+  def before_review(%{pr_absent: true, observed_at: at}, %{pr_absent: true, observed_at: at} = current), do: current
+  def before_review(original, _changed), do: original
+
   @spec current?(module(), String.t(), t() | nil) :: boolean()
   def current?(repo, id, before_read) do
     current = repo.get(__MODULE__, id)
