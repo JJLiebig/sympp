@@ -287,6 +287,12 @@ defmodule SymphonyElixir.SymphonyPlusPlus.GitHub.PullRequest do
         "reviewrequired" => "review_required"
       })
 
+  @spec conflicting?(term()) :: boolean()
+  def conflicting?(%{"status" => "conflicting"}), do: true
+  def conflicting?(%{"mergeable" => value}) when value in ["CONFLICTING", "conflicting"], do: true
+  def conflicting?(%{"mergeable_state" => "dirty"}), do: true
+  def conflicting?(_state), do: false
+
   defp provider_merge_status(%{} = value) do
     cond do
       truthy?(Map.get(value, "merged")) ->
@@ -294,6 +300,9 @@ defmodule SymphonyElixir.SymphonyPlusPlus.GitHub.PullRequest do
 
       closed_pr_state?(Map.get(value, "state")) ->
         {:ok, "closed"}
+
+      conflicting?(value) ->
+        {:ok, "conflicting"}
 
       true ->
         provider_merge_status(Map.get(value, "status") || Map.get(value, "mergeable_state") || Map.get(value, "state") || Map.get(value, "mergeable"))
@@ -310,7 +319,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.GitHub.PullRequest do
         "clean" => "clean",
         "has_hooks" => "clean",
         "unstable" => "blocked",
-        "dirty" => "blocked",
+        "dirty" => "conflicting",
         "blocked" => "blocked",
         "behind" => "blocked",
         "draft" => "blocked",

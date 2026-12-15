@@ -8,6 +8,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.GitHub.PullRequestProgress do
           ref: PullRequest.ref(),
           sequence: integer(),
           actor_id: String.t() | nil,
+          conflicting?: boolean(),
           head_sha: term()
         }
   @type attachment_result :: {:ok, attachment()} | {:error, atom()}
@@ -116,7 +117,15 @@ defmodule SymphonyElixir.SymphonyPlusPlus.GitHub.PullRequestProgress do
     |> Enum.reduce_while({:error, :missing_attached_pr}, fn event, previous_error ->
       case pr_state_from_event(event, ["attach_pr"]) do
         {:ok, %{payload: payload, ref: ref, sequence: sequence}} ->
-          {:halt, {:ok, %{ref: ref, sequence: sequence, actor_id: event.actor_id, head_sha: payload["head_sha"]}}}
+          attachment = %{
+            ref: ref,
+            sequence: sequence,
+            actor_id: event.actor_id,
+            head_sha: payload["head_sha"],
+            conflicting?: PullRequest.conflicting?(payload["merge_state"])
+          }
+
+          {:halt, {:ok, attachment}}
 
         {:error, _reason} = error when previous_error == {:error, :missing_attached_pr} ->
           {:cont, error}

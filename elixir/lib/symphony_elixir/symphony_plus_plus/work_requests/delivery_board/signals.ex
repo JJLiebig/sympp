@@ -120,6 +120,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.DeliveryBoard.Signals do
 
         %{
           status: pr_status(pr),
+          conflicting: if(PullRequest.conflicting?(map_value(pr, "merge_state")), do: true),
           url: bounded_string(map_value(pr, "url")),
           number: integer_value(first_map_value(pr, ["number", "pr_number"])),
           repository: bounded_string(first_map_value(pr, ["repository", "pr_repository"])),
