@@ -136,6 +136,13 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkPackageLaunch do
     end
   end
 
+  @spec refresh_assignment(module(), WorkPackage.t(), map()) :: map()
+  def refresh_assignment(repo, package, receipt) do
+    if is_binary(package.worktree_path) and not refreshed?(repo, package),
+      do: Map.put(receipt, "assignment_refresh_failed", [package.id]),
+      else: receipt
+  end
+
   defp refreshed?(repo, package) do
     # Conflict rebases temporarily detach HEAD. The git-dir backlink, not
     # the branch currently checked out, identifies the assignment.
@@ -270,6 +277,9 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkPackageLaunch do
     brief = "Read the current WorkRequest and WorkPackage in #{file} before reviewing the diff."
 
     """
+    - Reviewers: check that the change is the simplest one meeting approved outcomes,
+      tolerances and safeguards. Raise a blocker only for a reachable failure and state
+      its effect. Drop optional strictness.
     - Review with Review Suite (`review.py` from the installed review-suite skill) under the id sympp
       minted for this package:
 

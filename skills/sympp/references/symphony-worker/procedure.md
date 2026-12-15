@@ -65,9 +65,9 @@ parts.
   `done: accepted <short-sha>` is sufficient review evidence for handoff.
 - Check findings against the current WorkRequest and WorkPackage in the
   assignment, applicable decisions and actual deployment. Fix demonstrated
-  contract failures. Reject findings that add requirements or tighten agreed
-  tolerances. Cite the decision and evidence for a contradiction in one line.
-  If evidence challenges the decision's premise,
+  failures of approved outcomes or safeguards. Reject findings that add requirements
+  or tighten agreed tolerances. Cite the decision and evidence for a contradiction
+  in one line. If evidence challenges the decision's premise,
   send it through your parent to the decision owner. A finding never authorizes a
   larger design.
   Commit and validate the smallest in-scope fixes. Push only when the task has a remote.
@@ -86,8 +86,8 @@ parts.
   For local tasks without a PR or remote, ask your parent for any required
   waivers. Neither a missing remote nor a provider error authorizes a waiver.
 - Send deadlocks, fast-mode caps and convergence pauses to your parent with the
-  review ID, evidence and recommendation. Wait for their decision. Never grant
-  yourself another fix or start a fresh review to reset the count.
+  review ID, outcome at risk, reachable failure, effect and recommendation.
+  Wait for their decision. Never grant yourself another fix or start a fresh review to reset the count.
 - `main` moving never blocks work. Leave a ready branch alone until merge;
   merge `main` in or rebase only to fix a conflict. If the PR's own diff is
   unchanged after that, its review still counts. If it changed, review only

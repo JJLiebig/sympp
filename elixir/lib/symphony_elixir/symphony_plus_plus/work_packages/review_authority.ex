@@ -16,15 +16,16 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewAuthority do
 
   @status "review_approved"
 
-  @spec approve(module(), Terminal.t(), map()) :: {:ok, map()} | {:error, term()}
-  def approve(repo, terminal, %{"work_package_id" => id, "decision" => decision, "reason" => reason}) do
+  @spec approve(module(), Terminal.t(), map()) :: {:ok, {WorkPackage.t(), map()}} | {:error, term()}
+  def approve(repo, terminal, %{"work_package_id" => id, "decision" => decision, "reason" => reason} = args) do
     reason = String.trim(reason)
 
     with %WorkPackage{} = package <- repo.get(WorkPackage, id),
          :ok <- authorize(repo, package, terminal, decision),
          {observation, {:ok, review}} <- read(repo, package),
          {:ok, expected, receipt} <- approval(review, decision, reason) do
-      persist(repo, package, terminal, expected, receipt, reason, {observation, review})
+      evidence = args |> Map.take(~w(approved_outcome consequence)) |> Map.put("reason", reason) |> Redactor.redact_output()
+      persist(repo, package, terminal, expected, receipt, evidence, {observation, review})
     else
       {:error, reason} -> {:error, reason}
       _unavailable -> {:error, :review_changed}
@@ -47,7 +48,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewAuthority do
 
   defp approval(_review, _decision, _reason), do: :unavailable
 
-  defp persist(repo, package, terminal, expected, receipt, reason, {observation, review}) do
+  defp persist(repo, package, terminal, expected, receipt, evidence, {observation, review}) do
     repo.transaction(
       fn ->
         with ^package <- repo.get(WorkPackage, package.id),
@@ -56,8 +57,8 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewAuthority do
              true <- Observation.current?(repo, package.id, observation),
              false <- regressed?(Observation.last_review(observation), review),
              :ok <- remember(repo, package.id, observation, {:ok, review}),
-             {:ok, result} <- record(repo, package.id, terminal, expected, receipt, reason) do
-          result
+             {:ok, result} <- record(repo, package.id, terminal, expected, receipt, evidence) do
+          {package, result}
         else
           {:error, error} -> repo.rollback(error)
           _changed -> repo.rollback(:review_changed)
@@ -83,15 +84,15 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewAuthority do
   defp next?([%{"decision" => "CONTINUE"}], "EXCEPTION"), do: true
   defp next?(_used, _decision), do: false
 
-  defp record(repo, id, terminal, expected, receipt, reason) do
+  defp record(repo, id, terminal, expected, receipt, evidence) do
     approved = approvals(repo, id)
 
     cond do
       is_list(expected) and approved == expected ++ [receipt] ->
-        {:ok, approval_result(receipt, reason)}
+        {:ok, approval_result(receipt, evidence["reason"])}
 
       approved == expected or (expected == :consumed and approved == []) ->
-        append(repo, id, Actor.from_terminal(terminal), receipt, reason, expected == :consumed)
+        append(repo, id, Actor.from_terminal(terminal), receipt, evidence, expected == :consumed)
 
       true ->
         {:error, :review_changed}
@@ -101,16 +102,16 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewAuthority do
   defp approval_result(%{"decision" => "EXCEPTION"} = receipt, reason), do: receipt |> Map.take(~w(review head decision)) |> Map.put("reason", reason)
   defp approval_result(receipt, _reason), do: Map.take(receipt, ~w(review head decision))
 
-  defp append(repo, id, actor, receipt, reason, consumed) do
+  defp append(repo, id, actor, receipt, evidence, consumed) do
     attrs = %{
       "status" => @status,
       "summary" => if(consumed, do: "Confirmed consumed review CONTINUE", else: "Approved review " <> receipt["decision"]),
-      "payload" => %{"receipt" => receipt, "reason" => Redactor.redact_text(reason), "already_consumed" => consumed},
+      "payload" => Map.merge(evidence, %{"receipt" => receipt, "already_consumed" => consumed}),
       "idempotency_key" => "review_approved:" <> receipt["decision"]
     }
 
     with {:ok, event} <- Repository.append_audit_progress_event_for_work_package(repo, actor, id, attrs) do
-      result = approval_result(receipt, reason)
+      result = approval_result(receipt, evidence["reason"])
 
       if consumed do
         {:ok, Map.merge(result, %{"already_consumed" => true, "reason" => event.payload["reason"], "actor_id" => event.actor_id, "next_action" => "sync_pr"})}
@@ -120,11 +121,13 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewAuthority do
     end
   end
 
-  defp approvals(repo, id) do
+  @spec evidence(module(), String.t()) :: [map()]
+  def evidence(repo, id) do
     from(event in ProgressEvent, where: event.work_package_id == ^id and event.status == @status, order_by: event.sequence, select: event.payload)
     |> repo.all()
-    |> Enum.map(& &1["receipt"])
   end
+
+  defp approvals(repo, id), do: Enum.map(evidence(repo, id), & &1["receipt"])
 
   @doc "Keep only public decision identity. Never store a provider-supplied reason."
   @spec convergence(term(), [String.t()]) :: map() | nil
@@ -212,10 +215,8 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewAuthority do
     observation = observation || %Observation{work_package_id: id}
     attrs = Observation.review_attributes(observation, verify_decisions(repo, id, result))
 
-    attrs =
-      if attrs.review["done"] == true and (attrs.review != observation.review or "review" in observation.stale),
-        do: %{attrs | stale: Enum.uniq(attrs.stale ++ ["review"])},
-        else: attrs
+    stale = if attrs.review["done"] == true and attrs.review != observation.review, do: ["review"], else: attrs.stale
+    attrs = %{attrs | stale: Enum.uniq(observation.stale ++ stale)}
 
     changeset = Ecto.Changeset.change(observation, Map.put(attrs, :observed_at, DateTime.utc_now(:microsecond)))
     with {:ok, _stored} <- repo.insert_or_update(changeset), do: :ok
