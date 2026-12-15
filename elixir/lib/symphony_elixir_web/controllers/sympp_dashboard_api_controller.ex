@@ -971,6 +971,7 @@ defmodule SymphonyElixirWeb.SymppDashboardApiController do
   defp error_response(conn, :forbidden), do: error_response(conn, 403, "forbidden", "Forbidden")
   defp error_response(conn, :database_busy), do: error_response(conn, 503, "database_busy", "The board is busy. Try again.")
   defp error_response(conn, {:ask_not_open, state}), do: error_response(conn, 409, "ask_not_open", "This ask is already #{state}")
+  defp error_response(conn, :stale_scope), do: error_response(conn, 409, "stale_scope", "The agreed plan has changed. Ask the chief for an updated proposal.")
   defp error_response(conn, :invalid_answer_choice), do: error_response(conn, 422, "invalid_answer_choice", "Answer choice is invalid")
   defp error_response(conn, :invalid_archive_after_days), do: error_response(conn, 422, "invalid_archive_after_days", "Archive cutoff is invalid")
   defp error_response(conn, :missing_answer), do: error_response(conn, 422, "missing_answer", "Answer is required")

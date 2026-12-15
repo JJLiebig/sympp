@@ -19,7 +19,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.OperatorDelivery do
       envelope(repo, ask.work_request_id, {"ask", ask.id}, [
         {"Question", ask.question},
         {"Answer", ask.answer},
-        {"Status", "Already answered and resolved. No resolve_ask is needed."}
+        {"Status", answer_status(ask)}
       ])
 
     HerdrCore.deliver(ask.asked_by_terminal, message)
@@ -34,6 +34,12 @@ defmodule SymphonyElixir.SymphonyPlusPlus.OperatorDelivery do
 
     HerdrCore.deliver(decision.recorded_by_terminal, message)
   end
+
+  defp answer_status(%Ask{assignment_refresh_failed: [_ | _] = ids}) do
+    "Scope approved. Assignment refresh failed for #{Enum.join(ids, ", ")}. Have the owner replay dispatch_work_package with the same review_mode and machine before review."
+  end
+
+  defp answer_status(_ask), do: "Already answered and resolved. No resolve_ask is needed."
 
   @spec interrupted?(DateTime.t()) :: boolean()
   def interrupted?(started_at) do

@@ -1,6 +1,6 @@
 import { expect } from 'e2e';
 import { test } from '../support/browser-candidate.js';
-import { contract, unknownRequest } from '../support/factory.js';
+import { contract, exportProposal, unknownRequest } from '../support/factory.js';
 import { close, head, pr, prUrl, sync } from '../support/delivery.js';
 
 test('operator sees planned work, checks, merge readiness and delivery on the board', async ({ candidate, app, screen, browser }) => {
@@ -76,6 +76,20 @@ test('operator attention differs from explicit blockers and settings/archive act
   await screen.getByRole('menuitem', 'Restore', { exact: true }).tap();
   await screen.getByRole('menuitem', 'Restore?', { exact: true }).tap();
   await expect.poll(async () => (await client.inspect(`/api/v1/sympp/operator/work-requests/${request}`)).work_request.archived_at).toBeNull();
+});
+
+test('the operator can approve just the visible amendment on an unsigned request', async ({ candidate, app, screen }) => {
+  const { client, factory } = candidate;
+  const chief = await factory.client(undefined, { 'sympp.role': 'chief' });
+  const work_request_id = await client.request('Download times');
+  await chief.call('ask', { work_request_id, ...exportProposal });
+  await app.open('/sympp/board');
+  const { change } = exportProposal.scope_change;
+  await expect(screen.getByText(change, { exact: true })).toBeVisible();
+  await screen.getByRole('radio', 'Approve only this change', { exact: false }).tap();
+  await screen.getByLabel('Note', { exact: true }).fill('Also change the online report.');
+  await screen.getByRole('button', 'Send', { exact: true }).tap();
+  await expect.poll(async () => (await client.call('read_work_request', { work_request_id, view: 'request' })).work_request.approved_scope).toBe(change);
 });
 
 test('the person answers a question, reviews flagged decisions and releases a goal whose owner stopped answering', async ({ candidate, app, screen, browser }) => {

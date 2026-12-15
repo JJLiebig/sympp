@@ -76,7 +76,16 @@ Name a package here, a PR as `owner/repo#number`, another WorkRequest, or an ope
 - Flag with `record_decision(flag: true)` only when a call changes what a person sees, can do, or is charged or notified for, and the owner could reasonably have chosen differently.
   Implementation, CI and tooling calls are never flagged.
   Write each flagged card in everyday words so the owner can judge it in five seconds. Put one concrete example in `decision` (who does what, and what they see or get), and use `rationale` to say what the alternative would have done in that same case and briefly why you picked this option.
-- Use `ask` when the human owner needs to give guidance; the question shows on the sympp board.
+- Fix failures of agreed behaviour autonomously. Drop optional strictness.
+  Preserve access, safety and data integrity protections.
+- Read `approved_scope` before proposing or acting on a change. Use `scope_change`
+  only when the answer would change approved scope. Use `decision_prompt`
+  for choices within it.
+- Call `ask` with `work_request_id`, a plain-language `question` and
+  `scope_change`. Give the exact amendment, a concrete example, evidence,
+  what breaks without it, what stays unchanged and a recommendation.
+  Only the operator choosing “Approve only this change” amends `approved_scope`.
+  Keep independent work moving. Withdraw stale proposals and keep the plan current.
 - Use `resolve_ask(to: "answered")` only for an answer the operator gave in
   your conversation. A board answer already resolves the ask.
 

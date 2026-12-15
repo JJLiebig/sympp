@@ -71,10 +71,12 @@ defmodule SymphonyElixir.SymphonyPlusPlus.HumanDecisionPrompt do
 
   def answer_text_result(_decision_prompt, _params), do: {:error, :missing_answer}
 
+  @spec choice(map()) :: String.t() | nil
+  def choice(params), do: trimmed_string_value(Map.get(params, "answer_choice"))
+
   defp structured_answer_text_result(prompt, params) do
-    choice = trimmed_string_value(Map.get(params, "answer_choice"))
     note = trimmed_string_value(Map.get(params, "answer_note"))
-    choice_answer_text_result(prompt, choice, note)
+    choice_answer_text_result(prompt, choice(params), note)
   end
 
   defp legacy_answer_text_result(decision_prompt, params) do
