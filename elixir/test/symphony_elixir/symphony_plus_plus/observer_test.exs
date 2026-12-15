@@ -14,8 +14,9 @@ defmodule SymphonyElixir.SymphonyPlusPlus.ObserverTest do
   alias SymphonyElixir.SymphonyPlusPlus.Repo
   alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.Qualification
   alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.Repository, as: WorkPackageRepository
-  alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.{WorkPackage, WorkPackageDelivery}
+  alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.{ReviewAuthority, WorkPackage, WorkPackageDelivery}
   alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorkPackageActivity
+  alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorkPackageDispatch
   alias SymphonyElixir.SymphonyPlusPlus.WorkRequests.DeliveryBoard
   alias SymphonyElixir.SymphonyPlusPlus.WorkRequests.Repository, as: WorkRequestRepository
   alias SymphonyElixir.WorkPackageFactory
@@ -214,6 +215,59 @@ defmodule SymphonyElixir.SymphonyPlusPlus.ObserverTest do
 
       assert %WorkPackage{status: "ready"} = repo.get!(WorkPackage, package.id)
       assert %Observation{pr: %{"number" => 938}, pr_absent: false, review: ^review, stale: []} = repo.get!(Observation, package.id)
+    end
+
+    test "discovery retains findings a display read saw before the cycle vanished", %{repo: repo} do
+      package = package!(repo, "WP-DISCOVER", branch_pattern: "agent/example", review_mode: "fast", review_id: "original")
+      branch = {:branch, "nextide", "repo", "agent/example", "main"}
+      :ok = sweep(repo, %{branch => {:ok, nil}})
+      displayed = repo.get!(Observation, package.id)
+      pending = %{"evidence_id" => "original", "status" => "awaiting_reply", "comments" => %{"open" => 1}}
+
+      discover = fn [^branch] ->
+        Observer.record_display_review(repo, [displayed], {:ok, pending})
+        %{branch => {:ok, pr(943, "head-a")}}
+      end
+
+      :ok = Observer.sweep(repo, snapshot: discover, review: fn "original", _route -> :not_started end)
+      assert %Observation{pr_absent: false, review: %{"status" => "not_started", "last_known" => ^pending}} = repo.get!(Observation, package.id)
+      refute ReviewAuthority.unused?(repo, package.id, :not_started)
+    end
+
+    test "a mode change invalidates both the first sweep and a delayed pre-PR read", %{repo: repo} do
+      previous = Application.get_env(:symphony_elixir, :sympp_review_command)
+      on_exit(fn -> Application.put_env(:symphony_elixir, :sympp_review_command, previous) end)
+
+      Application.put_env(:symphony_elixir, :sympp_review_command, fn "python3", [_script, "--id", id | _], _ -> {:ok, {Jason.encode!(%{review: id, done: true, status: "done"}), 0}} end)
+
+      package = package!(repo, "WP-CHANGE", branch_pattern: "agent/example", review_mode: "fast", review_id: "original")
+      branch = {:branch, "nextide", "repo", "agent/example", "main"}
+
+      change = fn mode ->
+        {:ok, %{work_package: next}} = WorkPackageDispatch.dispatch(repo, package.work_request_id, package.id, review_mode: mode)
+        next
+      end
+
+      discover = fn [^branch] ->
+        change.("normal")
+        %{branch => {:ok, pr(944, "head-a")}}
+      end
+
+      passed = %{"evidence_id" => "original", "done" => true, "status" => "passed", "accepted_head" => "head-a"}
+      :ok = Observer.sweep(repo, snapshot: discover, review: fn "original", _route -> {:ok, passed} end)
+      assert repo.reload!(package).status == "dispatched"
+      :ok = sweep(repo, %{branch => {:ok, nil}})
+      displayed = repo.get!(Observation, package.id)
+      assert is_nil(displayed.review)
+      old_id = repo.reload!(package).review_id
+      next = change.("deep")
+      Observer.record_display_review(repo, [displayed], {:ok, %{"evidence_id" => old_id, "status" => "awaiting_reply"}})
+      assert is_nil(repo.get!(Observation, package.id).review)
+
+      snapshot = fn [^branch] -> %{branch => {:ok, pr(944, "head-a")}} end
+      read = fn id, _route -> {:ok, %{passed | "evidence_id" => id}} end
+      :ok = Observer.sweep(repo, snapshot: snapshot, review: read)
+      assert repo.reload!(next).status == "ready"
     end
 
     test "a manual sync records current review before the first observation", %{repo: repo} do

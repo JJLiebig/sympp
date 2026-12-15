@@ -49,6 +49,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Observer do
   alias SymphonyElixir.SymphonyPlusPlus.Planning.Repository, as: PlanningRepository
   alias SymphonyElixir.SymphonyPlusPlus.{Repo, RepoIdentity, ReviewStatus}
   alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.{Lifecycle, Qualification, ReviewAuthority, Stacking, WorkPackage}
+  alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorkPackageDispatch
   alias SymphonyElixir.SymphonyPlusPlus.WorkRequests.{BlockerObservations, Wakes, WorkRequest}
 
   @terminal_interval_ms 15_000
@@ -354,7 +355,9 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Observer do
       Enum.map(watched, fn item ->
         result = Map.get(github, item.package.id, {:error, :not_watched})
         fresh? = match?({:ok, %{}}, result) and usable?(item.package, item.attached, elem(result, 1))
-        Map.merge(item, %{github: result, github_failure: github_failure(result, read_at), fresh?: fresh?, pr: current_pr(item, result, item.observation && item.observation.pr, opts)})
+        pr = current_pr(item, result, item.observation && item.observation.pr, opts)
+        item = refresh_discovery(repo, item, pr)
+        Map.merge(item, %{github: result, github_failure: github_failure(result, read_at), fresh?: fresh?, pr: pr})
       end)
 
     to_read = for %{package: package} = item <- watched, reviewed?(package) and not pre_pr?(item), do: package
@@ -370,6 +373,17 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Observer do
 
     plan_observations(repo, watched, reviews, round, apply_signals)
   end
+
+  # Pre-PR display reads can publish findings during branch discovery. Start
+  # the review read with those findings without adopting another PR snapshot.
+  defp refresh_discovery(repo, %{observation: %Observation{pr_absent: true, observed_at: at}} = item, %{}) do
+    case repo.get(Observation, item.package.id) do
+      %Observation{observed_at: ^at} = current -> %{item | observation: current}
+      _changed -> item
+    end
+  end
+
+  defp refresh_discovery(_repo, item, _pr), do: item
 
   defp plan_observations(repo, watched, reviews, round, apply_signals) do
     {settled, waiting, read} = watched |> Enum.flat_map(&view/1) |> Stacking.prepare(round)
@@ -646,7 +660,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Observer do
       stacked_on: stored_stacking
     }
 
-    store(repo, package.id, observation, attrs, review)
+    store(repo, package, observation, attrs)
   end
 
   # What this sweep read of each watched package's current PR. A PR that
@@ -771,13 +785,13 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Observer do
   # change again and retries it.
   defp act(_repo, _item, nil, _changed?, _review, _stacked_on), do: :ok
 
-  defp act(repo, %{package: %WorkPackage{} = package, attached: attached}, %{} = pr, changed?, review, stacked_on) do
+  defp act(repo, %{package: %WorkPackage{} = package, attached: attached} = item, %{} = pr, changed?, review, stacked_on) do
     # Only a PR merged into the package's base delivers it.
     merged? = pr["merged"] == true and base_matches?(package, pr)
 
     with {:ok, payload} <- payload(pr),
          :ok <- if(merged?, do: check_attachment(repo, package.id, attached), else: :ok) do
-      work = fn -> record_and_qualify(repo, package, attached, payload, changed?, pr, review, stacked_on) end
+      work = fn -> record_and_qualify(repo, item, payload, changed?, pr, review, stacked_on) end
       if merged?, do: merge(repo, package, attached, payload, changed?), else: in_transaction(repo, package, work)
     else
       {:error, reason} -> retry(package, reason)
@@ -803,9 +817,12 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Observer do
 
   # Recording a new head and the qualification it causes commit together: the
   # candidate head is read before the new snapshot is recorded.
-  defp record_and_qualify(repo, package, attached, payload, changed?, pr, review, stacked_on) do
-    with :ok <- check_attachment(repo, package.id, attached),
+  defp record_and_qualify(repo, item, payload, changed?, pr, review, stacked_on) do
+    package = item.package
+
+    with :ok <- check_attachment(repo, package.id, item.attached),
          {:ok, current} <- fetch(repo, package),
+         :ok <- current_review(repo, current, package, item.observation),
          {:ok, candidate_head} <- Qualification.candidate_head(repo, current),
          :ok <- if(changed?, do: Qualification.record_pr(repo, Actor.observer(), current, payload), else: :ok),
          {:ok, decision} <- Qualification.decide(repo, current, facts(current, pr, review, stacked_on), candidate_head),
@@ -918,40 +935,35 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Observer do
     end
   end
 
-  defp store(repo, work_package_id, observation, attrs, review) do
-    changeset = Ecto.Changeset.change(observation || %Observation{work_package_id: work_package_id}, attrs)
-    changeset = finish_pre_pr_review(changeset, observation, attrs, review)
+  defp current_review(repo, current, package, observation) do
+    if WorkPackageDispatch.same_review?(current, package) and ReviewAuthority.current?(repo, package.id, observation),
+      do: :ok,
+      else: {:error, :review_changed}
+  end
+
+  # Qualification and publication are separate writes. Fence both, including
+  # first publication when there is no observation version to invalidate.
+  defp store(repo, package, observation, attrs) do
+    changeset = Ecto.Changeset.change(observation || %Observation{work_package_id: package.id}, attrs)
 
     if is_nil(observation) or changeset.changes != %{} do
-      now = DateTime.utc_now(:microsecond)
-      attrs = Map.merge(changeset.changes, %{observed_at: now, updated_at: now})
-      {count, _} = write_observation(repo, work_package_id, observation, attrs)
-      if count > 0, do: DashboardPubSub.broadcast_changed()
+      publish = fn -> write_observation(repo, package, observation, changeset) end
+      if match?({:ok, _}, repo.transact(publish, mode: :immediate)), do: DashboardPubSub.broadcast_changed()
     end
 
     :ok
   end
 
-  defp write_observation(repo, id, nil, attrs) do
-    attrs = Map.merge(attrs, %{work_package_id: id, inserted_at: attrs.observed_at})
-    repo.insert_all(Observation, [attrs], on_conflict: :nothing, conflict_target: [:work_package_id])
+  defp write_observation(repo, package, observation, changeset) do
+    with %WorkPackage{} = current <- repo.get(WorkPackage, package.id),
+         :ok <- current_review(repo, current, package, observation) do
+      changeset
+      |> Ecto.Changeset.put_change(:observed_at, DateTime.utc_now(:microsecond))
+      |> repo.insert_or_update()
+    else
+      _changed -> {:error, :review_changed}
+    end
   end
-
-  # A manual sync can publish authoritative evidence while a sweep is still
-  # waiting for other providers. Display reads change only updated_at.
-  defp write_observation(repo, id, %Observation{observed_at: observed_at}, attrs) do
-    query = from(current in Observation, where: current.work_package_id == ^id and current.observed_at == ^observed_at)
-    repo.update_all(query, set: Map.to_list(attrs))
-  end
-
-  # A display refresh may have changed review fields since the sweep read the
-  # row. Closing its pre-PR window publishes the sweep's current review facts.
-  defp finish_pre_pr_review(changeset, %Observation{pr_absent: true}, %{pr_absent: false} = attrs, review) do
-    changeset = Ecto.Changeset.force_change(changeset, :stale, attrs.stale)
-    if review == :unknown, do: changeset, else: Ecto.Changeset.force_change(changeset, :review, attrs.review)
-  end
-
-  defp finish_pre_pr_review(changeset, _observation, _attrs, _review), do: changeset
 
   defp repository(%WorkPackage{repo: repo} = package) do
     [repo, RepoIdentity.local_git_origin_remote(repo), RepoIdentity.local_git_origin_remote(package.worktree_path)]

@@ -216,7 +216,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewAuthority do
   # An old observation must not block recovery of the newly reserved cycle.
   defp clear_previous_review(repo, id) do
     now = DateTime.utc_now(:microsecond)
-    query = from(o in Observation, where: o.work_package_id == ^id and not is_nil(o.review))
+    query = from(o in Observation, where: o.work_package_id == ^id)
     repo.update_all(query, set: [review: nil, observed_at: now, updated_at: now])
     :ok
   end
