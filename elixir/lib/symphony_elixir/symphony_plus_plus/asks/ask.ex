@@ -20,6 +20,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Asks.Ask do
     field(:card_id, :string)
     field(:question, :string)
     field(:decision_prompt, :map)
+    field(:scope_base, :binary)
     field(:state, :string)
     field(:asked_by_terminal, :string)
     field(:asked_by_address, :string)

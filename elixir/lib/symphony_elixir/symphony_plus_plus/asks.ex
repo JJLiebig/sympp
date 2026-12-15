@@ -26,8 +26,9 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Asks do
     Ownership
   }
 
-  alias SymphonyElixir.SymphonyPlusPlus.Asks.Ask
+  alias SymphonyElixir.SymphonyPlusPlus.Asks.{Ask, ScopeChange}
   alias SymphonyElixir.SymphonyPlusPlus.Cards.Card
+  alias SymphonyElixir.SymphonyPlusPlus.MCP.WorkPackageLaunch
   alias SymphonyElixir.SymphonyPlusPlus.Ownership.{Terminal, WorkedOn}
   alias SymphonyElixir.SymphonyPlusPlus.Planning.Redactor
   alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorkPackage
@@ -46,28 +47,29 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Asks do
     with {:ok, question} <- text(attrs["question"], :invalid_question),
          {:ok, prompt} <- decision_prompt(attrs["decision_prompt"]) do
       repo
-      |> transact(fn -> insert(repo, terminal, attrs["work_request_id"], attrs["work_package_id"], question, prompt) end)
+      |> transact(fn -> insert(repo, new_ask(terminal, question, prompt), attrs["work_request_id"], attrs["work_package_id"], attrs["scope_change"]) end)
       |> DashboardPubSub.broadcast_changed_on_success()
     end
   end
 
   def open(_repo, %Terminal{}, _attrs), do: {:error, :chief_only}
 
-  defp insert(repo, terminal, nil, nil, question, prompt) do
-    case Cards.open_card(repo, terminal.key) do
-      %Card{id: card_id} -> {:ok, repo.insert!(%{new_ask(terminal, question, prompt) | card_id: card_id})}
+  defp insert(repo, ask, nil, nil, nil) do
+    case Cards.open_card(repo, ask.asked_by_terminal) do
+      %Card{id: card_id} -> {:ok, repo.insert!(%{ask | card_id: card_id})}
       nil -> {:error, :no_open_card}
     end
   end
 
-  defp insert(_repo, _terminal, nil, _work_package_id, _question, _prompt), do: {:error, :missing_work_request_id}
+  defp insert(_repo, _ask, nil, _work_package_id, _proposal), do: {:error, :missing_work_request_id}
 
-  defp insert(repo, terminal, work_request_id, work_package_id, question, prompt) do
+  defp insert(repo, ask, work_request_id, work_package_id, proposal) do
     with {:ok, %WorkRequest{} = work_request} <- fetch(repo, WorkRequest, work_request_id),
          :ok <- Phase.require_writable(work_request),
          :ok <- require_not_completed(work_request),
-         :ok <- require_open_package(repo, work_request.id, work_package_id) do
-      {:ok, repo.insert!(%{new_ask(terminal, question, prompt) | work_request_id: work_request.id, work_package_id: work_package_id})}
+         :ok <- require_open_package(repo, work_request.id, work_package_id),
+         {:ok, ask} <- ScopeChange.prepare(ask, work_request, proposal) do
+      {:ok, repo.insert!(%{ask | work_request_id: work_request.id, work_package_id: work_package_id})}
     end
   end
 
@@ -168,14 +170,20 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Asks do
     |> transact(fn ->
       with {:ok, ask} <- fetch_open(repo, ask_id),
            {:ok, answer} <- HumanDecisionPrompt.answer_text_result(ask.decision_prompt, params),
-           {:ok, answer} <- text(answer, :missing_answer) do
-        close(repo, ask, "answered", answer, "operator", undelivered_reason: "delivering")
+           {:ok, answer} <- text(answer, :missing_answer),
+           {:ok, changed?} <- ScopeChange.apply_choice(repo, ask, HumanDecisionPrompt.choice(params)),
+           {:ok, ask} <- close(repo, ask, "answered", answer, "operator", undelivered_reason: "delivering") do
+        {:ok, {ask, changed?}}
       end
     end)
     |> DashboardPubSub.broadcast_changed_on_success()
     |> case do
-      {:ok, ask} -> maybe_deliver(repo, ask, opts)
-      error -> error
+      {:ok, {ask, changed?}} ->
+        if changed?, do: WorkPackageLaunch.refresh_assignments(repo, ask.work_request_id, [%{"op" => "update_request"}])
+        maybe_deliver(repo, ask, opts)
+
+      error ->
+        error
     end
   end
 

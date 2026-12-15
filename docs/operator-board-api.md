@@ -208,7 +208,13 @@ A structured `decision_prompt` has `tl_dr`, `details`, 1–4 `options` with `id`
 `custom_redirect_label`. Render the persisted options. Submit
 `{"answer_choice":"<option id>","answer_note":"optional note"}`; a structured
 prompt does not accept `answer` alone. The custom choice `__custom_redirect__`
-requires a nonblank `answer_note`. Without a structured prompt, submit
+requires a nonblank `answer_note`. For a chief's scope proposal, choosing
+“Approve only this change” applies only the change shown in the option
+description and leaves the rest of the agreed plan unchanged. A proposal
+based on an earlier agreement returns HTTP 409 on approval. Notes and agent
+replies do not give approval, and independent work continues.
+
+Without a structured prompt, submit
 `{"answer":"the human's answer"}`. The backend resolves the ask with `operator`
 as the author, then submits a `<sympp>` message to the asking terminal. The
 message contains the ask ID, full question and answer, and the WorkRequest ID and

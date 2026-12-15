@@ -205,7 +205,8 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.ToolCatalog.InputSchemas do
         "work_request_id" => string_schema(),
         "work_package_id" => described_string_schema("Requires work_request_id. Withdrawn at package end."),
         "question" => string_schema(),
-        "decision_prompt" => decision_prompt_schema()
+        "decision_prompt" => decision_prompt_schema(),
+        "scope_change" => scope_change_schema()
       },
       ["question"]
     )
@@ -382,6 +383,18 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.ToolCatalog.InputSchemas do
 
   defp remove_dependency_op_schema do
     schema(%{"op" => %{"const" => "remove_dependency"}, "from" => nonblank_string_schema(), "to" => nonblank_string_schema()}, ["op", "from", "to"])
+  end
+
+  defp scope_change_schema do
+    fields = ~w(change example evidence consequence unaffected recommendation)
+
+    fields
+    |> Map.new(&{&1, nonblank_string_schema()})
+    |> schema(fields)
+    |> Map.put(
+      "description",
+      "Use scope_change only when the answer would change approved scope. Use decision_prompt for choices within it. Supply work_request_id, the exact amendment in change and what breaks without it in consequence."
+    )
   end
 
   defp decision_prompt_schema do

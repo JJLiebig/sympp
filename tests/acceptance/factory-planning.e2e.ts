@@ -3,7 +3,7 @@ import { execFile } from 'node:child_process';
 import { join, delimiter } from 'node:path';
 import { promisify } from 'node:util';
 import { readFile, stat, writeFile } from 'node:fs/promises';
-import { contract } from '../support/factory.js';
+import { contract, exportProposal } from '../support/factory.js';
 import { head, installReviewSuite, pr, prUrl, test } from '../support/delivery.js';
 import { git, repository, githubOrigin } from '../support/worktree-git.js';
 
@@ -104,6 +104,7 @@ test('plan edits are atomic, dispatch respects the effective graph and failed ha
     for (const item of context.selected_decisions) expect(current.split(item.decision)).toHaveLength(2);
     for (const text of ['Require exact timestamps.', 'Original outcome', 'Original constraint', 'private fixture value']) expect(current).not.toContain(text);
   }
+  const proposal = await chief.call('ask', { work_request_id: id, ...exportProposal });
   const siblingBefore = await stat(other.assignment_file, { bigint: true });
   await orchestrator.call('edit_plan', { ops: [{ op: 'update_package', work_package_id: client, expected_revision: 2, patch: { goal: 'Revised client scope' } }] });
   const revised = await readFile(recovered.assignment_file, 'utf8');
@@ -111,6 +112,19 @@ test('plan edits are atomic, dispatch respects the effective graph and failed ha
   expect(revised).not.toContain(secondary.goal);
   expect(revised).toContain(command);
   expect((await stat(other.assignment_file, { bigint: true })).ctimeNs).toBe(siblingBefore.ctimeNs);
+
+  // A pending choice leaves unrelated edits alone. Approval reaches current review briefs and later dispatch.
+  const approval = await orchestrator.operator(`/api/v1/sympp/operator/asks/${proposal.ask.id}/answer`, { answer_choice: 'approve_change' });
+  expect(approval.status).toBe(200);
+  const amendment = exportProposal.scope_change.change;
+  expect((await chief.readPackage(id, client)).approved_scope).toBe(`${scope}\n${amendment}`);
+  const [future] = await orchestrator.addPackages([{ ...secondary, branch_pattern: 'feat/export' }]);
+  const later = await orchestrator.call('dispatch_work_package', { ...args, work_package_id: future, target_repo_root: repo.checkout });
+  for (const file of [recovered.assignment_file, other.assignment_file, later.assignment_file]) {
+    const current = await readFile(file, 'utf8');
+    expect(current).toContain(scope);
+    expect(current).toContain(amendment);
+  }
 
   await orchestrator.call('edit_plan', { ops: [{ op: 'set_dependency', from: sibling, to: client, reason: 'client bindings', blocked_step: 'Integration' }] });
   await orchestrator.call('edit_plan', { ops: [{ op: 'update_package', work_package_id: client, expected_revision: 3, patch: { title: 'Updated client' } }] });

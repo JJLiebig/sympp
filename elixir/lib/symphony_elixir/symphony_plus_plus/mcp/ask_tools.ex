@@ -67,7 +67,10 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.AskTools do
       )
 
   defp error(tool, :missing_work_request_id),
-    do: {:error, -32_602, "Invalid params", %{"tool" => tool, "reason" => "missing_work_request_id", "next_action" => "Name the package's work_request_id."}}
+    do: {:error, -32_602, "Invalid params", %{"tool" => tool, "reason" => "missing_work_request_id", "next_action" => "Supply work_request_id for a package or scope change."}}
+
+  defp error(tool, :invalid_scope_change),
+    do: {:error, -32_602, "Invalid params", %{"tool" => tool, "reason" => "invalid_scope_change", "next_action" => "Omit decision_prompt and fill every scope_change field with non-sensitive text."}}
 
   defp error(tool, :decision_needs_work_request),
     do: {:error, -32_602, "Invalid params", %{"tool" => tool, "reason" => "decision_needs_work_request", "next_action" => "Resolve a card's ask without a decision."}}

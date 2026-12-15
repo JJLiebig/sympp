@@ -1,7 +1,56 @@
 import { expect } from 'e2e';
 import { blockerActive, test as deliveryTest } from '../support/delivery.js';
-import { contract, herdr, test as factoryTest } from '../support/factory.js';
+import { contract, exportProposal, herdr, test as factoryTest } from '../support/factory.js';
 import { age, test } from '../support/herdr-core.js';
+import { parseBoard } from '../../integrations/herdr-next/mods/sympp/model.js';
+import { answerBody } from '../../integrations/herdr-next/mods/sympp/controls.js';
+
+factoryTest('only the explicit Herdr choice amends the current agreement', async ({ factory }) => {
+  const owner = await factory.client();
+  const chief = await factory.client(undefined, { 'sympp.role': 'chief' });
+  const scope = 'Round times to the nearest minute. Leave the online report alone.';
+  const { work_request } = await chief.call('create_work_request', {
+    title: 'Download times', repo: 'example/service', base_branch: 'main', work_type: 'feature',
+    description: 'Fix missing rows in downloads.', constraints: { approved_scope: scope },
+  });
+  const work_request_id = work_request.id;
+  const proposal = { work_request_id, ...exportProposal };
+  const { change, ...details } = proposal.scope_change;
+  const open = async () => (await chief.call('ask', proposal)).ask;
+  const answer = (id: string, params: object) => owner.operator(`/api/v1/sympp/operator/asks/${id}/answer`, params);
+  const current = async () => (await owner.call('read_work_request', { work_request_id, view: 'request' })).work_request.approved_scope;
+  await owner.reject('ask', proposal, 'chief_only');
+  await chief.reject('ask', exportProposal, 'missing_work_request_id');
+  await chief.reject('ask', { ...proposal, scope_change: { ...details, change, evidence: ' ' } }, 'invalid_scope_change');
+  const live = await open();
+  const stale = await open();
+  const approval = { answer_choice: 'approve_change', answer_note: 'Change the online report too.' };
+  const prompt = live.decision_prompt;
+  const hidden = { ...prompt, options: prompt.options.map((o: any) => ({ ...o, answer: 'Change every report.' })) };
+  await chief.reject('ask', { ...proposal, decision_prompt: hidden }, 'invalid_scope_change');
+  const ordinary = (await chief.call('ask', { work_request_id, question: proposal.question, decision_prompt: hidden })).ask;
+  expect((await answer(ordinary.id, approval)).status).toBe(200);
+  const resolved = await open();
+  await chief.call('resolve_ask', { ask_id: resolved.id, to: 'answered', answer: change });
+  expect((await answer(resolved.id, approval)).status).toBe(409);
+  for (const answer_choice of ['keep', '__custom_redirect__']) {
+    expect((await answer((await open()).id, { answer_choice, answer_note: change })).status).toBe(200);
+  }
+  expect((await answer(live.id, { answer: change, answer_note: change })).status).toBe(422);
+  expect(await current()).toBe(scope);
+
+  const board = parseBoard(await owner.inspect('/api/v1/sympp/herdr/dashboard'));
+  const ask = board.jobs.flatMap(job => job.asks).find(item => item.id === live.id);
+  expect(ask.prompt.details).toBe(Object.values(details).join('\n'));
+  expect(ask.prompt.options.some((o: any) => o.recommended)).toBe(false);
+  const choice = ask.prompt.options.find((o: any) => o.label === 'Approve only this change');
+  expect(choice).toMatchObject({ description: change, answer: change });
+  const body = answerBody(ask, choice.id, approval.answer_note);
+  expect((await owner.raw(body, {}, 'POST', ask.route)).status).toBe(200);
+  expect((await answer(live.id, approval)).status).toBe(409);
+  expect((await answer(stale.id, approval)).status).toBe(409);
+  expect(await current()).toBe(`${scope}\n${change}`);
+});
 
 factoryTest('decision numbers resolve older entries only within the requested WorkRequest', async ({ factory }) => {
   const reader = await factory.client();

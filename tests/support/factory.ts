@@ -236,6 +236,18 @@ export class Client {
   }
 }
 
+export const exportProposal = {
+  question: 'Should downloads include time zones?',
+  scope_change: {
+    change: 'Include time zones in CSV downloads.',
+    example: 'A London reader sees a New York sale at 9 AM.',
+    evidence: 'The download shows 9 AM with no zone.',
+    consequence: 'Without the change the reader can mistake it for London time.',
+    unaffected: 'Rounding and the online report stay unchanged.',
+    recommendation: 'I recommend adding the zone to downloads.',
+  },
+};
+
 export function contract(title: string, patch: object = {}) {
   return {
     title, goal: `Deliver ${title}`, allowed_file_globs: ['src/**'],
