@@ -70,7 +70,8 @@ parts.
   `done: accepted <short-sha>` is sufficient review evidence for handoff.
 - Check findings against the current WorkRequest and WorkPackage in the
   assignment, applicable decisions and actual deployment. Fix demonstrated
-  contract failures. Reject other findings in one line, citing the decision and
+  contract failures. Honor `approved_scope` when present. Reject other findings,
+  including optional strictness, in one line, citing the decision and
   evidence for any contradiction. If evidence challenges the decision's premise,
   send it through your parent to the decision owner. A finding never authorizes a
   larger design.
