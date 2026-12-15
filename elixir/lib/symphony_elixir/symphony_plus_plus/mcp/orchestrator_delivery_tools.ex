@@ -23,6 +23,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorDeliveryTools do
     OrchestratorPRSync,
     Repository,
     ToolResult,
+    WorkPackageLaunch,
     WorkRequestPayloads,
     WorkRequestScope
   }
@@ -33,7 +34,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorDeliveryTools do
   alias SymphonyElixir.SymphonyPlusPlus.ProductTree
   alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.Lifecycle
   alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.Repository, as: WorkPackageRepository
-  alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewAuthority
+  alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.{ReviewAuthority, ReviewHandoff}
   alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorkPackage
   alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorkPackageDelivery
   alias SymphonyElixir.SymphonyPlusPlus.WorkRequests.DeliveryCloseout
@@ -51,7 +52,9 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorDeliveryTools do
   def call("approve_review" = tool, %Config{} = config, %Terminal{} = terminal, arguments) do
     case ReviewAuthority.approve(config.repo, terminal, arguments) do
       {:ok, receipt} ->
-        {:ok, ToolResult.receipt_result(receipt)}
+        package = config.repo.get!(WorkPackage, arguments["work_package_id"])
+        refreshed = WorkPackageLaunch.refresh_assignments(config.repo, package.work_request_id, [arguments])
+        {:ok, ToolResult.receipt_result(Map.merge(receipt, Map.take(refreshed, ["assignment_refresh_failed"])))}
 
       {:error, reason} when reason in [:chief_only, :review_owner_required] ->
         {:error, -32_003, "Forbidden", %{"tool" => tool, "reason" => Atom.to_string(reason)}}
@@ -87,9 +90,9 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorDeliveryTools do
          {:ok, outcome} <- close_outcome(arguments),
          {:ok, attrs} <- close_attrs(arguments, work_package_id, outcome, terminal),
          {:ok, work_request_id} <- work_request_id_argument(config.repo, arguments),
-         {:ok, work_request, _work_package} <- WorkRequestScope.work_package_scope(config.repo, work_request_id, work_package_id),
+         {:ok, work_request, package} <- WorkRequestScope.work_package_scope(config.repo, work_request_id, work_package_id),
          :ok <- require_successor_in_work_request(config.repo, work_request, attrs),
-         {:ok, delivery} <- close(config.repo, work_request_id, work_package_id, attrs, terminal),
+         {:ok, delivery} <- close(config.repo, package, attrs, terminal, arguments["replacement"]),
          {:ok, work_package} <- WorkPackageRepository.get(config.repo, work_package_id) do
       {:ok,
        ToolResult.tool_result(%{
@@ -106,10 +109,14 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorDeliveryTools do
 
   # A repeat by a chief or the owner returns the recorded ending, identified
   # by its outcome and evidence.
-  defp close(repo, work_request_id, work_package_id, attrs, terminal) do
+  defp close(repo, %WorkPackage{id: work_package_id} = package, attrs, terminal, replacement) do
     case recorded_same_close(repo, work_package_id, attrs) do
-      {:ok, existing} -> {:ok, existing}
-      :none -> record_close(repo, work_request_id, work_package_id, attrs, terminal)
+      {:ok, existing} ->
+        {:ok, existing}
+
+      :none ->
+        check = ReviewHandoff.prepare(repo, package, attrs)
+        record_close(repo, package.work_request_id, work_package_id, attrs, {terminal, check, replacement})
     end
   end
 
@@ -151,9 +158,11 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorDeliveryTools do
     end
   end
 
-  defp closeout(repo, work_request_id, work_package_id, attrs, terminal) do
+  defp closeout(repo, work_request_id, work_package_id, attrs, {terminal, check, replacement}) do
     mutate_product_tree(repo, work_request_id, "close_work_package", terminal_name(terminal), fn ->
-      DeliveryCloseout.record_in_transaction(repo, work_request_id, work_package_id, attrs)
+      with :ok <- ReviewHandoff.record(repo, check, Map.put(attrs, "replacement", replacement)) do
+        DeliveryCloseout.record_in_transaction(repo, work_request_id, work_package_id, attrs)
+      end
     end)
   end
 
@@ -327,6 +336,17 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorDeliveryTools do
   end
 
   defp product_tree_revision_reason("close_work_package"), do: "WorkPackage closed through MCP."
+
+  defp close_error(:review_changed), do: close_refused("review_changed", "unknown", "superseded", "Refresh the original review with sync_pr and retry.")
+
+  defp close_error(:review_in_progress),
+    do:
+      close_refused(
+        "review_in_progress",
+        "in_review",
+        "superseded",
+        "Keep the original package, branch and review. Attach a replacement PR with sync_pr. For a planned split or redesign supply replacement.kind, change and cases."
+      )
 
   defp close_error(%Ecto.Changeset{} = changeset),
     do: changeset_invalid_params_error("close_work_package", "invalid_work_package_delivery", changeset)

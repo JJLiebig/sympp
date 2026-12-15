@@ -61,8 +61,9 @@ Name a package here, a PR as `owner/repo#number`, another WorkRequest, or an ope
   You can approve wording that preserves the decision without asking again.
   Name the rule and where it belongs under the repo's conventions. Keep temporary
   choices and questions about permanence on the WorkRequest.
-- Only a chief can grant one EXCEPTION after CONTINUE. Name the one necessary
-  blocking fix in `approve_review(work_package_id, decision: "EXCEPTION", reason)`.
+- Only a chief can grant one corrective revision after CONTINUE, within scope.
+  In `approve_review(work_package_id, decision: "EXCEPTION", approved_outcome, consequence, reason)`
+  name the approved outcome or safeguard, a reachable failure and effect, and the fix.
   Send the returned receipt to the owning orchestrator verbatim.
   Otherwise split or redesign.
 - Never override explicit user constraints, bypass security or CI, or set new

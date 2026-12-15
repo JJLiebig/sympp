@@ -33,7 +33,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.Qualification do
   alias SymphonyElixir.SymphonyPlusPlus.Planning.Repository, as: PlanningRepository
   alias SymphonyElixir.SymphonyPlusPlus.ProductTree.ExecutionGraph
   alias SymphonyElixir.SymphonyPlusPlus.ReviewStatus
-  alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.{Lifecycle, WorkPackage}
+  alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.{Lifecycle, ReviewHandoff, WorkPackage}
 
   @type review :: :done | :none | :pending | :unknown
   @type review_result :: Observation.review_result()
@@ -185,6 +185,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.Qualification do
         |> Map.put(:ci_override?, ci_override?(package, pr_facts.head_sha))
 
       gates = state |> OperationalProjection.readiness_failure_reasons() |> Enum.map(& &1["gate"])
+      facts = if ReviewHandoff.check(repo, package, package.review_mode) == :ok, do: facts, else: %{facts | review: :pending}
       moved? = is_binary(candidate_head) and candidate_head != pr_facts.head_sha
       {:ok, decision(package, facts, gates, moved?)}
     end

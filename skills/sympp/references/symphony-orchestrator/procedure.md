@@ -211,22 +211,21 @@ Run caller commands with the installed Review Suite on the worker's recorded mac
 (choose one disposition). Accept returns it to the worker for a fix. Reject
 closes it and review advances when ready. Reopen only on new evidence.
 
-Keep substantially unchanged work on the same WorkPackage, branch, PR and
-review. Use Review Suite’s linked recovery when needed. A new PR or reassignment
-alone never qualifies as a split or resets counted fixes or decisions.
+Keep the same work on its original package, branch, worktree and review.
+Use `sync_pr` there for a replacement PR. Use linked recovery when needed.
+Only for a split or redesign, supersede into a planned package with
+`replacement` naming the `kind` (split or redesign), `change` (independent
+deliverable or new approach) and `cases` (open findings and their disposition).
 
-Follow the emitted Action at the fast-mode cap; escalate to normal if real
-issues remain. At a convergence pause, challenge whether the change is needed.
-If you can name the requirement and why continuing beats a split or redesign,
-as owner call `approve_review(work_package_id, decision: "CONTINUE", reason)`,
-then run `review.py --id <returned review> --convergence-decision continue` on
-the worker’s machine. Otherwise split or redesign. One further blocking fix
-requires a chief’s EXCEPTION. On the worker’s machine, pass the chief’s receipt
-values unchanged to `review.py --id <receipt.review> --convergence-decision exception --reason "<receipt.reason>"`.
-Quote for the shell so the reason stays exact. Once the chief’s extra fix is spent,
-another blocker requires a split or redesign. Start a fresh review only for
-an independently deliverable slice or a redesign. For a redesign, name what
-changes and why. Keep all review and CI gates.
+At a pause, read the package with `read_work_request` (view `package`).
+Test the simplest fix against the approved outcome or safeguard. Drop optional
+strictness. The owning orchestrator may call `approve_review` once per package with
+`work_package_id`, `decision: "CONTINUE"`, `approved_outcome`, `consequence`
+(reachable failure and effect) and `reason` (name the fix).
+Run `review.py --id <returned review> --convergence-decision continue` on the
+worker’s machine. Only a chief can allow one more corrective revision.
+Pass the exact receipt to `review.py --id <receipt.review> --convergence-decision exception --reason "<receipt.reason>"`.
+Then split or redesign if still blocked. Neither CONTINUE nor EXCEPTION changes scope.
 Settle technical questions yourself. Take material design changes outside the
 contract or authority conflicts to the chief before approving work.
 

@@ -242,7 +242,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorWorkRequestTools do
      %{
        "tool" => "dispatch_work_package",
        "reason" => "review_in_progress",
-       "next_action" => "Reuse the current review mode and machine. Check the live review and resolve any pause before upgrading with --restart-mode."
+       "next_action" => "Keep the original package, mode and machine. Use sync_pr for a replacement PR. Dispatch a split or redesign with review enabled."
      }}
   end
 

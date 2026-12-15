@@ -114,9 +114,11 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.ToolCatalog.InputSchemas do
       %{
         "work_package_id" => string_schema(),
         "decision" => string_enum_schema(~w(CONTINUE EXCEPTION)),
-        "reason" => described_string_schema("CONTINUE: which requirement needs the change and why continue? EXCEPTION: name the one blocking fix.")
+        "approved_outcome" => described_string_schema("Which approved outcome or existing safeguard is at risk?"),
+        "consequence" => described_string_schema("What reachable case fails and with what effect?"),
+        "reason" => described_string_schema("Why one more corrective revision is needed within scope.")
       },
-      ~w(work_package_id decision reason)
+      ~w(work_package_id decision reason approved_outcome consequence)
     )
   end
 
@@ -143,6 +145,15 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.ToolCatalog.InputSchemas do
         "outcome" => string_enum_schema(WorkPackageDelivery.close_outcomes()),
         "evidence" => markdown_string_schema("How the work was delivered without a factory-tracked PR. Required for completed_no_pr."),
         "successor_work_package_id" => described_string_schema("The package that replaces this one. Required for superseded."),
+        "replacement" =>
+          schema(
+            %{
+              "kind" => string_enum_schema(~w(split redesign)),
+              "change" => described_string_schema("Independent deliverable or changed approach after review."),
+              "cases" => described_string_schema("Outstanding cases and how the successor handles them.")
+            },
+            ~w(kind change cases)
+          ),
         "rationale" => markdown_string_schema("Why it was superseded or abandoned. Required for both."),
         "idempotency_key" => described_string_schema("Optional key for a deliberate replay; defaults to the package and outcome.")
       },

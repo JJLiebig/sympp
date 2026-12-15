@@ -267,6 +267,9 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkPackageLaunch do
     brief = "Read the current WorkRequest and WorkPackage in #{file} before reviewing the diff."
 
     """
+    - Reviewers: check the simplest change against approved outcomes, tolerances and safeguards.
+      Verify each extra blocker and review decision against a reachable failure and its effect.
+      Check any split or redesign against the earlier cases. Drop optional strictness.
     - Review with Review Suite (`review.py` from the installed review-suite skill) under the id sympp
       minted for this package:
 

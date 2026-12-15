@@ -22,7 +22,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorkPackageDispatch do
   alias SymphonyElixir.SymphonyPlusPlus.Planning.Repository, as: PlanningRepository
   alias SymphonyElixir.SymphonyPlusPlus.ProductTree.ExecutionGraph
   alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.Lifecycle
-  alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewAuthority
+  alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.{ReviewAuthority, ReviewHandoff}
   alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorkPackage
   alias SymphonyElixir.SymphonyPlusPlus.WorkRequests.Phase
   alias SymphonyElixir.SymphonyPlusPlus.WorkRequests.Repository
@@ -44,6 +44,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorkPackageDispatch do
       when is_atom(repo) and is_binary(work_request_id) and is_binary(work_package_id) and is_list(opts) do
     # Resolve the current cycle before taking a database write lock.
     with {:ok, package} <- Repository.get_work_package(repo, work_request_id, work_package_id),
+         :ok <- ReviewHandoff.before_dispatch(repo, package),
          :ok <- ReviewAuthority.replay(repo, package, opts[:review_mode], opts[:launch_machine] || package.launch_machine) do
       MCPRepository.write(repo, fn -> dispatch_transaction(repo, work_request_id, work_package_id, Keyword.put(opts, :checked, package)) end)
       |> DashboardPubSub.broadcast_changed_on_success()
@@ -56,6 +57,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorkPackageDispatch do
     with {:ok, %WorkRequest{} = work_request} <- Repository.get(repo, work_request_id),
          :ok <- Phase.require_writable(work_request),
          {:ok, %WorkPackage{} = work_package} <- Repository.get_work_package(repo, work_request_id, work_package_id),
+         :ok <- ReviewHandoff.check(repo, work_package, review_mode),
          :ok <- ReviewAuthority.require_current(repo, work_package, opts[:checked], opts),
          {:ok, dispatched, replay?} <- dispatch_package(repo, work_request, work_package, review_mode, opts) do
       {:ok, %{work_request: work_request, work_package: dispatched, replay?: replay?}}
@@ -127,6 +129,8 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorkPackageDispatch do
 
       {:ok,
        context
+       |> Map.put("review_handoffs", ReviewHandoff.history(repo, work_package.id))
+       |> Map.put("review_decisions", ReviewAuthority.evidence(repo, work_package.id))
        |> Map.put("artifacts", Enum.map(artifacts, &WorkerContext.artifact_payload/1))
        |> Map.put("work_package", work_package_payload)
        |> Map.update!("parent_work_request", &omit_empty/1)
