@@ -172,6 +172,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.PlanEdit do
          :ok <- require_mutable(work_package),
          :ok <- require_complete_contract(effective_contract(work_package, patch)),
          {:ok, updated} <- update_work_package(context, work_package, expected_revision, patch),
+         :ok <- ReviewHandoff.preserve(context.repo, work_package, updated),
          :ok <- ReviewHandoff.check(context.repo, updated, updated.review_mode) do
       {:ok, context, %{"op" => "update_package", "work_package_id" => updated.id, "revision" => updated.contract_revision}}
     end

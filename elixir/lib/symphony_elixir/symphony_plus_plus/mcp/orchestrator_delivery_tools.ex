@@ -140,7 +140,8 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorDeliveryTools do
         :ok = DeliveryCloseout.cleanup_after_commit(repo, cleanup_work_package, delivery, closeout_context)
         {:ok, delivery}
 
-      {:error, reason} = error when reason == :database_busy or elem(reason, 0) == :delivery_outcome_conflict ->
+      {:error, reason} = error
+      when reason in [:database_busy, :review_changed] or elem(reason, 0) == :delivery_outcome_conflict ->
         case recorded_same_close(repo, work_package_id, attrs) do
           {:ok, existing} ->
             {:ok, existing}

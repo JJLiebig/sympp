@@ -241,6 +241,9 @@ test('a review continuation belongs to the owner and only a chief can grant a fi
   expect(await overview()).toMatchObject({ next_action: 'merge_pr', next_actor: owner.address });
   await linked({ ...passed, convergence: { ...used, decisions: [first, { ...last, head: head('d') }] } });
   expect((await sync(owner, wp, 117, head('c'))).work_package.status).toBe('dispatched');
+  await owner.call('close_work_package', { work_package_id: wp, outcome: 'abandoned', rationale: 'Stop the current attempt.' });
+  await review.cycles({});
+  await owner.reject('dispatch_work_package', { work_package_id: copy, review_mode: 'fast' }, 'review_in_progress');
 });
 
 test('only the owner can confirm a consumed continuation and a later exception still needs a chief', async ({ watched: { factory, provider } }) => {
@@ -840,6 +843,8 @@ test('pending findings survive a split and only a fresh review can qualify the n
   await review.answer({}, 1);
   await owner.reject('dispatch_work_package', { work_package_id: copy, review_mode: 'fast' }, 'review_in_progress');
   await review.answer(pending);
+  provider.set(124, pr(124, head('d')));
+  expect((await sync(owner, early, 124, head('d'))).work_package.status).toBe('dispatched');
   expect(await readFile(started.assignment_file, 'utf8')).toContain(tolerance);
   await owner.reject('dispatch_work_package', { work_package_id: copy, review_mode: 'fast' }, 'review_in_progress');
   await owner.reject('dispatch_work_package', { work_package_id: original, review_mode: 'none' }, 'review_in_progress');
@@ -854,14 +859,14 @@ test('pending findings survive a split and only a fresh review can qualify the n
   await owner.call('approve_review', { work_package_id: original, decision: 'CONTINUE', reason: 'Check ownership before importing.',
     approved_outcome: ownership, consequence });
   expect(await readFile(started.assignment_file, 'utf8')).toContain(consequence);
-  provider.set(124, pr(124, head('d')));
-  expect((await sync(owner, early, 124, head('d'))).work_package.status).toBe('dispatched');
+  await owner.call('edit_plan', { ops: [{ op: 'update_package', work_package_id: original, expected_revision: 1,
+    patch: { goal: 'Import recordings with access checks', acceptance_criteria: [ownership, tolerance, 'Explain refusals.'] } }] });
   const replacement = { kind: 'split', change: 'Ship the authorization check independently.', cases: 'Reject another owner’s live recording before import.' };
   const [renamed] = await owner.addPackages([contract('Rephrased import', {
     goal: 'Ingest permitted recordings', acceptance_criteria: [ownership, tolerance, 'Include a progress message.'],
   })]);
   await owner.reject('close_work_package', { ...supersede, successor_work_package_id: renamed, replacement }, 'review_in_progress');
-  await owner.call('close_work_package', { ...supersede, replacement });
+  await Promise.all([1, 2].map(() => owner.call('close_work_package', { ...supersede, replacement })));
   await review.cycles({});
   await owner.reject('dispatch_work_package', { work_package_id: copy, review_mode: 'fast' }, 'review_in_progress');
   await owner.reject('edit_plan', { ops: [{ op: 'update_package', work_package_id: slice, expected_revision: 1,

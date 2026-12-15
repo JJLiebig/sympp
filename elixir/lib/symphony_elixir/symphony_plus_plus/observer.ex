@@ -49,6 +49,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Observer do
   alias SymphonyElixir.SymphonyPlusPlus.Planning.Repository, as: PlanningRepository
   alias SymphonyElixir.SymphonyPlusPlus.{Repo, RepoIdentity, ReviewStatus}
   alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.{Lifecycle, Qualification, ReviewAuthority, Stacking, WorkPackage}
+  alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewHandoff
   alias SymphonyElixir.SymphonyPlusPlus.WorkRequests.{BlockerObservations, Wakes, WorkRequest}
 
   @terminal_interval_ms 15_000
@@ -777,7 +778,9 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Observer do
 
     with {:ok, payload} <- payload(pr),
          :ok <- if(merged?, do: check_attachment(repo, package.id, attached), else: :ok) do
-      work = fn -> record_and_qualify(repo, package, attached, payload, changed?, pr, review, stacked_on) end
+      facts = facts(package, pr, review, stacked_on)
+      facts = if merged? or ReviewHandoff.check_live(repo, package) == :ok, do: facts, else: %{facts | review: :pending}
+      work = fn -> record_and_qualify(repo, package, attached, payload, changed?, pr, facts) end
       if merged?, do: merge(repo, package, attached, payload, changed?), else: in_transaction(repo, package, work)
     else
       {:error, reason} -> retry(package, reason)
@@ -803,12 +806,12 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Observer do
 
   # Recording a new head and the qualification it causes commit together: the
   # candidate head is read before the new snapshot is recorded.
-  defp record_and_qualify(repo, package, attached, payload, changed?, pr, review, stacked_on) do
+  defp record_and_qualify(repo, package, attached, payload, changed?, pr, facts) do
     with :ok <- check_attachment(repo, package.id, attached),
          {:ok, current} <- fetch(repo, package),
          {:ok, candidate_head} <- Qualification.candidate_head(repo, current),
          :ok <- if(changed?, do: Qualification.record_pr(repo, Actor.observer(), current, payload), else: :ok),
-         {:ok, decision} <- Qualification.decide(repo, current, facts(current, pr, review, stacked_on), candidate_head),
+         {:ok, decision} <- Qualification.decide(repo, current, facts, candidate_head),
          {:ok, updated} <- Qualification.apply_decision(repo, Actor.observer(), current, decision, pr["head_sha"]) do
       {:ok, changed? or updated.status != current.status}
     end
