@@ -20,10 +20,10 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewAuthority do
 
     with %WorkPackage{} = package <- repo.get(WorkPackage, id),
          :ok <- authorize(repo, package, terminal, decision),
-         {:ok, review} <- Qualification.read_review(repo, package),
+         {_, _, {:ok, review}} = check <- read(repo, package),
          {:ok, expected, receipt} <- approval(review, decision, reason) do
       evidence = args |> Map.take(~w(approved_outcome consequence)) |> Map.put("reason", reason) |> Redactor.redact_output()
-      persist(repo, package, terminal, expected, receipt, evidence)
+      persist(repo, check, terminal, expected, receipt, evidence)
     else
       {:error, reason} -> {:error, reason}
       _unavailable -> {:error, :review_changed}
@@ -46,14 +46,17 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewAuthority do
 
   defp approval(_review, _decision, _reason), do: :unavailable
 
-  defp persist(repo, package, terminal, expected, receipt, evidence) do
+  defp persist(repo, {package, before_read, result}, terminal, expected, receipt, evidence) do
     repo.transaction(
       fn ->
         with ^package <- repo.get(WorkPackage, package.id),
              true <- Lifecycle.in_flight?(package),
              :ok <- authorize(repo, package, terminal, receipt["decision"]),
-             {:ok, result} <- record(repo, package.id, terminal, expected, receipt, evidence) do
-          {package, result}
+             true <- current?(repo, package.id, before_read),
+             false <- regressed?(Observation.last_review(before_read), result),
+             {:ok, approval} <- record(repo, package.id, terminal, expected, receipt, evidence),
+             :ok <- remember(repo, package.id, before_read, result, :ok) do
+          {package, approval}
         else
           {:error, error} -> repo.rollback(error)
           _changed -> repo.rollback(:review_changed)
@@ -165,20 +168,20 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewAuthority do
       else: fields
   end
 
-  @type replay_check :: {WorkPackage.t(), Observation.t() | nil, Observation.review_result()}
+  @type review_check :: {WorkPackage.t(), Observation.t() | nil, Observation.review_result()}
 
   @doc "Capture the evidence before reading the provider outside the ledger lock."
-  @spec read_for_replay(module(), WorkPackage.t()) :: replay_check()
-  def read_for_replay(_repo, %WorkPackage{review_id: nil} = package), do: {package, nil, :none}
-  def read_for_replay(_repo, %WorkPackage{status: "ended"} = package), do: {package, nil, :none}
+  @spec read(module(), WorkPackage.t()) :: review_check()
+  def read(_repo, %WorkPackage{review_id: nil} = package), do: {package, nil, :none}
+  def read(_repo, %WorkPackage{status: "ended"} = package), do: {package, nil, :none}
 
-  def read_for_replay(repo, package) do
+  def read(repo, package) do
     observation = repo.get(Observation, package.id)
     {package, observation, Qualification.read_review(repo, package)}
   end
 
   @doc "Never replace evidence recorded while the provider read was in flight."
-  @spec require_current(module(), WorkPackage.t(), replay_check(), keyword()) ::
+  @spec require_current(module(), WorkPackage.t(), review_check(), keyword()) ::
           :ok | {:ok, :review_in_progress} | {:error, term()}
   def require_current(repo, package, {checked, before_read, result}, opts) do
     machine = opts[:launch_machine] || package.launch_machine
@@ -187,10 +190,13 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewAuthority do
     cond do
       not WorkPackageDispatch.same_review?(package, checked) -> {:error, :review_in_progress}
       result == :none -> :ok
-      version(before_read) != version(repo.get(Observation, package.id)) -> {:error, :review_in_progress}
+      not current?(repo, package.id, before_read) -> {:error, :review_in_progress}
       true -> replay(repo, package.id, before_read, result, replacing)
     end
   end
+
+  @spec current?(module(), String.t(), Observation.t() | nil) :: boolean()
+  def current?(repo, id, before_read), do: version(before_read) == version(repo.get(Observation, id))
 
   defp version(observation), do: observation && observation.updated_at
 
@@ -261,6 +267,10 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewAuthority do
 
   defp restarted?(%{"evidence_id" => id, "started_at" => start} = previous, %{"evidence_id" => id} = review),
     do: not unused_snapshot?(previous) and review["started_at"] != start
+
+  # A replacement must still link through the previously observed cycle.
+  defp restarted?(%{"evidence_id" => prior} = previous, %{"evidence_id" => current} = review) when prior != current,
+    do: not unused_snapshot?(previous) and prior not in Map.get(review, "predecessors", [])
 
   defp restarted?(_previous, _review), do: false
 

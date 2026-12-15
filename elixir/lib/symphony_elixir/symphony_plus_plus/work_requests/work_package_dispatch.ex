@@ -44,7 +44,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorkPackageDispatch do
       when is_atom(repo) and is_binary(work_request_id) and is_binary(work_package_id) and is_list(opts) do
     # Resolve the current cycle before taking a database write lock.
     with {:ok, package} <- Repository.get_work_package(repo, work_request_id, work_package_id) do
-      opts = Keyword.put(opts, :checked, ReviewAuthority.read_for_replay(repo, package))
+      opts = Keyword.put(opts, :checked, ReviewAuthority.read(repo, package))
 
       MCPRepository.write(repo, fn -> dispatch_transaction(repo, work_request_id, work_package_id, opts) end)
       |> DashboardPubSub.broadcast_changed_on_success()

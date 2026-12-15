@@ -100,11 +100,11 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorPRSync do
   defp require_overridable(_override, _failing?), do: :ok
 
   defp persist(repo, actor, work_package, payload, pr_facts, override) do
-    {review_result, pr_facts} = Map.pop!(pr_facts, :review_result)
+    {check, pr_facts} = Map.pop!(pr_facts, :review_check)
 
     Repository.write(repo, fn ->
       with {:ok, current} <- WorkPackageRepository.get(repo, work_package.id),
-           :ok <- require_current_dispatch(current, work_package, review_result),
+           {:ok, review_result} <- require_current_dispatch(repo, current, check),
            :ok <- require_handoff(repo, current, payload),
            review_result = ReviewAuthority.verify(repo, current.id, review_result),
            pr_facts = put_review(pr_facts, review_result),
@@ -114,7 +114,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorPRSync do
            pr_facts = put_no_ci(repo, pr_facts, payload),
            {:ok, decision} <- decide(repo, current, pr_facts, candidate_head, payload),
            {:ok, updated} <- Qualification.apply_decision(repo, actor, current, decision, payload["head_sha"]) do
-        {:ok, result(updated, payload, decision, pr_facts)}
+        {:ok, result(updated, payload, decision, pr_facts, review_action(review_result))}
       end
     end)
     |> DashboardPubSub.broadcast_changed_on_success()
@@ -133,12 +133,12 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorPRSync do
       else: Qualification.decide(repo, current, pr_facts, candidate_head)
   end
 
-  defp result(updated, payload, decision, pr_facts) do
+  defp result(updated, payload, decision, pr_facts, review_action) do
     result = %{status: updated.status, head_sha: payload["head_sha"], readiness_reasons: Qualification.decision_reasons(decision)}
 
     cond do
-      pr_facts.review_action == "approve_review" -> Map.put(result, :next_action, "Owner: confirm the consumed CONTINUE with approve_review, then sync_pr.")
-      pr_facts.review_action == "split_or_redesign" -> Map.put(result, :next_action, "Unauthorized review decision. Split or redesign.")
+      review_action == "approve_review" -> Map.put(result, :next_action, "Owner: confirm the consumed CONTINUE with approve_review, then sync_pr.")
+      review_action == "split_or_redesign" -> Map.put(result, :next_action, "Unauthorized review decision. Split or redesign.")
       match?([_ | _], pr_facts.stacked_on) -> Map.put(result, :next_action, Stacking.next_action(pr_facts.stacked_on))
       pr_facts.review == :unknown -> Map.put(result, :next_action, "review state unknown: check #{review_machine(updated)}")
       waits_for_ci?(result.readiness_reasons, pr_facts) -> Map.put(result, :next_action, @ci_wait_next_action)
@@ -157,13 +157,13 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorPRSync do
   defp pr_facts(repo, work_package, metadata, payload) do
     merged? = PullRequestProgress.merged?(payload)
     pr_state = metadata |> Map.get("state") |> normalize_state()
-    review_result = if merged?, do: :deferred, else: Qualification.read_review(repo, work_package)
+    check = if merged?, do: {work_package, nil, :deferred}, else: ReviewAuthority.read(repo, work_package)
 
     %{
       pr_state: pr_state,
       pr_draft?: Map.get(metadata, "draft") == true,
       ci_status: get_in(payload, ["check_summary", "status"]),
-      review_result: review_result,
+      review_check: check,
       head_sha: payload["head_sha"],
       stacked_on: if(merged? or pr_state != "open", do: [], else: stacking(repo, work_package, metadata, payload))
     }
@@ -171,7 +171,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorPRSync do
 
   defp put_review(facts, result) do
     review = if result in [:none, :deferred], do: :none, else: ReviewStatus.state(result, facts.head_sha)
-    Map.merge(facts, %{review: review, review_action: review_action(result)})
+    Map.put(facts, :review, review)
   end
 
   defp review_action({:ok, %{"status" => "unauthorized_review_decision", "next_action" => action}}), do: action
@@ -244,11 +244,13 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorPRSync do
 
   # The immediate transaction holds the writer. Redispatch can replace the
   # review without changing the contract while the provider read is in flight.
-  defp require_current_dispatch(current, checked, review) do
+  defp require_current_dispatch(repo, current, {checked, before_read, review}) do
     cond do
       current.contract_revision != checked.contract_revision -> {:error, :stale_contract_revision}
-      review != :deferred and not WorkPackageDispatch.same_review?(current, checked) -> {:error, :review_changed}
-      true -> :ok
+      review == :deferred -> {:ok, review}
+      not WorkPackageDispatch.same_review?(current, checked) -> {:error, :review_changed}
+      review != :none and not ReviewAuthority.current?(repo, current.id, before_read) -> {:error, :review_changed}
+      true -> {:ok, review}
     end
   end
 

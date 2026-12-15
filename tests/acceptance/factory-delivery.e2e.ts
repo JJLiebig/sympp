@@ -153,6 +153,43 @@ test('linked review successors gate sync and the board without rewriting dispatc
   expect((await row(orchestrator, request, wp)).merge_eligibility.eligible).toBe(false);
 });
 
+test('a delayed sync or a recreated root cannot replace an open linked review', async ({ watched: { factory, provider } }) => {
+  const owner = await factory.client();
+  const request = await owner.request('Keep linked findings');
+  const branch = 'feature/delivery-123';
+  const [wp] = await owner.addPackages([contract('Review a replacement', { branch_pattern: branch })]);
+  const args = { work_package_id: wp, review_mode: 'fast' };
+  const id = (await owner.call('dispatch_work_package', args)).work_package.review_id;
+  const review = await installReviewSuite(factory.home);
+  const clean = { review: id, branch, done: true, status: 'done', accepted_head: head('a') };
+  provider.set(123, pr(123, head('a')));
+  const pause = await review.pause(clean);
+  const syncRead = owner.reject('sync_pr', { work_package_id: wp, url: prUrl(123) }, 'review_changed');
+  await pause.started;
+  try {
+    await review.answer({ review: id, branch, status: 'awaiting_reply', comments: { open: 1 } });
+    await factory.tick('sweep');
+  } finally {
+    await pause.release();
+  }
+  await syncRead;
+  await review.cycles({});
+  await owner.reject('dispatch_work_package', { ...args, review_mode: 'none' }, 'review_in_progress');
+  const leaf = 'rvw_linkedleaf';
+  const next = 'rvw_recovered';
+  const link = (review: string, target: string) => ({ review, branch, superseded_by: { review: target } });
+  await review.cycles({ [id]: link(id, leaf), [leaf]: { review: leaf, branch, status: 'awaiting_reply', comments: { open: 1 } } });
+  await factory.tick('sweep');
+  expect((await row(owner, request, wp)).review_signal.evidence_id).toBe(leaf);
+  await review.cycles({});
+  await factory.tick('sweep');
+  await review.answer(clean);
+  await owner.reject('dispatch_work_package', { ...args, review_mode: 'none' }, 'review_in_progress');
+  expect((await sync(owner, wp, 123, head('a'))).work_package.status).toBe('dispatched');
+  await review.cycles({ [id]: link(id, leaf), [leaf]: link(leaf, next), [next]: { ...clean, review: next } });
+  expect((await sync(owner, wp, 123, head('a'))).work_package.status).toBe('ready');
+});
+
 test('an open finding or a counted fix survives replacement PRs and missing review cycles', async ({ watched: { factory, provider } }) => {
   const owner = await factory.client();
   const request = await owner.request('Keep the current review');
@@ -244,14 +281,15 @@ test('a review continuation belongs to the owner and only a chief can grant a fi
   provider.set(117, pr(117, head('c')));
   const first = { decision: 'CONTINUE', review: id, head: head('a') };
   const proceed = { ...impact, work_package_id: wp, decision: first.decision, reason: 'Finish the required atomic write in this patch.' };
-  const pause = { review: id, branch, status: 'convergence_pause', done: false, next_action: 'caller_decision',
+  const pause = { review: id, branch, started_at: '2026-01-02T01:00:00Z', status: 'convergence_pause', done: false, next_action: 'caller_decision',
     convergence: { ...initial, accepted_findings_heads: 3, paused_head: first.head, recommendations: ['CONTINUE'] } };
   await review.answer(pause);
   await owner.reject('approve_review', { ...proceed, approved_outcome: ' ' }, 'missing_approved_outcome');
   await other.reject('approve_review', proceed, 'review_owner_required');
   await chief.reject('approve_review', proceed, 'review_owner_required');
   const continued = { ...initial, accepted_findings_heads: 4, continue_used: true, decisions: [first] };
-  const passed = { review: id, branch, done: true, status: 'done', accepted_head: head('c'), convergence: continued };
+  const passed = { review: id, branch, started_at: pause.started_at, done: true, status: 'done', accepted_head: head('c'),
+    convergence: { ...continued, accepted_findings_heads: 3 } };
   // A standalone decision, even on a passing review at the PR head, grants nothing.
   await review.answer(passed);
   expect((await sync(owner, wp, 117, head('c'))).work_package.status).toBe('dispatched');
@@ -259,6 +297,13 @@ test('a review continuation belongs to the owner and only a chief can grant a fi
   expect(await row(owner, request, wp)).toMatchObject({
     review_signal: { status: 'unauthorized_review_decision', decision: 'CONTINUE', next_action: 'approve_review' }, merge_eligibility: { eligible: false },
   });
+  await review.cycles({});
+  await factory.tick('sweep');
+  const restart = '2026-01-03T01:00:00Z';
+  await review.answer({ ...pause, started_at: restart, convergence: { ...pause.convergence, paused_head: head('d') } });
+  await owner.reject('approve_review', proceed, 'review_changed');
+  await review.answer({ ...passed, started_at: restart });
+  await owner.reject('approve_review', proceed, 'review_changed');
   await review.answer(pause);
   expect(await owner.call('approve_review', proceed)).toMatchObject(first);
   expect(await owner.call('approve_review', proceed)).toMatchObject(first);

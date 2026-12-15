@@ -168,6 +168,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.ReviewStatus do
   defp normalize(payload, visited) do
     %{
       "evidence_id" => text(payload["review"]),
+      "predecessors" => Enum.map(tl(visited), &text/1),
       "mode" => text(payload["mode"]),
       "status" => observed_status(payload),
       "provider_status" => text(payload["status"]),
