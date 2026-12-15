@@ -486,6 +486,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkRequestRead do
       "merge_eligibility" => merge_eligibility(row, phase)
     }
     |> put_present("waiting_reason", signal["waiting_reason"])
+    |> put_present("github_hold", summary[:github_hold])
     |> put_present("observation_stale", if(summary[:observation_stale] not in [nil, []], do: summary[:observation_stale]))
     |> put_blockers(summary)
     |> put_waiting_for(summary[:stacked_on] || [])

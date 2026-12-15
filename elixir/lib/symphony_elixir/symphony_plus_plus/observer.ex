@@ -70,7 +70,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Observer do
     RateGovernor.create_table()
     Api.create_table()
     Process.send_after(self(), :terminals, 1_000)
-    Process.send_after(self(), :sweep, 5_000)
+    schedule_sweep(5_000)
     {:ok, %{repo: Keyword.fetch!(opts, :repo), pending: nil, sweep_round: 0, closeout_tasks: %{}}}
   end
 
@@ -82,6 +82,8 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Observer do
   end
 
   def handle_info(:sweep, %{pending: nil} = state) do
+    Process.put(:next_sweep_at, :running)
+
     case safely(fn -> prepare_sweep(state.repo, [], state.sweep_round, &background_wakes/2) end, nil) do
       nil ->
         finish_sweep(state)
@@ -148,9 +150,35 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Observer do
     end
   end
 
+  # A sweep is scheduled only after publication. Keep the due time with the
+  # owning process so a restart or a slow sweep cannot leave an old estimate.
+  defp schedule_sweep(delay) do
+    Process.send_after(self(), :sweep, delay)
+    Process.put(:next_sweep_at, DateTime.utc_now(:millisecond) |> DateTime.add(delay, :millisecond) |> DateTime.to_iso8601())
+  end
+
+  @spec github_hold(Observation.t() | nil) :: map() | nil
+  def github_hold(%Observation{stale: stale, github_failure: failure}) do
+    if "github" in stale do
+      failure = failure || %{"category" => "unknown", "failed_at" => nil}
+      Map.put(failure, "next_sweep_at", next_sweep_at())
+    end
+  end
+
+  def github_hold(nil), do: nil
+
+  defp next_sweep_at do
+    with pid when is_pid(pid) <- Process.whereis(__MODULE__),
+         {_, deadline} when is_binary(deadline) <- :erlang.process_info(pid, {:dictionary, :next_sweep_at}) do
+      deadline
+    else
+      _unscheduled -> nil
+    end
+  end
+
   defp finish_sweep(state) do
     ReviewRefresh.advance()
-    Process.send_after(self(), :sweep, @sweep_interval_ms)
+    schedule_sweep(@sweep_interval_ms)
     {:noreply, %{state | pending: nil, sweep_round: state.sweep_round + 1}}
   end
 
@@ -319,13 +347,14 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Observer do
 
     watched = Enum.map(watched, &Map.put(&1, :entry, github_entry(&1)))
     {github, results} = github_results(watched, Enum.map(cards, & &1.entry) ++ BlockerObservations.pr_entries(blockers), opts)
+    read_at = DateTime.utc_now(:microsecond) |> DateTime.to_iso8601()
     github = with_commits(watched, github, opts)
 
     watched =
       Enum.map(watched, fn item ->
         result = Map.get(github, item.package.id, {:error, :not_watched})
         fresh? = match?({:ok, %{}}, result) and usable?(item.package, item.attached, elem(result, 1))
-        Map.merge(item, %{github: result, fresh?: fresh?, pr: current_pr(item, result, item.observation && item.observation.pr, opts)})
+        Map.merge(item, %{github: result, github_failure: github_failure(result, read_at), fresh?: fresh?, pr: current_pr(item, result, item.observation && item.observation.pr, opts)})
       end)
 
     to_read = for %{package: package} = item <- watched, reviewed?(package) and not pre_pr?(item), do: package
@@ -450,6 +479,24 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Observer do
 
     {packages, results}
   end
+
+  defp github_failure({:error, {:rate_limited, until_ms}}, at) do
+    %{"category" => "rate_limited", "failed_at" => at, "retry_after" => DateTime.from_unix!(until_ms, :millisecond) |> DateTime.to_iso8601()}
+  end
+
+  defp github_failure({:error, reason}, at) do
+    category =
+      case reason do
+        {:github_status, status} when status in 500..599 -> "github_unavailable"
+        {:github_status, _} -> "github_status"
+        r when r in [:offline, :github_token_required, :unauthorized, :forbidden, :not_found] -> Atom.to_string(r)
+        _ -> "request_failed"
+      end
+
+    %{"category" => category, "failed_at" => at}
+  end
+
+  defp github_failure(_, _), do: nil
 
   defp fetch_snapshot(entries) do
     case Api.credential() do
@@ -591,6 +638,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Observer do
     stored_stacking = if is_list(stacked_on), do: stacked_on, else: (observation && observation.stacked_on) || []
 
     attrs = %{
+      github_failure: item.github_failure,
       pr: stored_pr,
       pr_absent: pre_pr?(item),
       review: Observation.review_payload(review, observation),

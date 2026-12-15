@@ -25,6 +25,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Observer.Observation do
   @type review_result :: ReviewStatus.result() | :none
 
   schema "sympp_work_package_observations" do
+    field(:github_failure, :map)
     field(:pr, :map)
     field(:pr_absent, :boolean, default: false)
     field(:review, :map)

@@ -646,8 +646,18 @@ test('the watcher holds work on unknown GitHub or Review Suite input and follows
     expect(stale.merge_eligibility.eligible).toBe(false);
     expect(stale.merge_eligibility.reason_codes).toContain('observation_stale');
   }
+  const hold = (await row(orchestrator, request, wp)).github_hold;
+  expect(hold).toEqual({ category: 'github_unavailable', failed_at: expect.any(String), next_sweep_at: null });
   provider.github = 'up';
+  const refresh = () => orchestrator.call('sync_pr', { work_package_id: wp, url: prUrl(910), head_sha: head('a') });
+  expect(await refresh()).toMatchObject({
+    next_action: 'wait',
+    pr_sync: { status: 'ready', next_action: 'wait', readiness_reasons: ['observation_stale'], github_hold: hold },
+  });
+  expect(await row(orchestrator, request, wp)).toMatchObject({ github_hold: hold, merge_eligibility: { eligible: false } });
   await factory.tick('sweep');
+  expect((await row(orchestrator, request, wp)).github_hold).toBeNull();
+  expect(await refresh()).toMatchObject({ next_action: 'ready', pr_sync: { readiness_reasons: [] } });
   expect(((await row(orchestrator, request, other)).delivery?.outcome ?? null)).toBe('pr_merged');
   expect((await row(orchestrator, request, wp)).observation_stale).toEqual([]);
   // The base merged in with the PR's patch unchanged: the review carries to the new head.

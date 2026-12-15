@@ -269,6 +269,7 @@ response. These fields appear on each entry in `work_request_details[].work_pack
 | `review_signal.round_history` | Optional oldest-first list of the latest 20 provider rounds. |
 | `worker_terminal` | The package's worker terminal as the Observer last saw it, `{address, state, status}`: `state` is `live` or `finished`; for a live terminal `status` is the core's agent state (such as `working` or `idle`), `live` when the core reports none, or `unknown` when the factory's core can't see it; for a finished one it is `finished`. `null` when no worker terminal was seen. |
 | `observation_stale` | Inputs the factory couldn't read on their last check (`github`, `review`, `stacking`). Empty when all checked inputs are available. |
+| `github_hold` | `null` unless a GitHub observation is stale. When held, it carries a safe failure `category`, `failed_at` (UTC time of the last failed read), `next_sweep_at` (UTC time of the next sweep, or `null` if no timer is pending), and `retry_after` (UTC time, only for rate limits). `sync_pr` returns a matching `pr_sync.github_hold` while held, and a successful manual sync does not clear it. |
 | `stacked_on` | Packages whose unmerged commits the PR carries; it keeps the PR from qualifying. `[]` when none. |
 | `progress` | For a `dispatched` package: `launching`, `implementing`, `worker_exited` or `review_ci` (an open PR). `null` otherwise. |
 
