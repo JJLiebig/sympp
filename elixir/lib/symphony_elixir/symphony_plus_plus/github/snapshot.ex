@@ -26,7 +26,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.GitHub.Snapshot do
 
   @fragment """
   fragment pr on PullRequest {
-    number url state isDraft merged mergedAt mergeable headRefOid headRefName baseRefName baseRefOid
+    number url state isDraft merged mergedAt mergeable mergeStateStatus headRefOid headRefName baseRefName baseRefOid
     baseRef { target { oid } }
     mergeCommit { oid }
     headRepositoryOwner { login }
@@ -264,6 +264,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.GitHub.Snapshot do
       "branch" => node["headRefName"],
       "base_branch" => node["baseRefName"],
       "mergeable" => node["mergeable"] && String.downcase(node["mergeable"]),
+      "mergeable_state" => node["mergeStateStatus"] && String.downcase(node["mergeStateStatus"]),
       "ci" => ci(commit && commit["statusCheckRollup"]),
       "github_review" => codex_review(get_in(node, ["reviews", "nodes"]))
     }

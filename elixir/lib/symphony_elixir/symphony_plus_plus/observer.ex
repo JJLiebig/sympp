@@ -857,6 +857,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Observer do
           "state" => pr["state"],
           "draft" => pr["draft"],
           "mergeable" => pr["mergeable"],
+          "mergeable_state" => pr["mergeable_state"],
           "merged" => pr["merged"],
           "merged_at" => pr["merged_at"],
           "merge_commit_sha" => pr["merge_commit_sha"],

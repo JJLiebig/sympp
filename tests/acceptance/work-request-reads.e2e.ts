@@ -94,7 +94,7 @@ test('merge guidance follows current conflicts across sweeps and manual sync wit
   publish('MERGEABLE', 'CLEAN');
   await factory.tick('sweep');
   await guidance(false);
-  publish('CONFLICTING', 'DIRTY');
+  publish('CONFLICTING', 'UNKNOWN');
   await factory.tick('sweep');
   await guidance(true);
   const chief = await factory.client('chief', { 'sympp.role': 'chief' });
@@ -105,7 +105,7 @@ test('merge guidance follows current conflicts across sweeps and manual sync wit
   await sync(owner, wp, 804, head('a'));
   await guidance(false);
   // The next sweep sees the same conflict as the last sweep, across a manual sync.
-  publish('CONFLICTING', 'DIRTY');
+  publish('CONFLICTING', 'UNKNOWN');
   await factory.tick('sweep');
   await guidance(true);
   publish('UNKNOWN', 'UNKNOWN');
@@ -114,9 +114,14 @@ test('merge guidance follows current conflicts across sweeps and manual sync wit
   publish('UNKNOWN', 'DIRTY');
   await sync(owner, wp, 804, head('a'));
   await guidance(true);
+  await factory.tick('sweep');
+  await guidance(true);
   publish('MERGEABLE', 'CLEAN', head('b'));
   await factory.tick('sweep');
   await guidance(false);
+  publish('UNKNOWN', 'DIRTY', head('b'));
+  await factory.tick('sweep');
+  await guidance(true);
   publish('CONFLICTING', 'UNKNOWN', head('b'));
   await sync(owner, wp, 804, head('b'));
   await guidance(true);

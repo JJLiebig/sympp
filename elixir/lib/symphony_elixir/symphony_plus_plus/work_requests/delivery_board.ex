@@ -601,13 +601,15 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.DeliveryBoard do
         |> Map.update!(:reason_codes, &Enum.uniq(["observation_stale" | &1]))
         |> Map.put(:next_action, "wait")
 
-      eligibility.eligible and match?(%{status: "open", head_matches: true, conflicting: true}, pr) ->
-        %{eligibility | eligible: false, reason_codes: ["merge_conflict"], next_action: "resolve_merge_conflict"}
-
       true ->
-        eligibility
+        pr_eligibility(eligibility, pr)
     end
   end
+
+  defp pr_eligibility(%{eligible: true} = eligibility, %{status: "open", head_matches: true, conflicting: true}),
+    do: %{eligibility | eligible: false, reason_codes: ["merge_conflict"], next_action: "resolve_merge_conflict"}
+
+  defp pr_eligibility(eligibility, _pr), do: eligibility
 
   defp observation_stale(context, work_package_id) do
     case get_in(context, [:observations, work_package_id]) do

@@ -205,13 +205,13 @@ export class Provider {
         } else if (selection.includes(`pullRequest(number: $n${index})`)) {
           if (this.unreadable.has(variables[`n${index}`])) { data[`e${index}`] = null; continue; }
           const pr = this.pr(variables[`n${index}`]);
-          data[`e${index}`] = { pullRequest: pr && prNode(pr, this.baseTip(pr)) };
+          data[`e${index}`] = { pullRequest: pr && prNode(pr, this.baseTip(pr), query) };
         } else if (this.unreadableBranches.has(variables[`b${index}`])) {
           data[`e${index}`] = null;
         } else {
           const base = variables[`t${index}`];
           const nodes = this.prs(repository).filter((pr) => pr.headRefName === variables[`b${index}`] && (!base || pr.baseRefName === base));
-          data[`e${index}`] = { pullRequests: { nodes: nodes.map((pr) => prNode(pr, this.baseTip(pr))) } };
+          data[`e${index}`] = { pullRequests: { nodes: nodes.map((pr) => prNode(pr, this.baseTip(pr), query)) } };
         }
       }
       return [200, { data }];
@@ -258,7 +258,7 @@ export class Provider {
 
 // GitHub's GraphQL view of a `gh pr view` PR: the head commit's check rollup
 // is derived from the same checks, and no checks at all is no rollup.
-function prNode(pr: any, baseTip: string) {
+function prNode(pr: any, baseTip: string, query: string) {
   const checks: any[] = pr.statusCheckRollup ?? [];
   const states = checks.map((check) => (check.status === 'COMPLETED' ? check.conclusion : check.status ?? check.state));
   const counts = [...new Set(states)].map((state) => ({ state, count: states.filter((item) => item === state).length }));
@@ -269,7 +269,9 @@ function prNode(pr: any, baseTip: string) {
   };
   return {
     number: pr.number, url: pr.url, state: pr.state, isDraft: pr.isDraft, merged: pr.state === 'MERGED', mergedAt: pr.mergedAt,
-    mergeable: pr.mergeable, headRefOid: pr.headRefOid, headRefName: pr.headRefName, baseRefName: pr.baseRefName,
+    mergeable: query.includes('mergeable') ? pr.mergeable : undefined,
+    mergeStateStatus: query.includes('mergeStateStatus') ? pr.mergeStateStatus : undefined,
+    headRefOid: pr.headRefOid, headRefName: pr.headRefName, baseRefName: pr.baseRefName,
     baseRefOid: pr.baseRefOid, baseRef: { target: { oid: baseTip } }, mergeCommit: pr.mergeCommit,
     headRepositoryOwner: { login: new URL(pr.url).pathname.split('/')[1] },
     commits: { totalCount: pr.commits?.length ?? 0, nodes: [{ commit: { oid: pr.headRefOid, statusCheckRollup: rollup } }] },
