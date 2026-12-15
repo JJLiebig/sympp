@@ -80,16 +80,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.ObserverTest do
     end
 
     test "overlapping manual syncs keep the newer CI result in either write order", %{repo: repo} do
-      previous = Application.fetch_env(:symphony_elixir, :sympp_github_client)
-      Application.put_env(:symphony_elixir, :sympp_github_client, SyncClient)
-
-      on_exit(fn ->
-        case previous do
-          {:ok, client} -> Application.put_env(:symphony_elixir, :sympp_github_client, client)
-          :error -> Application.delete_env(:symphony_elixir, :sympp_github_client)
-        end
-      end)
-
+      override_env(:sympp_github_client, SyncClient)
       package = package!(repo, "WP-MANUAL-SYNC")
       attach!(repo, package!(repo, "WP-STACKING"), 942)
       actor = %Actor{id: "t1", type: "orchestrator", idempotency_scope: "terminal:core/t1"}
@@ -234,11 +225,30 @@ defmodule SymphonyElixir.SymphonyPlusPlus.ObserverTest do
       refute ReviewAuthority.unused?(repo, package.id, :not_started)
     end
 
-    test "a mode change invalidates both the first sweep and a delayed pre-PR read", %{repo: repo} do
-      previous = Application.get_env(:symphony_elixir, :sympp_review_command)
-      on_exit(fn -> Application.put_env(:symphony_elixir, :sympp_review_command, previous) end)
+    test "the first finding on an unchanged PR commits with the loss of readiness", %{repo: repo, database_path: path} do
+      package = package!(repo, "WP-ATOMIC", branch_pattern: "agent/example", review_mode: "fast", review_id: "original")
+      snapshot = fn [entry] -> %{entry => {:ok, pr(941, "head-a")}} end
+      passed = %{"evidence_id" => "original", "done" => true, "status" => "passed", "accepted_head" => "head-a"}
+      :ok = Observer.sweep(repo, snapshot: snapshot, review: fn "original", _ -> {:ok, passed} end)
+      ready = repo.reload!(package)
+      assert ready.status == "ready"
 
-      Application.put_env(:symphony_elixir, :sympp_review_command, fn "python3", [_script, "--id", id | _], _ -> {:ok, {Jason.encode!(%{review: id, done: true, status: "done"}), 0}} end)
+      sync = delayed_sync(repo, path, ready)
+      assert_receive :captured, 5_000
+      handler = make_ref()
+      event = repo.config()[:telemetry_prefix] ++ [:query]
+      :ok = :telemetry.attach(handler, event, &resume_sync/4, {self(), handler, sync})
+      on_exit(fn -> :telemetry.detach(handler) end)
+
+      pending = %{"evidence_id" => "original", "status" => "awaiting_reply", "comments" => %{"open" => 1}}
+      :ok = Observer.sweep(repo, snapshot: snapshot, review: fn "original", _ -> {:ok, pending} end)
+      assert_received {:sync_result, {:error, :review_changed}}
+      assert repo.reload!(package).status == "dispatched"
+      assert repo.get!(Observation, package.id).review == pending
+    end
+
+    test "a mode change invalidates both the first sweep and a delayed pre-PR read", %{repo: repo} do
+      override_env(:sympp_review_command, fn "python3", [_script, "--id", id | _], _ -> {:ok, {Jason.encode!(%{review: id, done: true, status: "done"}), 0}} end)
 
       package = package!(repo, "WP-CHANGE", branch_pattern: "agent/example", review_mode: "fast", review_id: "original")
       branch = {:branch, "nextide", "repo", "agent/example", "main"}
@@ -457,6 +467,48 @@ defmodule SymphonyElixir.SymphonyPlusPlus.ObserverTest do
       assert %WorkedOn{state: "live"} = repo.get!(WorkedOn, late.id)
     end
   end
+
+  defp override_env(key, value) do
+    previous = Application.fetch_env(:symphony_elixir, key)
+    Application.put_env(:symphony_elixir, key, value)
+
+    on_exit(fn ->
+      case previous do
+        {:ok, original} -> Application.put_env(:symphony_elixir, key, original)
+        :error -> Application.delete_env(:symphony_elixir, key)
+      end
+    end)
+  end
+
+  defp delayed_sync(repo, path, package) do
+    connection = start_supervised!({repo, database: path, name: nil, pool_size: 1}, id: :sync_repo)
+    owner = self()
+    override_env(:sympp_github_client, SyncClient)
+
+    override_env(:sympp_review_command, fn "python3", [_script, "--id", id | _], _ ->
+      clean = Jason.encode!(%{review: id, status: "done", done: true, accepted_head: "head-a"})
+      send(owner, :captured)
+      assert_receive :resume, 5_000
+      assert repo.reload!(package).status == "dispatched"
+      {:ok, {clean, 0}}
+    end)
+
+    Task.async(fn ->
+      repo.put_dynamic_repo(connection)
+      Process.put(:ci, "passing")
+      actor = %Actor{id: "t1", type: "orchestrator", idempotency_scope: "terminal:core/t1"}
+      OrchestratorPRSync.sync(repo, actor, package, %{"number" => 941})
+    end)
+  end
+
+  # Let the sync finish on its own connection before the sweep can write again.
+  defp resume_sync(_, _, %{query: "commit"}, {owner, handler, sync}) when owner == self() do
+    :telemetry.detach(handler)
+    send(sync.pid, :resume)
+    send(owner, {:sync_result, Task.await(sync)})
+  end
+
+  defp resume_sync(_, _, _, _), do: :ok
 
   # Commit lists default to each PR's own head commit, so PRs share nothing.
   defp sweep(repo, snapshot) do
