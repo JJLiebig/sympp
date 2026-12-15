@@ -260,7 +260,12 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewHandoff do
 
     observation = repo.get(Observation, package.id)
     review = Observation.last_review(observation)
-    observed = if review && not ReviewAuthority.unused_snapshot?(review), do: review["first_observed_at"] || micros(observation.inserted_at)
+
+    observed =
+      if review && not ReviewAuthority.unused_snapshot?(review) do
+        review["first_observed_at"] || micros(observation.inserted_at)
+      end
+
     closed = if package.status == "ended", do: micros(package.updated_at)
     [observed, micros(recorded), closed] |> Enum.reject(&is_nil/1) |> Enum.min(fn -> nil end)
   end
