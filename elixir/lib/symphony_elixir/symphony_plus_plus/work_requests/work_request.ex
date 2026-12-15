@@ -7,6 +7,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.WorkRequest do
 
   alias SymphonyElixir.SymphonyPlusPlus.{BaseBranch, Id}
 
+  alias SymphonyElixir.SymphonyPlusPlus.Planning.Redactor
   alias SymphonyElixir.SymphonyPlusPlus.Title
   alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorkPackage
 
@@ -41,6 +42,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.WorkRequest do
           base_branch: String.t() | nil,
           work_type: String.t() | nil,
           human_description: String.t() | nil,
+          approved_scope: String.t() | nil,
           constraints: map() | nil,
           desired_dispatch_shape: String.t() | nil,
           default_review_mode: String.t() | nil,
@@ -64,6 +66,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.WorkRequest do
     field(:base_branch, :string)
     field(:work_type, :string)
     field(:human_description, :string)
+    field(:approved_scope, :string)
     field(:constraints, :map, default: %{})
     field(:desired_dispatch_shape, :string)
     # The review mode dispatch uses when a call names none.
@@ -114,7 +117,27 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.WorkRequest do
 
     %__MODULE__{}
     |> changeset(attrs)
+    |> capture_scope()
     |> unique_constraint(:id, name: :sympp_work_requests_id_unique_index)
+  end
+
+  # Only explicitly supplied intake text records sign-off. Never infer it from
+  # a description, legacy constraints or a subsequent edit.
+  defp capture_scope(changeset) do
+    case get_change(changeset, :constraints) do
+      %{"approved_scope" => text} -> approved_scope_changeset(without_scope(changeset), text)
+      _ordinary -> changeset
+    end
+  end
+
+  defp without_scope(changeset), do: update_change(changeset, :constraints, &Map.delete(&1, "approved_scope"))
+
+  @doc "For creation or an authorized operator amendment. Ordinary edits never cast this field."
+  @spec approved_scope_changeset(t() | Ecto.Changeset.t(), term()) :: Ecto.Changeset.t()
+  def approved_scope_changeset(request, text) do
+    request
+    |> cast(%{"approved_scope" => Redactor.redact_text(text)}, [:approved_scope])
+    |> validate_required([:approved_scope])
   end
 
   @spec update_changeset(t(), map()) :: Ecto.Changeset.t()
@@ -125,6 +148,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.WorkRequest do
       work_request,
       Map.drop(attrs, ["id", "creator_terminal", "dispatched_by", "report", "operator_completed_at", "archived_at", "archive_reason", "restored_at", "inserted_at", "updated_at", "created_at"])
     )
+    |> without_scope()
   end
 
   @spec changeset(t(), map()) :: Ecto.Changeset.t()

@@ -75,8 +75,8 @@ and lists of strings for `acceptance_criteria`, `validation_steps` and
 what the worker can decide. Include the substance of applicable decisions and
 constraints, the evidence that proves the outcome and the decision that would
 require a stop. Read the full decision when a summary leaves any of this out.
-Cite each applicable decision ID alongside its substance in acceptance so the
-assignment and review include its rationale and scope.
+Cite applicable decisions by stable ID or explicit number (such as `Decisions 4–5`)
+in acceptance so the assignment and review include their rationale and scope.
 
 Replace superseded instructions in `validation_steps` and keep all checks still
 required. Record results in the PR or a linked test report.
@@ -103,7 +103,8 @@ affected packages. Keep only constraints the user set or delivery requires.
 
 - `update_request` takes a new `title`, `description` and/or `constraints` for the
   WorkRequest. The `constraints` object replaces the current one, so include every
-  constraint that still applies. Changes refresh affected existing assignments.
+  constraint that still applies. Omit `approved_scope` from ordinary updates.
+  Edits refresh live assignments and leave the approved text unchanged.
   Omitted fields and existing package contracts stay unchanged.
 - `add_package` takes the contract fields directly. An optional `key` lets
   later ops in this call refer to it.
@@ -205,7 +206,8 @@ For changed intent, verify the rule at its owning location against the merged
 behaviour. Check DEV only when acceptance needs the running feature. Track production
 rollout separately, outside WorkRequest acceptance, blockers and holds.
 
-For escalations, read the worker's output or PR review ledger and verify the
+Before deciding a review pause, use `read_work_request` with `view: "package"` and `work_package_id`
+for approved scope and cited decisions. Read the worker's output or PR review ledger and verify the
 finding against the decision, affected code and actual deployment. Cite the
 decision and evidence to close a contradiction. If evidence undermines a premise,
 take it to the decision owner before changing course. Choose the smallest
@@ -222,7 +224,6 @@ Only for a split or redesign, supersede into a planned package with
 `replacement` naming the `kind` (split or redesign), `change` (independent
 deliverable or new approach) and `cases` (open findings and their disposition).
 
-At a pause, read the package with `read_work_request` (view `package`).
 Test the simplest fix against the approved outcome or safeguard. Drop optional
 strictness. The owning orchestrator may call `approve_review` once per package with
 `work_package_id`, `decision: "CONTINUE"`, `approved_outcome`, `consequence`

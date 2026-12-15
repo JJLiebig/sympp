@@ -246,18 +246,22 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkRequestRead do
   end
 
   defp document(_repo, request, "request", _arguments) do
-    payload = request |> WorkRequestPayloads.work_request() |> Map.take(~w(id title repo base_branch work_type human_description constraints desired_dispatch_shape default_review_mode))
+    payload = request |> WorkRequestPayloads.work_request() |> Map.take(~w(id title repo base_branch work_type human_description approved_scope constraints desired_dispatch_shape default_review_mode))
     {:ok, %{"work_request" => payload}, nil}
   end
 
   defp document(repo, request, "package", arguments) do
     with {:ok, package_id} <- required_argument(arguments, "work_package_id"),
          {:ok, package} <- WorkRequestService.get_work_package(repo, request.id, package_id),
-         {:ok, graph} <- ProductTree.execution_graph(repo, request.id, packages(repo, request.id)) do
+         {:ok, tree} <- ProductTree.tree_for_work_request(repo, request.id),
+         {:ok, graph} <- ExecutionGraph.evaluate(repo, request.id, packages(repo, request.id), tree),
+         {:ok, decisions} <- WorkRequestPayloads.selected_decisions(repo, request, package, graph, tree) do
       contract =
         package
         |> WorkRequestPayloads.work_package()
         |> Map.take(@package_fields)
+        |> put_present("approved_scope", request.approved_scope)
+        |> put_present("selected_decisions", if(decisions != [], do: decisions))
         |> Map.merge(%{
           "revision" => package.contract_revision,
           "depends_on" => for(edge <- graph.effective_edges, edge.dependent_work_package_id == package.id, do: edge.prerequisite_work_package_id),
@@ -549,6 +553,9 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkRequestRead do
     |> Map.new(&{&1, recovery(&1)})
     |> Map.reject(fn {_action, hint} -> is_nil(hint) end)
   end
+
+  defp recovery(action) when action in ["resolve_review_convergence", "approve_review", "resolve_review_deadlock", "restart_mode"],
+    do: "Read view package with work_package_id for approved scope and cited decisions before deciding."
 
   defp recovery("run_launch_line"), do: "If no worker holds the package, repeat dispatch_work_package with its review_mode and run launch_line."
   defp recovery("inspect_worker"), do: "Check the worker and PR. Repeat dispatch_work_package with its review_mode to refresh the assignment."

@@ -11,10 +11,24 @@ test('plan edits are atomic, dispatch respects the effective graph and failed ha
   const repo = await repository(root, 'client');
   await githubOrigin(root, repo, 'example/client');
   const orchestrator = await factory.client();
-  const id = await orchestrator.request('Cross-repository rollout', 'main');
-  await orchestrator.call('edit_plan', { ops: [{ op: 'update_request', description: 'Original outcome', constraints: { old: 'Original constraint' } }] });
+  const chief = await factory.client('chief', { 'sympp.role': 'chief' });
+  const record = async (work_request_id: string, decision: string) =>
+    (await chief.call('record_decision', { work_request_id, decision, rationale: 'Keep partial results.', scope_impact: 'Import only.' })).decision_log_entry.id;
+  const foreign = await record(await orchestrator.request('Other request'), 'Unrelated import policy.');
+  const scope = 'Keep approximate timestamps. A missing second is acceptable. No backfill.';
+  const { work_request } = await chief.call('create_work_request', {
+    title: 'Cross-repository rollout', repo: 'example/service', base_branch: 'main', work_type: 'feature',
+    description: 'Original outcome', constraints: { approved_scope: scope, old: 'Original constraint' },
+  });
+  const id = work_request.id;
+  orchestrator.workRequest = id;
+  const decisions = [];
+  for (const text of ['Accept estimates.', 'Unrelated metadata.', 'Unrelated fixtures.', 'Keep rounded times.', 'Keep partial dates.', 'Show precision.', 'Keep time zones.']) {
+    decisions.push(await record(id, text));
+  }
   const secondary = contract('Client implementation', {
     repo: 'example/client', base_branch: 'beta', branch_pattern: 'feat/client',
+    acceptance_criteria: [`Per Decisions 4–5, 2 seconds of drift are acceptable. Apply Decisions 4–5 and #2. See ${decisions[3]}. Fixtures D2/D3, rows 2 and 3. See ${foreign}.`],
     goal: "Preserve the operator's $draft and `quoted` input.",
   });
   const invalid = { ...secondary };
@@ -57,6 +71,10 @@ test('plan edits are atomic, dispatch respects the effective graph and failed ha
   const assignment = await readFile(recovered.assignment_file, 'utf8');
   const brief = `Read the current WorkRequest and WorkPackage in ${recovered.assignment_file} before reviewing the diff.`;
   expect(assignment).toContain(secondary.goal);
+  expect(assignment).toContain(scope);
+  expect(assignment).toContain('Keep rounded times.');
+  expect(assignment).toContain('Keep partial dates.');
+  for (const text of ['Unrelated import policy.', 'Unrelated metadata.', 'Unrelated fixtures.', 'Accept estimates.']) expect(assignment).not.toContain(text);
   const command = assignment.match(/```sh\n([\s\S]*?)\n\s*```/)![1];
   const { stdout } = await promisify(execFile)('sh', ['-c', command], { env: { PATH: `${root}${delimiter}${process.env.PATH}` } });
   expect(JSON.parse(stdout)).toEqual(['--id', recovered.work_package.review_id, '--mode', 'fast', '--cd', recovered.worktree.path, `--review-brief=${brief}`]);
@@ -64,7 +82,8 @@ test('plan edits are atomic, dispatch respects the effective graph and failed ha
   const [sibling] = await orchestrator.addPackages([{ ...secondary, branch_pattern: 'feat/sibling', acceptance_criteria: ['Restore unsent edits on reconnect.'] }]);
   const other = await orchestrator.call('dispatch_work_package', { ...args, work_package_id: sibling, target_repo_root: repo.checkout });
   const correction = { op: 'update_request', title: 'Corrected request', description: 'Current outcome',
-    constraints: { rule: 'Current constraint', password: 'private fixture value' } };
+    constraints: { approved_scope: 'Require exact timestamps.', rule: 'Current constraint', password: 'private fixture value',
+      refs: ['Decisions 1 and 6', 'Decisions 4, 7, and 5'] } };
   await orchestrator.reject('edit_plan', { ops: [correction, ...edit('Lost update').ops] }, 'revision_conflict');
   expect(await readFile(recovered.assignment_file, 'utf8')).toBe(assignment);
 
@@ -72,10 +91,18 @@ test('plan edits are atomic, dispatch respects the effective graph and failed ha
   await git(root, recovered.worktree.path, 'checkout', '--detach');
   await orchestrator.call('edit_plan', { ops: [correction] });
   await git(root, recovered.worktree.path, 'checkout', 'feat/client');
+  const request = (await chief.call('read_work_request', { view: 'request', work_request_id: id })).work_request;
+  expect(request).toMatchObject({ approved_scope: scope, human_description: 'Current outcome', constraints: { rule: 'Current constraint' } });
+  expect(request.constraints.approved_scope).toBeUndefined();
+  const context = await chief.readPackage(id, client);
+  expect(context.approved_scope).toBe(scope);
+  expect(context.selected_decisions.map((item: any) => item.id)).toEqual([decisions[0], decisions[3], decisions[4], decisions[5], decisions[6]]);
   for (const file of [recovered.assignment_file, other.assignment_file]) {
     const current = await readFile(file, 'utf8');
     for (const text of ['## WorkRequest', 'Corrected request', 'Current outcome', 'Current constraint', '## WorkPackage']) expect(current).toContain(text);
-    for (const text of ['Original outcome', 'Original constraint', 'private fixture value']) expect(current).not.toContain(text);
+    expect(current).toContain(scope);
+    for (const item of context.selected_decisions) expect(current.split(item.decision)).toHaveLength(2);
+    for (const text of ['Require exact timestamps.', 'Original outcome', 'Original constraint', 'private fixture value']) expect(current).not.toContain(text);
   }
   const siblingBefore = await stat(other.assignment_file, { bigint: true });
   await orchestrator.call('edit_plan', { ops: [{ op: 'update_package', work_package_id: client, expected_revision: 2, patch: { goal: 'Revised client scope' } }] });

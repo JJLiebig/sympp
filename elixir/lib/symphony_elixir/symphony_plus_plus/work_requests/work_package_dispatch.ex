@@ -119,7 +119,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorkPackageDispatch do
   @spec assignment(module(), WorkPackage.t()) :: {:ok, map()} | {:error, term()}
   def assignment(repo, %WorkPackage{} = work_package) do
     with {:ok, artifacts} <- PlanningRepository.list_artifacts(repo, work_package.id),
-         {:ok, context} <- WorkRequestPayloads.worker_context(repo, work_package, work_package) do
+         {:ok, context} <- WorkRequestPayloads.worker_context(repo, work_package) do
       work_package_payload =
         work_package
         |> WorkRequestPayloads.work_package()
