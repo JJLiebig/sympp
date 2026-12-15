@@ -17,30 +17,22 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkRequestPayloads do
   @type repo :: module()
   @type dashboard_error :: term()
 
-  @spec worker_context(repo(), WorkPackage.t(), WorkPackage.t()) :: {:ok, map()} | {:error, dashboard_error()}
-  def worker_context(_repo, %WorkPackage{work_request_id: work_request_id}, _work_package) when work_request_id in [nil, ""] do
+  @spec worker_context(repo(), WorkPackage.t()) :: {:ok, map()} | {:error, dashboard_error()}
+  def worker_context(_repo, %WorkPackage{work_request_id: work_request_id}) when work_request_id in [nil, ""] do
     {:ok, worker_completion()}
   end
 
-  def worker_context(repo, %WorkPackage{} = context_anchor, %WorkPackage{} = work_package) do
-    with {:ok, work_request} <- WorkRequestService.get(repo, context_anchor.work_request_id),
+  def worker_context(repo, %WorkPackage{} = work_package) do
+    with {:ok, work_request} <- WorkRequestService.get(repo, work_package.work_request_id),
          {:ok, work_packages} <- WorkRequestService.list_work_packages(repo, work_request.id),
          {:ok, tree} <- ProductTree.tree_for_work_request(repo, work_request.id),
-         {:ok, execution_graph} <- ProductTree.ExecutionGraph.evaluate(repo, work_request.id, work_packages),
-         {:ok, selected_decisions} <-
-           selected_worker_decisions(
-             repo,
-             work_request,
-             execution_graph.effective_edges,
-             tree.dependency_edges,
-             context_anchor,
-             work_package
-           ) do
+         {:ok, execution_graph} <- ProductTree.ExecutionGraph.evaluate(repo, work_request.id, work_packages, tree),
+         {:ok, selected_decisions} <- selected_decisions(repo, work_request, work_package, execution_graph, tree) do
       packages_by_id = Map.new(work_packages, &{&1.id, &1})
 
       direct_dependencies =
         execution_graph.effective_edges
-        |> Enum.filter(&(&1.dependent_work_package_id == context_anchor.id))
+        |> Enum.filter(&(&1.dependent_work_package_id == work_package.id))
         |> Enum.map(& &1.prerequisite_work_package_id)
         |> Enum.uniq()
         |> Enum.sort()
@@ -53,43 +45,49 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkRequestPayloads do
          "id" => work_request.id,
          "title" => Redactor.redact_text(work_request.title),
          "goal" => Redactor.redact_text(work_request.human_description),
+         "approved_scope" => Redactor.redact_text(work_request.approved_scope),
          "constraints" => Redactor.redact_output(work_request.constraints || %{})
        })
        |> Map.put("direct_dependencies", direct_dependencies)
-       |> Map.put("dependency_selections", Enum.filter(execution_graph.effective_edges, &(&1.dependent_work_package_id == context_anchor.id)))
+       |> Map.put("dependency_selections", Enum.filter(execution_graph.effective_edges, &(&1.dependent_work_package_id == work_package.id)))
        |> Map.put("selected_decisions", selected_decisions)}
     end
   end
 
-  defp selected_worker_decisions(repo, work_request, effective_edges, dependency_edges, context_anchor, work_package) do
+  @spec selected_decisions(repo(), WorkRequest.t(), WorkPackage.t(), map(), map()) :: {:ok, [map()]} | {:error, term()}
+  def selected_decisions(repo, work_request, work_package, graph, tree) do
     dependency_ids =
-      effective_edges
-      |> Enum.filter(&(&1.dependent_work_package_id == context_anchor.id))
+      graph.effective_edges
+      |> Enum.filter(&(&1.dependent_work_package_id == work_package.id))
       |> Enum.flat_map(& &1.dependency_ids)
       |> MapSet.new()
 
     dependency_decision_ids =
-      dependency_edges
+      tree.dependency_edges
       |> Enum.filter(&MapSet.member?(dependency_ids, &1.id))
       |> Enum.map(&get_in(&1.decision_ref || %{}, ["id"]))
       |> Enum.filter(&is_binary/1)
       |> MapSet.new()
 
     with {:ok, decisions} <- WorkRequestService.list_decisions(repo, work_request.id) do
+      references = decision_references(work_request, work_package)
+
       selected =
         Enum.filter(decisions, fn decision ->
           MapSet.member?(dependency_decision_ids, decision.id) or
-            references_decision?(work_request, work_package, decision.id)
+            Enum.any?(references, &cites?(&1, decision))
         end)
 
       {:ok, Enum.map(selected, &worker_decision/1)}
     end
   end
 
-  defp references_decision?(work_request, work_package, decision_id) do
+  defp decision_references(work_request, work_package) do
     [
       work_package.title,
       work_package.goal,
+      work_request.title,
+      work_request.approved_scope,
       work_request.human_description,
       work_request.constraints,
       work_package.engineering_scope,
@@ -98,25 +96,49 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkRequestPayloads do
       work_package.stop_conditions,
       work_package.review_requirement
     ]
-    |> Redactor.redact_output()
-    |> Enum.any?(&contains_decision_reference?(&1, decision_id))
+    |> WorkerContext.agent_safe()
+    |> references()
   end
 
-  defp contains_decision_reference?(value, decision_id) when is_binary(value) do
-    Regex.match?(~r/(?:^|[^A-Za-z0-9_-])#{Regex.escape(decision_id)}(?:$|[^A-Za-z0-9_-])/, value)
+  # A sequence needs the word "Decision". Bare numbers and D2/D3 are
+  # common technical labels. Check ranges against existing rows only.
+  @number ~S"D?[1-9][0-9]{0,18}\b(?!/D?[0-9])"
+  @item "#{@number}(?:\\s*[-–—]\\s*#{@number})?"
+  # A comma can also start the next clause ("..., 2 seconds ..."). Only
+  # continue a comma list up to another separator or the end of the citation.
+  @separator ~S"\s*(?:$|[,;:!?)]|\.(?![0-9])|and\b|&)"
+  @list "#{@item}(?:\\s*,\\s*#{@item}(?=#{@separator}))*(?:,?\\s+(?:and|&)\\s+#{@item})?"
+  @reference ~r/(?<![\w-])wrd_[\w-]+|(?i:\bdecision\s+#{@item}|\bdecisions\s+#{@list})/u
+
+  defp references(text) when is_binary(text) do
+    @reference
+    |> Regex.scan(text)
+    |> Enum.flat_map(fn
+      ["wrd_" <> _ = id] -> [id]
+      [citation] -> sequences(citation)
+    end)
   end
 
-  defp contains_decision_reference?(value, decision_id) when is_list(value),
-    do: Enum.any?(value, &contains_decision_reference?(&1, decision_id))
+  defp references(values) when is_list(values), do: Enum.flat_map(values, &references/1)
+  defp references(values) when is_map(values), do: references(Map.values(values))
+  defp references(_value), do: []
 
-  defp contains_decision_reference?(value, decision_id) when is_map(value),
-    do: value |> Map.values() |> Enum.any?(&contains_decision_reference?(&1, decision_id))
+  defp sequences(citation) do
+    ~r/([0-9]+)(?:\s*[-–—]\s*[Dd]?([0-9]+))?/
+    |> Regex.scan(citation, capture: :all_but_first)
+    |> Enum.map(fn
+      [number] -> String.to_integer(number)
+      [first, last] -> String.to_integer(first)..String.to_integer(last)//1
+    end)
+  end
 
-  defp contains_decision_reference?(_value, _decision_id), do: false
+  defp cites?(%Range{} = range, decision), do: decision.sequence in range
+  defp cites?(ref, decision), do: ref == decision.id or ref == decision.sequence
 
   defp worker_decision(%DecisionLogEntry{} = decision) do
     %{
       "id" => decision.id,
+      "sequence" => decision.sequence,
       "decision" => Redactor.redact_text(decision.decision),
       "rationale" => Redactor.redact_text(decision.rationale),
       "scope_impact" => Redactor.redact_text(decision.scope_impact)
@@ -200,6 +222,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkRequestPayloads do
       "inserted_at" => timestamp(work_request.inserted_at),
       "updated_at" => timestamp(work_request.updated_at)
     }
+    |> optional_put("approved_scope", Redactor.redact_text(work_request.approved_scope))
     |> Dashboard.put_attribution("dispatched_by", work_request.dispatched_by)
   end
 

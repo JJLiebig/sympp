@@ -158,8 +158,9 @@ test('a review continuation belongs to the owner and only a chief can grant a fi
   const other = await factory.client();
   const chief = await factory.client('chief', { 'sympp.role': 'chief' });
   const request = await owner.request('Converge on the required fix');
+  await owner.call('record_decision', { work_request_id: request, decision: 'Keep writes atomic.', rationale: 'No partial data.', scope_impact: 'Writes.' });
   const branch = 'feature/delivery-117';
-  const [dependent, wp] = await owner.addPackages([contract('Rollout'), contract('One fix', { branch_pattern: branch })]);
+  const [dependent, wp] = await owner.addPackages([contract('Rollout'), contract('One fix', { branch_pattern: branch, acceptance_criteria: ['Apply Decision 1.'] })]);
   await owner.call('edit_plan', { ops: [{ op: 'set_dependency', from: dependent, to: wp, blocked_step: 'Rollout', reason: 'the atomic write' }] });
   const overview = async () => (await owner.call('read_work_request', { work_request_id: request })).work_request;
   const args = { work_package_id: wp, review_mode: 'normal' };
@@ -197,6 +198,10 @@ test('a review continuation belongs to the owner and only a chief can grant a fi
   await linked({ ...pause, convergence: { ...continued, paused_head: last.head, recommendations: ['EXCEPTION'] } });
   await factory.tick('sweep');
   expect(await overview()).toMatchObject({ next_action: 'approve_review', next_actor: 'chief' });
+  expect((await chief.board(request)).recovery.approve_review).toContain('package');
+  const paused = await chief.readPackage(request, wp);
+  expect(paused.approved_scope).toBeUndefined();
+  expect(paused.selected_decisions).toMatchObject([{ sequence: 1, decision: 'Keep writes atomic.' }]);
   await owner.reject('approve_review', proceed, 'review_changed');
   await owner.reject('approve_review', exception, 'chief_only');
   await chief.reject('approve_review', { ...exception, reason: ' ' }, 'missing_reason');
