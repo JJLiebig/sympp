@@ -44,7 +44,9 @@ their original characters in URLs and commands. If delivery can't reach your
 terminal, read the decision by its ID.
 
 Use `resolve_ask(to: "answered")` only for an answer the operator gave in your
-conversation. A board answer already resolves the ask.
+conversation. A board answer already resolves the ask. Only the operator's
+explicit board choice can amend `approved_scope`. Check the updated request
+before acting on a change.
 
 ## Plan
 
@@ -53,7 +55,10 @@ the split decision to the owning orchestrator around 300 added backend lines or
 1,000 added UI lines. Exclude tests, generated files, lockfiles and snapshots.
 The orchestrator decides how to split or review a larger coherent change and
 approves in-scope backend fixes. Escalate a change to the approved outcome, an
-explicit user limit, or missing authority to the chief.
+explicit user limit, or missing authority to the chief. Fix agreed behaviour
+autonomously and drop optional strictness within accepted tolerances. Preserve
+access, safety and data integrity protections. Keep independent work moving
+while the chief settles any product trade-off.
 Prefer independent packages. Dispatch a dependent after its prerequisites deliver.
 
 Own the simplest complete design that meets the signed outcome. Before adding
