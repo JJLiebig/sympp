@@ -280,11 +280,22 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkRequestRead do
 
   defp document(repo, request, "decision", arguments) do
     with {:ok, id} <- required_argument(arguments, "decision_id"),
-         %DecisionLogEntry{} = decision <- repo.get_by(DecisionLogEntry, id: id, work_request_id: request.id) do
-      {:ok, %{"decision" => WorkRequestPayloads.decision_log_entry(decision)}, id}
+         %DecisionLogEntry{} = decision <- repo.get_by(DecisionLogEntry, [decision_key(id), {:work_request_id, request.id}]) do
+      {:ok, %{"decision" => WorkRequestPayloads.decision_log_entry(decision)}, decision.id}
     else
       nil -> {:error, :not_found}
       error -> error
+    end
+  end
+
+  defp decision_key(id) do
+    case Regex.run(~r/\AD?([1-9][0-9]{0,18})\z/, id) do
+      [_, digits] ->
+        sequence = String.to_integer(digits)
+        if sequence <= 9_223_372_036_854_775_807, do: {:sequence, sequence}, else: {:id, id}
+
+      nil ->
+        {:id, id}
     end
   end
 

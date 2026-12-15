@@ -113,7 +113,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.ToolCatalog do
 
   defp description("read_work_request"),
     do:
-      "Read WorkRequest status (overview), dependencies (plan), or delivery actions (board). Use request for the brief and constraints, package for one contract, ask or decision for one entry, and flagged_decisions for the review index."
+      "Read WorkRequest status (overview), dependencies (plan), or delivery actions (board). Use request for the brief and constraints, package for one contract, ask or decision (decision_id: wrd_…, \"D7\" or \"7\") for one entry, and flagged_decisions for the review index."
 
   defp description("create_work_request"),
     do: "Create an unowned WorkRequest. An orchestrator takes ownership on its first owner-gated write. default_review_mode sets the review mode dispatch uses when a call names none."
