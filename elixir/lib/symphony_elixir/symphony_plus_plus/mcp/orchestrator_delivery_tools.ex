@@ -27,6 +27,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorDeliveryTools do
     WorkRequestScope
   }
 
+  alias SymphonyElixir.SymphonyPlusPlus.Observer
   alias SymphonyElixir.SymphonyPlusPlus.Ownership.Terminal
   alias SymphonyElixir.SymphonyPlusPlus.Planning.Actor
   alias SymphonyElixir.SymphonyPlusPlus.ProductTree
@@ -202,15 +203,30 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorDeliveryTools do
     end)
   end
 
+  defp put_github_hold(payload, nil), do: payload
+
+  defp put_github_hold(payload, hold) do
+    sync =
+      payload["pr_sync"]
+      |> Map.put("github_hold", hold)
+      |> Map.update("readiness_reasons", ["observation_stale"], &["observation_stale" | &1])
+      |> Map.put_new("next_action", "wait")
+
+    Map.merge(payload, %{"next_action" => sync["next_action"], "pr_sync" => sync})
+  end
+
   defp orchestrator_sync_pr_result(repo, work_package_id, %{status: status} = pr_sync, scope)
        when status in ["merged", "already_merged", "dispatched", "ready"] do
     with {:ok, work_package} <- WorkPackageRepository.get(repo, work_package_id) do
-      {:ok,
-       ToolResult.tool_result(%{
-         "work_package" => work_package_payload(work_package),
-         "pr_sync" => json_safe_payload(pr_sync),
-         "scope" => scope
-       })}
+      hold = if status in ["ready", "dispatched"], do: Observer.github_hold(repo.get(Observer.Observation, work_package_id))
+
+      payload = %{
+        "work_package" => work_package_payload(work_package),
+        "pr_sync" => json_safe_payload(pr_sync),
+        "scope" => scope
+      }
+
+      {:ok, ToolResult.tool_result(put_github_hold(payload, hold))}
     end
   end
 

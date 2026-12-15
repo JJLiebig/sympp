@@ -317,6 +317,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Dashboard.WorkRequestDetails do
     %{
       worker_terminal: terminal && Dashboard.redacted_json(terminal),
       observation_stale: Map.get(summary, :observation_stale, []),
+      github_hold: summary[:github_hold],
       progress: if(Lifecycle.dispatched?(work_package), do: Signals.progress(summary))
     }
   end

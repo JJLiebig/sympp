@@ -242,6 +242,27 @@ defmodule SymphonyElixir.SymphonyPlusPlus.ObserverTest do
       assert %Observation{review: ^review, stale: []} = repo.get!(Observation, package.id)
     end
 
+    test "a repeated GitHub failure replaces the safe diagnostic until recovery", %{repo: repo} do
+      package = package!(repo, "WP-OBS-FAILURE", status: "ready")
+      attach!(repo, package, 910)
+      entry = {:pr, "nextide", "repo", 910}
+      hold = fn -> Observer.github_hold(repo.get!(Observation, package.id)) end
+
+      sweep(repo, %{entry => {:error, {:rate_limited, 1_800_000_000_000}}})
+      assert %{"category" => "rate_limited", "retry_after" => "2027-01-15T08:00:00.000Z"} = hold.()
+
+      sweep(repo, %{entry => {:error, {:unexpected, "private provider details"}}})
+      assert %{"failed_at" => at} = failure = hold.()
+      assert {:ok, _, 0} = DateTime.from_iso8601(at)
+      assert failure == %{"category" => "request_failed", "failed_at" => at, "next_sweep_at" => nil}
+      start_supervised!({Observer, repo: repo})
+      assert {:ok, _, 0} = DateTime.from_iso8601(hold.()["next_sweep_at"])
+      stop_supervised!(Observer)
+
+      sweep(repo, %{entry => {:ok, pr(910, "head-a")}})
+      assert is_nil(hold.())
+    end
+
     test "the sweep uses each package's newest valid attachment in chronological order", %{repo: repo} do
       legacy = package!(repo, "WP-OBS-LEGACY-ATTACHMENT", status: "ready")
       repaired = package!(repo, "WP-OBS-REPAIRED-ATTACHMENT")
