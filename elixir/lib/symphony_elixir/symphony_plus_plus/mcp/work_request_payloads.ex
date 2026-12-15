@@ -102,7 +102,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkRequestPayloads do
 
   # A sequence needs the word "Decision". Bare numbers and D2/D3 are
   # common technical labels. Check ranges against existing rows only.
-  @number ~S"[#D]?[1-9][0-9]{0,18}\b(?!/D?[0-9])"
+  @number ~S"D?[1-9][0-9]{0,18}\b(?!/D?[0-9])"
   @item "#{@number}(?:\\s*[-–—]\\s*#{@number})?"
   # A comma can also start the next clause ("..., 2 seconds ..."). Only
   # continue a comma list up to another separator or the end of the citation.
@@ -124,7 +124,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkRequestPayloads do
   defp references(_value), do: []
 
   defp sequences(citation) do
-    ~r/([0-9]+)(?:\s*[-–—]\s*[#Dd]?([0-9]+))?/
+    ~r/([0-9]+)(?:\s*[-–—]\s*[Dd]?([0-9]+))?/
     |> Regex.scan(citation, capture: :all_but_first)
     |> Enum.map(fn
       [number] -> String.to_integer(number)

@@ -28,7 +28,7 @@ test('plan edits are atomic, dispatch respects the effective graph and failed ha
   }
   const secondary = contract('Client implementation', {
     repo: 'example/client', base_branch: 'beta', branch_pattern: 'feat/client',
-    acceptance_criteria: [`Per Decisions 4–5, 2 seconds of drift are acceptable. Apply ${decisions[3]}. Fixtures D2/D3, rows 2 and 3. See ${foreign}.`],
+    acceptance_criteria: [`Per Decisions 4–5, 2 seconds of drift are acceptable. Apply Decisions 4–5 and #2. See ${decisions[3]}. Fixtures D2/D3, rows 2 and 3. See ${foreign}.`],
     goal: "Preserve the operator's $draft and `quoted` input.",
   });
   const invalid = { ...secondary };
