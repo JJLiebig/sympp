@@ -152,10 +152,20 @@ defmodule SymphonyElixir.SymphonyPlusPlus.ReviewStatus do
   head are the CI predicate's job.
   """
   @spec state(result(), String.t() | nil) :: :done | :pending | :unknown
-  def state({:ok, %{"done" => true, "status" => "passed", "accepted_head" => head}}, head) when is_binary(head), do: :done
+  def state({:ok, %{"done" => true, "status" => "passed", "accepted_head" => head} = review}, head) when is_binary(head) do
+    if unresolved?(review), do: :pending, else: :done
+  end
+
   def state({:ok, _review}, _head), do: :pending
   def state(:not_started, _head), do: :pending
   def state(_unknown, _head), do: :unknown
+
+  @spec unresolved?(map()) :: boolean()
+  def unresolved?(review) do
+    Enum.any?(~w(comments deslop_comments), fn kind ->
+      Enum.any?(~w(open replied not_addressed deadlock), &((review[kind] || %{})[&1] not in [nil, 0]))
+    end)
+  end
 
   @doc false
   @spec snapshot(map(), map() | nil) :: map()
@@ -168,6 +178,8 @@ defmodule SymphonyElixir.SymphonyPlusPlus.ReviewStatus do
   defp normalize(payload, visited) do
     %{
       "evidence_id" => text(payload["review"]),
+      "predecessors" => tl(visited),
+      "branch" => text(payload["branch"]),
       "mode" => text(payload["mode"]),
       "status" => observed_status(payload),
       "provider_status" => text(payload["status"]),

@@ -148,9 +148,144 @@ test('linked review successors gate sync and the board without rewriting dispatc
     status: 'ready', merge_eligibility: { eligible: true },
     review_signal: { evidence_id: latest, mode: 'deep' },
   });
-  await review.cycles({ [reviewId]: predecessor, [successor]: intermediate, [latest]: { ...completed, branch: 'feature/another' } });
+  const loseHost = async () => {
+    await review.answer({}, 1);
+    expect((await orchestrator.call('sync_pr', { work_package_id: wp, url: prUrl(112) })).pr_sync.readiness_reasons).toContain('review_unknown');
+    expect(await row(orchestrator, request, wp)).toMatchObject({
+      status: 'ready', observation_stale: ['review'], merge_eligibility: { eligible: false },
+    });
+  };
+  const correction = 'rvw_correction';
+  const linked = (cycle: object) => review.cycles({ [reviewId]: predecessor, [successor]: intermediate,
+    [latest]: { ...completed, superseded_by: { review: correction } }, [correction]: { branch, ...cycle, review: correction } });
+  const pending = { status: 'awaiting_reply', comments: { open: 1 } };
+  const held = async () => {
+    const entry = (await orchestrator.board(request)).work_packages.find((item: any) => item.id === wp);
+    expect(entry.merge_eligibility.eligible).toBe(false);
+    expect(entry.next_action).not.toBe('merge_pr');
+    expect((await row(orchestrator, request, wp)).review_signal).toMatchObject({ evidence_id: correction, comments: { open: 1 } });
+  };
+  await loseHost();
+  await linked(pending);
+  await orchestrator.reject('dispatch_work_package', { work_package_id: wp, review_mode: 'none' }, 'review_in_progress');
+  await held();
+  await linked(completed);
+  await factory.tick('sweep');
+  expect((await row(orchestrator, request, wp)).merge_eligibility.eligible).toBe(true);
+
+  await loseHost();
+  const receipt = { review: correction, decision: 'CONTINUE', head: head('a') };
+  const convergence = { accepted_findings_heads: 3, continue_used: false, exception_used: false, paused_head: receipt.head, recommendations: ['CONTINUE'] };
+  await linked({ ...pending, status: 'convergence_pause', convergence });
+  await orchestrator.call('approve_review', { work_package_id: wp, decision: receipt.decision, reason: 'Finish the required correction.' });
+  await held();
+  await linked({ ...completed, convergence: { ...convergence, continue_used: true, decisions: [receipt] } });
+  await sync(orchestrator, wp, 112, head('a'));
+  expect((await row(orchestrator, request, wp)).merge_eligibility.eligible).toBe(true);
+  await linked({ ...completed, branch: 'feature/another' });
   expect((await orchestrator.call('sync_pr', { work_package_id: wp, url: prUrl(112) })).pr_sync.readiness_reasons).toContain('review_unknown');
   expect((await row(orchestrator, request, wp)).merge_eligibility.eligible).toBe(false);
+});
+
+test('a delayed sync or a recreated root cannot replace an open linked review', async ({ watched: { factory, provider } }) => {
+  const owner = await factory.client();
+  const request = await owner.request('Keep linked findings');
+  const branch = 'feature/delivery-123';
+  const [wp] = await owner.addPackages([contract('Review a replacement', { branch_pattern: branch })]);
+  const args = { work_package_id: wp, review_mode: 'fast' };
+  const id = (await owner.call('dispatch_work_package', args)).work_package.review_id;
+  const review = await installReviewSuite(factory.home);
+  const clean = { review: id, branch, done: true, status: 'done', accepted_head: head('a') };
+  provider.set(123, pr(123, head('a')));
+  const pause = await review.pause(clean);
+  const syncRead = owner.reject('sync_pr', { work_package_id: wp, url: prUrl(123) }, 'review_changed');
+  await pause.started;
+  try {
+    await review.answer({ review: id, branch, status: 'awaiting_reply', comments: { open: 1 } });
+    await factory.tick('sweep');
+  } finally {
+    await pause.release();
+  }
+  await syncRead;
+  await review.cycles({});
+  await owner.reject('dispatch_work_package', { ...args, review_mode: 'none' }, 'review_in_progress');
+  const leaf = 'rvw_linkedleaf';
+  const next = 'rvw_recovered';
+  const link = (review: string, target: string) => ({ review, branch, superseded_by: { review: target } });
+  await review.cycles({ [id]: link(id, leaf), [leaf]: { review: leaf, branch, status: 'awaiting_reply', comments: { open: 1 } } });
+  await factory.tick('sweep');
+  expect((await row(owner, request, wp)).review_signal.evidence_id).toBe(leaf);
+  await review.cycles({});
+  await factory.tick('sweep');
+  await review.answer(clean);
+  await owner.reject('dispatch_work_package', { ...args, review_mode: 'none' }, 'review_in_progress');
+  expect((await sync(owner, wp, 123, head('a'))).work_package.status).toBe('dispatched');
+  await review.cycles({ [id]: link(id, leaf), [leaf]: link(leaf, next), [next]: { ...clean, review: next } });
+  expect((await sync(owner, wp, 123, head('a'))).work_package.status).toBe('ready');
+});
+
+test('an open finding or a counted fix survives replacement PRs and missing review cycles', async ({ watched: { factory, provider } }) => {
+  const owner = await factory.client();
+  const request = await owner.request('Keep the current review');
+  const branch = 'feature/delivery-121';
+  const [wp] = await owner.addPackages([contract('Import recordings', { branch_pattern: branch })]);
+  const args = { work_package_id: wp, review_mode: 'fast' };
+  const id = (await owner.call('dispatch_work_package', args)).work_package.review_id;
+  const review = await installReviewSuite(factory.home);
+  const started_at = '2026-01-02T01:00:00Z';
+  const pending = { review: id, branch, started_at, status: 'awaiting_reply', comments: { open: 1 } };
+  await review.answer(pending);
+  await owner.reject('dispatch_work_package', { ...args, review_mode: 'none' }, 'review_in_progress');
+  // The replay refusal can be the first evidence, before a PR or a sweep.
+  await review.cycles({});
+  await owner.reject('dispatch_work_package', { ...args, review_mode: 'deep' }, 'review_in_progress');
+  // A clean resolution releases the old cycle. A failed launch of the new one is recoverable.
+  await review.answer({ review: id, branch, started_at, status: 'done', done: true, accepted_head: head('a') });
+  await owner.call('dispatch_work_package', { ...args, review_mode: 'deep' });
+  await review.cycles({});
+  const current = (await owner.call('dispatch_work_package', args)).work_package.review_id;
+  expect(current).not.toBe(id);
+  provider.set(121, pr(121, head('a')));
+  const clean = { review: current, branch, started_at, done: true, status: 'done', accepted_head: head('a') };
+  const paused = await review.pause(clean);
+  const replay = owner.reject('dispatch_work_package', { ...args, review_mode: 'none' }, 'review_in_progress');
+  await paused.started;
+  try {
+    await review.answer({ ...pending, review: current });
+    await factory.tick('sweep');
+    expect((await row(owner, request, wp)).review_signal.comments.open).toBe(1);
+  } finally {
+    await paused.release();
+  }
+  await replay;
+  await review.cycles({});
+  provider.set(122, pr(122, head('b')));
+  await owner.reject('sync_pr', { work_package_id: wp, url: prUrl(122) }, 'pr_reference_mismatch');
+  provider.set(122, pr(122, head('b'), { headRefName: branch }));
+  expect((await sync(owner, wp, 122, head('b'))).work_package.status).toBe('dispatched');
+  await factory.tick('sweep');
+  expect((await row(owner, request, wp)).review_signal.status).toBe('not_started');
+  await owner.reject('dispatch_work_package', { ...args, machine: 'elsewhere' }, 'review_in_progress');
+  await owner.reject('dispatch_work_package', args, 'review_in_progress');
+  await review.answer({ ...clean, started_at: '2026-01-03T01:00:00Z', accepted_head: head('b') });
+  expect((await sync(owner, wp, 122, head('b'))).work_package.status).toBe('dispatched');
+  await review.answer({ ...pending, review: current, convergence: { accepted_findings_heads: 0, decisions: [] } });
+  await owner.reject('dispatch_work_package', { ...args, review_mode: 'deep' }, 'review_in_progress');
+  expect((await owner.call('dispatch_work_package', args)).work_package.review_id).toBe(current);
+  const counted = { ...clean, accepted_head: head('b'), convergence: { accepted_findings_heads: 1, decisions: [] } };
+  await review.answer(counted);
+  expect((await sync(owner, wp, 122, head('b'))).work_package.status).toBe('ready');
+  await review.cycles({});
+  await factory.tick('sweep');
+  expect((await row(owner, request, wp)).merge_eligibility.eligible).toBe(false);
+  await owner.reject('dispatch_work_package', args, 'review_in_progress');
+  await review.answer({ ...clean, accepted_head: head('b') });
+  await owner.reject('dispatch_work_package', { ...args, review_mode: 'none' }, 'review_in_progress');
+  expect((await sync(owner, wp, 122, head('b'))).work_package.status).toBe('dispatched');
+  await factory.tick('sweep');
+  await owner.reject('dispatch_work_package', args, 'review_in_progress');
+  await review.answer(counted);
+  expect((await sync(owner, wp, 122, head('b'))).work_package.status).toBe('ready');
 });
 
 test('a review continuation belongs to the owner and only a chief can grant a final blocking fix', async ({ watched: { factory, provider } }) => {
@@ -174,13 +309,14 @@ test('a review continuation belongs to the owner and only a chief can grant a fi
   provider.set(117, pr(117, head('c')));
   const first = { decision: 'CONTINUE', review: id, head: head('a') };
   const proceed = { work_package_id: wp, decision: first.decision, reason: 'Finish the required atomic write in this patch.' };
-  const pause = { review: id, branch, status: 'convergence_pause', done: false, next_action: 'caller_decision',
+  const pause = { review: id, branch, started_at: '2026-01-02T01:00:00Z', status: 'convergence_pause', done: false, next_action: 'caller_decision',
     convergence: { ...initial, accepted_findings_heads: 3, paused_head: first.head, recommendations: ['CONTINUE'] } };
   await review.answer(pause);
   await other.reject('approve_review', proceed, 'review_owner_required');
   await chief.reject('approve_review', proceed, 'review_owner_required');
   const continued = { ...initial, accepted_findings_heads: 4, continue_used: true, decisions: [first] };
-  const passed = { review: id, branch, done: true, status: 'done', accepted_head: head('c'), convergence: continued };
+  const passed = { review: id, branch, started_at: pause.started_at, done: true, status: 'done', accepted_head: head('c'),
+    convergence: { ...continued, accepted_findings_heads: 3 } };
   // A standalone decision, even on a passing review at the PR head, grants nothing.
   await review.answer(passed);
   expect((await sync(owner, wp, 117, head('c'))).work_package.status).toBe('dispatched');
@@ -188,6 +324,13 @@ test('a review continuation belongs to the owner and only a chief can grant a fi
   expect(await row(owner, request, wp)).toMatchObject({
     review_signal: { status: 'unauthorized_review_decision', decision: 'CONTINUE', next_action: 'approve_review' }, merge_eligibility: { eligible: false },
   });
+  await review.cycles({});
+  await factory.tick('sweep');
+  const restart = '2026-01-03T01:00:00Z';
+  await review.answer({ ...pause, started_at: restart, convergence: { ...pause.convergence, paused_head: head('d') } });
+  await owner.reject('approve_review', proceed, 'review_changed');
+  await review.answer({ ...passed, started_at: restart });
+  await owner.reject('approve_review', proceed, 'review_changed');
   await review.answer(pause);
   expect(await owner.call('approve_review', proceed)).toMatchObject(first);
   expect(await owner.call('approve_review', proceed)).toMatchObject(first);

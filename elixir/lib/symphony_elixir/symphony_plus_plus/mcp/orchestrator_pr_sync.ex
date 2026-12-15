@@ -16,6 +16,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorPRSync do
   }
 
   alias SymphonyElixir.SymphonyPlusPlus.MCP.Repository
+  alias SymphonyElixir.SymphonyPlusPlus.Observer.Observation
   alias SymphonyElixir.SymphonyPlusPlus.Planning.Actor
   alias SymphonyElixir.SymphonyPlusPlus.Planning.Repository, as: PlanningRepository
   alias SymphonyElixir.SymphonyPlusPlus.{RepoIdentity, ReviewStatus}
@@ -34,12 +35,13 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorPRSync do
     with {:ok, expected_head} <- optional_string_argument(arguments, "head_sha"),
          {:ok, ci_override} <- ci_override_argument(arguments),
          {:ok, ref} <- PullRequest.parse(arguments, work_package.repo),
+         observation = repo.get(Observation, work_package.id),
          {:ok, metadata} <- Client.fetch_pull_request(client, ref, provider_snapshot: true),
          {:ok, payload} <- PullRequest.provider_snapshot(metadata, ref, expected_head),
          :ok <- require_delivery_scope(work_package, payload),
          :ok <- require_exact_head(payload, expected_head),
          :ok <- require_merge_evidence(payload),
-         pr_facts = pr_facts(repo, work_package, metadata, payload),
+         pr_facts = pr_facts(repo, work_package, metadata, payload, observation),
          override = ci_override && %{reason: ci_override, by: actor.id, head: payload["head_sha"]},
          failing? = pr_facts.ci_status == "failing" and pr_facts.pr_state == "open",
          {:ok, result} <- persist(repo, actor, work_package, payload, pr_facts, if(failing?, do: nil, else: override)),
@@ -100,12 +102,14 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorPRSync do
   defp require_overridable(_override, _failing?), do: :ok
 
   defp persist(repo, actor, work_package, payload, pr_facts, override) do
-    {review_result, pr_facts} = Map.pop!(pr_facts, :review_result)
+    {{observation, result}, pr_facts} = Map.pop!(pr_facts, :review_check)
 
     Repository.write(repo, fn ->
       with {:ok, current} <- WorkPackageRepository.get(repo, work_package.id),
-           :ok <- require_current_dispatch(current, work_package, review_result),
+           :ok <- require_current_dispatch(repo, current, work_package, observation, result),
            :ok <- require_handoff(repo, current, payload),
+           review_result = ReviewAuthority.verify(repo, current.id, result),
+           pr_facts = with_review(pr_facts, review_result),
            {:ok, candidate_head} <- Qualification.candidate_head(repo, current),
            :ok <- Qualification.record_pr(repo, actor, current, payload, review_result),
            {:ok, current} <- put_ci_override(repo, current, override, payload),
@@ -152,23 +156,23 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorPRSync do
 
   # The review host and the other PRs the stacking check needs are read before
   # the transaction: they can take seconds.
-  defp pr_facts(repo, work_package, metadata, payload) do
+  defp pr_facts(repo, work_package, metadata, payload, observation) do
     merged? = PullRequestProgress.merged?(payload)
     pr_state = metadata |> Map.get("state") |> normalize_state()
-    review_result = if merged?, do: :deferred, else: Qualification.read_review(repo, work_package)
-    review_result = ReviewAuthority.verify(repo, work_package.id, review_result)
-    review = if review_result in [:none, :deferred], do: :none, else: ReviewStatus.state(review_result, payload["head_sha"])
 
     %{
       pr_state: pr_state,
       pr_draft?: Map.get(metadata, "draft") == true,
       ci_status: get_in(payload, ["check_summary", "status"]),
-      review: review,
-      review_action: review_action(review_result),
-      review_result: review_result,
+      review_check: {observation, if(merged?, do: :deferred, else: Qualification.read_review(repo, work_package))},
       head_sha: payload["head_sha"],
       stacked_on: if(merged? or pr_state != "open", do: [], else: stacking(repo, work_package, metadata, payload))
     }
+  end
+
+  defp with_review(facts, result) do
+    state = if result in [:none, :deferred], do: :none, else: ReviewStatus.state(result, facts.head_sha)
+    Map.merge(facts, %{review: state, review_action: review_action(result)})
   end
 
   defp review_action({:ok, %{"status" => "unauthorized_review_decision", "next_action" => action}}), do: action
@@ -207,9 +211,19 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorPRSync do
     else
       with {:ok, events} <- PlanningRepository.list_progress_events(repo, package.id),
            :ok <- require_unowned(repo, package.id, events),
-           :ok <- require_in_flight(package) do
+           :ok <- require_in_flight(package),
+           :ok <- require_review_branch(package, events, payload) do
         require_fresh_snapshot(events, payload)
       end
+    end
+  end
+
+  defp require_review_branch(%WorkPackage{review_id: nil}, _events, _payload), do: :ok
+
+  defp require_review_branch(_package, events, %{"branch" => current}) do
+    case PullRequestProgress.current_pr_state(events) do
+      {:ok, %{payload: %{"branch" => branch}}} when branch != current -> {:error, :pr_reference_mismatch}
+      _first_or_same -> :ok
     end
   end
 
@@ -241,10 +255,12 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorPRSync do
 
   # The immediate transaction holds the writer. Redispatch can replace the
   # review without changing the contract while the provider read is in flight.
-  defp require_current_dispatch(current, checked, review) do
+  defp require_current_dispatch(repo, current, checked, observation, review) do
     cond do
       current.contract_revision != checked.contract_revision -> {:error, :stale_contract_revision}
-      review != :deferred and not WorkPackageDispatch.same_review?(current, checked) -> {:error, :review_changed}
+      review == :deferred -> :ok
+      not WorkPackageDispatch.same_review?(current, checked) -> {:error, :review_changed}
+      review != :none and not Observation.current?(repo, current.id, observation) -> {:error, :review_changed}
       true -> :ok
     end
   end

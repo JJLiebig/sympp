@@ -112,13 +112,8 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.Qualification do
     end
   end
 
-  # Close the write window before any pending display read can publish evidence
-  # for the attached PR. The Observer publishes its current facts separately.
-  defp record_observation(repo, id, :sweep) do
-    query = from(observation in Observation, where: observation.work_package_id == ^id and observation.pr_absent)
-    repo.update_all(query, set: [pr_absent: false])
-    :ok
-  end
+  # A sweep publishes its full observation in this transaction.
+  defp record_observation(_repo, _id, :sweep), do: :ok
 
   defp record_observation(repo, id, review) do
     observation = repo.get(Observation, id) || %Observation{work_package_id: id}

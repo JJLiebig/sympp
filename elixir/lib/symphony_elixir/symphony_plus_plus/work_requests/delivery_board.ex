@@ -10,6 +10,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.DeliveryBoard do
   alias SymphonyElixir.SymphonyPlusPlus.Ownership
   alias SymphonyElixir.SymphonyPlusPlus.Planning.ProgressEvent
   alias SymphonyElixir.SymphonyPlusPlus.Policies.Templates
+  alias SymphonyElixir.SymphonyPlusPlus.ReviewStatus
   alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.Lifecycle
   alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorkPackage
   alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorkPackageActivity
@@ -573,9 +574,13 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.DeliveryBoard do
     }
   end
 
-  defp merge_eligibility(work_package, context, operational_key, blockers, pr) do
+  defp graph_eligibility(work_package, context) do
     entries = get_in(context, [:execution_graphs, work_package.work_request_id, :merge_eligibility]) || []
-    eligibility = Enum.find(entries, &(&1.work_package_id == work_package.id)) || %{eligible: false, reason_codes: ["dependencies_unavailable"]}
+    Enum.find(entries, &(&1.work_package_id == work_package.id)) || %{eligible: false, reason_codes: ["dependencies_unavailable"]}
+  end
+
+  defp merge_eligibility(work_package, context, operational_key, blockers, pr) do
+    eligibility = graph_eligibility(work_package, context)
 
     cond do
       operational_key == "pr_closed" ->
@@ -590,9 +595,6 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.DeliveryBoard do
         |> Map.update!(:reason_codes, &Enum.uniq(["active_blocker" | &1]))
         |> Map.put(:next_action, Signals.blocker_action(blockers) || "wait")
 
-      Signals.blocker_action(blockers) == "replan" ->
-        Map.put(eligibility, :next_action, "replan")
-
       # A package whose GitHub or review state can't be read isn't merge
       # eligible until the Observer reads it again.
       observation_stale(context, work_package.id) != [] ->
@@ -601,10 +603,25 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.DeliveryBoard do
         |> Map.update!(:reason_codes, &Enum.uniq(["observation_stale" | &1]))
         |> Map.put(:next_action, "wait")
 
+      # A ready package can survive a same-head outage. Only the current
+      # acceptance can support that qualification when observations resume.
+      review_hold?(eligibility, work_package, context, pr) ->
+        %{eligibility | eligible: false, reason_codes: ["review_not_done"], next_action: "sync_pr"}
+
+      Signals.blocker_action(blockers) == "replan" ->
+        Map.put(eligibility, :next_action, "replan")
+
       true ->
         pr_eligibility(eligibility, pr)
     end
   end
+
+  defp review_hold?(%{eligible: true}, %{review_mode: mode, id: id}, context, pr) when mode in ["fast", "normal", "deep"] do
+    review = observed_review(context, id)
+    is_nil(review) or pr[:head_matches] == false or ReviewStatus.state({:ok, review}, pr[:head_sha]) != :done
+  end
+
+  defp review_hold?(_eligibility, _package, _context, _pr), do: false
 
   defp pr_eligibility(%{eligible: true} = eligibility, %{status: "open", head_matches: true, conflicting: true}),
     do: %{eligibility | eligible: false, reason_codes: ["merge_conflict"], next_action: "resolve_merge_conflict"}

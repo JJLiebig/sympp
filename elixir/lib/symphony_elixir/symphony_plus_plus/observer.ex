@@ -49,6 +49,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Observer do
   alias SymphonyElixir.SymphonyPlusPlus.Planning.Repository, as: PlanningRepository
   alias SymphonyElixir.SymphonyPlusPlus.{Repo, RepoIdentity, ReviewStatus}
   alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.{Lifecycle, Qualification, ReviewAuthority, Stacking, WorkPackage}
+  alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorkPackageDispatch
   alias SymphonyElixir.SymphonyPlusPlus.WorkRequests.{BlockerObservations, Wakes, WorkRequest}
 
   @terminal_interval_ms 15_000
@@ -357,6 +358,8 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Observer do
         Map.merge(item, %{github: result, github_failure: github_failure(result, read_at), fresh?: fresh?, pr: current_pr(item, result, item.observation && item.observation.pr, opts)})
       end)
 
+    # A pre-PR display read can commit while GitHub discovers the first PR.
+    watched = Enum.map(watched, &before_review(repo, &1))
     to_read = for %{package: package} = item <- watched, reviewed?(package) and not pre_pr?(item), do: package
     reviews = review_results(repo, to_read, opts)
 
@@ -370,6 +373,15 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Observer do
 
     plan_observations(repo, watched, reviews, round, apply_signals)
   end
+
+  defp before_review(repo, %{fresh?: true, observation: %Observation{pr_absent: true, observed_at: at}} = item) do
+    case repo.get(Observation, item.package.id) do
+      %Observation{observed_at: ^at} = current -> %{item | observation: current}
+      _changed -> item
+    end
+  end
+
+  defp before_review(_repo, item), do: item
 
   defp plan_observations(repo, watched, reviews, round, apply_signals) do
     {settled, waiting, read} = watched |> Enum.flat_map(&view/1) |> Stacking.prepare(round)
@@ -623,30 +635,34 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Observer do
     end
   end
 
-  defp observe_package(repo, %{package: package, observation: observation, github: github, pr: pr} = item, review, stacks) do
-    review = ReviewAuthority.verify(repo, package.id, review)
-    previous_pr = observation && observation.pr
-    changed? = item.fresh? and snapshot_changed?(previous_pr, pr, item.attached)
-
+  # A sweep publishes the observation and its decision in the same commit,
+  # even when only the review changed. Reconciliation runs after that commit.
+  defp observe_package(repo, %{package: package} = item, review, stacks) do
     stacked_on = Map.get(stacks, package.id, [])
-    stale = stale(github, review, stacked_on, observation)
 
-    # A stale GitHub read changes nothing; a stale review host or stacking
-    # input only blocks qualifying.
-    outcome = if "github" in stale, do: :ok, else: act(repo, item, pr, changed?, review, stacked_on)
-    stored_pr = if outcome == :retry, do: previous_pr, else: pr
-    stored_stacking = if is_list(stacked_on), do: stacked_on, else: (observation && observation.stacked_on) || []
+    case repo.transact(fn -> publish(repo, item, review, stacked_on) end, mode: :immediate) do
+      {:ok, {changed?, merge}} ->
+        if changed?, do: DashboardPubSub.broadcast_changed()
+        if merge, do: record_merge(repo, package, merge)
 
-    attrs = %{
-      github_failure: item.github_failure,
-      pr: stored_pr,
-      pr_absent: pre_pr?(item),
-      review: Observation.review_payload(review, observation),
-      stale: stale,
-      stacked_on: stored_stacking
-    }
+      {:error, reason} ->
+        retry(package, reason)
+    end
+  end
 
-    store(repo, package.id, observation, attrs, review)
+  defp publish(repo, %{package: package, observation: observation} = item, result, stacked_on) do
+    with {:ok, current} <- fetch(repo, package),
+         true <- WorkPackageDispatch.same_review?(current, package) and Observation.current?(repo, package.id, observation),
+         :ok <- check_attachment(repo, package.id, item.attached),
+         review = ReviewAuthority.verify(repo, package.id, result),
+         stale = stale(item.github, review, stacked_on, observation),
+         {:ok, changed?, merge} <- apply_snapshot(repo, current, item, review, stacked_on, stale),
+         {:ok, stored?} <- store(repo, item, review, stacked_on, stale) do
+      {:ok, {changed? or stored?, merge}}
+    else
+      false -> {:error, :review_changed}
+      error -> error
+    end
   end
 
   # What this sweep read of each watched package's current PR. A PR that
@@ -766,59 +782,32 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Observer do
       (previous != pr and (Map.take(previous, @snapshot_fields) != Map.take(pr, @snapshot_fields) or previous["number"] != pr["number"]))
   end
 
-  # Returns `:ok` once the snapshot's effects are applied, or `:retry` when they
-  # weren't: the previous snapshot is then kept, so the next sweep sees the
-  # change again and retries it.
-  defp act(_repo, _item, nil, _changed?, _review, _stacked_on), do: :ok
-
-  defp act(repo, %{package: %WorkPackage{} = package, attached: attached}, %{} = pr, changed?, review, stacked_on) do
-    # Only a PR merged into the package's base delivers it.
-    merged? = pr["merged"] == true and base_matches?(package, pr)
-
-    with {:ok, payload} <- payload(pr),
-         :ok <- if(merged?, do: check_attachment(repo, package.id, attached), else: :ok) do
-      work = fn -> record_and_qualify(repo, package, attached, payload, changed?, pr, review, stacked_on) end
-      if merged?, do: merge(repo, package, attached, payload, changed?), else: in_transaction(repo, package, work)
+  defp apply_snapshot(repo, current, %{pr: pr} = item, review, stacked_on, stale) do
+    if is_nil(pr) or "github" in stale do
+      {:ok, false, nil}
     else
-      {:error, reason} -> retry(package, reason)
+      changed? = item.fresh? and snapshot_changed?(item.observation && item.observation.pr, pr, item.attached)
+
+      with {:ok, payload} <- payload(pr),
+           {:ok, candidate_head} <- Qualification.candidate_head(repo, current),
+           :ok <- record_change(repo, current, payload, changed?) do
+        qualify(repo, current, payload, changed?, facts(current, pr, review, stacked_on), candidate_head)
+      end
     end
   end
 
-  # The merge itself goes through the delivery evidence path; a failed merge
-  # record is retried on every sweep while the PR stays watched.
-  defp merge(repo, package, attached, payload, true = _changed?) do
-    work = fn ->
-      with {:ok, current} <- fetch(repo, package),
-           :ok <- record(repo, current, attached, payload),
-           do: {:ok, true}
+  defp record_change(repo, current, payload, true), do: Qualification.record_pr(repo, Actor.observer(), current, payload)
+  defp record_change(_repo, _current, _payload, false), do: :ok
+
+  defp qualify(repo, current, payload, changed?, facts, candidate_head) do
+    if payload["merge_state"]["merged"] == true and facts.base_matches? do
+      {:ok, changed?, payload}
+    else
+      with {:ok, decision} <- Qualification.decide(repo, current, facts, candidate_head),
+           {:ok, updated} <- Qualification.apply_decision(repo, Actor.observer(), current, decision, facts.head_sha) do
+        {:ok, changed? or updated.status != current.status, nil}
+      end
     end
-
-    case in_transaction(repo, package, work) do
-      :ok -> record_merge(repo, package, payload)
-      :retry -> :retry
-    end
-  end
-
-  defp merge(repo, package, _attached, payload, false = _changed?), do: record_merge(repo, package, payload)
-
-  # Recording a new head and the qualification it causes commit together: the
-  # candidate head is read before the new snapshot is recorded.
-  defp record_and_qualify(repo, package, attached, payload, changed?, pr, review, stacked_on) do
-    with :ok <- check_attachment(repo, package.id, attached),
-         {:ok, current} <- fetch(repo, package),
-         {:ok, candidate_head} <- Qualification.candidate_head(repo, current),
-         :ok <- if(changed?, do: Qualification.record_pr(repo, Actor.observer(), current, payload), else: :ok),
-         {:ok, decision} <- Qualification.decide(repo, current, facts(current, pr, review, stacked_on), candidate_head),
-         {:ok, updated} <- Qualification.apply_decision(repo, Actor.observer(), current, decision, pr["head_sha"]) do
-      {:ok, changed? or updated.status != current.status}
-    end
-  end
-
-  # The PR is recorded only if the package's PR record is still the one the
-  # sweep read: an orchestrator may have synced that PR or attached another one.
-  defp record(repo, package, attached, payload) do
-    with :ok <- check_attachment(repo, package.id, attached),
-         do: Qualification.record_pr(repo, Actor.observer(), package, payload)
   end
 
   defp check_attachment(repo, package_id, attached) do
@@ -826,21 +815,6 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Observer do
       same_attachment(attached_pr(attachments[package_id]), attached)
     end
   end
-
-  # `work` runs inside the transaction; an `{:error, _}` result rolls it back.
-  defp in_transaction(repo, package, work) do
-    case repo.transaction(fn -> rollback_on_error(repo, work.()) end) do
-      {:ok, {:ok, changed?}} ->
-        if changed?, do: DashboardPubSub.broadcast_changed()
-        :ok
-
-      {:error, reason} ->
-        retry(package, reason)
-    end
-  end
-
-  defp rollback_on_error(repo, {:error, reason}), do: repo.rollback(reason)
-  defp rollback_on_error(_repo, result), do: result
 
   defp same_attachment(nil, nil), do: :ok
 
@@ -918,40 +892,26 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Observer do
     end
   end
 
-  defp store(repo, work_package_id, observation, attrs, review) do
-    changeset = Ecto.Changeset.change(observation || %Observation{work_package_id: work_package_id}, attrs)
-    changeset = finish_pre_pr_review(changeset, observation, attrs, review)
+  defp store(repo, item, review, stacked_on, stale) do
+    observation = item.observation || %Observation{work_package_id: item.package.id}
 
-    if is_nil(observation) or changeset.changes != %{} do
-      now = DateTime.utc_now(:microsecond)
-      attrs = Map.merge(changeset.changes, %{observed_at: now, updated_at: now})
-      {count, _} = write_observation(repo, work_package_id, observation, attrs)
-      if count > 0, do: DashboardPubSub.broadcast_changed()
+    changeset =
+      Ecto.Changeset.change(observation, %{
+        github_failure: item.github_failure,
+        pr: item.pr,
+        pr_absent: pre_pr?(item),
+        review: Observation.review_payload(review, observation),
+        stale: stale,
+        stacked_on: if(is_list(stacked_on), do: stacked_on, else: observation.stacked_on)
+      })
+
+    if is_nil(item.observation) or changeset.changes != %{} do
+      stamped = Ecto.Changeset.put_change(changeset, :observed_at, DateTime.utc_now(:microsecond))
+      with {:ok, _stored} <- repo.insert_or_update(stamped), do: {:ok, true}
+    else
+      {:ok, false}
     end
-
-    :ok
   end
-
-  defp write_observation(repo, id, nil, attrs) do
-    attrs = Map.merge(attrs, %{work_package_id: id, inserted_at: attrs.observed_at})
-    repo.insert_all(Observation, [attrs], on_conflict: :nothing, conflict_target: [:work_package_id])
-  end
-
-  # A manual sync can publish authoritative evidence while a sweep is still
-  # waiting for other providers. Display reads change only updated_at.
-  defp write_observation(repo, id, %Observation{observed_at: observed_at}, attrs) do
-    query = from(current in Observation, where: current.work_package_id == ^id and current.observed_at == ^observed_at)
-    repo.update_all(query, set: Map.to_list(attrs))
-  end
-
-  # A display refresh may have changed review fields since the sweep read the
-  # row. Closing its pre-PR window publishes the sweep's current review facts.
-  defp finish_pre_pr_review(changeset, %Observation{pr_absent: true}, %{pr_absent: false} = attrs, review) do
-    changeset = Ecto.Changeset.force_change(changeset, :stale, attrs.stale)
-    if review == :unknown, do: changeset, else: Ecto.Changeset.force_change(changeset, :review, attrs.review)
-  end
-
-  defp finish_pre_pr_review(changeset, _observation, _attrs, _review), do: changeset
 
   defp repository(%WorkPackage{repo: repo} = package) do
     [repo, RepoIdentity.local_git_origin_remote(repo), RepoIdentity.local_git_origin_remote(package.worktree_path)]

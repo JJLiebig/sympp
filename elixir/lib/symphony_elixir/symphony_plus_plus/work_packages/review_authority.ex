@@ -6,10 +6,13 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewAuthority do
 
   import Ecto.Query, only: [from: 2]
 
+  alias SymphonyElixir.SymphonyPlusPlus.DashboardPubSub
+  alias SymphonyElixir.SymphonyPlusPlus.Observer.Observation
   alias SymphonyElixir.SymphonyPlusPlus.Ownership
   alias SymphonyElixir.SymphonyPlusPlus.Ownership.Terminal
   alias SymphonyElixir.SymphonyPlusPlus.Planning.{Actor, ProgressEvent, Redactor, Repository}
-  alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.{Lifecycle, Qualification, WorkPackage}
+  alias SymphonyElixir.SymphonyPlusPlus.ReviewStatus
+  alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.{Lifecycle, Qualification, WorkPackage, WorkPackageDispatch}
 
   @status "review_approved"
 
@@ -19,9 +22,9 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewAuthority do
 
     with %WorkPackage{} = package <- repo.get(WorkPackage, id),
          :ok <- authorize(repo, package, terminal, decision),
-         {:ok, review} <- Qualification.read_review(repo, package),
+         {observation, {:ok, review}} <- read(repo, package),
          {:ok, expected, receipt} <- approval(review, decision, reason) do
-      persist(repo, package, terminal, expected, receipt, reason)
+      persist(repo, package, terminal, expected, receipt, reason, {observation, review})
     else
       {:error, reason} -> {:error, reason}
       _unavailable -> {:error, :review_changed}
@@ -44,12 +47,15 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewAuthority do
 
   defp approval(_review, _decision, _reason), do: :unavailable
 
-  defp persist(repo, package, terminal, expected, receipt, reason) do
+  defp persist(repo, package, terminal, expected, receipt, reason, {observation, review}) do
     repo.transaction(
       fn ->
         with ^package <- repo.get(WorkPackage, package.id),
              true <- Lifecycle.in_flight?(package),
              :ok <- authorize(repo, package, terminal, receipt["decision"]),
+             true <- Observation.current?(repo, package.id, observation),
+             false <- regressed?(Observation.last_review(observation), review),
+             :ok <- remember(repo, package.id, observation, {:ok, review}),
              {:ok, result} <- record(repo, package.id, terminal, expected, receipt, reason) do
           result
         else
@@ -59,6 +65,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewAuthority do
       end,
       mode: :immediate
     )
+    |> DashboardPubSub.broadcast_changed_on_success()
   end
 
   defp authorize(repo, package, %Terminal{role: "orchestrator"} = terminal, "CONTINUE") do
@@ -161,41 +168,111 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewAuthority do
       else: fields
   end
 
-  @doc "A different mode or review host must not start a fresh allowance."
-  @spec replay(module(), WorkPackage.t(), String.t(), String.t() | nil) :: :ok | {:error, :review_in_progress}
-  def replay(_repo, %WorkPackage{status: "ended"}, _mode, _machine), do: :ok
-  def replay(_repo, %WorkPackage{review_id: nil}, _mode, _machine), do: :ok
-  def replay(_repo, %WorkPackage{review_mode: mode, launch_machine: machine}, mode, machine), do: :ok
+  @type check :: {Observation.t() | nil, Observation.review_result()}
 
-  def replay(repo, package, _mode, _machine) do
-    if unused?(Qualification.read_review(repo, package)) do
-      :ok
-    else
-      {:error, :review_in_progress}
+  @spec read(module(), WorkPackage.t()) :: check()
+  def read(_repo, %WorkPackage{status: "ended"}), do: {nil, :none}
+  def read(repo, package), do: {repo.get(Observation, package.id), Qualification.read_review(repo, package)}
+
+  @doc "Record even a refused replay. It may be the only witness to a finding."
+  @spec replay(module(), WorkPackage.t(), WorkPackage.t(), check(), keyword()) ::
+          :ok | {:ok, :review_in_progress} | {:error, term()}
+  def replay(repo, package, checked, {observation, result}, opts) do
+    machine = opts[:launch_machine] || package.launch_machine
+    replacing = package.review_mode != opts[:review_mode] or package.launch_machine != machine
+
+    cond do
+      not WorkPackageDispatch.same_review?(package, checked) or not Observation.current?(repo, package.id, observation) ->
+        {:error, :review_in_progress}
+
+      result == :none ->
+        :ok
+
+      replacing and unused?(repo, package.id, result) ->
+        remember(repo, package.id, observation, :none)
+
+      true ->
+        retain(repo, package.id, observation, result, replacing)
     end
   end
 
-  @doc "Check the reviewed dispatch again inside the ledger write."
-  @spec require_current(module(), WorkPackage.t(), WorkPackage.t(), keyword()) :: :ok | {:error, :review_in_progress}
-  def require_current(repo, package, checked, opts) do
-    replacing = package.review_mode != opts[:review_mode] or package.launch_machine != opts[:launch_machine]
-    same = package.review_id == checked.review_id and package.launch_machine == checked.launch_machine
+  defp retain(repo, id, observation, result, replacing) do
+    previous = Observation.last_review(observation)
+    current = continuous(previous, result)
+    available = match?({:ok, _}, current) or (clear?(previous) and approvals(repo, id) == [] and current == result)
 
-    if replacing and (not same or approvals(repo, package.id) != []) do
-      {:error, :review_in_progress}
-    else
-      :ok
+    with :ok <- remember(repo, id, observation, current) do
+      if not replacing and available, do: :ok, else: {:ok, :review_in_progress}
     end
   end
 
-  defp unused?(:not_started), do: true
-  defp unused?({:ok, %{"status" => "convergence_pause"}}), do: false
-  defp unused?({:ok, %{"convergence" => %{"accepted_findings_heads" => 0, "decisions" => []}}}), do: true
-  defp unused?({:ok, review}), do: is_nil(review["convergence"])
-  defp unused?(_unavailable), do: false
+  # A non-qualifying read can expose a finding, but cannot lift a hold by
+  # reporting a new acceptance. Only a sweep or sync checks the whole PR.
+  defp remember(repo, id, observation, result) do
+    observation = observation || %Observation{work_package_id: id}
+    attrs = Observation.review_attributes(observation, verify_decisions(repo, id, result))
+
+    attrs =
+      if attrs.review["done"] == true and (attrs.review != observation.review or "review" in observation.stale),
+        do: %{attrs | stale: Enum.uniq(attrs.stale ++ ["review"])},
+        else: attrs
+
+    changeset = Ecto.Changeset.change(observation, Map.put(attrs, :observed_at, DateTime.utc_now(:microsecond)))
+    with {:ok, _stored} <- repo.insert_or_update(changeset), do: :ok
+  end
+
+  @doc "Only a never-started or cleanly completed cycle can release its reservation."
+  @spec unused?(module(), String.t(), term()) :: boolean()
+  def unused?(repo, id, result) do
+    previous = Observation.last_review(repo.get(Observation, id))
+
+    approvals(repo, id) == [] and
+      case continuous(previous, result) do
+        :none -> clear?(previous)
+        :not_started -> clear?(previous)
+        {:ok, review} -> clear?(review)
+        _unknown -> false
+      end
+  end
+
+  defp clear?(nil), do: true
+
+  defp clear?(%{"status" => "passed", "done" => true} = review) do
+    not ReviewStatus.unresolved?(review) and
+      (is_nil(review["convergence"]) or match?(%{"accepted_findings_heads" => 0, "decisions" => []}, review["convergence"]))
+  end
+
+  defp clear?(_review), do: false
+
+  defp continuous(previous, {:ok, review} = result), do: if(regressed?(previous, review), do: :unknown, else: result)
+  defp continuous(_previous, result), do: result
+
+  # A recreated id or a truncated link chain cannot discard a live cycle.
+  defp regressed?(nil, _review), do: false
+
+  defp regressed?(previous, review) do
+    same = previous["evidence_id"] == review["evidence_id"]
+    restarted = same and previous["started_at"] != nil and previous["started_at"] != review["started_at"]
+    branch_changed = previous["branch"] != nil and review["branch"] != previous["branch"]
+    linked = linked?(previous, review)
+    count = fn cycle -> get_in(cycle, ["convergence", "accepted_findings_heads"]) || 0 end
+
+    count.(review) < count.(previous) or (not clear?(previous) and (restarted or branch_changed or not linked))
+  end
+
+  # Older observations only identified the leaf.
+  defp linked?(%{"predecessors" => _} = previous, review), do: List.starts_with?(chain(review), chain(previous))
+  defp linked?(previous, review), do: previous["evidence_id"] in chain(review)
+
+  defp chain(review), do: Enum.reverse([review["evidence_id"] | Map.get(review, "predecessors", [])])
 
   @spec verify(module(), String.t(), term()) :: term()
-  def verify(repo, id, {:ok, review} = result) do
+  def verify(repo, id, result) do
+    previous = Observation.last_review(repo.get(Observation, id))
+    verify_decisions(repo, id, continuous(previous, result))
+  end
+
+  defp verify_decisions(repo, id, {:ok, review} = result) do
     used = get_in(review, ["convergence", "decisions"]) || []
     approved = approvals(repo, id)
 
@@ -207,5 +284,5 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewAuthority do
     end
   end
 
-  def verify(_repo, _id, result), do: result
+  defp verify_decisions(_repo, _id, result), do: result
 end
