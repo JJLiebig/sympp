@@ -223,6 +223,8 @@ Use `sync_pr` there for a replacement PR. Use linked recovery when needed.
 Only for a split or redesign, supersede into a planned package with
 `replacement` naming the `kind` (split or redesign), `change` (independent
 deliverable or new approach) and `cases` (open findings and their disposition).
+For a redesign keeping every criterion, set the successor’s `engineering_scope`
+to the new implementation approach. Changing the checks alone is insufficient.
 
 Test the simplest fix against the approved outcome or safeguard. Drop optional
 strictness. The owning orchestrator may call `approve_review` once per package with

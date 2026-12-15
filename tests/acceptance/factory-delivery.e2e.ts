@@ -165,7 +165,8 @@ test('a review continuation belongs to the owner and only a chief can grant a fi
   const request = await owner.request('Converge on the required fix');
   await owner.call('record_decision', { work_request_id: request, decision: 'Keep writes atomic.', rationale: 'No partial data.', scope_impact: 'Writes.' });
   const branch = 'feature/delivery-117';
-  const original = contract('One fix', { branch_pattern: branch, acceptance_criteria: ['Apply Decision 1.'] });
+  const original = contract('One fix', { branch_pattern: branch,
+    acceptance_criteria: ['Apply Decision 1.', ...Array.from({ length: 14 }, (_, i) => `Rollback payment step ${i + 1} on failure.`)] });
   const [dependent, wp] = await owner.addPackages([contract('Rollout'), original]);
   await owner.call('edit_plan', { ops: [{ op: 'set_dependency', from: dependent, to: wp, blocked_step: 'Rollout', reason: 'the atomic write' }] });
   const overview = async () => (await owner.call('read_work_request', { work_request_id: request })).work_request;
@@ -224,6 +225,7 @@ test('a review continuation belongs to the owner and only a chief can grant a fi
   await owner.reject('dispatch_work_package', { ...args, review_mode: 'none' }, 'review_in_progress');
   const [copy] = await owner.addPackages([contract('Different PR', {
     goal: original.goal, branch_pattern: 'feature/delivery-120',
+    validation_steps: ['Simulate timeout after a partial write.', 'Check rollback.'],
     acceptance_criteria: ['Extra A', ...original.acceptance_criteria, 'Extra B', 'Extra C'],
   })]);
   const supersede = { work_package_id: wp, outcome: 'superseded', successor_work_package_id: copy, rationale: 'Move to another PR.' };
@@ -837,6 +839,8 @@ test('pending findings survive a split and only a fresh review can qualify the n
   const dispatch = (work_package_id: string) => owner.call('dispatch_work_package', {
     work_package_id, review_mode: 'fast', target_repo_root: local.checkout,
   });
+  const [earlier] = await owner.addPackages([contract('Independent work')]);
+  await owner.call('dispatch_work_package', { work_package_id: earlier, review_mode: 'none' });
   const started = await dispatch(original);
   const id = started.work_package.review_id;
   const review = await installReviewSuite(factory.home);
@@ -872,7 +876,11 @@ test('pending findings survive a split and only a fresh review can qualify the n
     goal: 'Ingest permitted recordings', acceptance_criteria: [ownership, tolerance, 'Include a progress message.'],
   })]);
   await owner.reject('close_work_package', { ...supersede, successor_work_package_id: renamed, replacement }, 'review_in_progress');
+  const takeOver = { ops: [{ op: 'update_package', work_package_id: earlier, expected_revision: 1,
+    patch: { goal, acceptance_criteria: [ownership, tolerance] } }] };
+  await owner.reject('edit_plan', takeOver, 'review_in_progress');
   await Promise.all([1, 2].map(() => owner.call('close_work_package', { ...supersede, replacement })));
+  await owner.reject('edit_plan', takeOver, 'review_in_progress');
   await review.cycles({});
   await owner.reject('dispatch_work_package', { work_package_id: copy, review_mode: 'fast' }, 'review_in_progress');
   await owner.reject('edit_plan', { ops: [{ op: 'update_package', work_package_id: slice, expected_revision: 1,
@@ -889,4 +897,43 @@ test('pending findings survive a split and only a fresh review can qualify the n
   expect((await sync(owner, slice, 122, head('c'))).work_package.status).toBe('dispatched');
   await review.answer({ review: fresh, ...passed });
   expect((await sync(owner, slice, 122, head('c'))).work_package.status).toBe('ready');
+});
+
+test('a missing review preserves findings through sync and sweep for a linked redesign', async ({ watched: { factory, provider, root } }) => {
+  const local = await repository(root, 'transaction-review');
+  await githubOrigin(root, local, 'example/service');
+  const owner = await factory.client();
+  await owner.request('Keep payments atomic');
+  const goal = 'Apply all payment entries atomically';
+  const acceptance_criteria = ['A timeout leaves no partial payment.'];
+  const change = 'Replace application compensation with one database transaction.';
+  const transaction = { goal, acceptance_criteria, engineering_scope: change };
+  const [source, alternative, copy] = await owner.addPackages([
+    contract('Compensating writes', { goal, acceptance_criteria, branch_pattern: 'feature/delivery-125',
+      engineering_scope: 'Compensate each completed write after a failure.' }),
+    contract('Database transaction', { ...transaction, branch_pattern: 'feature/delivery-126' }),
+    contract('Unlinked transaction', transaction),
+  ]);
+  const args = { work_package_id: source, review_mode: 'fast' };
+  const id = (await owner.call('dispatch_work_package', args)).work_package.review_id;
+  const review = await installReviewSuite(factory.home);
+  provider.set(125, pr(125, head('a')));
+  await review.answer({ review: id, status: 'awaiting_reply', comments: { open: 1 } });
+  await sync(owner, source, 125, head('a'));
+  await review.cycles({});
+  await sync(owner, source, 125, head('a'));
+  await owner.reject('dispatch_work_package', { ...args, review_mode: 'none' }, 'review_in_progress');
+  await factory.tick('sweep');
+  const replacement = { kind: 'redesign', change, cases: 'A timeout after the first write must roll back both entries.' };
+  const supersede = { work_package_id: source, outcome: 'superseded', successor_work_package_id: alternative, rationale: change };
+  await owner.reject('close_work_package', { ...supersede, replacement: { ...replacement, kind: 'split' } }, 'review_in_progress');
+  await owner.call('close_work_package', { ...supersede, replacement });
+  await owner.reject('dispatch_work_package', { work_package_id: copy, review_mode: 'fast' }, 'review_in_progress');
+  await owner.reject('dispatch_work_package', { work_package_id: alternative, review_mode: 'none' }, 'review_in_progress');
+  const next = await owner.call('dispatch_work_package', { work_package_id: alternative, review_mode: 'fast', target_repo_root: local.checkout });
+  expect(next.work_package.review_id).not.toBe(id);
+  expect(await readFile(next.assignment_file, 'utf8')).toContain('open: 1');
+  provider.set(126, pr(126, head('b')));
+  await review.answer({ review: next.work_package.review_id, done: true, status: 'done', accepted_head: head('b') });
+  expect((await sync(owner, alternative, 126, head('b'))).work_package.status).toBe('ready');
 });

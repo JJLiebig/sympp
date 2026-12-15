@@ -82,7 +82,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewHandoff do
       previous == [] and issued == [] and ReviewAuthority.unused?(repo, source.id, result) ->
         :ok
 
-      target.status != "planned" or continuation?(repo, source, target) or repeats?(repo, target, previous) ->
+      target.status != "planned" or unchanged?(repo, source, target, replacement) or repeats?(repo, target, previous) ->
         {:error, :review_in_progress}
 
       true ->
@@ -96,11 +96,12 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewHandoff do
       review =
         case result do
           {:ok, review} -> review
-          _ -> stored(repo, source.id) || %{}
+          _ -> Observation.last_review(repo.get(Observation, source.id)) || %{}
         end
 
       payload = %{
         "source" => source.id,
+        "target" => target.id,
         "review_id" => source.review_id,
         "machine" => source.launch_machine,
         "review" => Map.take(review, ~w(evidence_id status comments deslop_comments convergence)),
@@ -141,14 +142,35 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewHandoff do
   end
 
   defp repeats?(repo, package, previous) do
-    Enum.any?(previous, fn entry -> continuation?(repo, repo.get!(WorkPackage, entry["source"]), package) end)
+    Enum.any?(previous, fn entry ->
+      direct = if entry["target"] == package.id, do: entry
+      unchanged?(repo, repo.get!(WorkPackage, entry["source"]), package, direct)
+    end)
   end
+
+  defp unchanged?(repo, source, target, replacement) do
+    continuation?(repo, source, target) and not redesign?(source, target, replacement)
+  end
+
+  # A renamed goal also changes the default engineering scope.
+  defp redesign?(source, target, %{"kind" => "redesign"}) do
+    scope = String.trim(target.engineering_scope || "")
+    Enum.all?(["", target.goal, source.goal, source.engineering_scope], &(String.trim(&1 || "") != scope))
+  end
+
+  defp redesign?(_source, _target, _replacement), do: false
 
   # Also cover a duplicate dispatched before the replacement is linked. Only
   # look up an exact goal in this request and repository, never infer similarity.
   @spec check_live(module(), WorkPackage.t()) :: :ok | {:error, :review_in_progress}
   def check_live(repo, package) do
-    if Enum.any?(copies(repo, package), &live?(repo, &1)), do: {:error, :review_in_progress}, else: :ok
+    # A later dispatch must not hold up its original owner on an unreadable host.
+    blocked =
+      Enum.any?(copies(repo, package), fn source ->
+        (is_nil(package.review_id) or DateTime.before?(source.dispatched_at, package.dispatched_at)) and live?(repo, source)
+      end)
+
+    if blocked, do: {:error, :review_in_progress}, else: :ok
   end
 
   defp live?(_repo, %WorkPackage{status: "ended"}), do: false
@@ -170,7 +192,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewHandoff do
     goal = digest(package.goal)
 
     query =
-      from(p in reviewed_packages(),
+      from(p in reviewed_packages(package.id),
         left_join: c in ProgressEvent,
         on: c.work_package_id == p.id and c.status == @contract,
         where: p.work_request_id == ^package.work_request_id and p.repo == ^package.repo,
@@ -179,12 +201,10 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewHandoff do
         distinct: true
       )
 
-    query = if package.dispatched_at, do: from(p in query, where: p.dispatched_at < ^package.dispatched_at), else: query
-
     Enum.filter(repo.all(query), &continuation?(repo, &1, package, true))
   end
 
-  defp reviewed_packages do
+  defp reviewed_packages(target_id) do
     from(p in WorkPackage,
       left_join: d in WorkPackageDelivery,
       on: d.work_package_id == p.id and d.outcome == "superseded",
@@ -195,6 +215,8 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewHandoff do
       left_join: r in ProgressEvent,
       on: r.work_package_id == p.id and r.status == "review_retained",
       where: not is_nil(p.review_id),
+      # Direct links are checked by repeats? with the recorded redesign evidence.
+      where: is_nil(d.id) or d.successor_work_package_id != ^target_id,
       where: p.status != "ended" or not is_nil(e.id) or not is_nil(r.id)
     )
   end
@@ -218,10 +240,5 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewHandoff do
     Enum.any?([current | contracts], fn {goal, criteria} ->
       (not match_goal or goal == digest(target.goal)) and MapSet.subset?(MapSet.new(criteria), accepted)
     end)
-  end
-
-  defp stored(repo, id) do
-    observation = repo.get(Observation, id)
-    observation && observation.review
   end
 end

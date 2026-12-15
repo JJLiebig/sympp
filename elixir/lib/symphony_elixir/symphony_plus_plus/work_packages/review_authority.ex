@@ -198,9 +198,8 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewAuthority do
   @doc "The provider omits convergence before the first counted fix, even with live findings."
   @spec unused?(module(), String.t(), term()) :: boolean()
   def unused?(repo, id, :not_started) do
-    case repo.get(Observation, id) do
-      %Observation{review: %{"status" => "not_started"}} -> true
-      %Observation{review: %{} = review} -> unused?(repo, id, {:ok, review})
+    case Observation.last_review(repo.get(Observation, id)) do
+      %{} = review -> unused?(repo, id, {:ok, review})
       _ -> true
     end
   end
