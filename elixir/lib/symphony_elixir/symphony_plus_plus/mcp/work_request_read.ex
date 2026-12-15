@@ -381,7 +381,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkRequestRead do
       action when action in ["replan", "reclassify"] -> {action, "orchestrator"}
       "wait" -> request_wait(repo, blockers, rows)
       nil when phase == "intake" -> {"edit_plan", "orchestrator"}
-      nil -> Enum.find_value(rows, &actionable_package/1) || activity(List.first(rows))
+      nil -> package_action(rows) || activity(List.first(rows))
     end
   end
 
@@ -392,14 +392,13 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkRequestRead do
           %{work_package_id: prerequisite, ended_as: nil} <- waits,
           do: prerequisite
 
-    Enum.find_value(rows, fn row -> if row.id in prerequisites, do: actionable_package(row) end) || {"wait", nil}
+    package_action(Enum.filter(rows, &(&1.id in prerequisites))) || {"wait", nil}
   end
 
-  defp actionable_package(row) do
-    case activity(row) do
-      {action, actor} when action not in [nil, "wait"] -> {action, actor}
-      _waiting -> nil
-    end
+  # A dependent can precede the package that can actually unblock it.
+  defp package_action(rows) do
+    actions = for row <- rows, {action, actor} = activity(row), action not in [nil, "wait"], do: {action, actor}
+    Enum.find(actions, fn {action, _actor} -> action != "deliver_prerequisites" end) || List.first(actions)
   end
 
   defp request_actor(repo, id, "orchestrator") do

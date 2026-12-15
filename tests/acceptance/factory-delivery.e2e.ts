@@ -159,7 +159,9 @@ test('a review continuation belongs to the owner and only a chief can grant a fi
   const chief = await factory.client('chief', { 'sympp.role': 'chief' });
   const request = await owner.request('Converge on the required fix');
   const branch = 'feature/delivery-117';
-  const [wp] = await owner.addPackages([contract('One fix', { branch_pattern: branch })]);
+  const [dependent, wp] = await owner.addPackages([contract('Rollout'), contract('One fix', { branch_pattern: branch })]);
+  await owner.call('edit_plan', { ops: [{ op: 'set_dependency', from: dependent, to: wp, blocked_step: 'Rollout', reason: 'the atomic write' }] });
+  const overview = async () => (await owner.call('read_work_request', { work_request_id: request })).work_request;
   const args = { work_package_id: wp, review_mode: 'normal' };
   const id = (await owner.call('dispatch_work_package', args)).work_package.review_id;
   const review = await installReviewSuite(factory.home);
@@ -193,6 +195,8 @@ test('a review continuation belongs to the owner and only a chief can grant a fi
   const last = { decision: 'EXCEPTION', review: leaf, head: head('b'), reason: 'Roll back the partial write on timeout.' };
   const exception = { work_package_id: wp, decision: last.decision, reason: last.reason };
   await linked({ ...pause, convergence: { ...continued, paused_head: last.head, recommendations: ['EXCEPTION'] } });
+  await factory.tick('sweep');
+  expect(await overview()).toMatchObject({ next_action: 'approve_review', next_actor: 'chief' });
   await owner.reject('approve_review', proceed, 'review_changed');
   await owner.reject('approve_review', exception, 'chief_only');
   await chief.reject('approve_review', { ...exception, reason: ' ' }, 'missing_reason');
@@ -209,11 +213,13 @@ test('a review continuation belongs to the owner and only a chief can grant a fi
   await chief.reject('approve_review', exception, 'review_changed');
   await factory.tick('sweep');
   expect((await row(owner, request, wp)).review_signal.next_action).toBe('split_or_redesign');
+  expect(await overview()).toMatchObject({ next_action: 'split_or_redesign', next_actor: owner.address });
   await linked({ ...passed, convergence: { ...used, decisions: [first, { ...last, reason: 'Another fix' }] } });
   expect((await sync(owner, wp, 117, head('c'))).work_package.status).toBe('dispatched');
   await linked({ ...passed, convergence: used });
   await factory.tick('sweep');
   expect((await row(owner, request, wp)).merge_eligibility.eligible).toBe(true);
+  expect(await overview()).toMatchObject({ next_action: 'merge_pr', next_actor: owner.address });
   await linked({ ...passed, convergence: { ...used, decisions: [first, { ...last, head: head('d') }] } });
   expect((await sync(owner, wp, 117, head('c'))).work_package.status).toBe('dispatched');
 });

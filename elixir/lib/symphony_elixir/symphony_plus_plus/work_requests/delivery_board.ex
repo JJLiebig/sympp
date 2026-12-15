@@ -512,7 +512,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.DeliveryBoard do
     work_package_summary = if work_package_summary, do: Map.put(work_package_summary, :blockers, blockers)
     operational_work_package = work_package_summary || hidden_work_package_marker(work_package, context)
     operational_state = operational_state(work_package, delivery, operational_work_package)
-    eligibility = merge_eligibility(work_package, context, operational_state.key, blockers)
+    eligibility = merge_eligibility(work_package, context, operational_state.key, blockers, work_package_summary[:pr_signal])
 
     activity_signal =
       Signals.activity(
@@ -573,7 +573,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.DeliveryBoard do
     }
   end
 
-  defp merge_eligibility(work_package, context, operational_key, blockers) do
+  defp merge_eligibility(work_package, context, operational_key, blockers, pr) do
     entries = get_in(context, [:execution_graphs, work_package.work_request_id, :merge_eligibility]) || []
     eligibility = Enum.find(entries, &(&1.work_package_id == work_package.id)) || %{eligible: false, reason_codes: ["dependencies_unavailable"]}
 
@@ -600,6 +600,9 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.DeliveryBoard do
         |> Map.put(:eligible, false)
         |> Map.update!(:reason_codes, &Enum.uniq(["observation_stale" | &1]))
         |> Map.put(:next_action, "wait")
+
+      eligibility.eligible and match?(%{status: "open", head_matches: true, conflicting: true}, pr) ->
+        %{eligibility | eligible: false, reason_codes: ["merge_conflict"], next_action: "resolve_merge_conflict"}
 
       true ->
         eligibility

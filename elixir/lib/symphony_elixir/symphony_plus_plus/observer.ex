@@ -403,7 +403,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Observer do
   defp attached_pr({:ok, attachment}) do
     # The sequence distinguishes another sync of the same PR, and the actor
     # distinguishes an orchestrator's sync from the observer's last snapshot.
-    Map.merge(attachment.ref, %{sequence: attachment.sequence, by_observer?: attachment.actor_id == Actor.observer().id})
+    Map.merge(attachment.ref, %{sequence: attachment.sequence, by_observer?: attachment.actor_id == Actor.observer().id, conflicting?: attachment.conflicting?})
   end
 
   defp attached_pr(_missing_or_invalid), do: nil
@@ -712,8 +712,11 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Observer do
   defp snapshot_changed?(_previous, %{"state" => "closed"}, %{by_observer?: false}), do: true
   defp snapshot_changed?(nil, %{}, _attached), do: true
 
-  defp snapshot_changed?(previous, pr, _attached),
-    do: previous != pr and (Map.take(previous, @snapshot_fields) != Map.take(pr, @snapshot_fields) or previous["number"] != pr["number"])
+  defp snapshot_changed?(previous, pr, attached) do
+    # A manual sync can change conflict evidence between identical sweeps.
+    (pr["state"] == "open" and attached[:conflicting?] != PullRequest.conflicting?(pr)) or
+      (previous != pr and (Map.take(previous, @snapshot_fields) != Map.take(pr, @snapshot_fields) or previous["number"] != pr["number"]))
+  end
 
   # Returns `:ok` once the snapshot's effects are applied, or `:retry` when they
   # weren't: the previous snapshot is then kept, so the next sweep sees the
@@ -853,6 +856,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Observer do
           "base" => %{"ref" => pr["base_branch"]},
           "state" => pr["state"],
           "draft" => pr["draft"],
+          "mergeable" => pr["mergeable"],
           "merged" => pr["merged"],
           "merged_at" => pr["merged_at"],
           "merge_commit_sha" => pr["merge_commit_sha"],

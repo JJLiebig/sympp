@@ -73,6 +73,55 @@ test('oversize package contracts and live lists continue within the budget', asy
   }
 });
 
+test('merge guidance follows current conflicts across sweeps and manual sync without reopening qualified work', async ({ watched: { factory, provider } }) => {
+  const owner = await factory.client();
+  const request = await owner.request('Integrate a change');
+  const [wp] = await owner.addPackages([contract('Endpoint', { branch_pattern: 'feature/delivery-804' })]);
+  await owner.call('dispatch_work_package', { work_package_id: wp });
+  const publish = (mergeable: string, mergeStateStatus: string, sha = head('a')) => provider.set(804, pr(804, sha, { mergeable, mergeStateStatus }));
+  const overview = async () => (await read(owner, request, 'overview')).payload.work_request;
+  const guidance = async (conflict: boolean) => {
+    const calls = () => [provider.graphql.length, provider.rest.length, provider.calls.length];
+    const before = calls();
+    const next_action = conflict ? 'resolve_merge_conflict' : 'merge_pr';
+    expect(await overview()).toMatchObject({ next_action, next_actor: owner.address });
+    expect((await owner.board()).work_packages[0]).toMatchObject({
+      status: 'ready', next_action, next_actor: 'orchestrator',
+      merge_eligibility: { eligible: !conflict, next_action, reason_codes: conflict ? ['merge_conflict'] : [] },
+    });
+    expect(calls()).toEqual(before);
+  };
+  publish('MERGEABLE', 'CLEAN');
+  await factory.tick('sweep');
+  await guidance(false);
+  publish('CONFLICTING', 'DIRTY');
+  await factory.tick('sweep');
+  await guidance(true);
+  const chief = await factory.client('chief', { 'sympp.role': 'chief' });
+  await chief.call('set_report', { work_request_id: request, parking: { hold: 'Wait for sign-off.' } });
+  expect((await overview()).next_action).toBe('wait');
+  await chief.call('set_report', { work_request_id: request, parking: null });
+  publish('MERGEABLE', 'BEHIND');
+  await sync(owner, wp, 804, head('a'));
+  await guidance(false);
+  // The next sweep sees the same conflict as the last sweep, across a manual sync.
+  publish('CONFLICTING', 'DIRTY');
+  await factory.tick('sweep');
+  await guidance(true);
+  publish('UNKNOWN', 'UNKNOWN');
+  await factory.tick('sweep');
+  await guidance(false);
+  publish('UNKNOWN', 'DIRTY');
+  await sync(owner, wp, 804, head('a'));
+  await guidance(true);
+  publish('MERGEABLE', 'CLEAN', head('b'));
+  await factory.tick('sweep');
+  await guidance(false);
+  publish('CONFLICTING', 'UNKNOWN', head('b'));
+  await sync(owner, wp, 804, head('b'));
+  await guidance(true);
+});
+
 test('overview distinguishes gated steps from independent work after dispatch', async ({ watched: { factory, provider } }) => {
   const owner = await factory.client();
   const request = await owner.request('Client rollout');
