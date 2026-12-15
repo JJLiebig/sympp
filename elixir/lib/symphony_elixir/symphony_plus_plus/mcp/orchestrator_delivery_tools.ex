@@ -218,7 +218,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorDeliveryTools do
   defp orchestrator_sync_pr_result(repo, work_package_id, %{status: status} = pr_sync, scope)
        when status in ["merged", "already_merged", "dispatched", "ready"] do
     with {:ok, work_package} <- WorkPackageRepository.get(repo, work_package_id) do
-      hold = if status in ["ready", "dispatched"], do: Observer.github_hold(repo.get(Observer.Observation, work_package_id))
+      hold = if Lifecycle.in_flight?(work_package), do: Observer.github_hold(repo.get(Observer.Observation, work_package_id))
 
       payload = %{
         "work_package" => work_package_payload(work_package),

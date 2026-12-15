@@ -261,6 +261,11 @@ defmodule SymphonyElixir.SymphonyPlusPlus.ObserverTest do
 
       sweep(repo, %{entry => {:ok, pr(910, "head-a")}})
       assert is_nil(hold.())
+
+      sweep(repo, %{entry => {:error, :offline}})
+      repo.update!(Ecto.Changeset.change(package, status: "ended"))
+      assert {:ok, %{work_packages: [ended]}} = DeliveryBoard.project(repo, package.work_request_id)
+      assert is_nil(ended.work_package.github_hold)
     end
 
     test "the sweep uses each package's newest valid attachment in chronological order", %{repo: repo} do
