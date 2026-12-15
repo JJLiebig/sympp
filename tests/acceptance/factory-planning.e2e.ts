@@ -118,7 +118,8 @@ test('plan edits are atomic, dispatch respects the effective graph and failed ha
   expect(approval.status).toBe(200);
   const amendment = exportProposal.scope_change.change;
   expect((await chief.readPackage(id, client)).approved_scope).toBe(`${scope}\n${amendment}`);
-  const [future] = await orchestrator.addPackages([{ ...secondary, branch_pattern: 'feat/export' }]);
+  const [future] = await orchestrator.addPackages([{ ...secondary, branch_pattern: 'feat/export',
+    goal: 'Export sale times to CSV.', acceptance_criteria: ['Include the time zone beside each exported sale time.'] }]);
   const later = await orchestrator.call('dispatch_work_package', { ...args, work_package_id: future, target_repo_root: repo.checkout });
   for (const file of [recovered.assignment_file, other.assignment_file, later.assignment_file]) {
     const current = await readFile(file, 'utf8');
