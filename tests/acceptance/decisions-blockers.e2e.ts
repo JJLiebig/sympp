@@ -1,7 +1,29 @@
 import { expect } from 'e2e';
 import { blockerActive, test as deliveryTest } from '../support/delivery.js';
-import { contract, herdr } from '../support/factory.js';
+import { contract, herdr, test as factoryTest } from '../support/factory.js';
 import { age, test } from '../support/herdr-core.js';
+
+factoryTest('decision numbers resolve older entries only within the requested WorkRequest', async ({ factory }) => {
+  const reader = await factory.client();
+  const other = await factory.client();
+  const first = await reader.request('Regional access');
+  const second = await other.request('Billing access');
+  const record = async (owner: typeof reader, work_request_id: string, decision: string) =>
+    (await owner.call('record_decision', { work_request_id, decision, rationale: 'Agreed.', scope_impact: 'Read only.' })).decision_log_entry;
+
+  const billing = await record(other, second, 'Keep billing access.');
+  const entries = [];
+  for (let i = 1; i <= 15; i++) entries.push(await record(reader, first, `Keep region ${i}.`));
+
+  expect((await reader.readDecision(first, 'D1')).id).toBe(entries[0].id);
+  expect((await reader.readDecision(second, 'D1')).id).toBe(billing.id);
+  const canonical = await reader.readDecision(first, entries[11].id);
+  expect(canonical).toMatchObject({ id: entries[11].id, sequence: 12, rationale: 'Agreed.', scope_impact: 'Read only.' });
+  for (const decision_id of ['D12', '12']) {
+    expect(await reader.readDecision(first, decision_id)).toEqual(canonical);
+    await reader.reject('read_work_request', { work_request_id: second, view: 'decision', decision_id }, 'not_found');
+  }
+});
 
 test('choices refuse invalid input, commit attributed decisions once and survive uncertain delivery and package closeout', async ({ core }) => {
   let owner = await core.client();
