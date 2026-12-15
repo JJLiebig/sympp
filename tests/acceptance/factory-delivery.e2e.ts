@@ -161,37 +161,58 @@ test('an open finding or a counted fix survives replacement PRs and missing revi
   const args = { work_package_id: wp, review_mode: 'fast' };
   const id = (await owner.call('dispatch_work_package', args)).work_package.review_id;
   const review = await installReviewSuite(factory.home);
-  const pending = { review: id, branch, status: 'awaiting_reply', comments: { open: 1 } };
+  const started_at = '2026-01-02T01:00:00Z';
+  const pending = { review: id, branch, started_at, status: 'awaiting_reply', comments: { open: 1 } };
   await review.answer(pending);
   await owner.reject('dispatch_work_package', { ...args, review_mode: 'none' }, 'review_in_progress');
   // The replay refusal can be the first evidence, before a PR or a sweep.
   await review.cycles({});
   await owner.reject('dispatch_work_package', { ...args, review_mode: 'deep' }, 'review_in_progress');
   // A clean resolution releases the old cycle. A failed launch of the new one is recoverable.
-  await review.answer({ review: id, branch, status: 'done', done: true, accepted_head: head('a') });
+  await review.answer({ review: id, branch, started_at, status: 'done', done: true, accepted_head: head('a') });
   await owner.call('dispatch_work_package', { ...args, review_mode: 'deep' });
   await review.cycles({});
   const current = (await owner.call('dispatch_work_package', args)).work_package.review_id;
   expect(current).not.toBe(id);
-  await review.answer({ ...pending, review: current });
   provider.set(121, pr(121, head('a')));
-  await sync(owner, wp, 121, head('a'));
+  const clean = { review: current, branch, started_at, done: true, status: 'done', accepted_head: head('a') };
+  const paused = await review.pause(clean);
+  const replay = owner.reject('dispatch_work_package', { ...args, review_mode: 'none' }, 'review_in_progress');
+  await paused.started;
+  try {
+    await review.answer({ ...pending, review: current });
+    await factory.tick('sweep');
+    expect((await row(owner, request, wp)).review_signal.comments.open).toBe(1);
+  } finally {
+    await paused.release();
+  }
+  await replay;
   await review.cycles({});
   provider.set(122, pr(122, head('b'), { headRefName: branch }));
   expect((await sync(owner, wp, 122, head('b'))).work_package.status).toBe('dispatched');
   await factory.tick('sweep');
   expect((await row(owner, request, wp)).review_signal.status).toBe('not_started');
   await owner.reject('dispatch_work_package', { ...args, machine: 'elsewhere' }, 'review_in_progress');
+  await owner.reject('dispatch_work_package', args, 'review_in_progress');
+  await review.answer({ ...clean, started_at: '2026-01-03T01:00:00Z', accepted_head: head('b') });
+  expect((await sync(owner, wp, 122, head('b'))).work_package.status).toBe('dispatched');
   await review.answer({ ...pending, review: current, convergence: { accepted_findings_heads: 0, decisions: [] } });
   await owner.reject('dispatch_work_package', { ...args, review_mode: 'deep' }, 'review_in_progress');
   expect((await owner.call('dispatch_work_package', args)).work_package.review_id).toBe(current);
-  await review.answer({ review: current, branch, done: true, status: 'done', accepted_head: head('b'),
-    convergence: { accepted_findings_heads: 1, decisions: [] } });
+  const counted = { ...clean, accepted_head: head('b'), convergence: { accepted_findings_heads: 1, decisions: [] } };
+  await review.answer(counted);
   expect((await sync(owner, wp, 122, head('b'))).work_package.status).toBe('ready');
   await review.cycles({});
   await factory.tick('sweep');
   expect((await row(owner, request, wp)).merge_eligibility.eligible).toBe(false);
+  await owner.reject('dispatch_work_package', args, 'review_in_progress');
+  await review.answer({ ...clean, accepted_head: head('b') });
   await owner.reject('dispatch_work_package', { ...args, review_mode: 'none' }, 'review_in_progress');
+  expect((await sync(owner, wp, 122, head('b'))).work_package.status).toBe('dispatched');
+  await factory.tick('sweep');
+  await owner.reject('dispatch_work_package', args, 'review_in_progress');
+  await review.answer(counted);
+  expect((await sync(owner, wp, 122, head('b'))).work_package.status).toBe('ready');
 });
 
 const impact = {

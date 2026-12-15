@@ -106,6 +106,8 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorPRSync do
       with {:ok, current} <- WorkPackageRepository.get(repo, work_package.id),
            :ok <- require_current_dispatch(current, work_package, review_result),
            :ok <- require_handoff(repo, current, payload),
+           review_result = ReviewAuthority.verify(repo, current.id, review_result),
+           pr_facts = put_review(pr_facts, review_result),
            {:ok, candidate_head} <- Qualification.candidate_head(repo, current),
            :ok <- Qualification.record_pr(repo, actor, current, payload, review_result),
            {:ok, current} <- put_ci_override(repo, current, override, payload),
@@ -156,19 +158,20 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorPRSync do
     merged? = PullRequestProgress.merged?(payload)
     pr_state = metadata |> Map.get("state") |> normalize_state()
     review_result = if merged?, do: :deferred, else: Qualification.read_review(repo, work_package)
-    review_result = ReviewAuthority.verify(repo, work_package.id, review_result)
-    review = if review_result in [:none, :deferred], do: :none, else: ReviewStatus.state(review_result, payload["head_sha"])
 
     %{
       pr_state: pr_state,
       pr_draft?: Map.get(metadata, "draft") == true,
       ci_status: get_in(payload, ["check_summary", "status"]),
-      review: review,
-      review_action: review_action(review_result),
       review_result: review_result,
       head_sha: payload["head_sha"],
       stacked_on: if(merged? or pr_state != "open", do: [], else: stacking(repo, work_package, metadata, payload))
     }
+  end
+
+  defp put_review(facts, result) do
+    review = if result in [:none, :deferred], do: :none, else: ReviewStatus.state(result, facts.head_sha)
+    Map.merge(facts, %{review: review, review_action: review_action(result)})
   end
 
   defp review_action({:ok, %{"status" => "unauthorized_review_decision", "next_action" => action}}), do: action
