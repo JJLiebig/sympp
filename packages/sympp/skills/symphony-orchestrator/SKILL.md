@@ -103,8 +103,8 @@ affected packages. Keep only constraints the user set or delivery requires.
 
 - `update_request` takes a new `title`, `description` and/or `constraints` for the
   WorkRequest. The `constraints` object replaces the current one, so include every
-  constraint that still applies. Edits refresh live assignments and leave
-  `approved_scope` unchanged.
+  constraint that still applies. Omit `approved_scope` from ordinary updates.
+  Edits refresh live assignments and leave the approved text unchanged.
   Omitted fields and existing package contracts stay unchanged.
 - `add_package` takes the contract fields directly. An optional `key` lets
   later ops in this call refer to it.

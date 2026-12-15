@@ -23,7 +23,7 @@ test('plan edits are atomic, dispatch respects the effective graph and failed ha
   const id = work_request.id;
   orchestrator.workRequest = id;
   const decisions = [];
-  for (const text of ['Accept estimates.', 'Unrelated metadata.', 'Unrelated fixtures.', 'Keep rounded times.', 'Keep partial dates.']) {
+  for (const text of ['Accept estimates.', 'Unrelated metadata.', 'Unrelated fixtures.', 'Keep rounded times.', 'Keep partial dates.', 'Show precision.', 'Keep time zones.']) {
     decisions.push(await record(id, text));
   }
   const secondary = contract('Client implementation', {
@@ -73,6 +73,7 @@ test('plan edits are atomic, dispatch respects the effective graph and failed ha
   expect(assignment).toContain(secondary.goal);
   expect(assignment).toContain(scope);
   expect(assignment).toContain('Keep rounded times.');
+  expect(assignment).toContain('Keep partial dates.');
   for (const text of ['Unrelated import policy.', 'Unrelated metadata.', 'Unrelated fixtures.', 'Accept estimates.']) expect(assignment).not.toContain(text);
   const command = assignment.match(/```sh\n([\s\S]*?)\n\s*```/)![1];
   const { stdout } = await promisify(execFile)('sh', ['-c', command], { env: { PATH: `${root}${delimiter}${process.env.PATH}` } });
@@ -81,7 +82,8 @@ test('plan edits are atomic, dispatch respects the effective graph and failed ha
   const [sibling] = await orchestrator.addPackages([{ ...secondary, branch_pattern: 'feat/sibling' }]);
   const other = await orchestrator.call('dispatch_work_package', { ...args, work_package_id: sibling, target_repo_root: repo.checkout });
   const correction = { op: 'update_request', title: 'Corrected request', description: 'Current outcome',
-    constraints: { approved_scope: 'Require exact timestamps.', rule: 'Current constraint', password: 'private fixture value', refs: ['Decision 1'] } };
+    constraints: { approved_scope: 'Require exact timestamps.', rule: 'Current constraint', password: 'private fixture value',
+      refs: ['Decisions 1 and 6', 'Decisions 4, 7, and 5'] } };
   await orchestrator.reject('edit_plan', { ops: [correction, ...edit('Lost update').ops] }, 'revision_conflict');
   expect(await readFile(recovered.assignment_file, 'utf8')).toBe(assignment);
 
@@ -94,7 +96,7 @@ test('plan edits are atomic, dispatch respects the effective graph and failed ha
   expect(request.constraints.approved_scope).toBeUndefined();
   const context = await chief.readPackage(id, client);
   expect(context.approved_scope).toBe(scope);
-  expect(context.selected_decisions.map((item: any) => item.id)).toEqual([decisions[0], decisions[3], decisions[4]]);
+  expect(context.selected_decisions.map((item: any) => item.id)).toEqual([decisions[0], decisions[3], decisions[4], decisions[5], decisions[6]]);
   for (const file of [recovered.assignment_file, other.assignment_file]) {
     const current = await readFile(file, 'utf8');
     for (const text of ['## WorkRequest', 'Corrected request', 'Current outcome', 'Current constraint', '## WorkPackage']) expect(current).toContain(text);

@@ -239,7 +239,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkPackageLaunch do
     ## WorkRequest
 
     Only the human sets product scope. Plans, decisions and findings cannot expand
-    `approved_scope`. Preserve agreed tolerances and real access, safety and integrity protections.
+    `approved_scope` or tighten its tolerances. Keep existing access, safety and integrity protections.
 
     ```toon
     #{WorkerContext.encode_tool_payload(request)}

@@ -34,7 +34,7 @@ Call `create_work_request` with `title` (2–5 words, at most 40 characters),
 `work_type`; add `constraints` and `default_review_mode` when they matter.
 Put the human’s already agreed outcomes, tolerances and non-goals once in
 `constraints.approved_scope` as short text at creation. Sympp stores it separately.
-Omit it for unsigned work. Reuse existing sign-off without asking twice.
+Omit it for unsigned work. Reuse existing sign-off while scope is unchanged.
 Keep the brief current. Replace superseded guidance and include only constraints
 the user set or delivery requires. Keep deployment facts in `constraints`.
 Start the orchestrator with the WorkRequest ID in a checkout of its repo

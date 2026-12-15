@@ -102,21 +102,32 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkRequestPayloads do
 
   # A sequence needs the word "Decision". Bare numbers and D2/D3 are
   # common technical labels. Check ranges against existing rows only.
-  @reference ~r/(?<![\w-])(wrd_[\w-]+)|\bdecisions?\s+[#D]?([1-9][0-9]{0,18})(?:\s*[-–—]\s*[#D]?([1-9][0-9]{0,18}))?\b/iu
+  @number ~S"[#D]?[1-9][0-9]{0,18}\b(?!/D?[0-9])"
+  @item "#{@number}(?:\\s*[-–—]\\s*#{@number})?"
+  @list "#{@item}(?:\\s*,\\s*#{@item})*(?:,?\\s+(?:and|&)\\s+#{@item})?"
+  @reference ~r/(?<![\w-])wrd_[\w-]+|(?i:\bdecision\s+#{@item}|\bdecisions\s+#{@list})/u
 
   defp references(text) when is_binary(text) do
     @reference
-    |> Regex.scan(text, capture: :all_but_first)
-    |> Enum.map(fn
-      [id] -> id
-      ["", number] -> String.to_integer(number)
-      ["", first, last] -> String.to_integer(first)..String.to_integer(last)//1
+    |> Regex.scan(text)
+    |> Enum.flat_map(fn
+      ["wrd_" <> _ = id] -> [id]
+      [citation] -> sequences(citation)
     end)
   end
 
   defp references(values) when is_list(values), do: Enum.flat_map(values, &references/1)
   defp references(values) when is_map(values), do: references(Map.values(values))
   defp references(_value), do: []
+
+  defp sequences(citation) do
+    ~r/([0-9]+)(?:\s*[-–—]\s*[#Dd]?([0-9]+))?/
+    |> Regex.scan(citation, capture: :all_but_first)
+    |> Enum.map(fn
+      [number] -> String.to_integer(number)
+      [first, last] -> String.to_integer(first)..String.to_integer(last)//1
+    end)
+  end
 
   defp cites?(%Range{} = range, decision), do: decision.sequence in range
   defp cites?(ref, decision), do: ref == decision.id or ref == decision.sequence

@@ -65,9 +65,9 @@ parts.
   `done: accepted <short-sha>` is sufficient review evidence for handoff.
 - Check findings against the current WorkRequest and WorkPackage in the
   assignment, applicable decisions and actual deployment. Fix demonstrated
-  contract failures. Honor `approved_scope` when present. Reject other findings,
-  including optional strictness, in one line, citing the decision and
-  evidence for any contradiction. If evidence challenges the decision's premise,
+  contract failures. Reject findings that add requirements or tighten agreed
+  tolerances. Cite the decision and evidence for a contradiction in one line.
+  If evidence challenges the decision's premise,
   send it through your parent to the decision owner. A finding never authorizes a
   larger design.
   Commit and validate the smallest in-scope fixes. Push only when the task has a remote.
