@@ -831,8 +831,14 @@ test('pending findings survive a split and only a fresh review can qualify the n
   const started = await dispatch(original);
   const id = started.work_package.review_id;
   const review = await installReviewSuite(factory.home);
+  // A sibling can already be dispatched before the original receives its first finding.
+  const [early] = await owner.addPackages([contract('Early copy', { goal, acceptance_criteria: [ownership, tolerance] })]);
+  await review.cycles({});
+  await owner.call('dispatch_work_package', { work_package_id: early, review_mode: 'none' });
   const pending = { review: id, status: 'awaiting_reply', comments: { open: 1 } };
   const supersede = { work_package_id: original, outcome: 'superseded', successor_work_package_id: slice, rationale: 'Separate ownership checks.' };
+  await review.answer({}, 1);
+  await owner.reject('dispatch_work_package', { work_package_id: copy, review_mode: 'fast' }, 'review_in_progress');
   await review.answer(pending);
   expect(await readFile(started.assignment_file, 'utf8')).toContain(tolerance);
   await owner.reject('dispatch_work_package', { work_package_id: copy, review_mode: 'fast' }, 'review_in_progress');
@@ -848,10 +854,18 @@ test('pending findings survive a split and only a fresh review can qualify the n
   await owner.call('approve_review', { work_package_id: original, decision: 'CONTINUE', reason: 'Check ownership before importing.',
     approved_outcome: ownership, consequence });
   expect(await readFile(started.assignment_file, 'utf8')).toContain(consequence);
+  provider.set(124, pr(124, head('d')));
+  expect((await sync(owner, early, 124, head('d'))).work_package.status).toBe('dispatched');
   const replacement = { kind: 'split', change: 'Ship the authorization check independently.', cases: 'Reject another owner’s live recording before import.' };
+  const [renamed] = await owner.addPackages([contract('Rephrased import', {
+    goal: 'Ingest permitted recordings', acceptance_criteria: [ownership, tolerance, 'Include a progress message.'],
+  })]);
+  await owner.reject('close_work_package', { ...supersede, successor_work_package_id: renamed, replacement }, 'review_in_progress');
   await owner.call('close_work_package', { ...supersede, replacement });
+  await review.cycles({});
+  await owner.reject('dispatch_work_package', { work_package_id: copy, review_mode: 'fast' }, 'review_in_progress');
   await owner.reject('edit_plan', { ops: [{ op: 'update_package', work_package_id: slice, expected_revision: 1,
-    patch: { goal, acceptance_criteria: [ownership, tolerance] } }] }, 'review_in_progress');
+    patch: { acceptance_criteria: [ownership, tolerance] } }] }, 'review_in_progress');
   await owner.reject('dispatch_work_package', { work_package_id: slice, review_mode: 'none' }, 'review_in_progress');
   const next = await dispatch(slice);
   const fresh = next.work_package.review_id;

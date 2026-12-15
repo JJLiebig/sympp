@@ -8,7 +8,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewHandoff do
 
   alias SymphonyElixir.SymphonyPlusPlus.Observer.Observation
   alias SymphonyElixir.SymphonyPlusPlus.Planning.{ProgressEvent, Redactor, Repository}
-  alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.{Qualification, ReviewAuthority, WorkPackage}
+  alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.{Qualification, ReviewAuthority, WorkPackage, WorkPackageDelivery}
 
   @status "review_handoff"
 
@@ -109,16 +109,16 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewHandoff do
     if Enum.any?(copies(repo, package), &live?(repo, &1)), do: {:error, :review_in_progress}, else: :ok
   end
 
+  defp live?(_repo, %WorkPackage{status: "ended"}), do: false
+
   defp live?(repo, source) do
-    case Qualification.read_review(repo, source) do
-      {:ok, _} = result -> not ReviewAuthority.unused?(repo, source.id, result)
-      _ -> false
-    end
+    not ReviewAuthority.unused?(repo, source.id, Qualification.read_review(repo, source))
   end
 
   defp duplicate?(repo, package) do
     Enum.any?(copies(repo, package), fn source ->
-      not ReviewAuthority.unused?(repo, source.id, :not_started) or ReviewAuthority.evidence(repo, source.id) != []
+      source.status == "ended" or not ReviewAuthority.unused?(repo, source.id, :not_started) or
+        ReviewAuthority.evidence(repo, source.id) != []
     end)
   end
 
@@ -127,9 +127,16 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewHandoff do
   defp copies(repo, package) do
     query =
       from(p in WorkPackage,
-        where:
-          p.work_request_id == ^package.work_request_id and p.repo == ^package.repo and
-            p.goal == ^package.goal and p.id != ^package.id and not is_nil(p.review_id) and p.status != "ended"
+        left_join: d in WorkPackageDelivery,
+        on: d.work_package_id == p.id and d.outcome == "superseded",
+        left_join: e in ProgressEvent,
+        on:
+          e.work_package_id == d.successor_work_package_id and e.status == @status and
+            json_extract_path(e.payload, ["source"]) == p.id,
+        where: p.status != "ended" or not is_nil(e.id),
+        where: p.work_request_id == ^package.work_request_id and p.repo == ^package.repo,
+        where: p.goal == ^package.goal and p.id != ^package.id,
+        where: not is_nil(p.review_id)
       )
 
     query = if package.dispatched_at, do: from(p in query, where: p.dispatched_at < ^package.dispatched_at), else: query
@@ -137,8 +144,10 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewHandoff do
     Enum.filter(repo.all(query), &continuation?(&1, package))
   end
 
+  # The link establishes replacement. Carrying the entire acceptance set
+  # means the earlier work is still required, even with a new goal or extras.
   defp continuation?(source, target) do
-    source.goal == target.goal and MapSet.subset?(MapSet.new(source.acceptance_criteria), MapSet.new(target.acceptance_criteria))
+    MapSet.subset?(MapSet.new(source.acceptance_criteria), MapSet.new(target.acceptance_criteria))
   end
 
   defp stored(repo, id) do
