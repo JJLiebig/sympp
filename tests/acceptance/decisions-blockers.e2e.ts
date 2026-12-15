@@ -1,7 +1,10 @@
 import { expect } from 'e2e';
+import { readFile, rename } from 'node:fs/promises';
+import { join } from 'node:path';
 import { blockerActive, test as deliveryTest } from '../support/delivery.js';
 import { contract, exportProposal, herdr, test as factoryTest } from '../support/factory.js';
 import { age, test } from '../support/herdr-core.js';
+import { repository, workPackage } from '../support/worktree-git.js';
 import { parseBoard } from '../../integrations/herdr-next/mods/sympp/model.js';
 import { answerBody } from '../../integrations/herdr-next/mods/sympp/controls.js';
 
@@ -72,6 +75,34 @@ factoryTest('decision numbers resolve older entries only within the requested Wo
     expect(await reader.readDecision(first, decision_id)).toEqual(canonical);
     await reader.reject('read_work_request', { work_request_id: second, view: 'decision', decision_id }, 'not_found');
   }
+});
+
+test('the chief can recover an outdated brief without another approval', async ({ core }) => {
+  const owner = await core.client();
+  const chief = await core.client({ 'sympp.role': 'chief' });
+  const repo = await repository(core.root, 'exports');
+  const wp = await workPackage(owner, repo.origin, 'export-times');
+  const args = { work_package_id: wp, review_mode: 'fast', target_repo_root: repo.checkout };
+  const first = await owner.call('dispatch_work_package', args);
+  const brief = () => readFile(first.assignment_file, 'utf8');
+  const previous = await brief();
+  const id = owner.workRequest!;
+  const { ask } = await chief.call('ask', { work_request_id: id, ...exportProposal });
+  // Temporarily lose the checkout while the original assignment remains readable.
+  const checkout = first.worktree.path;
+  const moved = join(core.root, 'moved');
+  await rename(checkout, moved);
+  const result = await owner.operator(`/api/v1/sympp/operator/asks/${ask.id}/answer`, { answer_choice: 'approve_change' });
+  expect(result.status).toBe(200);
+  expect(await brief()).toBe(previous);
+  await expect.poll(async () => (await chief.readAsk(id, ask.id)).assignment_refresh_failed).toEqual([wp]);
+  expect(core.host.sends[0].target).toBe(chief.terminal);
+  expect(core.host.sends[0].text).toContain(wp);
+  expect(core.host.sends[0].text).toContain('dispatch_work_package');
+  await rename(moved, checkout);
+  const replay = await owner.call('dispatch_work_package', args);
+  expect(replay.work_package.review_id).toBe(first.work_package.review_id);
+  expect(await brief()).toContain(exportProposal.scope_change.change);
 });
 
 test('choices refuse invalid input, commit attributed decisions once and survive uncertain delivery and package closeout', async ({ core }) => {

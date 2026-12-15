@@ -179,11 +179,18 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Asks do
     |> DashboardPubSub.broadcast_changed_on_success()
     |> case do
       {:ok, {ask, changed?}} ->
-        if changed?, do: WorkPackageLaunch.refresh_assignments(repo, ask.work_request_id, [%{"op" => "update_request"}])
+        ask = if changed?, do: refresh_assignments(repo, ask), else: ask
         maybe_deliver(repo, ask, opts)
 
       error ->
         error
+    end
+  end
+
+  defp refresh_assignments(repo, ask) do
+    case WorkPackageLaunch.refresh_assignments(repo, ask.work_request_id, [%{"op" => "update_request"}]) do
+      %{"assignment_refresh_failed" => ids} -> %{ask | assignment_refresh_failed: ids}
+      _success -> ask
     end
   end
 
@@ -207,7 +214,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Asks do
     case OperatorDelivery.deliver(repo, ask) do
       :ok ->
         now = DateTime.utc_now(:microsecond)
-        repo.update_all(from(row in Ask, where: row.id == ^ask.id), set: [delivered_at: now, undelivered_reason: nil, updated_at: now])
+        repo.update_all(from(row in Ask, where: row.id == ^ask.id), set: [delivered_at: now, undelivered_reason: nil, updated_at: now, assignment_refresh_failed: ask.assignment_refresh_failed])
         {:ok, %{ask | delivered_at: now, undelivered_reason: nil}, %{"state" => "delivered", "to" => ask.asked_by_address}}
 
       {:error, reason} ->
@@ -216,7 +223,12 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Asks do
   end
 
   defp not_delivered(repo, ask, reason) do
-    ask = repo.update!(Ecto.Changeset.change(ask, undelivered_reason: reason, updated_at: DateTime.utc_now(:microsecond)))
+    ask =
+      ask
+      |> Ecto.Changeset.change(undelivered_reason: reason, updated_at: DateTime.utc_now(:microsecond))
+      |> Ecto.Changeset.force_change(:assignment_refresh_failed, ask.assignment_refresh_failed)
+      |> repo.update!()
+
     {:ok, ask, %{"state" => "not_delivered", "reason" => reason}}
   end
 
@@ -325,6 +337,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Asks do
       "asked_by" => ask.asked_by_address,
       "asked_at" => iso(ask.inserted_at),
       "answer" => Redactor.redact_text(ask.answer),
+      "assignment_refresh_failed" => ask.assignment_refresh_failed,
       "answered_by" => ask.answered_by,
       "resolved_at" => iso(ask.resolved_at),
       "delivered_at" => iso(ask.delivered_at),

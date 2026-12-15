@@ -21,6 +21,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Asks.Ask do
     field(:question, :string)
     field(:decision_prompt, :map)
     field(:scope_base, :binary)
+    field(:assignment_refresh_failed, {:array, :string})
     field(:state, :string)
     field(:asked_by_terminal, :string)
     field(:asked_by_address, :string)
