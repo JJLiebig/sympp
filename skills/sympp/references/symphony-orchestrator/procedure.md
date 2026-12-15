@@ -298,12 +298,18 @@ caller-requested action.
 
 ## Report
 
-- Set `target` in `set_blocker` for a package wait or `parking.targets` in `set_report` for a request-wide wait.
-  Name a package here, a PR as `owner/repo#number`, another WorkRequest, or an open ask.
-  Alongside `target` or `targets`, give the missing input in `summary` and the step it prevents in `blocked_step`.
+- As owner, record package waits with `set_blocker` on the waiting
+  `work_package_id` (`active: true`), even for a direct instruction to hold a step.
+  Keep independent work moving.
+- Prefer `target: {kind: "work_package", id}` for a prerequisite in this request
+  so the wait follows successors. Otherwise target a PR (`owner/repo#number`),
+  another WorkRequest or an open ask. For request-wide waits use `set_report.parking.targets`.
+  In both cases name the missing input in `summary` and the exact step it prevents in `blocked_step`.
+- Recheck waits when work is replaced. Clear obsolete package waits with
+  `set_blocker` on the same package and target (`active: false`). Replan
+  impossible waits. Only chiefs record explicit operator or chief holds.
 - Update the WorkRequest subtitle (`set_report.brief`) when progress, a blocker
   or the outcome changes what the owner needs to know. Keep timing in `eta`.
-  Replan impossible blockers and have a chief record explicit holds.
 - Write `brief` for the owner in plain words: what people will get, how far
   along it is, and what comes next — one sentence, two at most. Name the
   feature the way a user would, not the code. When the goal has a measurable
