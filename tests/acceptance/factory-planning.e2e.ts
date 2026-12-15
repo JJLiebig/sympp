@@ -61,7 +61,7 @@ test('plan edits are atomic, dispatch respects the effective graph and failed ha
   const { stdout } = await promisify(execFile)('sh', ['-c', command], { env: { PATH: `${root}${delimiter}${process.env.PATH}` } });
   expect(JSON.parse(stdout)).toEqual(['--id', recovered.work_package.review_id, '--mode', 'fast', '--cd', recovered.worktree.path, `--review-brief=${brief}`]);
 
-  const [sibling] = await orchestrator.addPackages([{ ...secondary, branch_pattern: 'feat/sibling' }]);
+  const [sibling] = await orchestrator.addPackages([{ ...secondary, branch_pattern: 'feat/sibling', acceptance_criteria: ['Restore unsent edits on reconnect.'] }]);
   const other = await orchestrator.call('dispatch_work_package', { ...args, work_package_id: sibling, target_repo_root: repo.checkout });
   const correction = { op: 'update_request', title: 'Corrected request', description: 'Current outcome',
     constraints: { rule: 'Current constraint', password: 'private fixture value' } };
