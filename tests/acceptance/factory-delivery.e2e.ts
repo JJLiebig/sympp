@@ -937,3 +937,34 @@ test('a missing review preserves findings through sync and sweep for a linked re
   await review.answer({ review: next.work_package.review_id, done: true, status: 'done', accepted_head: head('b') });
   expect((await sync(owner, alternative, 126, head('b'))).work_package.status).toBe('ready');
 });
+
+test('a later reviewed copy cannot hold the original review open after abandonment', async ({ delivery: { factory, provider } }) => {
+  const owner = await factory.client();
+  await owner.request('Keep the original reviewed import');
+  const work = { goal: 'Import orders', acceptance_criteria: ['Reject duplicate orders.'] };
+  const [earlier, source, copy] = await owner.addPackages([
+    contract('Independent billing'),
+    contract('Import orders', { ...work, branch_pattern: 'feature/delivery-127' }),
+    contract('Import copy', { ...work, branch_pattern: 'feature/delivery-128' }),
+  ]);
+  const dispatch = async (work_package_id: string) =>
+    (await owner.call('dispatch_work_package', { work_package_id, review_mode: 'fast' })).work_package.review_id;
+  const review = await installReviewSuite(factory.home);
+  await review.cycles({});
+  await dispatch(earlier);
+  const first = await dispatch(source);
+  const second = await dispatch(copy);
+  const pending = (id: string) => ({ review: id, status: 'awaiting_reply', comments: { open: 1 } });
+  await review.cycles({ [first]: pending(first), [second]: pending(second) });
+  provider.set(127, pr(127, head('a')));
+  provider.set(128, pr(128, head('b')));
+  await sync(owner, source, 127, head('a'));
+  await sync(owner, copy, 128, head('b'));
+  await owner.reject('edit_plan', { ops: [{ op: 'update_package', work_package_id: earlier, expected_revision: 1, patch: work }] },
+    'review_in_progress');
+  await review.cycles({ [first]: { review: first, status: 'done', done: true, accepted_head: head('a'),
+    convergence: { accepted_findings_heads: 1, decisions: [] } }, [second]: pending(second) });
+  expect((await sync(owner, source, 127, head('a'))).work_package.status).toBe('ready');
+  await owner.call('close_work_package', { work_package_id: copy, outcome: 'abandoned', rationale: 'Retire the duplicate.' });
+  expect((await sync(owner, source, 127, head('a'))).work_package.status).toBe('ready');
+});

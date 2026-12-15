@@ -164,13 +164,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewHandoff do
   # look up an exact goal in this request and repository, never infer similarity.
   @spec check_live(module(), WorkPackage.t()) :: :ok | {:error, :review_in_progress}
   def check_live(repo, package) do
-    # A later dispatch must not hold up its original owner on an unreadable host.
-    blocked =
-      Enum.any?(copies(repo, package), fn source ->
-        (is_nil(package.review_id) or DateTime.before?(source.dispatched_at, package.dispatched_at)) and live?(repo, source)
-      end)
-
-    if blocked, do: {:error, :review_in_progress}, else: :ok
+    if Enum.any?(copies(repo, package), &live?(repo, &1)), do: {:error, :review_in_progress}, else: :ok
   end
 
   defp live?(_repo, %WorkPackage{status: "ended"}), do: false
@@ -201,7 +195,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewHandoff do
         distinct: true
       )
 
-    Enum.filter(repo.all(query), &continuation?(repo, &1, package, true))
+    Enum.filter(repo.all(query), &prior_owner?(repo, &1, package))
   end
 
   defp reviewed_packages(target_id) do
@@ -223,22 +217,45 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewHandoff do
 
   # The link establishes replacement. Carrying the entire acceptance set
   # means the earlier work is still required, even with a new goal or extras.
-  defp continuation?(repo, source, target, match_goal \\ false) do
-    current = {digest(source.goal), Enum.map(source.acceptance_criteria, &digest/1)}
+  defp continuation?(repo, source, target) do
+    accepted = MapSet.new(target.acceptance_criteria, &digest/1)
+    Enum.any?(contracts(repo, source), fn {_, criteria, _} -> MapSet.subset?(criteria, accepted) end)
+  end
 
-    previous =
+  # Compare when each reviewed package first took on this work. An older
+  # dispatch may have acquired the contract only after the other review began.
+  defp prior_owner?(repo, source, target) do
+    goal = digest(target.goal)
+    accepted = MapSet.new(target.acceptance_criteria, &digest/1)
+    owned = if target.review_id, do: contracts(repo, target), else: []
+
+    Enum.any?(contracts(repo, source), fn {name, criteria, since} ->
+      name == goal and MapSet.subset?(criteria, accepted) and not owned_before?(owned, goal, criteria, since)
+    end)
+  end
+
+  defp owned_before?(owned, goal, criteria, since) do
+    Enum.any?(owned, fn {prior_goal, prior, start} ->
+      prior_goal == goal and MapSet.subset?(criteria, prior) and DateTime.before?(start, since)
+    end)
+  end
+
+  defp contracts(repo, source) do
+    edits =
       repo.all(
         from(e in ProgressEvent,
           where: e.work_package_id == ^source.id and e.status == @contract,
-          select: {e.payload, e.body}
+          order_by: e.sequence,
+          select: {e.payload, e.body, e.inserted_at}
         )
       )
+      |> Enum.filter(fn {payload, _, _} -> payload["review"] == source.review_id end)
 
-    contracts = for {payload, body} <- previous, payload["review"] == source.review_id, do: {payload["goal"], String.split(body)}
-    accepted = MapSet.new(target.acceptance_criteria, &digest/1)
+    {previous, since} =
+      Enum.map_reduce(edits, source.dispatched_at, fn {payload, body, edited}, start ->
+        {{payload["goal"], MapSet.new(String.split(body)), start}, edited}
+      end)
 
-    Enum.any?([current | contracts], fn {goal, criteria} ->
-      (not match_goal or goal == digest(target.goal)) and MapSet.subset?(MapSet.new(criteria), accepted)
-    end)
+    [{digest(source.goal), MapSet.new(source.acceptance_criteria, &digest/1), since} | previous]
   end
 end
