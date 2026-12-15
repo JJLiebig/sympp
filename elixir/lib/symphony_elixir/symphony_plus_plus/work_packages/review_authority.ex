@@ -10,6 +10,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewAuthority do
   alias SymphonyElixir.SymphonyPlusPlus.Ownership
   alias SymphonyElixir.SymphonyPlusPlus.Ownership.Terminal
   alias SymphonyElixir.SymphonyPlusPlus.Planning.{Actor, ProgressEvent, Redactor, Repository}
+  alias SymphonyElixir.SymphonyPlusPlus.ReviewStatus
   alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.{Lifecycle, Qualification, WorkPackage, WorkPackageDispatch}
 
   @status "review_approved"
@@ -55,7 +56,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewAuthority do
              true <- current?(repo, package.id, before_read),
              false <- regressed?(Observation.last_review(before_read), result),
              {:ok, approval} <- record(repo, package.id, terminal, expected, receipt, evidence),
-             :ok <- remember(repo, package.id, before_read, result, :ok) do
+             {:ok, _saved} <- remember(repo, package.id, before_read, result) do
           {package, approval}
         else
           {:error, error} -> repo.rollback(error)
@@ -191,7 +192,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewAuthority do
       not WorkPackageDispatch.same_review?(package, checked) -> {:error, :review_in_progress}
       result == :none -> :ok
       not current?(repo, package.id, before_read) -> {:error, :review_in_progress}
-      true -> replay(repo, package.id, before_read, result, replacing)
+      true -> replay(repo, package, before_read, result, replacing)
     end
   end
 
@@ -200,16 +201,27 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewAuthority do
 
   defp version(observation), do: observation && observation.updated_at
 
-  defp replay(repo, id, observation, result, replacing) do
+  defp replay(repo, %{id: id} = package, observation, result, replacing) do
     previous = Observation.last_review(observation)
 
     cond do
       regressed?(previous, result) -> {:error, :review_in_progress}
-      not replacing and match?({:ok, _}, result) -> remember(repo, id, observation, result, :ok)
+      not replacing and match?({:ok, _}, result) -> with {:ok, _} <- remember(repo, id, observation, result), do: :ok
       approvals(repo, id) != [] -> {:error, :review_in_progress}
       not replacing and unused_snapshot?(previous) -> :ok
       unused_result?(previous, result) -> clear_previous_review(repo, id)
-      true -> remember(repo, id, observation, result, {:ok, :review_in_progress})
+      true -> refuse_replay(repo, package, observation, result)
+    end
+  end
+
+  # Refusal skips normal dispatch. Clearing a stale review must not expose a
+  # ready package for merge when the recovered review is still pending.
+  defp refuse_replay(repo, package, observation, result) do
+    with {:ok, saved} <- remember(repo, package.id, observation, result),
+         {:ok, head} <- Qualification.candidate_head(repo, package),
+         pending? = Lifecycle.ready?(package) and ReviewStatus.state({:ok, saved.review}, head) == :pending,
+         {:ok, _package} <- if(pending?, do: Lifecycle.transition(repo, package, :unqualify), else: {:ok, package}) do
+      {:ok, :review_in_progress}
     end
   end
 
@@ -222,14 +234,14 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewAuthority do
   end
 
   # Even a refused replay may be the first read of a cycle, before a PR or sweep.
-  defp remember(repo, id, observation, {:ok, _review} = result, outcome) do
+  defp remember(repo, id, observation, {:ok, _review} = result) do
     observation = observation || %Observation{work_package_id: id}
     attrs = Observation.review_attributes(observation, verify_decisions(repo, id, result))
     changes = Ecto.Changeset.change(observation, Map.put(attrs, :observed_at, DateTime.utc_now(:microsecond)))
-    with {:ok, _saved} <- repo.insert_or_update(changes), do: outcome
+    repo.insert_or_update(changes)
   end
 
-  defp remember(_repo, _id, _observation, _unavailable, _outcome), do: {:error, :review_in_progress}
+  defp remember(_repo, _id, _observation, _unavailable), do: {:error, :review_in_progress}
 
   @doc "The provider omits convergence before the first counted fix, even with live findings."
   @spec unused?(module(), String.t(), term()) :: boolean()

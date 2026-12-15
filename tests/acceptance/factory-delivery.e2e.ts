@@ -150,7 +150,17 @@ test('linked review successors gate sync and the board without rewriting dispatc
   });
   await review.cycles({ [reviewId]: predecessor, [successor]: intermediate, [latest]: { ...completed, branch: 'feature/another' } });
   expect((await orchestrator.call('sync_pr', { work_package_id: wp, url: prUrl(112) })).pr_sync.readiness_reasons).toContain('review_unknown');
-  expect((await row(orchestrator, request, wp)).merge_eligibility.eligible).toBe(false);
+  expect(await row(orchestrator, request, wp)).toMatchObject({
+    status: 'ready', observation_stale: ['review'], merge_eligibility: { eligible: false },
+  });
+  await review.cycles({ [reviewId]: predecessor, [successor]: intermediate,
+    [latest]: { review: latest, branch, status: 'awaiting_reply', comments: { open: 1 } } });
+  await orchestrator.reject('dispatch_work_package', { work_package_id: wp, review_mode: 'none' }, 'review_in_progress');
+  // Check before another sweep or sync can reconcile the finding.
+  expect(await row(orchestrator, request, wp)).toMatchObject({
+    status: 'dispatched', observation_stale: [], merge_eligibility: { eligible: false },
+    review_signal: { evidence_id: latest, comments: { open: 1 } },
+  });
 });
 
 test('a delayed sync or a recreated root cannot replace an open linked review', async ({ watched: { factory, provider } }) => {
