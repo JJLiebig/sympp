@@ -134,7 +134,7 @@ const plan = await tools.mcp__sympp__read_work_request({ work_request_id, view: 
 text(plan.content[0].text);
 ```
 
-A ready contract is frozen; add a successor.
+A ready contract is frozen. If it must change, add a successor.
 
 ## Test execution
 
@@ -216,6 +216,10 @@ Run caller commands with the installed Review Suite on the worker's recorded mac
 (choose one disposition). Accept returns it to the worker for a fix. Reject
 closes it and review advances when ready. Reopen only on new evidence.
 
+Keep substantially unchanged work on the same WorkPackage, branch, PR and
+review. Use Review Suite’s linked recovery when needed. A new PR or reassignment
+alone never qualifies as a split or resets counted fixes or decisions.
+
 Follow the emitted Action at the fast-mode cap; escalate to normal if real
 issues remain. At a convergence pause, challenge whether the change is needed.
 If you can name the requirement and why continuing beats a split or redesign,
@@ -224,7 +228,10 @@ then run `review.py --id <returned review> --convergence-decision continue` on
 the worker’s machine. Otherwise split or redesign. One further blocking fix
 requires a chief’s EXCEPTION. On the worker’s machine, pass the chief’s receipt
 values unchanged to `review.py --id <receipt.review> --convergence-decision exception --reason "<receipt.reason>"`.
-Quote for the shell so the reason stays exact. Keep all review and CI gates.
+Quote for the shell so the reason stays exact. Once the chief’s extra fix is spent,
+another blocker requires a split or redesign. Start a fresh review only for
+an independently deliverable slice or a redesign. For a redesign, name what
+changes and why. Keep all review and CI gates.
 Settle technical questions yourself. Take material design changes outside the
 contract or authority conflicts to the chief before approving work.
 
@@ -250,6 +257,10 @@ Use `close_work_package` with an `outcome` when the factory has no merge to trac
 - `superseded`, with `successor_work_package_id` (same WorkRequest) and
   `rationale`; create the successors first;
 - `abandoned`, with `rationale`.
+
+Before dispatch, summarize relevant predecessor review IDs, failed cases,
+dispositions and remaining risks in each successor’s goal. Never carry over
+approval receipts or acceptance.
 
 When you reslice, end each replaced package as `superseded`, or `abandoned` if
 it has no successor. For either outcome, close its PR in the same step with a
