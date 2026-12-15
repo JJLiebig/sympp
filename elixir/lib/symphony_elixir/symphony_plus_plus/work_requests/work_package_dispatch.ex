@@ -127,6 +127,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorkPackageDispatch do
 
       {:ok,
        context
+       |> Map.put("review_decisions", ReviewAuthority.evidence(repo, work_package.id))
        |> Map.put("artifacts", Enum.map(artifacts, &WorkerContext.artifact_payload/1))
        |> Map.put("work_package", work_package_payload)
        |> Map.update!("parent_work_request", &omit_empty/1)
