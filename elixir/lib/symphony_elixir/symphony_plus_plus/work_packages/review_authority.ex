@@ -206,14 +206,18 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewAuthority do
 
   def unused?(_repo, _id, :none), do: true
 
-  def unused?(_repo, _id, {:ok, %{"status" => "passed", "done" => true} = review}) do
+  def unused?(_repo, _id, {:ok, review}), do: unused_snapshot?(review)
+  def unused?(_repo, _id, _result), do: false
+
+  @spec unused_snapshot?(map()) :: boolean()
+  def unused_snapshot?(%{"status" => "passed", "done" => true} = review) do
     clear = fn counts -> Enum.all?(~w(open replied not_addressed deadlock), &((counts || %{})[&1] in [nil, 0])) end
 
     clear.(review["comments"]) and clear.(review["deslop_comments"]) and
       (is_nil(review["convergence"]) or match?(%{"accepted_findings_heads" => 0, "decisions" => []}, review["convergence"]))
   end
 
-  def unused?(_repo, _id, _result), do: false
+  def unused_snapshot?(_review), do: false
 
   @spec verify(module(), String.t(), term()) :: term()
   def verify(repo, id, {:ok, review} = result) do

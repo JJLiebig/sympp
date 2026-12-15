@@ -23,7 +23,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewHandoff do
                work_package_id: old.id,
                status: @contract,
                summary: "Review contract before revision #{updated.contract_revision}",
-               payload: %{review: id, goal: digest(old.goal)},
+               payload: %{review: id, goal: digest(old.goal), scope: digest(String.trim(old.engineering_scope || ""))},
                body: Enum.map_join(old.acceptance_criteria, " ", &digest/1)
              }),
            do: :ok
@@ -82,11 +82,14 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewHandoff do
       previous == [] and issued == [] and ReviewAuthority.unused?(repo, source.id, result) ->
         :ok
 
-      target.status != "planned" or unchanged?(repo, source, target, replacement) or repeats?(repo, target, previous) ->
+      target.status != "planned" or source.id == target.id ->
         {:error, :review_in_progress}
 
       true ->
-        append(repo, source, target, result, issued, replacement)
+        # Check the proposed link inside the same transaction as closeout.
+        with :ok <- append(repo, source, target, result, issued, replacement) do
+          check(repo, target, target.review_mode)
+        end
     end
   end
 
@@ -101,7 +104,6 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewHandoff do
 
       payload = %{
         "source" => source.id,
-        "target" => target.id,
         "review_id" => source.review_id,
         "machine" => source.launch_machine,
         "review" => Map.take(review, ~w(evidence_id status comments deslop_comments convergence)),
@@ -125,16 +127,22 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewHandoff do
   end
 
   @spec history(module(), String.t()) :: [map()]
-  def history(repo, id) do
+  def history(repo, id), do: Enum.map(lineage(repo, id), &Map.delete(&1, :via))
+
+  defp lineage(repo, id, via \\ nil) do
     entries = repo.all(from(e in ProgressEvent, where: e.work_package_id == ^id and e.status == @status, order_by: e.sequence, select: e.payload))
-    Enum.flat_map(entries, fn entry -> [entry | history(repo, entry["source"])] end)
+
+    Enum.flat_map(entries, fn entry ->
+      kind = via || entry["kind"]
+      [Map.put(entry, :via, kind) | lineage(repo, entry["source"], kind)]
+    end)
   end
 
   @spec check(module(), WorkPackage.t(), String.t() | nil) :: :ok | {:error, :review_in_progress}
   def check(repo, package, mode) do
-    previous = history(repo, package.id)
+    previous = lineage(repo, package.id)
 
-    if (previous != [] and mode == "none") or repeats?(repo, package, previous) or duplicate?(repo, package) do
+    if (previous != [] and mode == "none") or repeats?(repo, package, previous) or duplicate?(repo, package, previous) do
       {:error, :review_in_progress}
     else
       :ok
@@ -142,63 +150,66 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewHandoff do
   end
 
   defp repeats?(repo, package, previous) do
+    scope = String.trim(package.engineering_scope || "")
+    explicit = scope != "" and scope != String.trim(package.goal || "")
+    accepted = MapSet.new(package.acceptance_criteria, &digest/1)
+
     Enum.any?(previous, fn entry ->
-      direct = if entry["target"] == package.id, do: entry
-      unchanged?(repo, repo.get!(WorkPackage, entry["source"]), package, direct)
+      source = repo.get!(WorkPackage, entry["source"])
+      distinct = explicit and entry.via == "redesign"
+
+      Enum.any?(contracts(repo, source), fn prior ->
+        MapSet.subset?(prior.criteria, accepted) and (not distinct or digest(scope) in [prior.goal, prior.scope])
+      end)
     end)
   end
-
-  defp unchanged?(repo, source, target, replacement) do
-    continuation?(repo, source, target) and not redesign?(source, target, replacement)
-  end
-
-  # A renamed goal also changes the default engineering scope.
-  defp redesign?(source, target, %{"kind" => "redesign"}) do
-    scope = String.trim(target.engineering_scope || "")
-    Enum.all?(["", target.goal, source.goal, source.engineering_scope], &(String.trim(&1 || "") != scope))
-  end
-
-  defp redesign?(_source, _target, _replacement), do: false
 
   # Also cover a duplicate dispatched before the replacement is linked. Only
   # look up an exact goal in this request and repository, never infer similarity.
   @spec check_live(module(), WorkPackage.t()) :: :ok | {:error, :review_in_progress}
   def check_live(repo, package) do
-    if Enum.any?(copies(repo, package), &live?(repo, &1)), do: {:error, :review_in_progress}, else: :ok
+    if duplicate?(repo, package, lineage(repo, package.id), true), do: {:error, :review_in_progress}, else: :ok
   end
 
-  defp live?(_repo, %WorkPackage{status: "ended"}), do: false
+  defp duplicate?(repo, package, previous, live? \\ false)
+  defp duplicate?(_repo, %WorkPackage{goal: nil}, _previous, _live?), do: false
 
-  defp live?(repo, source) do
-    not ReviewAuthority.unused?(repo, source.id, Qualification.read_review(repo, source))
-  end
-
-  defp duplicate?(repo, package) do
-    Enum.any?(copies(repo, package), fn source ->
-      source.status == "ended" or not ReviewAuthority.unused?(repo, source.id, :not_started) or
-        ReviewAuthority.evidence(repo, source.id) != []
-    end)
-  end
-
-  defp copies(_repo, %WorkPackage{goal: nil}), do: []
-
-  defp copies(repo, package) do
+  defp duplicate?(repo, package, previous, live?) do
     goal = digest(package.goal)
+    ancestors = Enum.map(previous, & &1["source"])
 
     query =
-      from(p in reviewed_packages(package.id),
+      from(p in reviewed_packages(),
         left_join: c in ProgressEvent,
         on: c.work_package_id == p.id and c.status == @contract,
         where: p.work_request_id == ^package.work_request_id and p.repo == ^package.repo,
         where: p.goal == ^package.goal or json_extract_path(c.payload, ["goal"]) == ^goal,
-        where: p.id != ^package.id,
+        where: p.id != ^package.id and p.id not in ^ancestors,
         distinct: true
       )
 
-    Enum.filter(repo.all(query), &prior_owner?(repo, &1, package))
+    case repo.all(query) do
+      [] ->
+        false
+
+      candidates ->
+        owners = [package | Enum.map(ancestors, &repo.get!(WorkPackage, &1))]
+        owned = Enum.flat_map(owners, &reviewed_contracts(repo, &1))
+        accepted = MapSet.new(package.acceptance_criteria, &digest/1)
+
+        Enum.any?(candidates, fn source ->
+          used = first_use(repo, source)
+
+          prior_owner?(contracts(repo, source), goal, accepted, owned, used) and
+            used?(repo, source, used, live?)
+        end)
+    end
   end
 
-  defp reviewed_packages(target_id) do
+  defp used?(repo, source, nil, true), do: not ReviewAuthority.unused?(repo, source.id, Qualification.read_review(repo, source))
+  defp used?(_repo, _source, recorded, _live?), do: not is_nil(recorded)
+
+  defp reviewed_packages do
     from(p in WorkPackage,
       left_join: d in WorkPackageDelivery,
       on: d.work_package_id == p.id and d.outcome == "superseded",
@@ -209,36 +220,53 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewHandoff do
       left_join: r in ProgressEvent,
       on: r.work_package_id == p.id and r.status == "review_retained",
       where: not is_nil(p.review_id),
-      # Direct links are checked by repeats? with the recorded redesign evidence.
-      where: is_nil(d.id) or d.successor_work_package_id != ^target_id,
       where: p.status != "ended" or not is_nil(e.id) or not is_nil(r.id)
     )
   end
 
-  # The link establishes replacement. Carrying the entire acceptance set
-  # means the earlier work is still required, even with a new goal or extras.
-  defp continuation?(repo, source, target) do
-    accepted = MapSet.new(target.acceptance_criteria, &digest/1)
-    Enum.any?(contracts(repo, source), fn {_, criteria, _} -> MapSet.subset?(criteria, accepted) end)
-  end
-
-  # Compare when each reviewed package first took on this work. An older
-  # dispatch may have acquired the contract only after the other review began.
-  defp prior_owner?(repo, source, target) do
-    goal = digest(target.goal)
-    accepted = MapSet.new(target.acceptance_criteria, &digest/1)
-    owned = if target.review_id, do: contracts(repo, target), else: []
-
-    Enum.any?(contracts(repo, source), fn {name, criteria, since} ->
-      name == goal and MapSet.subset?(criteria, accepted) and not owned_before?(owned, goal, criteria, since)
+  # The first package with evidence of using a review for this work owns it.
+  # An unused sibling can still have live findings that have not been synced.
+  defp prior_owner?(contracts, goal, accepted, owned, used) do
+    Enum.any?(contracts, fn prior ->
+      prior.goal == goal and MapSet.subset?(prior.criteria, accepted) and
+        not owned_before?(owned, prior, used)
     end)
   end
 
-  defp owned_before?(owned, goal, criteria, since) do
-    Enum.any?(owned, fn {prior_goal, prior, start} ->
-      prior_goal == goal and MapSet.subset?(criteria, prior) and DateTime.before?(start, since)
+  defp owned_before?(owned, prior, used) do
+    Enum.any?(owned, fn owner ->
+      owner.goal == prior.goal and MapSet.subset?(prior.criteria, owner.criteria) and
+        (is_nil(used) or owner.since < max(used, prior.since))
     end)
   end
+
+  defp reviewed_contracts(repo, package) do
+    case first_use(repo, package) do
+      nil -> []
+      used -> Enum.map(contracts(repo, package), &%{&1 | since: max(&1.since, used)})
+    end
+  end
+
+  defp first_use(_repo, %{review_id: nil}), do: nil
+
+  defp first_use(repo, package) do
+    recorded =
+      repo.one(
+        from(e in ProgressEvent,
+          where: e.work_package_id == ^package.id and e.status in ["review_approved", "review_retained"],
+          select: min(e.inserted_at)
+        )
+      )
+
+    observation = repo.get(Observation, package.id)
+    review = Observation.last_review(observation)
+    observed = if review && not ReviewAuthority.unused_snapshot?(review), do: review["first_observed_at"] || micros(observation.inserted_at)
+    closed = if package.status == "ended", do: micros(package.updated_at)
+    [observed, micros(recorded), closed] |> Enum.reject(&is_nil/1) |> Enum.min(fn -> nil end)
+  end
+
+  defp micros(nil), do: nil
+  defp micros(time), do: DateTime.to_unix(time, :microsecond)
 
   defp contracts(repo, source) do
     edits =
@@ -252,10 +280,11 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewHandoff do
       |> Enum.filter(fn {payload, _, _} -> payload["review"] == source.review_id end)
 
     {previous, since} =
-      Enum.map_reduce(edits, source.dispatched_at, fn {payload, body, edited}, start ->
-        {{payload["goal"], MapSet.new(String.split(body)), start}, edited}
+      Enum.map_reduce(edits, 0, fn {payload, body, edited}, start ->
+        {%{goal: payload["goal"], scope: payload["scope"], criteria: MapSet.new(String.split(body)), since: start}, micros(edited)}
       end)
 
-    [{digest(source.goal), MapSet.new(source.acceptance_criteria, &digest/1), since} | previous]
+    current = %{goal: digest(source.goal), scope: digest(String.trim(source.engineering_scope || "")), criteria: MapSet.new(source.acceptance_criteria, &digest/1), since: since}
+    [current | previous]
   end
 end

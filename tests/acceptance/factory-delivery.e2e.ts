@@ -936,6 +936,23 @@ test('a missing review preserves findings through sync and sweep for a linked re
   provider.set(126, pr(126, head('b')));
   await review.answer({ review: next.work_package.review_id, done: true, status: 'done', accepted_head: head('b') });
   expect((await sync(owner, alternative, 126, head('b'))).work_package.status).toBe('ready');
+  const publish = 'Stage writes and publish them through one version pointer.';
+  const [retry, staged] = await owner.addPackages([
+    contract('Return to compensation', { goal, acceptance_criteria, engineering_scope: 'Compensate each completed write after a failure.' }),
+    contract('Atomic publication', { goal, acceptance_criteria, engineering_scope: publish, branch_pattern: 'feature/delivery-129' }),
+  ]);
+  await review.answer({ review: next.work_package.review_id, status: 'awaiting_reply', comments: { open: 1 } });
+  await sync(owner, alternative, 126, head('b'));
+  const again = { ...supersede, work_package_id: alternative, successor_work_package_id: staged, rationale: publish,
+    replacement: { ...replacement, change: publish } };
+  await owner.reject('close_work_package', { ...again, successor_work_package_id: retry }, 'review_in_progress');
+  await owner.call('close_work_package', again);
+  const third = await owner.call('dispatch_work_package', { work_package_id: staged, review_mode: 'fast', target_repo_root: local.checkout });
+  const brief = await readFile(third.assignment_file, 'utf8');
+  for (const prior of [id, next.work_package.review_id]) expect(brief).toContain(prior);
+  provider.set(129, pr(129, head('c')));
+  await review.answer({ review: third.work_package.review_id, done: true, status: 'done', accepted_head: head('c') });
+  expect((await sync(owner, staged, 129, head('c'))).work_package.status).toBe('ready');
 });
 
 test('a later reviewed copy cannot hold the original review open after abandonment', async ({ delivery: { factory, provider } }) => {
@@ -965,6 +982,51 @@ test('a later reviewed copy cannot hold the original review open after abandonme
   await review.cycles({ [first]: { review: first, status: 'done', done: true, accepted_head: head('a'),
     convergence: { accepted_findings_heads: 1, decisions: [] } }, [second]: pending(second) });
   expect((await sync(owner, source, 127, head('a'))).work_package.status).toBe('ready');
+  const change = 'Deduplicate by a database uniqueness constraint.';
+  const [next] = await owner.addPackages([contract('Enforce uniqueness', { ...work, engineering_scope: change })]);
+  const redesign = { outcome: 'superseded', successor_work_package_id: next,
+    rationale: change, replacement: { kind: 'redesign', change, cases: 'Prevent parallel inserts of an order.' } };
+  await owner.reject('close_work_package', { ...redesign, work_package_id: copy }, 'review_in_progress');
   await owner.call('close_work_package', { work_package_id: copy, outcome: 'abandoned', rationale: 'Retire the duplicate.' });
   expect((await sync(owner, source, 127, head('a'))).work_package.status).toBe('ready');
+  await owner.call('close_work_package', { ...redesign, work_package_id: source });
+  expect(await dispatch(next)).not.toBe(first);
+});
+
+test('a reserved review cannot take ownership from a used review', async ({ delivery: { factory, provider } }) => {
+  const owner = await factory.client();
+  await owner.request('Keep the reviewed import');
+  const work = { goal: 'Import orders', acceptance_criteria: ['Reject duplicate orders.'] };
+  const [idle, active] = await owner.addPackages([
+    contract('Reserved', { ...work, branch_pattern: 'feature/delivery-130' }),
+    contract('Used', { ...work, branch_pattern: 'feature/delivery-131' }),
+  ]);
+  const review = await installReviewSuite(factory.home);
+  await review.cycles({});
+  const args = { work_package_id: idle, review_mode: 'fast' };
+  const unused = (await owner.call('dispatch_work_package', args)).work_package.review_id;
+  const used = (await owner.call('dispatch_work_package', { ...args, work_package_id: active })).work_package.review_id;
+  await review.cycles({ [used]: { review: used, status: 'awaiting_reply', comments: { open: 1 }, convergence: { accepted_findings_heads: 3 } } });
+  provider.set(131, pr(131, head('a')));
+  await sync(owner, active, 131, head('a'));
+  await owner.call('close_work_package', { work_package_id: active, outcome: 'abandoned', rationale: 'Stop this import.' });
+  await review.cycles({});
+  await owner.reject('dispatch_work_package', args, 'review_in_progress');
+  provider.set(130, pr(130, head('b')));
+  await review.answer({ review: unused, status: 'done', done: true, accepted_head: head('b') });
+  expect((await sync(owner, idle, 130, head('b'))).work_package.status).toBe('dispatched');
+});
+
+test('editing a goal cannot make the reviewed approach a redesign', async ({ delivery: { factory } }) => {
+  const owner = await factory.client();
+  await owner.request('Atomic payments');
+  const plan = { goal: 'Transfer a payment', engineering_scope: 'Compensate writes on timeout.', acceptance_criteria: ['No partial write.'] };
+  const [source, copy] = await owner.addPackages([contract('Compensation', plan), contract('Retry', plan)]);
+  const id = (await owner.call('dispatch_work_package', { work_package_id: source, review_mode: 'fast' })).work_package.review_id;
+  const review = await installReviewSuite(factory.home);
+  await review.answer({ review: id, status: 'awaiting_reply', comments: { open: 1 } });
+  await owner.call('edit_plan', { ops: [{ op: 'update_package', work_package_id: source, expected_revision: 1,
+    patch: { goal: 'Transfer payments atomically' } }] });
+  await owner.reject('close_work_package', { work_package_id: source, outcome: 'superseded', successor_work_package_id: copy,
+    rationale: 'Retry.', replacement: { kind: 'redesign', change: 'Use a transaction.', cases: 'Rollback on timeout.' } }, 'review_in_progress');
 });

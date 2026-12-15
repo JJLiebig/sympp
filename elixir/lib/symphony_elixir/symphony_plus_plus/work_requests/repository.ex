@@ -583,7 +583,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.Repository do
         "stop_conditions"
       ])
       |> maybe_sync_policy_template()
-      |> maybe_sync_engineering_scope()
+      |> maybe_sync_engineering_scope(work_package)
 
     effective_contract =
       work_package
@@ -609,7 +609,9 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.Repository do
     end
   end
 
-  defp maybe_sync_engineering_scope(attrs) do
+  defp maybe_sync_engineering_scope(attrs, %{engineering_scope: scope, goal: goal}) when scope not in [nil, goal], do: attrs
+
+  defp maybe_sync_engineering_scope(attrs, _package) do
     case Map.fetch(attrs, "goal") do
       {:ok, goal} -> Map.put(attrs, "engineering_scope", goal)
       :error -> attrs

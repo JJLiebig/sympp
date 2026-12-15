@@ -17,7 +17,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Observer.Observation do
   use Ecto.Schema
 
   alias SymphonyElixir.SymphonyPlusPlus.ReviewStatus
-  alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.StringList
+  alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.{ReviewAuthority, StringList}
 
   @primary_key {:work_package_id, :string, autogenerate: false}
 
@@ -49,7 +49,21 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Observer.Observation do
 
   @doc false
   @spec review_payload(review_result() | :deferred, t() | nil) :: map() | nil
-  def review_payload({:ok, review}, observation), do: ReviewStatus.snapshot(review, observation && observation.review)
+  def review_payload({:ok, review}, observation) do
+    # The latest snapshot changes on every round. Keep the first actual read
+    # for ownership, including across missing-cycle reads and linked resumes.
+    snapshot =
+      if ReviewAuthority.unused_snapshot?(review) do
+        review
+      else
+        previous = last_review(observation)
+        first = (previous && previous["first_observed_at"]) || System.system_time(:microsecond)
+        Map.put(review, "first_observed_at", first)
+      end
+
+    ReviewStatus.snapshot(snapshot, observation && observation.review)
+  end
+
   # A missing cycle is pending for qualification, but cannot erase earlier findings.
   def review_payload(:not_started, %__MODULE__{review: %{"status" => "not_started"} = missing}), do: missing
   def review_payload(:not_started, %__MODULE__{review: %{} = review}), do: %{"status" => "not_started", "last_known" => review}
