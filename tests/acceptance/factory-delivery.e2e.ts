@@ -165,7 +165,8 @@ test('a review continuation belongs to the owner and only a chief can grant a fi
   const request = await owner.request('Converge on the required fix');
   await owner.call('record_decision', { work_request_id: request, decision: 'Keep writes atomic.', rationale: 'No partial data.', scope_impact: 'Writes.' });
   const branch = 'feature/delivery-117';
-  const [dependent, wp] = await owner.addPackages([contract('Rollout'), contract('One fix', { branch_pattern: branch, acceptance_criteria: ['Apply Decision 1.'] })]);
+  const original = contract('One fix', { branch_pattern: branch, acceptance_criteria: ['Apply Decision 1.'] });
+  const [dependent, wp] = await owner.addPackages([contract('Rollout'), original]);
   await owner.call('edit_plan', { ops: [{ op: 'set_dependency', from: dependent, to: wp, blocked_step: 'Rollout', reason: 'the atomic write' }] });
   const overview = async () => (await owner.call('read_work_request', { work_request_id: request })).work_request;
   const args = { work_package_id: wp, review_mode: 'normal' };
@@ -222,8 +223,8 @@ test('a review continuation belongs to the owner and only a chief can grant a fi
   await review.cycles({});
   await owner.reject('dispatch_work_package', { ...args, review_mode: 'none' }, 'review_in_progress');
   const [copy] = await owner.addPackages([contract('Different PR', {
-    goal: 'Deliver One fix', branch_pattern: 'feature/delivery-120',
-    acceptance_criteria: ['Extra A', 'The agreed behavior is available.', 'Extra B', 'Extra C'],
+    goal: original.goal, branch_pattern: 'feature/delivery-120',
+    acceptance_criteria: ['Extra A', ...original.acceptance_criteria, 'Extra B', 'Extra C'],
   })]);
   const supersede = { work_package_id: wp, outcome: 'superseded', successor_work_package_id: copy, rationale: 'Move to another PR.' };
   await owner.reject('close_work_package', supersede, 'review_in_progress');
