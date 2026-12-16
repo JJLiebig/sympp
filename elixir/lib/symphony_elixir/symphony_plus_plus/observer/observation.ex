@@ -40,7 +40,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Observer.Observation do
   @spec review_attributes(t(), review_result()) :: %{review: map() | nil, stale: [String.t()]}
   def review_attributes(%__MODULE__{} = observation, result) do
     stale =
-      if result == :unknown,
+      if ReviewStatus.unknown?(result),
         do: Enum.uniq(observation.stale ++ ["review"]),
         else: List.delete(observation.stale, "review")
 
@@ -49,7 +49,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Observer.Observation do
 
   @doc false
   @spec review_payload(review_result() | :deferred, t() | nil) :: map() | nil
-  def review_payload({:ok, review}, observation), do: ReviewStatus.snapshot(review, observation && observation.review)
+  def review_payload({status, review}, observation) when status in [:ok, :unknown], do: ReviewStatus.snapshot(review, observation && observation.review)
 
   def review_payload(:not_started, observation) do
     case last_review(observation) do
@@ -70,10 +70,4 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Observer.Observation do
   @spec before_review(t() | nil, t() | nil) :: t() | nil
   def before_review(%{pr_absent: true, observed_at: at}, %{pr_absent: true, observed_at: at} = current), do: current
   def before_review(original, _changed), do: original
-
-  @spec current?(module(), String.t(), t() | nil) :: boolean()
-  def current?(repo, id, before_read) do
-    current = repo.get(__MODULE__, id)
-    (current && current.updated_at) == (before_read && before_read.updated_at)
-  end
 end

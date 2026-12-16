@@ -34,6 +34,8 @@ defmodule SymphonyElixir.SymphonyPlusPlus.ObserverTest do
 
     # Stacking reads the other PR after capturing this sync's provider snapshot.
     def fetch_pull_request(%{number: 942}, _opts) do
+      if refresh = Process.get(:stacking_refresh), do: refresh.()
+
       if owner = Process.get(:pause_at_stacking) do
         send(owner, {:snapshot_read, self()})
 
@@ -244,6 +246,27 @@ defmodule SymphonyElixir.SymphonyPlusPlus.ObserverTest do
       actor = %Actor{id: "t1", type: "orchestrator", idempotency_scope: "terminal:core/t1"}
       assert {:ok, %{status: "dispatched"}} = OrchestratorPRSync.sync(repo, actor, package, %{"number" => 941})
       refute ReviewAuthority.unused?(repo, package.id, :not_started)
+    end
+
+    test "a display outage during stacking cannot erase a finding or authorize a stale sync", %{repo: repo} do
+      package = package!(repo, "WP-SYNC-OUTAGE", branch_pattern: "agent/example", review_mode: "fast", review_id: "original")
+      :ok = sweep(repo, %{{:branch, "nextide", "repo", "agent/example", "main"} => {:ok, nil}})
+      attach!(repo, package!(repo, "WP-STACKING"), 942)
+      displayed = repo.get!(Observation, package.id)
+      Process.put(:stacking_refresh, fn -> Observer.record_display_review(repo, [displayed], :unknown) end)
+      Process.put(:ci, "passing")
+      override_env(:sympp_github_client, SyncClient)
+      pending = %{review: "original", status: "awaiting_reply", comments: %{open: 1}}
+      override_env(:sympp_review_command, fn _, _, _ -> {:ok, {Jason.encode!(pending), 0}} end)
+
+      actor = %Actor{id: "t1", type: "orchestrator", idempotency_scope: "terminal:core/t1"}
+      assert {:error, :review_changed} = OrchestratorPRSync.sync(repo, actor, package, %{"number" => 941})
+      assert {:error, :missing_attached_pr} = current_pr(repo, package.id)
+      assert %{stale: ["review"], review: %{"comments" => %{"open" => 1}}} = repo.get!(Observation, package.id)
+
+      override_env(:sympp_review_command, fn _, _, _ -> {:ok, {Jason.encode!(%{error: "unknown review cycle id"}), 2}} end)
+      assert {:error, :review_in_progress} = WorkPackageDispatch.dispatch(repo, package.work_request_id, package.id, review_mode: "none")
+      assert repo.reload!(package).review_id == "original"
     end
 
     test "discovery reads the cycle after a queued display refresh completes", %{repo: repo} do
@@ -471,6 +494,16 @@ defmodule SymphonyElixir.SymphonyPlusPlus.ObserverTest do
       assert repo.get!(WorkPackage, package.id).status == "ready"
       refute repo.get_by(WorkPackageDelivery, work_package_id: package.id)
       refute Enum.any?(events(repo, package.id), &(&1.status == "github_pr_merged"))
+    end
+
+    test "an attached PR merged into base records delivery even if review names another branch", %{repo: repo} do
+      package = package!(repo, "WP-OBS-EXTERNAL", review_mode: "fast", review_id: "original")
+      attach!(repo, package, 921)
+      merged = pr(921, "head-a", %{"state" => "merged", "merged" => true, "merged_at" => "2026-11-09T10:00:00Z", "merge_commit_sha" => "merge-921"})
+      snapshot = fn [entry] -> %{entry => {:ok, merged}} end
+      review = fn "original", _ -> {:ok, %{"branch" => "agent/original", "status" => "awaiting_reply"}} end
+      :ok = Observer.sweep(repo, snapshot: snapshot, review: review)
+      assert repo.get_by(WorkPackageDelivery, work_package_id: package.id)
     end
 
     test "a PR replaced by sync_pr during a sweep is neither re-attached nor recorded as merged", %{repo: repo} do

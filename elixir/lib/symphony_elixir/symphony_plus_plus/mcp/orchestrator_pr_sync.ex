@@ -122,7 +122,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorPRSync do
     end)
     |> DashboardPubSub.broadcast_changed_on_success()
     |> case do
-      {:ok, :pr_reference_mismatch} -> {:error, :pr_reference_mismatch}
+      {:ok, reason} when reason in [:pr_reference_mismatch, :review_changed] -> {:error, reason}
       result -> result
     end
   end
@@ -270,8 +270,8 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorPRSync do
       current.contract_revision != checked.contract_revision -> {:error, :stale_contract_revision}
       review == :deferred -> :ok
       not WorkPackageDispatch.same_review?(current, checked) -> {:error, :review_changed}
-      review != :none and not Observation.current?(repo, current.id, observation) -> {:error, :review_changed}
-      true -> :ok
+      review == :none -> :ok
+      true -> ReviewAuthority.require_current(repo, current.id, observation, review)
     end
   end
 

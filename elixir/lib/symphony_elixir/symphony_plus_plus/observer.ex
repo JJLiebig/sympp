@@ -632,7 +632,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Observer do
     stacked_on = Map.get(stacks, package.id, [])
 
     case repo.transact(fn -> publish(repo, item, review, stacked_on) end, mode: :immediate) do
-      {:ok, :pr_reference_mismatch} ->
+      {:ok, reason} when reason in [:pr_reference_mismatch, :review_changed] ->
         DashboardPubSub.broadcast_changed()
 
       {:ok, {changed?, merge}} ->
@@ -646,8 +646,9 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Observer do
 
   defp publish(repo, %{package: package, observation: observation} = item, result, stacked_on) do
     with {:ok, current} <- fetch(repo, package),
-         true <- WorkPackageDispatch.same_review?(current, package) and Observation.current?(repo, package.id, observation),
+         true <- WorkPackageDispatch.same_review?(current, package),
          :ok <- check_attachment(repo, package.id, item.attached),
+         :ok <- ReviewAuthority.require_current(repo, package.id, observation, result),
          review = ReviewAuthority.verify(repo, package.id, result),
          stale = stale(item.github, review, stacked_on, observation),
          {:ok, changed?, merge} <- apply_snapshot(repo, current, item, review, stacked_on, stale),
@@ -732,7 +733,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Observer do
   # Unknown inputs only flag the package; a stale GitHub read changes nothing.
   defp stale(github, review, stacked_on, observation) do
     github_stale = match?({:error, _reason}, github)
-    review_stale = review == :unknown or (review == :deferred and "review" in ((observation && observation.stale) || []))
+    review_stale = ReviewStatus.unknown?(review) or (review == :deferred and "review" in ((observation && observation.stale) || []))
     stacking_stale = stacked_on == :unknown
 
     Enum.flat_map([{github_stale, "github"}, {review_stale, "review"}, {stacking_stale, "stacking"}], fn
@@ -782,7 +783,9 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Observer do
     else
       changed? = item.fresh? and snapshot_changed?(item.observation && item.observation.pr, pr, item.attached)
 
-      with :ok <- ReviewAuthority.require_branch(repo, current.id, item.observation, review, pr["branch"], nil),
+      branch_check = if item.attached && pr["merged"] == true && base_matches?(current, pr), do: :deferred, else: review
+
+      with :ok <- ReviewAuthority.require_branch(repo, current.id, item.observation, branch_check, pr["branch"], nil),
            {:ok, payload} <- payload(pr),
            {:ok, candidate_head} <- Qualification.candidate_head(repo, current),
            :ok <- record_change(repo, current, payload, changed?) do
@@ -831,7 +834,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Observer do
       pr_state: pr["state"],
       pr_draft?: pr["draft"] == true,
       ci_status: get_in(pr, ["ci", "status"]),
-      review: if(review == :unknown, do: :unknown, else: review_state(review, pr["head_sha"])),
+      review: review_state(review, pr["head_sha"]),
       head_sha: pr["head_sha"],
       base_matches?: base_matches?(package, pr),
       stacked_on: stacked_on

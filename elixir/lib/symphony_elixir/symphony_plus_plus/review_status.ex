@@ -12,6 +12,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.ReviewStatus do
   Results:
     * `{:ok, review}` - the cycle's public status;
     * `:not_started` - the host answered and has no cycle with that id yet;
+    * `{:unknown, review}` - a verified link whose successor was unavailable;
     * `:unknown` - the host, the script or its answer was unusable.
 
   The command runner is the `:sympp_review_command` application setting:
@@ -32,7 +33,10 @@ defmodule SymphonyElixir.SymphonyPlusPlus.ReviewStatus do
   @string_limit 240
   @comment_states ~w(open replied not_addressed deadlock addressed withdrawn decided_reject)
 
-  @type result :: {:ok, map()} | :not_started | :unknown
+  @type result :: {:ok, map()} | {:unknown, map()} | :not_started | :unknown
+
+  @spec unknown?(term()) :: boolean()
+  def unknown?(result), do: result == :unknown or match?({:unknown, _}, result)
 
   @doc "Maximum time for a complete status read, including linked cycles."
   @spec timeout_ms() :: pos_integer()
@@ -69,9 +73,20 @@ defmodule SymphonyElixir.SymphonyPlusPlus.ReviewStatus do
     end
   end
 
-  defp follow(context, %{"superseded_by" => %{"review" => successor}, "branch" => branch}, visited)
+  defp follow(context, %{"superseded_by" => %{"review" => successor}, "branch" => branch} = payload, visited)
        when is_binary(successor) and successor != "" and is_binary(branch) and branch != "" do
-    resolve(context, successor, branch, visited)
+    case resolve(context, successor, branch, visited) do
+      :unknown ->
+        if successor in visited do
+          :unknown
+        else
+          pending = %{"required_chain" => Enum.reverse([successor | visited]), "done" => false, "status" => "unknown"}
+          {:unknown, Map.merge(normalize(payload, visited), pending)}
+        end
+
+      result ->
+        result
+    end
   end
 
   defp follow(_context, %{"superseded_by" => _invalid}, _visited), do: :unknown

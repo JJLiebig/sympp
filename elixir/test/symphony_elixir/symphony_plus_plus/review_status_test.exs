@@ -161,8 +161,8 @@ defmodule SymphonyElixir.SymphonyPlusPlus.ReviewStatusTest do
       end)
 
       result = ReviewStatus.read("rvw_start", machine, clock: clock)
-      assert result == :unknown
-      refute ReviewStatus.state(result, head) == :done
+      assert ReviewStatus.unknown?(result)
+      assert ReviewStatus.state(result, head) == :unknown
     end
   end
 

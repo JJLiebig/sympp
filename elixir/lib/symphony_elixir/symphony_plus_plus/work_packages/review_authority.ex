@@ -54,12 +54,13 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewAuthority do
         with ^package <- repo.get(WorkPackage, package.id),
              true <- Lifecycle.in_flight?(package),
              :ok <- authorize(repo, package, terminal, receipt["decision"]),
-             true <- Observation.current?(repo, package.id, observation),
+             :ok <- require_current(repo, package.id, observation, {:ok, review}),
              false <- regressed?(Observation.last_review(observation), review),
              :ok <- remember(repo, package.id, observation, verify_decisions(repo, package.id, {:ok, review})),
              {:ok, result} <- record(repo, package.id, terminal, expected, receipt, evidence) do
           {package, result}
         else
+          {:ok, :review_changed} -> :review_changed
           {:error, error} -> repo.rollback(error)
           _changed -> repo.rollback(:review_changed)
         end
@@ -67,6 +68,10 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewAuthority do
       mode: :immediate
     )
     |> DashboardPubSub.broadcast_changed_on_success()
+    |> case do
+      {:ok, :review_changed} -> {:error, :review_changed}
+      result -> result
+    end
   end
 
   defp authorize(repo, package, %Terminal{role: "orchestrator"} = terminal, "CONTINUE") do
@@ -184,25 +189,45 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewAuthority do
     machine = opts[:launch_machine] || package.launch_machine
     replacing = package.review_mode != opts[:review_mode] or package.launch_machine != machine
 
-    cond do
-      not WorkPackageDispatch.same_review?(package, checked) or not Observation.current?(repo, package.id, observation) ->
-        {:error, :review_in_progress}
+    with true <- WorkPackageDispatch.same_review?(package, checked),
+         :ok <- require_current(repo, package.id, observation, result) do
+      cond do
+        result == :none -> :ok
+        replacing and unused?(repo, package.id, result) -> remember(repo, package.id, observation, :none)
+        true -> retain(repo, package.id, observation, result, replacing)
+      end
+    else
+      {:ok, :review_changed} -> {:ok, :review_in_progress}
+      _changed -> {:error, :review_in_progress}
+    end
+  end
 
-      result == :none ->
-        :ok
+  @doc "Reject delayed writes. A display-only outage can retain new evidence without qualifying the PR."
+  @spec require_current(module(), String.t(), Observation.t() | nil, term()) ::
+          :ok | {:ok, :review_changed} | {:error, term()}
+  def require_current(repo, id, observation, result) do
+    current = repo.get(Observation, id)
 
-      replacing and unused?(repo, package.id, result) ->
-        remember(repo, package.id, observation, :none)
-
-      true ->
-        retain(repo, package.id, observation, result, replacing)
+    if current == observation do
+      :ok
+    else
+      with ^current <- Observation.before_review(observation, current),
+           true <- Observation.last_review(current) == Observation.last_review(observation),
+           {_, review} = verified <- verify(repo, id, result),
+           false <- clear?(review),
+           :ok <- remember(repo, id, current, verified) do
+        {:ok, :review_changed}
+      else
+        _changed -> {:error, :review_changed}
+      end
     end
   end
 
   defp retain(repo, id, observation, result, replacing) do
     previous = Observation.last_review(observation)
     current = continuous(previous, result)
-    available = match?({:ok, _}, current) or (clear?(previous) and approvals(repo, id) == [] and current == result)
+    recoverable = result in [:not_started, :unknown] and clear?(previous) and approvals(repo, id) == []
+    available = match?({:ok, _}, current) or recoverable
 
     with :ok <- remember(repo, id, observation, verify_decisions(repo, id, current)) do
       if not replacing and available, do: :ok, else: {:ok, :review_in_progress}
@@ -245,6 +270,17 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewAuthority do
 
   defp clear?(_review), do: false
 
+  # Preserve the last verified evidence and require the whole observed path
+  # even if the next host response omits the link.
+  defp continuous(%{} = previous, {:unknown, pending}) do
+    if linked?(previous, pending) and previous["branch"] in [nil, pending["branch"]] do
+      evidence = Map.merge(previous, Map.take(pending, ~w(branch required_chain done status)))
+      {:unknown, if(count(pending) > count(previous), do: Map.put(evidence, "convergence", pending["convergence"]), else: evidence)}
+    else
+      :unknown
+    end
+  end
+
   defp continuous(previous, {:ok, review} = result), do: if(regressed?(previous, review), do: :unknown, else: result)
   defp continuous(_previous, result), do: result
 
@@ -256,15 +292,18 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewAuthority do
     restarted = same and previous["started_at"] != nil and previous["started_at"] != review["started_at"]
     branch_changed = previous["branch"] != nil and review["branch"] != previous["branch"]
     linked = linked?(previous, review)
-    count = fn cycle -> get_in(cycle, ["convergence", "accepted_findings_heads"]) || 0 end
 
-    not linked or branch_changed or count.(review) < count.(previous) or (not clear?(previous) and restarted)
+    not linked or branch_changed or count(review) < count(previous) or (not clear?(previous) and restarted)
   end
 
+  defp count(cycle), do: get_in(cycle, ["convergence", "accepted_findings_heads"]) || 0
+
   # Older observations only identified the leaf.
+  defp linked?(%{"required_chain" => required}, review), do: List.starts_with?(chain(review), required)
   defp linked?(%{"predecessors" => _} = previous, review), do: List.starts_with?(chain(review), chain(previous))
   defp linked?(previous, review), do: previous["evidence_id"] in chain(review)
 
+  defp chain(%{"required_chain" => required}), do: required
   defp chain(review), do: Enum.reverse([review["evidence_id"] | Map.get(review, "predecessors", [])])
 
   @doc "A branch refusal commits verified review evidence alone, even on the first discovery."
@@ -275,11 +314,11 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewAuthority do
   def require_branch(repo, id, observation, result, branch, attached) do
     review =
       case result do
-        {:ok, current} -> current
+        {_, current} -> current
         _missing -> Observation.last_review(observation)
       end
 
-    if review["branch"] in [nil, branch] and attached in [nil, branch] do
+    if (review["branch"] || attached) in [nil, branch] do
       :ok
     else
       with :ok <- remember(repo, id, observation, result), do: {:ok, :pr_reference_mismatch}

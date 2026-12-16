@@ -143,7 +143,23 @@ test('linked review successors gate sync and the board without rewriting dispatc
     superseded_by: { review: latest } };
   const completed = { review: latest, branch, mode: 'deep', done: true, status: 'done',
     reviewed_head: head('a'), accepted_head: head('a'), progress: '3/3' };
+  // The provisional attachment during an outage can be corrected on the reviewed branch.
+  provider.set(111, pr(111, head('a')));
+  await review.answer({}, 1);
+  await sync(orchestrator, wp, 111, head('a'));
+  expect((await row(orchestrator, request, wp)).merge_eligibility.eligible).toBe(false);
   provider.set(112, pr(112, head('a')));
+  await review.answer({ ...completed, review: reviewId });
+  await sync(orchestrator, wp, 112, head('a'));
+  expect((await row(orchestrator, request, wp)).merge_eligibility.eligible).toBe(true);
+
+  // Even a missing successor prevents a later rollback to the accepted root.
+  await review.cycles({ [reviewId]: predecessor });
+  expect((await sync(orchestrator, wp, 112, head('a'))).pr_sync.readiness_reasons).toContain('review_unknown');
+  await orchestrator.reject('dispatch_work_package', { work_package_id: wp, review_mode: 'none' }, 'review_in_progress');
+  await review.answer({ ...completed, review: reviewId });
+  await factory.tick('sweep');
+  expect(await row(orchestrator, request, wp)).toMatchObject({ observation_stale: ['review'], merge_eligibility: { eligible: false } });
   await review.cycles({ [reviewId]: predecessor, [successor]: intermediate, [latest]: { ...completed, done: false, status: 'created' } });
   await factory.tick('sweep');
   expect((await row(orchestrator, request, wp)).merge_eligibility.eligible).toBe(false);
@@ -323,6 +339,18 @@ test('an open finding or a counted fix survives replacement PRs and missing revi
   await owner.reject('dispatch_work_package', args, 'review_in_progress');
   await review.answer(counted);
   expect((await sync(owner, wp, 122, head('b'))).work_package.status).toBe('ready');
+
+  // A gap in successor history cannot zero the correction count.
+  const next = 'rvw_next0001';
+  const root = { ...clean, superseded_by: { review: next } };
+  await review.cycles({ [current]: root });
+  await factory.tick('sweep');
+  await review.cycles({ [current]: root, [next]: { ...clean, review: next, accepted_head: head('b') } });
+  expect((await sync(owner, wp, 122, head('b'))).pr_sync.readiness_reasons).toContain('review_unknown');
+  expect((await row(owner, request, wp)).merge_eligibility.eligible).toBe(false);
+  await review.cycles({ [current]: root, [next]: { ...counted, review: next } });
+  await sync(owner, wp, 122, head('b'));
+  expect((await row(owner, request, wp)).merge_eligibility.eligible).toBe(true);
 });
 
 test('a review continuation belongs to the owner and only a chief can grant a final blocking fix', async ({ watched: { factory, provider, root } }) => {
@@ -344,7 +372,7 @@ test('a review continuation belongs to the owner and only a chief can grant a fi
   const initial = { continue_used: false, exception_used: false, accepted_findings_heads: 2 };
   await review.answer({ review: id, branch, status: 'awaiting_reply', convergence: initial });
   await owner.reject('dispatch_work_package', { ...args, review_mode: 'deep' }, 'review_in_progress');
-  await review.cycles({ [id]: { review: id, branch, convergence: initial, superseded_by: { review: 'rvw_missing0001' } } });
+  await review.answer({}, 1);
   await owner.reject('dispatch_work_package', { ...args, review_mode: 'none' }, 'review_in_progress');
   provider.set(117, pr(117, head('c')));
   const first = { decision: 'CONTINUE', review: id, head: head('a') };
