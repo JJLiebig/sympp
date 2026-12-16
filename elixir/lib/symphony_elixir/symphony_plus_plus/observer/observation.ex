@@ -29,6 +29,8 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Observer.Observation do
     field(:pr, :map)
     field(:pr_absent, :boolean, default: false)
     field(:review, :map)
+    field(:review_generation, :integer, default: 0)
+    field(:review_held, :boolean, default: false)
     field(:stale, StringList, default: [])
     field(:stacked_on, StringList, default: [])
     field(:observed_at, :utc_datetime_usec)

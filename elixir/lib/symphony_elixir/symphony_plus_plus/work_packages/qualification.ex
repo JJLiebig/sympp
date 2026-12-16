@@ -33,7 +33,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.Qualification do
   alias SymphonyElixir.SymphonyPlusPlus.Planning.Repository, as: PlanningRepository
   alias SymphonyElixir.SymphonyPlusPlus.ProductTree.ExecutionGraph
   alias SymphonyElixir.SymphonyPlusPlus.ReviewStatus
-  alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.{Lifecycle, WorkPackage}
+  alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.{Lifecycle, ReviewHold, WorkPackage}
 
   @type review :: :done | :none | :pending | :unknown
   @type review_result :: Observation.review_result()
@@ -44,6 +44,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.Qualification do
           required(:ci_status) => String.t() | nil,
           required(:review) => review(),
           required(:head_sha) => String.t() | nil,
+          optional(:review_generation) => non_neg_integer(),
           optional(:no_ci?) => boolean(),
           optional(:base_matches?) => boolean(),
           optional(:stacked_on) => [String.t()] | :unknown
@@ -55,14 +56,27 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.Qualification do
   or returns `:none` for a package without a review cycle.
   """
   @spec read_review(module(), WorkPackage.t()) :: review_result()
-  def read_review(repo, %WorkPackage{id: id, review_mode: mode, review_id: review_id, launch_machine: route})
-      when mode in ["fast", "normal", "deep"] and is_binary(review_id) do
-    worker = repo |> Ownership.workers([id]) |> Map.get(id)
-    machine = review_route(route, worker, HerdrCore.current())
-    ReviewStatus.read(review_id, machine)
+  def read_review(repo, package) do
+    {raw, _check} = review_read(repo, package, nil)
+    raw
   end
 
-  def read_review(_repo, %WorkPackage{}), do: :none
+  @spec read_review(module(), WorkPackage.t(), String.t()) :: {review_result(), Observation.t() | nil}
+  def read_review(repo, package, head) do
+    {_raw, check} = review_read(repo, package, head)
+    check
+  end
+
+  defp review_read(repo, %WorkPackage{id: id, review_mode: mode, review_id: review_id, launch_machine: route} = package, head)
+       when mode in ["fast", "normal", "deep"] and is_binary(review_id) do
+    worker = repo |> Ownership.workers([id]) |> Map.get(id)
+    machine = review_route(route, worker, HerdrCore.current())
+    before = repo.get(Observation, id)
+    raw = ReviewStatus.read(review_id, machine)
+    {raw, ReviewHold.observe(repo, package, before, head, raw)}
+  end
+
+  defp review_read(_repo, %WorkPackage{}, _head), do: {:none, {:none, nil}}
 
   @doc "Uses a local review read for a worker bound to the factory core, or returns the stored route."
   @spec review_route(String.t() | nil, WorkedOn.t() | nil, {:ok, HerdrCore.snapshot()} | :unavailable) ::
@@ -186,7 +200,8 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.Qualification do
 
       gates = state |> OperationalProjection.readiness_failure_reasons() |> Enum.map(& &1["gate"])
       moved? = is_binary(candidate_head) and candidate_head != pr_facts.head_sha
-      {:ok, decision(package, facts, gates, moved?)}
+      decision = decision(package, facts, gates, moved?)
+      with :ok <- ReviewHold.check(repo, package, facts, decision), do: {:ok, decision}
     end
   end
 

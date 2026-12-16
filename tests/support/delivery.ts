@@ -47,9 +47,10 @@ export class Provider {
         this.terminalGetRequested(argv[1]);
         return;
       }
-      const paused = program === 'gh' && argv[0] === 'api' && this.pausedApiReplies.get(argv[5]);
+      const key = argv[0] === 'pr' ? `pr/${argv[2]}` : argv[5];
+      const paused = program === 'gh' && this.pausedApiReplies.get(key);
       if (paused) {
-        this.pausedApiReplies.delete(argv[5]);
+        this.pausedApiReplies.delete(key);
         await paused();
       }
       const answer = program === 'hc' ? this.herdr(argv, rpc) : this.gh(argv);

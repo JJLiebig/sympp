@@ -577,6 +577,8 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.DeliveryBoard do
     entries = get_in(context, [:execution_graphs, work_package.work_request_id, :merge_eligibility]) || []
     eligibility = Enum.find(entries, &(&1.work_package_id == work_package.id)) || %{eligible: false, reason_codes: ["dependencies_unavailable"]}
 
+    eligibility = review_eligibility(eligibility, work_package, context.observations[work_package.id])
+
     cond do
       operational_key == "pr_closed" ->
         eligibility
@@ -605,6 +607,12 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.DeliveryBoard do
         pr_eligibility(eligibility, pr)
     end
   end
+
+  defp review_eligibility(%{eligible: true} = eligibility, %{review_mode: mode}, %{review_held: true})
+       when mode in ["fast", "normal", "deep"],
+       do: %{eligibility | eligible: false, reason_codes: ["review_not_done"], next_action: "sync_pr"}
+
+  defp review_eligibility(eligibility, _package, _observation), do: eligibility
 
   defp pr_eligibility(%{eligible: true} = eligibility, %{status: "open", head_matches: true, conflicting: true}),
     do: %{eligibility | eligible: false, reason_codes: ["merge_conflict"], next_action: "resolve_merge_conflict"}

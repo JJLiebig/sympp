@@ -48,7 +48,8 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Observer do
   alias SymphonyElixir.SymphonyPlusPlus.Planning.Actor
   alias SymphonyElixir.SymphonyPlusPlus.Planning.Repository, as: PlanningRepository
   alias SymphonyElixir.SymphonyPlusPlus.{Repo, RepoIdentity, ReviewStatus}
-  alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.{Lifecycle, Qualification, ReviewAuthority, Stacking, WorkPackage}
+  alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.{Lifecycle, Qualification, ReviewAuthority, ReviewHold, Stacking}
+  alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.{WorkPackage, WorkPackageDispatch}
   alias SymphonyElixir.SymphonyPlusPlus.WorkRequests.{BlockerObservations, Wakes, WorkRequest}
 
   @terminal_interval_ms 15_000
@@ -357,7 +358,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Observer do
         Map.merge(item, %{github: result, github_failure: github_failure(result, read_at), fresh?: fresh?, pr: current_pr(item, result, item.observation && item.observation.pr, opts)})
       end)
 
-    to_read = for %{package: package} = item <- watched, reviewed?(package) and not pre_pr?(item), do: package
+    to_read = for %{package: package} = item <- watched, reviewed?(package) and not pre_pr?(item), do: item
     reviews = review_results(repo, to_read, opts)
 
     apply_signals = fn ->
@@ -392,7 +393,10 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Observer do
   end
 
   defp observe_packages(repo, packages, reviews, stacks) do
-    Enum.each(packages, &observe_package(repo, &1, package_review(&1.package, reviews), stacks))
+    Enum.each(packages, fn item ->
+      {review, observation} = package_review(item, reviews)
+      observe_package(repo, %{item | observation: observation}, review, stacks)
+    end)
   end
 
   # Only successful branch discovery can establish absence. A missing result
@@ -400,9 +404,9 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Observer do
   defp pre_pr?(%{entry: {:branch, _, _, _, _}, github: {:ok, nil}, pr: nil, package: package}), do: reviewed?(package)
   defp pre_pr?(_item), do: false
 
-  defp package_review(package, reviews) do
+  defp package_review(%{package: package, observation: observation}, reviews) do
     default = if reviewed?(package), do: :deferred, else: :none
-    Map.get(reviews, package.id, default)
+    Map.get(reviews, package.id, {default, observation})
   end
 
   # Cards never stop the package sweep.
@@ -507,20 +511,22 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Observer do
 
   defp review_results(_repo, [], _opts), do: %{}
 
-  defp review_results(Repo, packages, []) do
-    if Process.whereis(ReviewRefresh) do
-      Repo |> review_groups(packages, []) |> ReviewRefresh.sweep() |> reviews_by_package()
-    else
-      Repo |> review_reads(packages, []) |> reviews_by_package()
+  defp review_results(repo, items, opts) do
+    by_id = Map.new(items, &{&1.package.id, &1})
+    packages = Enum.map(items, & &1.package)
+
+    observe = fn ids, result ->
+      Enum.map(ids, fn id ->
+        item = Map.fetch!(by_id, id)
+        {id, ReviewHold.observe(repo, item.package, item.observation, item.pr && item.pr["head_sha"], result)}
+      end)
     end
-  end
 
-  defp review_results(repo, packages, opts), do: repo |> review_reads(packages, opts) |> reviews_by_package()
-
-  defp reviews_by_package(reads) do
-    reads
-    |> Enum.flat_map(fn {ids, result} -> Enum.map(ids, &{&1, result}) end)
-    |> Map.new()
+    if repo == Repo and opts == [] and Process.whereis(ReviewRefresh) != nil do
+      repo |> review_groups(packages, opts) |> ReviewRefresh.sweep(observe) |> Map.new()
+    else
+      repo |> review_reads(packages, opts) |> Enum.flat_map(fn {ids, result} -> observe.(ids, result) end) |> Map.new()
+    end
   end
 
   # Share a cycle read among packages on the same route. A timeout is unknown.
@@ -624,16 +630,14 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Observer do
   end
 
   defp observe_package(repo, %{package: package, observation: observation, github: github, pr: pr} = item, review, stacks) do
-    review = ReviewAuthority.verify(repo, package.id, review)
     previous_pr = observation && observation.pr
     changed? = item.fresh? and snapshot_changed?(previous_pr, pr, item.attached)
 
     stacked_on = Map.get(stacks, package.id, [])
     stale = stale(github, review, stacked_on, observation)
 
-    # A stale GitHub read changes nothing; a stale review host or stacking
-    # input only blocks qualifying.
-    outcome = if "github" in stale, do: :ok, else: act(repo, item, pr, changed?, review, stacked_on)
+    # A cached PR is for display only. A review pass needs a fresh PR read.
+    outcome = if item.fresh?, do: act(repo, item, pr, changed?, review, stacked_on), else: :ok
     stored_pr = if outcome == :retry, do: previous_pr, else: pr
     stored_stacking = if is_list(stacked_on), do: stacked_on, else: (observation && observation.stacked_on) || []
 
@@ -769,15 +773,13 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Observer do
   # Returns `:ok` once the snapshot's effects are applied, or `:retry` when they
   # weren't: the previous snapshot is then kept, so the next sweep sees the
   # change again and retries it.
-  defp act(_repo, _item, nil, _changed?, _review, _stacked_on), do: :ok
-
-  defp act(repo, %{package: %WorkPackage{} = package, attached: attached}, %{} = pr, changed?, review, stacked_on) do
+  defp act(repo, %{package: %WorkPackage{} = package, attached: attached} = item, %{} = pr, changed?, review, stacked_on) do
     # Only a PR merged into the package's base delivers it.
     merged? = pr["merged"] == true and base_matches?(package, pr)
 
     with {:ok, payload} <- payload(pr),
          :ok <- if(merged?, do: check_attachment(repo, package.id, attached), else: :ok) do
-      work = fn -> record_and_qualify(repo, package, attached, payload, changed?, pr, review, stacked_on) end
+      work = fn -> record_and_qualify(repo, item, payload, changed?, pr, review, stacked_on) end
       if merged?, do: merge(repo, package, attached, payload, changed?), else: in_transaction(repo, package, work)
     else
       {:error, reason} -> retry(package, reason)
@@ -803,14 +805,17 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Observer do
 
   # Recording a new head and the qualification it causes commit together: the
   # candidate head is read before the new snapshot is recorded.
-  defp record_and_qualify(repo, package, attached, payload, changed?, pr, review, stacked_on) do
+  defp record_and_qualify(repo, %{package: package, attached: attached, observation: observation}, payload, changed?, pr, review, stacked_on) do
+    facts = Map.put(facts(package, pr, review, stacked_on), :review_generation, ReviewHold.generation(observation))
+
     with :ok <- check_attachment(repo, package.id, attached),
          {:ok, current} <- fetch(repo, package),
+         :ok <- if(WorkPackageDispatch.same_review?(current, package), do: :ok, else: {:error, :review_changed}),
          {:ok, candidate_head} <- Qualification.candidate_head(repo, current),
          :ok <- if(changed?, do: Qualification.record_pr(repo, Actor.observer(), current, payload), else: :ok),
-         {:ok, decision} <- Qualification.decide(repo, current, facts(current, pr, review, stacked_on), candidate_head),
+         {:ok, decision} <- Qualification.decide(repo, current, facts, candidate_head),
          {:ok, updated} <- Qualification.apply_decision(repo, Actor.observer(), current, decision, pr["head_sha"]) do
-      {:ok, changed? or updated.status != current.status}
+      {:ok, changed? or updated.status != current.status or (match?(%{review_held: true}, observation) and decision == {:hold, []})}
     end
   end
 
@@ -939,8 +944,13 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Observer do
 
   # A manual sync can publish authoritative evidence while a sweep is still
   # waiting for other providers. Display reads change only updated_at.
-  defp write_observation(repo, id, %Observation{observed_at: observed_at}, attrs) do
-    query = from(current in Observation, where: current.work_package_id == ^id and current.observed_at == ^observed_at)
+  defp write_observation(repo, id, %Observation{observed_at: observed_at, review_generation: generation}, attrs) do
+    query =
+      from(current in Observation,
+        where: current.work_package_id == ^id and current.observed_at == ^observed_at,
+        where: current.review_generation == ^generation
+      )
+
     repo.update_all(query, set: Map.to_list(attrs))
   end
 

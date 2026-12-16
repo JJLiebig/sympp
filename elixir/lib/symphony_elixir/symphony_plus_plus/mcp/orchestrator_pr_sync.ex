@@ -19,7 +19,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorPRSync do
   alias SymphonyElixir.SymphonyPlusPlus.Planning.Actor
   alias SymphonyElixir.SymphonyPlusPlus.Planning.Repository, as: PlanningRepository
   alias SymphonyElixir.SymphonyPlusPlus.{RepoIdentity, ReviewStatus}
-  alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.{Lifecycle, Qualification, ReviewAuthority, Stacking, WorkPackage}
+  alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.{Lifecycle, Qualification, ReviewHold, Stacking, WorkPackage}
   alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.Repository, as: WorkPackageRepository
   alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorkPackageActivity
   alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorkPackageDispatch
@@ -155,8 +155,14 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorPRSync do
   defp pr_facts(repo, work_package, metadata, payload) do
     merged? = PullRequestProgress.merged?(payload)
     pr_state = metadata |> Map.get("state") |> normalize_state()
-    review_result = if merged?, do: :deferred, else: Qualification.read_review(repo, work_package)
-    review_result = ReviewAuthority.verify(repo, work_package.id, review_result)
+
+    {review_result, observation} =
+      if merged? do
+        {:deferred, nil}
+      else
+        Qualification.read_review(repo, work_package, payload["head_sha"])
+      end
+
     review = if review_result in [:none, :deferred], do: :none, else: ReviewStatus.state(review_result, payload["head_sha"])
 
     %{
@@ -166,6 +172,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorPRSync do
       review: review,
       review_action: review_action(review_result),
       review_result: review_result,
+      review_generation: ReviewHold.generation(observation),
       head_sha: payload["head_sha"],
       stacked_on: if(merged? or pr_state != "open", do: [], else: stacking(repo, work_package, metadata, payload))
     }

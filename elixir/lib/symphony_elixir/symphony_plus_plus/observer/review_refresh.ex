@@ -65,9 +65,9 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Observer.ReviewRefresh do
   def advance, do: GenServer.cast(__MODULE__, :advance)
 
   @doc false
-  @spec sweep(%{{String.t(), String.t() | nil} => [String.t()]}) :: [{[String.t()], ReviewStatus.result()}]
-  def sweep(groups) when map_size(groups) == 0, do: []
-  def sweep(groups), do: GenServer.call(__MODULE__, {:sweep, groups}, :infinity)
+  @spec sweep(map(), ([String.t()], ReviewStatus.result() -> list())) :: list()
+  def sweep(groups, observe) when map_size(groups) > 0, do: GenServer.call(__MODULE__, {:sweep, groups, observe}, :infinity)
+  def sweep(_groups, _observe), do: []
 
   @impl true
   def init(opts) do
@@ -99,10 +99,10 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Observer.ReviewRefresh do
     end
   end
 
-  def handle_call({:sweep, groups}, from, state) do
+  def handle_call({:sweep, groups, observe}, from, state) do
     batch = make_ref()
     jobs = for {cycle, ids} <- groups, do: {cycle, {:sweep, batch, ids}}
-    sweeps = Map.put(state.sweeps, batch, {from, length(jobs), []})
+    sweeps = Map.put(state.sweeps, batch, {from, length(jobs), [], observe})
     {:noreply, start_reads(%{state | sweeps: sweeps, queued: jobs ++ state.queued})}
   end
 
@@ -211,15 +211,15 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Observer.ReviewRefresh do
   end
 
   defp complete_read(state, {:sweep, batch, ids}, result) do
-    {from, remaining, results} = Map.fetch!(state.sweeps, batch)
-    results = [{ids, result} | results]
+    {from, remaining, results, observe} = Map.fetch!(state.sweeps, batch)
+    results = observe.(ids, result) ++ results
 
     sweeps =
       if remaining == 1 do
         GenServer.reply(from, results)
         Map.delete(state.sweeps, batch)
       else
-        Map.put(state.sweeps, batch, {from, remaining - 1, results})
+        Map.put(state.sweeps, batch, {from, remaining - 1, results, observe})
       end
 
     %{state | sweeps: sweeps}
