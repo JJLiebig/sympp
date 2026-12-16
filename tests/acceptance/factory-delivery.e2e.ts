@@ -123,6 +123,25 @@ test('a ready package replays in its existing worktree, switches review mode und
   expect((await orchestrator.call('sync_pr', { work_package_id: wp, url: prUrl(113) })).work_package.status).toBe('ready');
 });
 
+test('a broken review link proves a start, but a later clean chain permits replacement', async ({ delivery: { factory } }) => {
+  const owner = await factory.client();
+  await owner.request('Recover linked review');
+  const branch = 'feature/delivery-114';
+  const [wp] = await owner.addPackages([contract('Recover linked work', { branch_pattern: branch })]);
+  const args = { work_package_id: wp, review_mode: 'none' };
+  const id = (await owner.call('dispatch_work_package', { ...args, review_mode: 'fast' })).work_package.review_id;
+  const review = await installReviewSuite(factory.home);
+  const leaf = 'rvw_fallback0001';
+  const linked = { review: id, branch, superseded_by: { review: leaf } };
+  await review.cycles({ [id]: linked });
+  await owner.reject('dispatch_work_package', args, 'review_in_progress');
+  await review.cycles({});
+  await owner.reject('dispatch_work_package', args, 'review_in_progress');
+  await review.cycles({ [id]: linked, [leaf]: { review: leaf, branch, done: true, status: 'done', accepted_head: head('a') } });
+  expect((await owner.call('dispatch_work_package', args)).work_package.review_mode).toBe('none');
+  expect((await owner.call('dispatch_work_package', args)).replay).toBe(true);
+});
+
 test('recovery keeps a finding seen only during refused replay even if the review disappears', async ({ delivery: { factory, provider, root } }) => {
   const local = await repository(root, 'recover-review');
   const owner = await factory.client();

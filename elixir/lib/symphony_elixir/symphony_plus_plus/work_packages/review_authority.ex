@@ -217,7 +217,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewAuthority do
   # Keep evidence seen only by a refused replay without publishing it as a
   # qualification result or replacing a finding with a delayed clean read.
   @spec retain(module(), WorkPackage.t(), Qualification.review_result()) :: :ok
-  def retain(repo, package, {:ok, review}) do
+  def retain(repo, package, {status, review}) when status in [:ok, :unknown] do
     observation = repo.get(Observation, package.id) || %Observation{work_package_id: package.id}
 
     unless findings?(Observation.last_review(observation)) do
@@ -228,7 +228,6 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewAuthority do
     :ok
   end
 
-  def retain(repo, package, :unknown_after_use), do: retain(repo, package, {:ok, %{"predecessor_used" => true}})
   def retain(_repo, _package, _unavailable), do: :ok
 
   @spec verify(module(), String.t(), term()) :: term()

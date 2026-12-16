@@ -13,7 +13,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.ReviewStatus do
     * `{:ok, review}` - the cycle's public status;
     * `:not_started` - the host answered and has no cycle with that id yet;
     * `:unknown` - the host, the script or its answer was unusable;
-    * `:unknown_after_use` - same, but a verified predecessor reported findings.
+    * `{:unknown, evidence}` - an unreadable successor with a verified predecessor.
 
   The command runner is the `:sympp_review_command` application setting:
   `nil` disables reads (every result is `:unknown`), or a function
@@ -33,10 +33,11 @@ defmodule SymphonyElixir.SymphonyPlusPlus.ReviewStatus do
   @string_limit 240
   @comment_states ~w(open replied not_addressed deadlock addressed withdrawn decided_reject)
 
-  @type result :: {:ok, map()} | :not_started | :unknown | :unknown_after_use
+  @type result :: {:ok, map()} | :not_started | :unknown | {:unknown, map()}
 
   @spec unknown?(term()) :: boolean()
-  def unknown?(result), do: result in [:unknown, :unknown_after_use]
+  def unknown?({:unknown, _evidence}), do: true
+  def unknown?(result), do: result == :unknown
 
   @doc "Maximum time for a complete status read, including linked cycles."
   @spec timeout_ms() :: pos_integer()
@@ -88,13 +89,17 @@ defmodule SymphonyElixir.SymphonyPlusPlus.ReviewStatus do
           :unknown
       end
 
-    if used?, do: carry_use(result), else: result
+    carry_use(result, used?)
   end
 
   defp follow(_context, payload, visited), do: {:ok, normalize(payload, visited)}
 
-  defp carry_use({:ok, review}), do: {:ok, Map.put(review, "predecessor_used", true)}
-  defp carry_use(_unknown), do: :unknown_after_use
+  # A verified link proves a start even when we cannot yet see whether
+  # the successor used any allowance. A later clean read can settle it.
+  defp carry_use(:unknown, false), do: {:unknown, %{"started" => true}}
+  defp carry_use(result, false), do: result
+  defp carry_use({:ok, review}, true), do: {:ok, Map.put(review, "predecessor_used", true)}
+  defp carry_use(_unknown, true), do: {:unknown, %{"predecessor_used" => true}}
 
   defp fetch({runner, machine, clock, deadline}, review_id) do
     remaining_ms = deadline - clock.()

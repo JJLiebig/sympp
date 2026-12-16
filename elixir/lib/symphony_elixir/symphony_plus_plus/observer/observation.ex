@@ -58,8 +58,8 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Observer.Observation do
     end
   end
 
-  def review_payload(:unknown_after_use, observation) do
-    previous = Map.put(last_review(observation) || %{}, "predecessor_used", true)
+  def review_payload({:unknown, evidence}, observation) do
+    previous = Map.merge(last_review(observation) || %{}, evidence)
     Map.put((observation && observation.review) || %{}, "last_review", previous)
   end
 
