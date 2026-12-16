@@ -77,6 +77,9 @@ test('concurrent dispatch has one winner and a smaller independent slice cannot 
   });
   await owner.call('edit_plan', edit(winner, { acceptance_criteria: [...full.acceptance_criteria, 'Keep the recording title.'] }, 5));
   await owner.reject('edit_plan', edit(winner, { acceptance_criteria: [ownership] }, 6), 'review_in_progress');
+  const movePair = (repo: string) => ({ ops: [...edit(winner, { repo }, 6).ops, ...edit(smaller, { repo }, 3).ops] });
+  await owner.reject('edit_plan', movePair('other/service'), 'review_in_progress');
+  await owner.call('edit_plan', movePair('fresh/service'));
   const replay = await owner.call('dispatch_work_package', args([a, b][index]));
   expect(replay.work_package.review_id).toBe(results[index].result.structuredContent.work_package.review_id);
 });

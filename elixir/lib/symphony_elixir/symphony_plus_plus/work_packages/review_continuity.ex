@@ -46,7 +46,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewContinuity do
          current = identity(p, keys)
          original = if old = originals[p.id], do: identity(old, keys), else: current
          held = Enum.uniq([original | saved(artifact)])
-         {p.id, %{artifact: artifact, held: held, claims: Enum.uniq([current | held])}}
+         {p.id, %{artifact: artifact, held: held, current: current, move: repo_move(original, current)}}
        end)}
     else
       {:error, :work_request_scope_changed}
@@ -75,7 +75,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewContinuity do
 
       owner =
         Enum.find(snapshot, fn {id, sibling} ->
-          id != package.id and Enum.any?(sibling.claims, &takeover?(candidate, own.held, &1))
+          id != package.id and Enum.any?(claims(own, sibling), &takeover?(candidate, own.held, &1))
         end)
 
       case owner do
@@ -86,6 +86,16 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewContinuity do
       {:error, :work_request_scope_changed}
     end
   end
+
+  # A repo-only move of two independent slices preserves their relationship.
+  # Check the same destination incumbents as move_work_request, plus any exact collision.
+  defp repo_move(original, current) do
+    if original != current and Map.put(original, "repo", current["repo"]) == current,
+      do: {original["repo"], current["repo"]}
+  end
+
+  defp claims(%{move: move, current: a}, %{move: move, current: b, held: held}) when move != nil and a != b, do: held
+  defp claims(_, sibling), do: Enum.uniq([sibling.current | sibling.held])
 
   defp saved(nil), do: []
   defp saved(artifact), do: artifact.metadata["contracts"]
