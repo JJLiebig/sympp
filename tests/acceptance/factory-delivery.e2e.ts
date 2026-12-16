@@ -220,8 +220,8 @@ test('a review continuation belongs to the owner and only a chief can grant a fi
   const exception = { ...impact, work_package_id: wp, decision: last.decision, reason: last.reason };
   await linked({ ...pause, convergence: { ...continued, paused_head: last.head, recommendations: ['EXCEPTION'] } });
   await factory.tick('sweep');
-  expect(await overview()).toMatchObject({ next_action: 'approve_review', next_actor: 'chief' });
-  expect((await chief.board(request)).recovery.approve_review).toContain('package');
+  expect(await overview()).toMatchObject({ next_action: 'decide_review', next_actor: 'chief' });
+  expect((await chief.board(request)).recovery.decide_review).toContain('package');
   const paused = await chief.readPackage(request, wp);
   expect(paused.approved_scope).toBeUndefined();
   expect(paused.selected_decisions).toMatchObject([{ sequence: 1, decision: 'Keep writes atomic.' }]);
@@ -310,7 +310,7 @@ test('only the owner can confirm a consumed continuation and a later exception s
     expect((await sync(owner, wp, number, sha)).work_package.status).toBe('dispatched');
     await linked({ status: 'convergence_pause', convergence: { ...continued, paused_head: last.head, recommendations: ['EXCEPTION'] } });
     await sync(owner, wp, number, sha);
-    expect(await board()).toMatchObject({ next_actor: 'chief', next_action: 'approve_review' });
+    expect(await board()).toMatchObject({ next_actor: 'chief', next_action: 'decide_review' });
     expect(await chief.call('approve_review', exception)).toMatchObject({ head: last.head, decision: last.decision });
     await linked({ ...passed, accepted_head: head('d'), convergence: used });
     expect((await sync(owner, wp, number, sha)).work_package.status).toBe('dispatched');
