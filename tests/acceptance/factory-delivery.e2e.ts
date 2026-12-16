@@ -348,7 +348,20 @@ test('an open finding or a counted fix survives replacement PRs and missing revi
   await review.cycles({ [current]: root, [next]: { ...clean, review: next, accepted_head: head('b') } });
   expect((await sync(owner, wp, 122, head('b'))).pr_sync.readiness_reasons).toContain('review_unknown');
   expect((await row(owner, request, wp)).merge_eligibility.eligible).toBe(false);
-  await review.cycles({ [current]: root, [next]: { ...counted, review: next } });
+  const restored = { [current]: root, [next]: { ...counted, review: next } };
+  await review.cycles(restored);
+  await sync(owner, wp, 122, head('b'));
+  expect((await row(owner, request, wp)).merge_eligibility.eligible).toBe(true);
+
+  // A readable successor with a reduced count also establishes the new path.
+  const leaf = 'rvw_next0002';
+  const extended = { ...restored, [next]: { ...restored[next], superseded_by: { review: leaf } } };
+  await review.cycles({ ...extended, [leaf]: { ...pending, review: leaf, convergence: { accepted_findings_heads: 0, decisions: [] } } });
+  expect((await sync(owner, wp, 122, head('b'))).pr_sync.readiness_reasons).toContain('review_unknown');
+  await review.cycles(restored);
+  await factory.tick('sweep');
+  expect((await row(owner, request, wp)).merge_eligibility.eligible).toBe(false);
+  await review.cycles({ ...extended, [leaf]: { ...counted, review: leaf } });
   await sync(owner, wp, 122, head('b'));
   expect((await row(owner, request, wp)).merge_eligibility.eligible).toBe(true);
 });

@@ -55,7 +55,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewAuthority do
              true <- Lifecycle.in_flight?(package),
              :ok <- authorize(repo, package, terminal, receipt["decision"]),
              :ok <- require_current(repo, package.id, observation, {:ok, review}),
-             false <- regressed?(Observation.last_review(observation), review),
+             {:ok, ^review} <- continuous(Observation.last_review(observation), {:ok, review}),
              :ok <- remember(repo, package.id, observation, verify_decisions(repo, package.id, {:ok, review})),
              {:ok, result} <- record(repo, package.id, terminal, expected, receipt, evidence) do
           {package, result}
@@ -202,7 +202,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewAuthority do
     end
   end
 
-  @doc "Reject delayed writes. A display-only outage can retain new evidence without qualifying the PR."
+  @doc "Retain new findings across an outage without applying a delayed PR snapshot or qualifying it."
   @spec require_current(module(), String.t(), Observation.t() | nil, term()) ::
           :ok | {:ok, :review_changed} | {:error, term()}
   def require_current(repo, id, observation, result) do
@@ -211,8 +211,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewAuthority do
     if current == observation do
       :ok
     else
-      with ^current <- Observation.before_review(observation, current),
-           true <- Observation.last_review(current) == Observation.last_review(observation),
+      with true <- Observation.last_review(current) == Observation.last_review(observation),
            {_, review} = verified <- verify(repo, id, result),
            false <- clear?(review),
            :ok <- remember(repo, id, current, verified) do
@@ -270,30 +269,35 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewAuthority do
 
   defp clear?(_review), do: false
 
-  # Preserve the last verified evidence and require the whole observed path
-  # even if the next host response omits the link.
-  defp continuous(%{} = previous, {:unknown, pending}) do
-    if linked?(previous, pending) and previous["branch"] in [nil, pending["branch"]] do
-      evidence = Map.merge(previous, Map.take(pending, ~w(branch required_chain done status)))
-      {:unknown, if(count(pending) > count(previous), do: Map.put(evidence, "convergence", pending["convergence"]), else: evidence)}
-    else
-      :unknown
+  defp continuous(%{} = previous, {state, review} = result) do
+    cond do
+      not linked?(previous, review) or previous["branch"] not in [nil, review["branch"]] -> :unknown
+      state == :unknown or count(review) < count(previous) -> incomplete(previous, review)
+      restarted?(previous, review) and not clear?(previous) -> :unknown
+      true -> result
     end
   end
 
-  defp continuous(previous, {:ok, review} = result), do: if(regressed?(previous, review), do: :unknown, else: result)
   defp continuous(_previous, result), do: result
 
-  # A recreated id or a truncated link chain cannot discard a live cycle.
-  defp regressed?(nil, _review), do: false
+  # An unreadable or undercounted successor still supersedes its ancestor.
+  # Keep the last verified evidence and require that entire path to recover.
+  defp incomplete(previous, review) do
+    pending = %{"branch" => review["branch"], "required_chain" => chain(review), "done" => false, "status" => "unknown"}
 
-  defp regressed?(previous, review) do
-    same = previous["evidence_id"] == review["evidence_id"]
-    restarted = same and previous["started_at"] != nil and previous["started_at"] != review["started_at"]
-    branch_changed = previous["branch"] != nil and review["branch"] != previous["branch"]
-    linked = linked?(previous, review)
+    evidence =
+      if count(review) > count(previous) do
+        Map.put(previous, "convergence", review["convergence"])
+      else
+        previous
+      end
 
-    not linked or branch_changed or count(review) < count(previous) or (not clear?(previous) and restarted)
+    {:unknown, Map.merge(evidence, pending)}
+  end
+
+  defp restarted?(previous, review) do
+    previous["evidence_id"] == review["evidence_id"] and previous["started_at"] != nil and
+      previous["started_at"] != review["started_at"]
   end
 
   defp count(cycle), do: get_in(cycle, ["convergence", "accepted_findings_heads"]) || 0

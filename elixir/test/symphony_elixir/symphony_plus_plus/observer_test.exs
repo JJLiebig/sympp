@@ -269,6 +269,56 @@ defmodule SymphonyElixir.SymphonyPlusPlus.ObserverTest do
       assert repo.reload!(package).review_id == "original"
     end
 
+    for stage <- [:discovery, :attached] do
+      test "an outage sweep during stacking preserves findings at #{stage}", %{repo: repo} do
+        branch = GitHubPullRequestFixtures.metadata(941, "head-a")["head"]["ref"]
+        package = package!(repo, "WP-SWEEP-RACE", branch_pattern: branch, review_mode: "fast", review_id: "original")
+        root = %{review: "original", branch: branch, status: "done", done: true, accepted_head: "head-a"}
+        linked = unquote(stage) == :attached
+        id = if linked, do: "successor", else: "original"
+        pending = %{review: id, branch: branch, status: "awaiting_reply", comments: %{open: 1}}
+        override_env(:sympp_github_client, SyncClient)
+        Process.put(:ci, "passing")
+        actor = %Actor{id: "t1", type: "orchestrator", idempotency_scope: "terminal:core/t1"}
+        sync = fn -> OrchestratorPRSync.sync(repo, actor, repo.reload!(package), %{"number" => 941}) end
+        answer = fn review -> {:ok, {Jason.encode!(review), 0}} end
+
+        if linked do
+          override_env(:sympp_review_command, fn _, _, _ -> answer.(root) end)
+          assert {:ok, %{status: "ready"}} = sync.()
+        end
+
+        attach!(repo, package!(repo, "WP-STACKING"), 942)
+
+        override_env(:sympp_review_command, fn _, [_, "--id", cycle | _], _ ->
+          if cycle == id, do: answer.(pending), else: answer.(Map.put(root, :superseded_by, %{review: id}))
+        end)
+
+        snapshot = fn entries ->
+          Map.new(entries, fn
+            {:pr, _, _, 942} = entry -> {entry, {:ok, pr(942, "head-b", %{"state" => "closed"})}}
+            entry -> {entry, {:ok, pr(941, "head-a", %{"branch" => branch, "draft" => not linked})}}
+          end)
+        end
+
+        Process.put(:stacking_refresh, fn -> Observer.sweep(repo, snapshot: snapshot, review: fn _, _ -> :unknown end) end)
+        assert {:error, :review_changed} = sync.()
+        Process.delete(:stacking_refresh)
+        assert %{pr: pr, review: %{"evidence_id" => ^id, "comments" => %{"open" => 1}}} = repo.get!(Observation, package.id)
+        assert pr["draft"] == not linked
+
+        if linked do
+          override_env(:sympp_review_command, fn _, _, _ -> answer.(root) end)
+          assert {:ok, %{readiness_reasons: reasons}} = sync.()
+          assert "review_unknown" in reasons
+          assert "review" in repo.get!(Observation, package.id).stale
+        else
+          override_env(:sympp_review_command, fn _, _, _ -> {:ok, {Jason.encode!(%{error: "unknown review cycle id"}), 2}} end)
+          assert {:error, :review_in_progress} = WorkPackageDispatch.dispatch(repo, package.work_request_id, package.id, review_mode: "none")
+        end
+      end
+    end
+
     test "discovery reads the cycle after a queued display refresh completes", %{repo: repo} do
       package = package!(repo, "WP-QUEUE", branch_pattern: "agent/example", review_mode: "fast", review_id: "original")
       branch = {:branch, "nextide", "repo", "agent/example", "main"}
