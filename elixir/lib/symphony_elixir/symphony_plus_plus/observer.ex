@@ -925,23 +925,40 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Observer do
     if is_nil(observation) or changeset.changes != %{} do
       now = DateTime.utc_now(:microsecond)
       attrs = Map.merge(changeset.changes, %{observed_at: now, updated_at: now})
-      {count, _} = write_observation(repo, work_package_id, observation, attrs)
+      {count, _} = write_observation(repo, work_package_id, observation, attrs, review)
       if count > 0, do: DashboardPubSub.broadcast_changed()
     end
 
     :ok
   end
 
-  defp write_observation(repo, id, nil, attrs) do
+  defp write_observation(repo, id, nil, attrs, _review) do
     attrs = Map.merge(attrs, %{work_package_id: id, inserted_at: attrs.observed_at})
     repo.insert_all(Observation, [attrs], on_conflict: :nothing, conflict_target: [:work_package_id])
   end
 
   # A manual sync can publish authoritative evidence while a sweep is still
   # waiting for other providers. Display reads change only updated_at.
-  defp write_observation(repo, id, %Observation{observed_at: observed_at}, attrs) do
+  defp write_observation(repo, id, %Observation{observed_at: observed_at} = observation, attrs, review) do
     query = from(current in Observation, where: current.work_package_id == ^id and current.observed_at == ^observed_at)
-    repo.update_all(query, set: Map.to_list(attrs))
+
+    if observation.pr_absent and (review == :not_started or match?({:unknown, _evidence}, review)) do
+      # A display read may have found the cycle while GitHub was answering.
+      # A reset changes observed_at, so this only retains evidence from the
+      # same dispatch. Read and close the display window in one write.
+      {:ok, result} =
+        repo.transaction(
+          fn ->
+            payload = Observation.review_payload(review, repo.one(query))
+            repo.update_all(query, set: Map.to_list(Map.put(attrs, :review, payload)))
+          end,
+          mode: :immediate
+        )
+
+      result
+    else
+      repo.update_all(query, set: Map.to_list(attrs))
+    end
   end
 
   # A display refresh may have changed review fields since the sweep read the

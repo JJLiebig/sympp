@@ -14,7 +14,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.ObserverTest do
   alias SymphonyElixir.SymphonyPlusPlus.Repo
   alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.Qualification
   alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.Repository, as: WorkPackageRepository
-  alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.{WorkPackage, WorkPackageDelivery}
+  alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.{ReviewAuthority, WorkPackage, WorkPackageDelivery}
   alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorkPackageActivity
   alias SymphonyElixir.SymphonyPlusPlus.WorkRequests.DeliveryBoard
   alias SymphonyElixir.SymphonyPlusPlus.WorkRequests.Repository, as: WorkRequestRepository
@@ -214,6 +214,24 @@ defmodule SymphonyElixir.SymphonyPlusPlus.ObserverTest do
 
       assert %WorkPackage{status: "ready"} = repo.get!(WorkPackage, package.id)
       assert %Observation{pr: %{"number" => 938}, pr_absent: false, review: ^review, stale: []} = repo.get!(Observation, package.id)
+    end
+
+    test "PR discovery cannot erase a finding recorded after the sweep selected the package", %{repo: repo} do
+      package = package!(repo, "WP-OBS-MISSING", branch_pattern: "agent/example", review_mode: "fast", review_id: "review-missing")
+      branch = {:branch, "nextide", "repo", "agent/example", "main"}
+      :ok = sweep(repo, %{branch => {:ok, nil}})
+      displayed = repo.get!(Observation, package.id)
+
+      discover = fn [^branch] ->
+        finding = %{"status" => "awaiting_reply", "comments" => %{"open" => 1}}
+        :ok = Observer.record_display_review(repo, [displayed], {:ok, finding})
+        %{branch => {:ok, pr(939, "head-a")}}
+      end
+
+      :ok = Observer.sweep(repo, snapshot: discover, review: fn "review-missing", _route -> :not_started end)
+
+      assert %Observation{pr_absent: false, review: %{"status" => "not_started"}} = repo.get!(Observation, package.id)
+      refute ReviewAuthority.unused?(repo, package, :not_started)
     end
 
     test "a manual sync records current review before the first observation", %{repo: repo} do
