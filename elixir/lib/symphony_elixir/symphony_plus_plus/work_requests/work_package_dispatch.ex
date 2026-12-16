@@ -70,7 +70,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorkPackageDispatch do
     with {:ok, execution_graph} <- ExecutionGraph.evaluate(repo, work_request.id),
          :ok <- ExecutionGraph.require_ready(execution_graph, work_package.id),
          :ok <- require_supported_branch_pattern(work_package.branch_pattern),
-         :ok <- ReviewContinuity.check(repo, work_package, opts[:keys]),
+         :ok <- ReviewContinuity.claim(repo, work_package, opts[:keys]),
          {:ok, creation} <- CreateWork.activate(repo, work_package, broadcast?: false),
          {:ok, dispatched} <-
            creation.work_package

@@ -69,8 +69,14 @@ test('concurrent dispatch has one winner and a smaller independent slice cannot 
   await owner.call('move_work_request', {
     work_request_id: request, repo: 'another/service', rationale: 'Move the independent slices together.',
   });
-  await owner.call('edit_plan', edit([a, b][index], { acceptance_criteria: [...full.acceptance_criteria, 'Keep the recording title.'] }, 2));
-  await owner.reject('edit_plan', edit([a, b][index], { acceptance_criteria: [ownership] }, 3), 'review_in_progress');
+  const winner = [a, b][index];
+  await owner.call('edit_plan', edit(winner, { goal: 'Recover incomplete imports' }, 2));
+  await owner.call('edit_plan', edit(winner, { goal: full.goal }, 3));
+  await owner.call('move_work_request', {
+    work_request_id: request, repo: 'example/service', rationale: 'Return both slices to the original repository.',
+  });
+  await owner.call('edit_plan', edit(winner, { acceptance_criteria: [...full.acceptance_criteria, 'Keep the recording title.'] }, 5));
+  await owner.reject('edit_plan', edit(winner, { acceptance_criteria: [ownership] }, 6), 'review_in_progress');
   const replay = await owner.call('dispatch_work_package', args([a, b][index]));
   expect(replay.work_package.review_id).toBe(results[index].result.structuredContent.work_package.review_id);
 });
@@ -86,6 +92,7 @@ test('checkout origins and equivalent remotes protect the same active review', a
     remote('https://git.example.org/team/app.git'), remote('https://git.example.org:443/team/app.git'),
   ]);
   await owner.call('dispatch_work_package', { work_package_id: local, review_mode: 'fast' });
+  await githubOrigin(root, checkout, 'example/moved');
   await owner.reject('dispatch_work_package', { work_package_id: slug }, 'review_in_progress');
   await owner.call('edit_plan', edit(local, { goal: 'Restore archived imports' }));
   await owner.reject('dispatch_work_package', { work_package_id: slug }, 'review_in_progress');
