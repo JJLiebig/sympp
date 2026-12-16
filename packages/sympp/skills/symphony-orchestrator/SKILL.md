@@ -229,15 +229,19 @@ At the fast-mode cap, follow the emitted Action within repository rules.
 Start a fresh review only for an independently deliverable slice or a redesign.
 For a redesign, name what changes and why.
 
-Test the simplest fix against the approved outcome or safeguard. Drop optional
-strictness. The owning orchestrator may call `approve_review` once per package with
+Before CONTINUE or replacement work, judge the base branch without the PR.
+Which approved outcome or safeguard is missing? If none, stop. Otherwise,
+what's the smallest change you'd make today? Continue only if the PR is
+still the simplest way to close that gap.
+
+The owning orchestrator may call `approve_review` once per package with
 `work_package_id`, `decision: "CONTINUE"`, `approved_outcome`, `consequence`
 (reachable failure and effect) and `reason` (why the fix is necessary).
 Run `review.py --id <returned review> --convergence-decision continue` on the
 worker’s machine. Only a chief can allow one more corrective revision.
 Quote the reason safely and pass the exact receipt to `review.py --id <receipt.review> --convergence-decision exception --reason "<receipt.reason>"`.
-Then split or redesign if still blocked. Neither CONTINUE nor EXCEPTION changes scope.
-Keep all review and CI gates.
+If still blocked, stop revising this PR. Split or redesign only for an unmet
+requirement. Neither approval changes scope. Keep all review and CI gates.
 Settle technical questions yourself. Take material design changes outside the
 contract or authority conflicts to the chief before approving work.
 

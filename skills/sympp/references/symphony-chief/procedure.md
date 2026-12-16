@@ -59,13 +59,16 @@ Name a package here, a PR as `owner/repo#number`, another WorkRequest, or an ope
   You can approve wording that preserves the decision without asking again.
   Name the rule and where it belongs under the repo's conventions. Keep temporary
   choices and questions about permanence on the WorkRequest.
-- Before granting an EXCEPTION, read `read_work_request` with `view: "package"`
-  and `work_package_id` for approved scope and cited decisions.
-  Only a chief can grant one corrective revision after CONTINUE, within scope.
+- Only a chief can grant one final corrective revision after CONTINUE.
+  Before EXCEPTION, use `read_work_request` with `view: "package"` and
+  `work_package_id` for approved scope and cited decisions. Give a fresh agent
+  only that context and the base branch. Ask what's missing and the smallest
+  change that would cover it. Compare its answer with the whole PR yourself.
+  Grant only if the PR is still the simplest complete solution within scope
+  and one correction can finish it.
   In `approve_review(work_package_id, decision: "EXCEPTION", approved_outcome, consequence, reason)`
   name the approved outcome or safeguard, a reachable failure and effect, and the fix.
   Send the returned receipt to the owning orchestrator verbatim.
-  Otherwise split or redesign.
 - Never override explicit user constraints, bypass security or CI, or set new
   product policy silently.
 - Flag with `record_decision(flag: true)` only when a call changes what a person sees, can do, or is charged or notified for, and the owner could reasonably have chosen differently.
