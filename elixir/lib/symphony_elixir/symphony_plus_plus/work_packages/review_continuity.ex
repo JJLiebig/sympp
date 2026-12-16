@@ -105,7 +105,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewContinuity do
     |> Redactor.redact_output()
   end
 
-  defp normalize(value), do: value |> to_string() |> String.downcase() |> String.split() |> Enum.join(" ")
+  defp normalize(value), do: value |> to_string() |> String.trim()
 
   # A later independent subset cannot block extending the original, but
   # narrowing the original to that exact subset would duplicate its review.

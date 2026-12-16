@@ -81,6 +81,16 @@ test('concurrent dispatch has one winner and a smaller independent slice cannot 
   expect(replay.work_package.review_id).toBe(results[index].result.structuredContent.work_package.review_id);
 });
 
+test('case and spaces within literal format tokens distinguish independent work', async ({ delivery: { factory } }) => {
+  const owner = await factory.client();
+  await owner.request('Format recording timestamps');
+  const packages = await owner.addPackages(['%m', '%M', '%m %M', '%m  %M', ' %m '].map((token, i) =>
+    contract(`Format ${i}`, { goal: 'Format recording timestamps', acceptance_criteria: [token] })));
+  const args = (work_package_id: string) => ({ work_package_id, review_mode: 'fast' });
+  for (const id of packages.slice(0, 4)) await owner.call('dispatch_work_package', args(id));
+  await owner.reject('dispatch_work_package', args(packages[4]), 'review_in_progress');
+});
+
 test('checkout origins and equivalent remotes protect the same active review', async ({ delivery: { factory, root } }) => {
   const owner = await factory.client();
   const checkout = await repository(root, 'imported');
