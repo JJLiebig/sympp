@@ -34,12 +34,14 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorPRSync do
     with {:ok, expected_head} <- optional_string_argument(arguments, "head_sha"),
          {:ok, ci_override} <- ci_override_argument(arguments),
          {:ok, ref} <- PullRequest.parse(arguments, work_package.repo),
+         {:ok, attachments} <- PlanningRepository.pr_attachments(repo, [work_package.id]),
          {:ok, metadata} <- Client.fetch_pull_request(client, ref, provider_snapshot: true),
          {:ok, payload} <- PullRequest.provider_snapshot(metadata, ref, expected_head),
          :ok <- require_delivery_scope(work_package, payload),
          :ok <- require_exact_head(payload, expected_head),
          :ok <- require_merge_evidence(payload),
          pr_facts = pr_facts(repo, work_package, metadata, payload),
+         pr_facts = Map.put(pr_facts, :attachment, attachments[work_package.id]),
          override = ci_override && %{reason: ci_override, by: actor.id, head: payload["head_sha"]},
          failing? = pr_facts.ci_status == "failing" and pr_facts.pr_state == "open",
          {:ok, result} <- persist(repo, actor, work_package, payload, pr_facts, if(failing?, do: nil, else: override)),
@@ -101,11 +103,12 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorPRSync do
 
   defp persist(repo, actor, work_package, payload, pr_facts, override) do
     {review_result, pr_facts} = Map.pop!(pr_facts, :review_result)
+    {attachment, pr_facts} = Map.pop!(pr_facts, :attachment)
 
     Repository.write(repo, fn ->
       with {:ok, current} <- WorkPackageRepository.get(repo, work_package.id),
            :ok <- require_current_dispatch(current, work_package, review_result),
-           :ok <- require_handoff(repo, current, payload),
+           :ok <- require_handoff(repo, current, payload, attachment),
            {:ok, candidate_head} <- Qualification.candidate_head(repo, current),
            :ok <- Qualification.record_pr(repo, actor, current, payload, review_result),
            {:ok, current} <- put_ci_override(repo, current, override, payload),
@@ -208,21 +211,35 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorPRSync do
   defp normalize_state(state) when is_binary(state), do: state |> String.trim() |> String.downcase()
   defp normalize_state(_state), do: nil
 
-  defp require_handoff(repo, package, payload) do
+  defp require_handoff(repo, package, payload, attachment) do
     if PullRequestProgress.merged?(payload) do
       require_merged_handoff(repo, package, payload)
     else
       with {:ok, events} <- PlanningRepository.list_progress_events(repo, package.id),
            :ok <- require_unowned(repo, package.id, events),
            :ok <- require_in_flight(package) do
-        require_fresh_snapshot(events, payload)
+        require_fresh_snapshot(events, payload, package, attachment)
       end
     end
   end
 
-  defp require_fresh_snapshot(events, payload) do
-    if PullRequestProgress.newer_manual_snapshot?(events, payload), do: {:error, :stale_pr_snapshot}, else: :ok
+  defp require_fresh_snapshot(events, payload, package, attachment) do
+    current = PullRequestProgress.current_attachment(events)
+
+    if PullRequestProgress.newer_manual_snapshot?(events, payload) or
+         (is_binary(package.review_id) and replaced_head?(current, attachment, payload)),
+       do: {:error, :stale_pr_snapshot},
+       else: :ok
   end
+
+  # A sweep may have attached a different head while this sync read providers.
+  # First discovery of the very head checked by this sync is safe.
+  defp replaced_head?(same, same, _payload), do: false
+
+  defp replaced_head?({:ok, current}, _before, payload),
+    do: current.head_sha != payload["head_sha"] or not PullRequestProgress.same_pr?(payload, current.ref)
+
+  defp replaced_head?(_unattached, _before, _payload), do: false
 
   defp require_merged_handoff(repo, %WorkPackage{} = package, payload) do
     if Lifecycle.planned?(package),

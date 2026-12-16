@@ -16,7 +16,8 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewHold do
 
   @type check :: {ReviewStatus.result(), Observation.t() | nil}
 
-  @spec observe(module(), WorkPackage.t(), Observation.t() | nil, String.t() | nil, ReviewStatus.result()) :: check()
+  @spec observe(module(), WorkPackage.t(), Observation.t() | nil, String.t() | nil | :display, ReviewStatus.result()) ::
+          check()
   def observe(repo, package, before, head, result) do
     {:ok, {verified, held}} =
       repo.transaction(
@@ -26,7 +27,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewHold do
 
           if current && Lifecycle.in_flight?(current) && WorkPackageDispatch.same_review?(current, package) &&
                invalid?(repo, current, head, verified) do
-            {verified, invalidate(repo, package.id, verified)}
+            {verified, invalidate(repo, package.id, verified, head)}
           else
             {verified, nil}
           end
@@ -40,25 +41,29 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewHold do
 
   # The attached head can change during the provider read. A pass for a
   # different head cannot leave the previous merge prompt active.
-  defp invalid?(repo, current, head, verified) do
+  defp invalid?(repo, current, head, {:ok, %{"accepted_head" => accepted}} = verified) do
     case Qualification.candidate_head(repo, current) do
       {:ok, candidate} ->
-        heads = Enum.reject([candidate, head], &is_nil/1)
-        heads == [] or Enum.any?(heads, &(ReviewStatus.state(verified, &1) != :done))
+        ReviewStatus.state(verified, accepted) != :done or
+          (is_binary(candidate) and candidate != accepted) or (is_binary(head) and head != accepted)
 
       _unavailable ->
         true
     end
   end
 
-  defp invalidate(repo, id, verified) do
+  defp invalid?(_repo, _current, _head, _verified), do: true
+
+  defp invalidate(repo, id, verified, head) do
     previous = repo.get(Observation, id)
     row = previous || %Observation{work_package_id: id, observed_at: DateTime.utc_now(:microsecond)}
     attrs = Observation.review_attributes(row, verified)
 
     # A pause read for approval cannot lift an outage on its own.
     attrs = %{
-      review: attrs.review,
+      # A queued display job can revoke eligibility after attachment. Only
+      # its guarded pre-PR publication may replace the visible review.
+      review: if(head == :display, do: row.review, else: attrs.review),
       stale: if(verified == :unknown, do: attrs.stale, else: row.stale),
       review_held: true,
       review_generation: row.review_generation + 1

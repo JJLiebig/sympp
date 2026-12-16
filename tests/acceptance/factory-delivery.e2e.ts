@@ -197,6 +197,51 @@ test('open findings during sync hold first discovery and a repeated outage cance
   await expectMerge(reader, request, wp, true);
 });
 
+test('a reviewed head must match the recorded PR through manual sync, sweep and force push', async ({ watched: { factory, provider } }) => {
+  const owner = await factory.client();
+  const request = await owner.request('Keep the qualified head current');
+  const branch = 'feature/delivery-123';
+  const [wp, sibling] = await owner.addPackages([contract('Reviewed work', { branch_pattern: branch }), contract('Sibling')]);
+  const id = (await owner.call('dispatch_work_package', { work_package_id: wp, review_mode: 'fast' })).work_package.review_id;
+  await owner.call('dispatch_work_package', { work_package_id: sibling });
+  provider.set(124, pr(124, head('d')));
+  await sync(owner, sibling, 124, head('d'));
+  const review = await installReviewSuite(factory.home);
+  const publish = async (sha: string, done: boolean, checks = {}) => {
+    provider.set(123, pr(123, sha, checks));
+    await review.answer({ review: id, branch, done, status: done ? 'done' : 'awaiting_reply', accepted_head: done ? sha : null });
+  };
+  const current = async () => (await owner.board(request)).work_packages.find((entry: any) => entry.id === wp);
+  await publish(head('a'), true);
+  await factory.tick('sweep');
+  await publish(head('b'), false);
+  await sync(owner, wp, 123, head('b'));
+  await expectMerge(owner, request, wp, false);
+  await publish(head('a'), true);
+  await factory.tick('sweep');
+  await expectMerge(owner, request, wp, true);
+  expect((await current()).head_sha).toBe(head('a'));
+
+  await publish(head('a'), false);
+  await sync(owner, wp, 123, head('a'));
+  await publish(head('a'), true);
+  const stacking = provider.pauseApiReply('pr/124');
+  const delayed = owner.reject('sync_pr', { work_package_id: wp, url: prUrl(123) }, 'stale_pr_snapshot');
+  await stacking.started;
+  try {
+    await publish(head('b'), true, { statusCheckRollup: [{ name: 'required', status: 'IN_PROGRESS' }] });
+    await factory.tick('sweep');
+  } finally {
+    stacking.release();
+  }
+  await delayed;
+  await expectMerge(owner, request, wp, false);
+  expect((await current()).head_sha).toBe(head('b'));
+  await publish(head('b'), true);
+  await factory.tick('sweep');
+  await expectMerge(owner, request, wp, true);
+});
+
 test('failed approval and replay reads hold merge until a full check of the successor passes', async ({ watched: { factory, provider } }) => {
   const owner = await factory.client();
   const request = await owner.request('Approval cannot qualify a change');

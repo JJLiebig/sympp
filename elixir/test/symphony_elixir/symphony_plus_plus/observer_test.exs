@@ -133,7 +133,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.ObserverTest do
       package = package!(repo, "WP-OBS-REVIEW-ATTACH", branch_pattern: "agent/example", review_mode: "fast", review_id: "review-attach")
       :ok = sweep(repo, %{{:branch, "nextide", "repo", "agent/example", "main"} => {:ok, nil}})
       observed = repo.get!(Observation, package.id)
-      :ok = Observer.record_display_review(repo, [observed], :unknown)
+      :ok = Observer.record_display_review(repo, [{package, observed}], :unknown)
       [{_package, displayed}] = Observer.pre_pr_review_candidates(repo, {:request, package.work_request_id})
       assert displayed.stale == ["review"]
 
@@ -143,9 +143,34 @@ defmodule SymphonyElixir.SymphonyPlusPlus.ObserverTest do
                end)
 
       # Only a fresh check of the attached PR can clear the outage.
-      :ok = Observer.record_display_review(repo, [displayed], :not_started)
+      :ok = Observer.record_display_review(repo, [{package, displayed}], :not_started)
 
       assert %Observation{pr_absent: false, stale: ["review"]} = repo.get!(Observation, package.id)
+    end
+
+    test "a queued pre-PR read can hold but cannot qualify an attached PR", %{repo: repo} do
+      package = package!(repo, "WP-QUEUED", branch_pattern: "agent/example", review_mode: "fast", review_id: "queued")
+      branch = {:branch, "nextide", "repo", "agent/example", "main"}
+      :ok = sweep(repo, %{branch => {:ok, nil}})
+      candidates = Observer.pre_pr_review_candidates(repo, {:request, package.work_request_id})
+      [{_cycle, queued}] = Observer.display_reviews(repo, candidates)
+      pass = {:ok, %{"done" => true, "status" => "passed", "accepted_head" => "head-a"}}
+      discover = fn [key] -> %{key => {:ok, pr(939, "head-a")}} end
+      refresh = fn -> Observer.sweep(repo, snapshot: discover, review: fn "queued", _route -> pass end) end
+
+      eligible = fn ->
+        {:ok, %{work_packages: [row]}} = DeliveryBoard.project(repo, package.work_request_id)
+        row.merge_eligibility.eligible
+      end
+
+      refresh.()
+      assert eligible.()
+      Observer.record_display_review(repo, queued, {:ok, %{"status" => "awaiting_reply"}})
+      refute eligible.()
+      Observer.record_display_review(repo, queued, pass)
+      refute eligible.()
+      refresh.()
+      assert eligible.()
     end
 
     test "fresh conversation actions follow the worker's availability before and after PR attachment", %{repo: repo} do
@@ -206,7 +231,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.ObserverTest do
 
       discover = fn [^branch] ->
         # A display reader records an outage after the sweep loaded its snapshot.
-        :ok = Observer.record_display_review(repo, [displayed], :unknown)
+        :ok = Observer.record_display_review(repo, [{package, displayed}], :unknown)
         %{branch => {:ok, pr(938, "head-a")}}
       end
 

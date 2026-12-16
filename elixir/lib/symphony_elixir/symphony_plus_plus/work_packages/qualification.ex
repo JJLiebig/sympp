@@ -201,7 +201,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.Qualification do
       gates = state |> OperationalProjection.readiness_failure_reasons() |> Enum.map(& &1["gate"])
       moved? = is_binary(candidate_head) and candidate_head != pr_facts.head_sha
       decision = decision(package, facts, gates, moved?)
-      with :ok <- ReviewHold.check(repo, package, facts, decision), do: {:ok, decision}
+      with :ok <- ReviewHold.check(repo, package, pr_facts, decision), do: {:ok, decision}
     end
   end
 

@@ -48,7 +48,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Observer do
   alias SymphonyElixir.SymphonyPlusPlus.Planning.Actor
   alias SymphonyElixir.SymphonyPlusPlus.Planning.Repository, as: PlanningRepository
   alias SymphonyElixir.SymphonyPlusPlus.{Repo, RepoIdentity, ReviewStatus}
-  alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.{Lifecycle, Qualification, ReviewAuthority, ReviewHold, Stacking}
+  alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.{Lifecycle, Qualification, ReviewHold, Stacking}
   alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.{WorkPackage, WorkPackageDispatch}
   alias SymphonyElixir.SymphonyPlusPlus.WorkRequests.{BlockerObservations, Wakes, WorkRequest}
 
@@ -58,7 +58,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Observer do
   @review_timeout_ms ReviewStatus.timeout_ms() + 1_000
   @type review_scope :: :all | {:request, String.t()} | {:package, String.t(), String.t()}
   @type review_candidate :: {WorkPackage.t(), Observation.t()}
-  @type display_review :: {{String.t(), String.t() | nil}, [Observation.t()]}
+  @type display_review :: {{String.t(), String.t() | nil}, [review_candidate()]}
 
   # The PR fields whose change is recorded as a new snapshot.
   @snapshot_fields ~w(state draft merged merged_at merge_commit_sha head_sha branch base_branch ci github_review)
@@ -205,16 +205,16 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Observer do
   end
 
   defp display_review_jobs(repo, candidates) do
-    observations = Map.new(candidates, fn {package, observation} -> {package.id, observation} end)
+    by_id = Map.new(candidates, fn {package, _observation} = candidate -> {package.id, candidate} end)
     packages = Enum.map(candidates, &elem(&1, 0))
 
     for {cycle, ids} <- review_groups(repo, packages, []) do
-      {cycle, Enum.map(ids, &Map.fetch!(observations, &1))}
+      {cycle, Enum.map(ids, &Map.fetch!(by_id, &1))}
     end
   end
 
   @doc false
-  @spec record_display_review(module(), [Observation.t()], ReviewStatus.result()) :: :ok
+  @spec record_display_review(module(), [review_candidate()], ReviewStatus.result()) :: :ok
   def record_display_review(repo, observations, result) do
     safely(fn -> publish_review_progress(repo, observations, result) end)
     :ok
@@ -436,7 +436,12 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Observer do
   defp attached_pr({:ok, attachment}) do
     # The sequence distinguishes another sync of the same PR, and the actor
     # distinguishes an orchestrator's sync from the observer's last snapshot.
-    Map.merge(attachment.ref, %{sequence: attachment.sequence, by_observer?: attachment.actor_id == Actor.observer().id, conflicting?: attachment.conflicting?})
+    Map.merge(attachment.ref, %{
+      sequence: attachment.sequence,
+      head_sha: attachment.head_sha,
+      by_observer?: attachment.actor_id == Actor.observer().id,
+      conflicting?: attachment.conflicting?
+    })
   end
 
   defp attached_pr(_missing_or_invalid), do: nil
@@ -512,7 +517,9 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Observer do
   defp review_results(_repo, [], _opts), do: %{}
 
   defp review_results(repo, items, opts) do
-    by_id = Map.new(items, &{&1.package.id, &1})
+    # A display read can finish during GitHub discovery. Start the review
+    # check after it, retaining the sweep's guard against a replaced PR.
+    by_id = Map.new(items, fn item -> {item.package.id, refresh_pre_pr(repo, item)} end)
     packages = Enum.map(items, & &1.package)
 
     observe = fn ids, result ->
@@ -528,6 +535,15 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Observer do
       repo |> review_reads(packages, opts) |> Enum.flat_map(fn {ids, result} -> observe.(ids, result) end) |> Map.new()
     end
   end
+
+  defp refresh_pre_pr(repo, %{observation: %Observation{pr_absent: true, observed_at: at}} = item) do
+    case repo.get(Observation, item.package.id) do
+      %Observation{pr_absent: true, observed_at: ^at} = current -> %{item | observation: current}
+      _changed -> item
+    end
+  end
+
+  defp refresh_pre_pr(_repo, item), do: item
 
   # Share a cycle read among packages on the same route. A timeout is unknown.
   defp review_reads(_repo, [], _opts), do: []
@@ -577,12 +593,12 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Observer do
   end
 
   defp read_pre_pr_reviews(repo, candidates) do
-    observations = Map.new(candidates, fn {package, observation} -> {package.id, observation} end)
+    by_id = Map.new(candidates, fn {package, _observation} = candidate -> {package.id, candidate} end)
     packages = Enum.map(candidates, &elem(&1, 0))
 
     # An unrelated slow worker must not hold up progress for this reader.
     Enum.each(review_reads(repo, packages, []), fn {ids, review} ->
-      publish_review_progress(repo, Enum.map(ids, &Map.fetch!(observations, &1)), review)
+      publish_review_progress(repo, Enum.map(ids, &Map.fetch!(by_id, &1)), review)
     end)
   end
 
@@ -610,8 +626,8 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Observer do
   defp scope_review_query(query, {:package, request_id, id}),
     do: from(package in query, where: package.id == ^id and package.work_request_id == ^request_id)
 
-  defp store_review_progress(repo, observation, review) do
-    review = ReviewAuthority.verify(repo, observation.work_package_id, review)
+  defp store_review_progress(repo, {package, observation}, review) do
+    {review, observation} = ReviewHold.observe(repo, package, observation, :display, review)
     attrs = Observation.review_attributes(observation, review)
 
     if Ecto.Changeset.change(observation, attrs).changes != %{} do
@@ -765,8 +781,9 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Observer do
   defp snapshot_changed?(nil, %{}, _attached), do: true
 
   defp snapshot_changed?(previous, pr, attached) do
-    # A manual sync can change conflict evidence between identical sweeps.
-    (pr["state"] == "open" and attached[:conflicting?] != PullRequest.conflicting?(pr)) or
+    # A manual sync can change the attachment between identical sweeps.
+    attached[:head_sha] != pr["head_sha"] or
+      (pr["state"] == "open" and attached[:conflicting?] != PullRequest.conflicting?(pr)) or
       (previous != pr and (Map.take(previous, @snapshot_fields) != Map.take(pr, @snapshot_fields) or previous["number"] != pr["number"]))
   end
 
