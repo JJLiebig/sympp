@@ -88,6 +88,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.Move do
          :ok <- require_portable_attachments(attachments, allowed_source, target.key),
          {:ok, updated} <- repo.update(Changeset.change(request, repo: target.repo, base_branch: base)),
          {:ok, decision} <- record_decision(repo, request, updated, target.rationale, terminal),
+         :ok <- check_move(repo, packages, target, source.keys),
          :ok <- move_packages(repo, packages, attachments, request, updated),
          :ok <- move_attachments(repo, attachments, source.key, target.renamed_to, decision.id, terminal) do
       if target.renamed_to, do: carry_ci(repo, source.key, target.key)
@@ -100,7 +101,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.Move do
 
   defp repository_keys(request_repo, packages) do
     values = [request_repo | for(package <- packages, not Lifecycle.ended?(package), do: package.repo)]
-    values |> Enum.uniq() |> Map.new(&{&1, scope_key(&1)})
+    values |> Enum.uniq() |> Map.new(&{&1, FactoryRepos.scope_key(&1)})
   end
 
   defp open_scope(repo, packages, keys) do
@@ -170,13 +171,6 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.Move do
   defp attachment_key({:ok, %{ref: ref}}), do: stored_key(ref.repository)
   defp attachment_key(_missing), do: nil
 
-  defp scope_key(value) do
-    case stored_key(value) do
-      {:stored, _} = key -> FactoryRepos.checkout_key(value) || key
-      key -> key
-    end
-  end
-
   defp stored_key(value) do
     case FactoryRepos.repository_scope(value) do
       {:ok, _scope, key} -> key
@@ -226,6 +220,18 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.Move do
 
   defp portable_attachment?({:error, _reason}, _allowed_source, _destination), do: false
 
+  # Each package sees the same destination incumbents, independent of move order.
+  defp check_move(repo, packages, target, keys) do
+    keys = Map.put(keys, target.repo, target.key)
+
+    Enum.reduce_while(packages, :ok, fn package, :ok ->
+      case ReviewContinuity.edit(repo, package, %{package | repo: target.repo}, keys) do
+        :ok -> {:cont, :ok}
+        error -> {:halt, error}
+      end
+    end)
+  end
+
   defp move_packages(repo, packages, attachments, request, destination) do
     Enum.reduce_while(packages, :ok, fn package, :ok ->
       base =
@@ -240,10 +246,8 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.Move do
           contract_revision: package.contract_revision + 1
         })
 
-      with {:ok, updated} <- repo.update(changeset),
-           :ok <- ReviewContinuity.edit(repo, package, updated) do
-        {:cont, :ok}
-      else
+      case repo.update(changeset) do
+        {:ok, _package} -> {:cont, :ok}
         {:error, reason} -> {:halt, {:error, reason}}
       end
     end)

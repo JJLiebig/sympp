@@ -23,6 +23,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorProductTreeTools do
   }
 
   alias SymphonyElixir.SymphonyPlusPlus.ProductTree
+  alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewContinuity
   alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorkPackage
   alias SymphonyElixir.SymphonyPlusPlus.WorkRequests.DecisionFeedback
   alias SymphonyElixir.SymphonyPlusPlus.WorkRequests.Service, as: WorkRequestService
@@ -81,9 +82,10 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorProductTreeTools do
     with {:ok, work_request_id} <- required_argument(arguments, "work_request_id"),
          {:ok, ops} <- edit_plan_ops(arguments),
          {:ok, _work_request} <- WorkRequestScope.scoped_work_request(config.repo, work_request_id),
+         keys = edit_keys(config.repo, work_request_id, ops),
          {:ok, applied} <-
            mutate_product_tree(config.repo, work_request_id, tool, created_by, fn ->
-             WorkRequestService.edit_plan(config.repo, work_request_id, ops, created_by)
+             WorkRequestService.edit_plan(config.repo, work_request_id, ops, created_by, keys)
            end) do
       WorkRequestService.notify_plan_changed()
       {:ok, ToolResult.receipt_result(WorkPackageLaunch.refresh_assignments(config.repo, work_request_id, applied))}
@@ -93,6 +95,15 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorProductTreeTools do
       {:error, {:op_failed, index, op, reason}} -> edit_plan_op_error(index, op, reason)
       {:error, {:work_request_terminal, phase}} -> orchestrator_error({:work_request_terminal, phase, nil}, tool)
       {:error, reason} -> orchestrator_error(reason, tool)
+    end
+  end
+
+  defp edit_keys(repo, request, ops) do
+    if Enum.any?(ops, &(&1["op"] == "update_package")) do
+      targets = for %{"op" => "update_package", "patch" => %{"repo" => value}} <- ops, is_binary(value), do: value
+      ReviewContinuity.keys(repo, request, targets)
+    else
+      %{}
     end
   end
 

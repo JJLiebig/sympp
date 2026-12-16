@@ -43,8 +43,8 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.Service do
   Applies plan operations atomically. The caller notifies the dashboard with
   `notify_plan_changed/0` once its own transaction has committed.
   """
-  @spec edit_plan(Repository.repo(), String.t(), [map()], String.t() | nil) :: {:ok, [map()]} | {:error, term()}
-  def edit_plan(repo, work_request_id, ops, created_by), do: PlanEdit.run(repo, work_request_id, ops, created_by)
+  @spec edit_plan(Repository.repo(), String.t(), [map()], String.t() | nil, map()) :: {:ok, [map()]} | {:error, term()}
+  def edit_plan(repo, work_request_id, ops, created_by, keys), do: PlanEdit.run(repo, work_request_id, ops, created_by, keys)
 
   @spec notify_plan_changed() :: :ok
   def notify_plan_changed, do: DashboardPubSub.broadcast_changed()

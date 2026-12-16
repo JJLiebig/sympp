@@ -51,9 +51,9 @@ test('a renamed copy cannot start before sync or take over a prior contract afte
 test('concurrent dispatch has one winner and a smaller independent slice cannot block its replay', async ({ delivery: { factory } }) => {
   const owner = await factory.client();
   const request = await owner.request('Concurrent recording imports');
-  const [a, b, smaller, separate] = await owner.addPackages([
-    contract('First', full), contract('Second', full),
+  const [smaller, a, b, separate] = await owner.addPackages([
     contract('Independent checks', { ...full, acceptance_criteria: [ownership] }),
+    contract('First', full), contract('Second', full),
     contract('Other service', { ...full, repo: 'other/service', base_branch: 'main' }),
   ]);
   const args = (work_package_id: string) => ({ work_package_id, review_mode: 'fast' });
@@ -66,6 +66,29 @@ test('concurrent dispatch has one winner and a smaller independent slice cannot 
   await owner.reject('move_work_request', {
     work_request_id: request, repo: 'other/service', rationale: 'Consolidate implementation in one repository.',
   }, 'review_in_progress');
+  await owner.call('move_work_request', {
+    work_request_id: request, repo: 'another/service', rationale: 'Move the independent slices together.',
+  });
+  await owner.call('edit_plan', edit([a, b][index], { acceptance_criteria: [...full.acceptance_criteria, 'Keep the recording title.'] }, 2));
+  await owner.reject('edit_plan', edit([a, b][index], { acceptance_criteria: [ownership] }, 3), 'review_in_progress');
   const replay = await owner.call('dispatch_work_package', args([a, b][index]));
   expect(replay.work_package.review_id).toBe(results[index].result.structuredContent.work_package.review_id);
+});
+
+test('checkout origins and equivalent remotes protect the same active review', async ({ delivery: { factory, root } }) => {
+  const owner = await factory.client();
+  const checkout = await repository(root, 'imported');
+  await githubOrigin(root, checkout, 'example/service');
+  await owner.request('Import a local project', 'beta', checkout.checkout);
+  const remote = (repo: string) => contract('Remote', { ...full, repo, base_branch: 'beta' });
+  const [local, slug, hosted, explicit] = await owner.addPackages([
+    contract('Imported', full), remote('example/service'),
+    remote('https://git.example.org/team/app.git'), remote('https://git.example.org:443/team/app.git'),
+  ]);
+  await owner.call('dispatch_work_package', { work_package_id: local, review_mode: 'fast' });
+  await owner.reject('dispatch_work_package', { work_package_id: slug }, 'review_in_progress');
+  await owner.call('edit_plan', edit(local, { goal: 'Restore archived imports' }));
+  await owner.reject('dispatch_work_package', { work_package_id: slug }, 'review_in_progress');
+  await owner.call('dispatch_work_package', { work_package_id: hosted });
+  await owner.reject('dispatch_work_package', { work_package_id: explicit }, 'review_in_progress');
 });

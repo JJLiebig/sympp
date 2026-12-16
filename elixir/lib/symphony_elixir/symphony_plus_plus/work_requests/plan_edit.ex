@@ -47,11 +47,12 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.PlanEdit do
   first failure: `{:op_failed, index, op, reason}`, or a WorkRequest-level
   reason such as `:work_request_archived`.
   """
-  @spec run(module(), String.t(), [map()], String.t() | nil) :: {:ok, [applied()]} | {:error, op_error() | term()}
-  def run(repo, work_request_id, ops, created_by) when is_atom(repo) and is_binary(work_request_id) and is_list(ops) do
+  @spec run(module(), String.t(), [map()], String.t() | nil, map()) ::
+          {:ok, [applied()]} | {:error, op_error() | term()}
+  def run(repo, work_request_id, ops, created_by, repo_keys) when is_atom(repo) and is_binary(work_request_id) and is_list(ops) do
     repo.transaction(fn ->
       with :ok <- require_authoring(repo, work_request_id),
-           {:ok, applied} <- apply_ops(repo, work_request_id, ops, created_by) do
+           {:ok, applied} <- apply_ops(repo, work_request_id, ops, created_by, repo_keys) do
         applied
       else
         {:error, reason} -> repo.rollback(reason)
@@ -110,8 +111,8 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.PlanEdit do
     end
   end
 
-  defp apply_ops(repo, work_request_id, ops, created_by) do
-    context = %{repo: repo, work_request_id: work_request_id, created_by: created_by, keys: %{}}
+  defp apply_ops(repo, work_request_id, ops, created_by, repo_keys) do
+    context = %{repo: repo, work_request_id: work_request_id, created_by: created_by, keys: %{}, repo_keys: repo_keys}
 
     ops
     |> Enum.with_index()
@@ -173,7 +174,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.PlanEdit do
          :ok <- require_mutable(work_package),
          :ok <- require_complete_contract(effective_contract(work_package, patch)),
          {:ok, updated} <- update_work_package(context, work_package, expected_revision, patch),
-         :ok <- ReviewContinuity.edit(context.repo, work_package, updated) do
+         :ok <- ReviewContinuity.edit(context.repo, work_package, updated, context.repo_keys) do
       {:ok, context, %{"op" => "update_package", "work_package_id" => updated.id, "revision" => updated.contract_revision}}
     end
   end

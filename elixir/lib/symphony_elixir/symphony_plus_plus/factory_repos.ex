@@ -161,6 +161,15 @@ defmodule SymphonyElixir.SymphonyPlusPlus.FactoryRepos do
     end
   end
 
+  @doc "Resolve a remote or imported checkout before taking the ledger write lock."
+  @spec scope_key(String.t()) :: term()
+  def scope_key(value) do
+    case repository_scope(value) do
+      {:ok, _scope, key} -> key
+      {:error, :invalid_repo_remote} -> checkout_key(value) || {:stored, value}
+    end
+  end
+
   @spec checkout_key(Path.t()) :: term()
   def checkout_key(checkout) do
     checkout_origin_key(RepoIdentity.local_git_origin_remote(checkout))

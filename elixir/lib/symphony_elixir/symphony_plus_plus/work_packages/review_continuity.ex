@@ -12,10 +12,23 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewContinuity do
 
   @previous "review_contract"
 
-  @spec check(module(), WorkPackage.t()) :: :ok | {:error, term()}
-  def check(repo, package) do
-    candidate = identity(package)
+  @doc "Resolve checkout origins outside the transaction. Only the write decides ownership."
+  @spec keys(module(), String.t(), [String.t()]) :: map()
+  def keys(repo, request, targets) do
+    open =
+      from(p in WorkPackage,
+        where: p.work_request_id == ^request and p.status in ^Lifecycle.open_statuses(),
+        select: p.repo,
+        distinct: true
+      )
 
+    (targets ++ repo.all(open)) |> Enum.uniq() |> Map.new(&{&1, FactoryRepos.scope_key(&1)})
+  end
+
+  @spec check(module(), WorkPackage.t(), map()) :: :ok | {:error, term()}
+  def check(repo, package, keys), do: check(repo, package, keys, nil)
+
+  defp check(repo, package, keys, before) do
     siblings =
       from(p in WorkPackage,
         left_join: a in Artifact,
@@ -25,54 +38,68 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewContinuity do
         select: {map(p, [:id, :repo, :goal, :acceptance_criteria]), a.metadata}
       )
 
-    case Enum.find(repo.all(siblings), fn {active, prior} ->
-           covers?(candidate, identity(active)) or (prior != nil and covers?(candidate, prior))
-         end) do
-      {active, _} -> {:error, {:review_in_progress, active.id}}
-      nil -> :ok
+    active = repo.all(siblings)
+
+    if Map.has_key?(keys, package.repo) and Enum.all?(active, fn {p, _} -> Map.has_key?(keys, p.repo) end) do
+      candidate = identity(package, keys)
+
+      owner =
+        Enum.find(active, fn {p, prior} ->
+          takeover?(candidate, before, identity(p, keys)) or (prior != nil and takeover?(candidate, before, prior))
+        end)
+
+      case owner do
+        {package, _} -> {:error, {:review_in_progress, package.id}}
+        nil -> :ok
+      end
+    else
+      {:error, :work_request_scope_changed}
     end
   end
 
-  @spec edit(module(), WorkPackage.t(), WorkPackage.t()) :: :ok | {:error, term()}
-  def edit(repo, old, updated) do
-    if Lifecycle.in_flight?(old) and identity(old) != identity(updated) do
-      with :ok <- check(repo, updated),
-           {:ok, _artifact} <- remember(repo, old) do
-        :ok
-      end
-    else
-      :ok
+  @spec edit(module(), WorkPackage.t(), WorkPackage.t(), map()) :: :ok | {:error, term()}
+  def edit(repo, old, updated, keys) do
+    cond do
+      not Lifecycle.in_flight?(old) -> :ok
+      not Map.has_key?(keys, old.repo) or not Map.has_key?(keys, updated.repo) -> {:error, :work_request_scope_changed}
+      identity(old, keys) == identity(updated, keys) -> :ok
+      true -> change_contract(repo, updated, keys, identity(old, keys))
     end
   end
 
   # A scope edit must not free the original contract for a second dispatch.
-  defp remember(repo, package) do
-    Repository.append_artifact(repo, %{
+  defp change_contract(repo, package, keys, before) do
+    attrs = %{
       work_package_id: package.id,
-      path: "review-contract-#{package.contract_revision}.json",
+      path: "review-contract-#{package.contract_revision}-prior.json",
       kind: @previous,
       title: "Previous review contract",
-      metadata: identity(package)
-    })
+      metadata: before
+    }
+
+    with :ok <- check(repo, package, keys, before),
+         {:ok, _artifact} <- Repository.append_artifact(repo, attrs) do
+      :ok
+    end
   end
 
-  defp identity(package) do
+  defp identity(package, keys) do
     %{
-      "repo" => repository(package.repo),
+      "repo" => Redactor.json_safe(Map.fetch!(keys, package.repo)),
       "goal" => normalize(package.goal),
       "criteria" => package.acceptance_criteria |> Enum.map(&normalize/1) |> Enum.uniq() |> Enum.sort()
     }
     |> Redactor.redact_output()
   end
 
-  defp repository(value) do
-    case FactoryRepos.repository_scope(value) do
-      {:ok, _, {:github, key}} -> key
-      _ -> String.trim(value)
-    end
-  end
-
   defp normalize(value), do: value |> to_string() |> String.downcase() |> String.split() |> Enum.join(" ")
+
+  # A later independent subset cannot block extending the original, but
+  # narrowing the original to that exact subset would duplicate its review.
+  defp takeover?(candidate, before, sibling) do
+    covers?(candidate, sibling) and
+      (is_nil(before) or candidate == sibling or not covers?(before, sibling))
+  end
 
   defp covers?(candidate, prior) do
     candidate["repo"] == prior["repo"] and candidate["goal"] == prior["goal"] and

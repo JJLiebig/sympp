@@ -46,7 +46,10 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorkPackageDispatch do
     # Resolve the current cycle before taking a database write lock.
     with {:ok, package} <- Repository.get_work_package(repo, work_request_id, work_package_id),
          :ok <- ReviewAuthority.replay(repo, package, opts[:review_mode], opts[:launch_machine] || package.launch_machine) do
-      MCPRepository.write(repo, fn -> dispatch_transaction(repo, work_request_id, work_package_id, Keyword.put(opts, :checked, package)) end)
+      keys = if Lifecycle.planned?(package), do: ReviewContinuity.keys(repo, work_request_id, [package.repo])
+      opts = Keyword.merge(opts, checked: package, keys: keys)
+
+      MCPRepository.write(repo, fn -> dispatch_transaction(repo, work_request_id, work_package_id, opts) end)
       |> DashboardPubSub.broadcast_changed_on_success()
     end
   end
@@ -67,7 +70,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorkPackageDispatch do
     with {:ok, execution_graph} <- ExecutionGraph.evaluate(repo, work_request.id),
          :ok <- ExecutionGraph.require_ready(execution_graph, work_package.id),
          :ok <- require_supported_branch_pattern(work_package.branch_pattern),
-         :ok <- ReviewContinuity.check(repo, work_package),
+         :ok <- ReviewContinuity.check(repo, work_package, opts[:keys]),
          {:ok, creation} <- CreateWork.activate(repo, work_package, broadcast?: false),
          {:ok, dispatched} <-
            creation.work_package
