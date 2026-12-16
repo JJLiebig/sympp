@@ -66,8 +66,11 @@ anything that materially changes the design or adds a requirement, check
 whether it is necessary in the actual deployment and consistent with the
 WorkRequest's non-goals and recorded decisions. Challenge conflicting
 conditions, including those proposed by the chief, before they enter
-acceptance. Check whether deletion or an existing path would meet the outcome. A later
-deletion package is no reason to couple new work to code being retired.
+acceptance. Check whether deletion or an existing path would meet the outcome.
+If dropping existing behaviour would materially simplify the work, look
+for a current owner decision to keep it. If intent is unclear, take one
+concrete example to the chief before building around it or removing it.
+A later deletion package is no reason to couple new work to code being retired.
 
 Give each package a `title` (2–5 words, at most 40 characters), a `goal`,
 and lists of strings for `acceptance_criteria`, `validation_steps` and
@@ -224,9 +227,10 @@ At the fast-mode cap, follow the emitted Action within repository rules.
 Start a fresh review only for an independently deliverable slice or a redesign.
 For a redesign, name what changes and why.
 
-Before CONTINUE or replacement work, judge the base branch without the PR.
-Which approved outcome or safeguard is missing? If none, stop. Otherwise,
-what's the smallest change you'd make today? Continue only if the PR is
+Before CONTINUE, a split or replacement work, judge the base branch without
+the PR. Which approved outcome or safeguard is missing? If none, stop.
+Recheck whether the owner needs the behaviour driving the repeated fixes.
+What's the smallest change you'd make today? Continue only if the PR is
 still the simplest way to close that gap.
 
 The owning orchestrator may call `approve_review` once per package with

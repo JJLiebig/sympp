@@ -57,6 +57,9 @@ Name a package here, a PR as `owner/repo#number`, another WorkRequest, or an ope
 
 - Apply the user's existing decisions. Leave technical calls to the
   orchestrator; settle only scope or authority conflicts it can't settle itself.
+- If dropping existing behaviour would materially simplify the work, look
+  for a current owner decision to keep it. If intent is unclear, ask the
+  owner with one concrete example before approving either path.
 - Before adding a condition to an approval, check it against the WorkRequest and
   recorded decisions. Never add one that contradicts them.
 - Only the human can change lasting product intent or the signed contract.
@@ -68,7 +71,8 @@ Name a package here, a PR as `owner/repo#number`, another WorkRequest, or an ope
   `work_package_id` for approved scope and cited decisions. Give a fresh agent
   only that context and the base branch. Ask what's missing and the smallest
   change that would cover it. Compare its answer with the whole PR yourself.
-  What explains the repeated failures? Would you choose this design today?
+  What explains the repeated failures? Does the owner still need the
+  behaviour behind them? Would you choose this design today?
   Grant EXCEPTION only if the design is still the simplest sound choice
   and one final correction within scope can finish it. Otherwise drop
   unnecessary work and take the smallest path to any unmet outcome.
