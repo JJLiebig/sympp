@@ -6,9 +6,10 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorkPackageDispatch do
   minted Review Suite id (none for mode `none`) and the Herdr machine its
   worker launches on. Dispatching a `dispatched` or `ready` package
   replays (moving `ready` back to `dispatched`) in the same worktree. The same
-  review mode keeps the review id; a different one is stored with a fresh id,
-  because Review Suite fixes a review's mode when it starts. Preparing the
-  worktree and writing the worker's assignment happen after this commits
+  review mode keeps the review id. Changing mode or host requires an unused
+  review. A different mode gets a fresh id because Review Suite fixes a
+  review's mode when it starts. Preparing the worktree and writing the
+  worker's assignment happen after this commits
   (`MCP.WorkPackageLaunch`).
   """
 
@@ -18,10 +19,12 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorkPackageDispatch do
   alias SymphonyElixir.SymphonyPlusPlus.DashboardPubSub
   alias SymphonyElixir.SymphonyPlusPlus.MCP.Repository, as: MCPRepository
   alias SymphonyElixir.SymphonyPlusPlus.MCP.WorkRequestPayloads
+  alias SymphonyElixir.SymphonyPlusPlus.Observer.Observation
   alias SymphonyElixir.SymphonyPlusPlus.Planning.Redactor
   alias SymphonyElixir.SymphonyPlusPlus.Planning.Repository, as: PlanningRepository
   alias SymphonyElixir.SymphonyPlusPlus.ProductTree.ExecutionGraph
   alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.Lifecycle
+  alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.Qualification
   alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewAuthority
   alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorkPackage
   alias SymphonyElixir.SymphonyPlusPlus.WorkRequests.Phase
@@ -42,23 +45,55 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorkPackageDispatch do
           {:ok, dispatch_result()} | {:error, term()}
   def dispatch(repo, work_request_id, work_package_id, opts)
       when is_atom(repo) and is_binary(work_request_id) and is_binary(work_package_id) and is_list(opts) do
-    # Resolve the current cycle before taking a database write lock.
-    with {:ok, package} <- Repository.get_work_package(repo, work_request_id, work_package_id),
-         :ok <- ReviewAuthority.replay(repo, package, opts[:review_mode], opts[:launch_machine] || package.launch_machine) do
-      MCPRepository.write(repo, fn -> dispatch_transaction(repo, work_request_id, work_package_id, Keyword.put(opts, :checked, package)) end)
-      |> DashboardPubSub.broadcast_changed_on_success()
+    with {:ok, package} <- Repository.get_work_package(repo, work_request_id, work_package_id) do
+      review = replacement_review(repo, package, opts)
+
+      MCPRepository.write(repo, fn -> dispatch_transaction(repo, package, review, opts) end)
+      |> dispatch_result()
     end
   end
 
-  defp dispatch_transaction(repo, work_request_id, work_package_id, opts) do
-    review_mode = Keyword.fetch!(opts, :review_mode)
+  # Read the host outside the ledger lock. Ordinary recovery needs no provider.
+  defp replacement_review(repo, package, opts) do
+    machine = opts[:launch_machine] || package.launch_machine
+    replacing = package.review_mode != opts[:review_mode] or package.launch_machine != machine
 
-    with {:ok, %WorkRequest{} = work_request} <- Repository.get(repo, work_request_id),
+    if replacing and Lifecycle.in_flight?(package),
+      do: Qualification.read_review(repo, package),
+      else: :keep
+  end
+
+  # A refusal commits only the evidence that blocked the reset.
+  defp dispatch_result({:ok, :review_in_progress}), do: {:error, :review_in_progress}
+  defp dispatch_result(result), do: DashboardPubSub.broadcast_changed_on_success(result)
+
+  defp dispatch_transaction(repo, checked, review, opts) do
+    with {:ok, %WorkRequest{} = work_request} <- Repository.get(repo, checked.work_request_id),
          :ok <- Phase.require_writable(work_request),
-         {:ok, %WorkPackage{} = work_package} <- Repository.get_work_package(repo, work_request_id, work_package_id),
-         :ok <- ReviewAuthority.require_current(repo, work_package, opts[:checked], opts),
-         {:ok, dispatched, replay?} <- dispatch_package(repo, work_request, work_package, review_mode, opts) do
+         {:ok, %WorkPackage{} = package} <- Repository.get_work_package(repo, work_request.id, checked.id),
+         true <- same_review?(package, checked),
+         :ok <- check_replay(repo, package, review),
+         {:ok, dispatched, replay?} <- dispatch_package(repo, work_request, package, Keyword.fetch!(opts, :review_mode), opts) do
       {:ok, %{work_request: work_request, work_package: dispatched, replay?: replay?}}
+    else
+      false -> {:error, :review_in_progress}
+      result -> result
+    end
+  end
+
+  defp check_replay(_repo, _package, :keep), do: :ok
+
+  defp check_replay(repo, package, review) do
+    if ReviewAuthority.unused?(repo, package, review) do
+      # A clean old cycle says nothing about the next launch.
+      if observation = repo.get(Observation, package.id) do
+        observation |> Ecto.Changeset.change(review: nil, observed_at: DateTime.utc_now(:microsecond)) |> repo.update!()
+      end
+
+      :ok
+    else
+      ReviewAuthority.retain(repo, package, review)
+      {:ok, :review_in_progress}
     end
   end
 

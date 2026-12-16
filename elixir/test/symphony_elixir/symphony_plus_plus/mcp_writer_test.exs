@@ -170,6 +170,34 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCPWriterTest do
     assert %{status: "dispatched", review_id: ^review_id} = Repo.reload!(package)
   end
 
+  test "a reset waiting for the ledger sees findings recorded after its clean provider read", %{request: request} do
+    {package, _metadata} = attached_pr(request)
+    {:ok, %{work_package: package}} = WorkPackageDispatch.dispatch(Repo, request.id, package.id, review_mode: "fast")
+    previous = Application.get_env(:symphony_elixir, :sympp_review_command)
+    on_exit(fn -> Application.put_env(:symphony_elixir, :sympp_review_command, previous) end)
+
+    Application.put_env(:symphony_elixir, :sympp_review_command, fn "python3", _args, _timeout ->
+      refute Repo.in_transaction?()
+      {:ok, {Jason.encode!(%{review: package.review_id, done: true, status: "done", accepted_head: "abc1234"}), 0}}
+    end)
+
+    MCPHarness.observe_lock_requests()
+
+    {:ok, reset} =
+      Repository.write(Repo, fn ->
+        task = Task.async(fn -> WorkPackageDispatch.dispatch(Repo, request.id, package.id, review_mode: "none") end)
+        MCPHarness.assert_lock_requested(task)
+        {:ok, ref} = PullRequest.parse_number(11, request.repo)
+        {:ok, payload} = PullRequest.metadata(GitHubPullRequestFixtures.metadata(11, "abc1234"), ref, nil)
+        review = %{"evidence_id" => package.review_id, "status" => "awaiting_reply", "comments" => %{"open" => 1}}
+        :ok = Qualification.record_pr(Repo, Actor.observer(), package, payload, {:ok, review})
+        {:ok, task}
+      end)
+
+    assert {:error, :review_in_progress} = Task.await(reset)
+    assert Repo.reload!(package).review_id == package.review_id
+  end
+
   test "dispatch handoff can finish after a local writer without losing the prepared checkout" do
     {fixture, request, package} = checkout_dispatch()
 

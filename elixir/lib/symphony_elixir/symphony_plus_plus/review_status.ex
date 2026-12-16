@@ -48,19 +48,19 @@ defmodule SymphonyElixir.SymphonyPlusPlus.ReviewStatus do
 
   defp read_with(runner, review_id, machine, clock) do
     context = {runner, machine, clock, clock.() + @read_timeout_ms}
-    resolve(context, review_id, nil, [])
+    resolve(context, review_id, nil, [], false)
   end
 
   # Only the provider's explicit link can replace a cycle. Missing, unreadable,
   # cyclic or cross-branch links must not revive a predecessor's acceptance.
-  defp resolve(context, review_id, branch, visited) do
+  defp resolve(context, review_id, branch, visited, used?) do
     if review_id in visited do
       :unknown
     else
       with {:ok, payload} <- fetch(context, review_id),
            true <- payload["review"] == review_id,
            true <- is_nil(branch) or payload["branch"] == branch do
-        follow(context, payload, [review_id | visited])
+        follow(context, payload, [review_id | visited], used?)
       else
         false -> :unknown
         :not_started when visited != [] -> :unknown
@@ -69,13 +69,19 @@ defmodule SymphonyElixir.SymphonyPlusPlus.ReviewStatus do
     end
   end
 
-  defp follow(context, %{"superseded_by" => %{"review" => successor}, "branch" => branch}, visited)
+  # Only the leaf supplies acceptance and decisions. A fallback can have
+  # zero corrections of its own even though a predecessor spent one.
+  defp follow(context, %{"superseded_by" => %{"review" => successor}, "branch" => branch} = payload, visited, used?)
        when is_binary(successor) and successor != "" and is_binary(branch) and branch != "" do
-    resolve(context, successor, branch, visited)
+    resolve(context, successor, branch, visited, used? or ReviewAuthority.findings?(normalize(payload, visited)))
   end
 
-  defp follow(_context, %{"superseded_by" => _invalid}, _visited), do: :unknown
-  defp follow(_context, payload, visited), do: {:ok, normalize(payload, visited)}
+  defp follow(_context, %{"superseded_by" => _invalid}, _visited, _used?), do: :unknown
+
+  defp follow(_context, payload, visited, used?) do
+    review = normalize(payload, visited)
+    {:ok, if(used?, do: Map.put(review, "predecessor_used", true), else: review)}
+  end
 
   defp fetch({runner, machine, clock, deadline}, review_id) do
     remaining_ms = deadline - clock.()

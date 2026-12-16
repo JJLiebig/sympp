@@ -50,7 +50,21 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Observer.Observation do
   @doc false
   @spec review_payload(review_result() | :deferred, t() | nil) :: map() | nil
   def review_payload({:ok, review}, observation), do: ReviewStatus.snapshot(review, observation && observation.review)
-  def review_payload(:not_started, _observation), do: %{"status" => "not_started"}
+
+  def review_payload(:not_started, observation) do
+    case last_review(observation) do
+      nil -> %{"status" => "not_started"}
+      previous -> %{"status" => "not_started", "last_review" => previous}
+    end
+  end
+
   def review_payload(:none, _observation), do: nil
   def review_payload(result, observation) when result in [:unknown, :deferred], do: observation && observation.review
+
+  @doc "Last known cycle, even if the host no longer has it. Never evidence of current acceptance."
+  @spec last_review(t() | nil) :: map() | nil
+  def last_review(%__MODULE__{review: %{"last_review" => previous}}), do: previous
+  def last_review(%__MODULE__{review: %{"status" => "not_started"}}), do: nil
+  def last_review(%__MODULE__{review: review}), do: review
+  def last_review(nil), do: nil
 end

@@ -123,6 +123,48 @@ test('a ready package replays in its existing worktree, switches review mode und
   expect((await orchestrator.call('sync_pr', { work_package_id: wp, url: prUrl(113) })).work_package.status).toBe('ready');
 });
 
+test('recovery keeps a finding seen only during refused replay even if the review disappears', async ({ delivery: { factory, provider, root } }) => {
+  const local = await repository(root, 'recover-review');
+  const owner = await factory.client();
+  await owner.request('Keep review history', 'beta', local.checkout);
+  const branch = 'feature/delivery-115';
+  const [wp] = await owner.addPackages([contract('Resume work', { branch_pattern: branch })]);
+  const args = { work_package_id: wp, review_mode: 'fast', target_repo_root: local.checkout };
+  const launch = await owner.call('dispatch_work_package', args);
+  const id = launch.work_package.review_id;
+  const review = await installReviewSuite(factory.home);
+  await review.answer({ review: id, branch, done: false, status: 'awaiting_reply', comments: { open: 1 },
+    convergence: { accepted_findings_heads: 0 } });
+  await owner.reject('dispatch_work_package', { ...args, machine: 'another' }, 'review_in_progress');
+  await review.cycles({});
+  await owner.reject('dispatch_work_package', { ...args, review_mode: 'none' }, 'review_in_progress');
+  const resumed = await owner.call('dispatch_work_package', args);
+  expect([resumed.work_package.review_id, resumed.worktree.path]).toEqual([id, launch.worktree.path]);
+
+  await git(root, local.checkout, 'remote', 'set-url', 'origin', 'https://github.com/example/service.git');
+  provider.set(115, pr(115, head('a')));
+  for (let i = 0; i < 2; i++) await sync(owner, wp, 115, head('a'));
+  await owner.reject('dispatch_work_package', { ...args, review_mode: 'deep' }, 'review_in_progress');
+});
+
+test('a pre-PR finding survives a missing review when the PR appears', async ({ watched: { factory, provider } }) => {
+  const owner = await factory.client();
+  const request = await owner.request('Recover before PR');
+  const branch = 'feature/delivery-116';
+  const [wp] = await owner.addPackages([contract('Repair findings', { branch_pattern: branch })]);
+  const args = { work_package_id: wp, review_mode: 'fast' };
+  const id = (await owner.call('dispatch_work_package', args)).work_package.review_id;
+  const review = await installReviewSuite(factory.home);
+  await review.answer({ review: id, branch, status: 'awaiting_reply', comments: { open: 1 } });
+  await factory.tick('sweep');
+  await owner.board(request);
+  expect((await row(owner, request, wp)).review_signal.comments.open).toBe(1);
+  await review.cycles({});
+  provider.set(116, pr(116, head('a')));
+  await factory.tick('sweep');
+  await owner.reject('dispatch_work_package', { ...args, review_mode: 'none' }, 'review_in_progress');
+});
+
 const impact = {
   approved_outcome: 'A write commits atomically.',
   consequence: 'A timeout leaves a partial payment recorded.',
@@ -138,11 +180,11 @@ test('linked review successors gate sync and the board without rewriting dispatc
   const successor = 'rvw_successor0001';
   const latest = 'rvw_successor0002';
   const predecessor = { review: reviewId, branch, done: false, status: 'replan',
-    round_history: [{ number: 1, outcome: 'findings' }], superseded_by: { review: successor } };
+    convergence: { accepted_findings_heads: 1 }, superseded_by: { review: successor } };
   const intermediate = { review: successor, branch, done: true, status: 'done', accepted_head: head('a'),
     superseded_by: { review: latest } };
   const completed = { review: latest, branch, mode: 'deep', done: true, status: 'done',
-    reviewed_head: head('a'), accepted_head: head('a'), progress: '3/3' };
+    reviewed_head: head('a'), accepted_head: head('a'), progress: '3/3', convergence: { accepted_findings_heads: 0 } };
   provider.set(112, pr(112, head('a')));
   await review.cycles({ [reviewId]: predecessor, [successor]: intermediate, [latest]: { ...completed, done: false, status: 'created' } });
   await factory.tick('sweep');
@@ -153,6 +195,7 @@ test('linked review successors gate sync and the board without rewriting dispatc
     status: 'ready', merge_eligibility: { eligible: true },
     review_signal: { evidence_id: latest, mode: 'deep' },
   });
+  await orchestrator.reject('dispatch_work_package', { work_package_id: wp, review_mode: 'none' }, 'review_in_progress');
   await review.cycles({ [reviewId]: predecessor, [successor]: intermediate, [latest]: { ...completed, branch: 'feature/another' } });
   expect((await orchestrator.call('sync_pr', { work_package_id: wp, url: prUrl(112) })).pr_sync.readiness_reasons).toContain('review_unknown');
   const held = { status: 'ready', observation_stale: ['review'], merge_eligibility: { eligible: false } };
@@ -239,6 +282,11 @@ test('a review continuation belongs to the owner and only a chief can grant a fi
   expect(retry).toEqual(last);
   await chief.reject('approve_review', { ...exception, reason: 'Another fix' }, 'review_changed');
   await owner.reject('dispatch_work_package', { ...args, review_mode: 'none' }, 'review_in_progress');
+  await review.cycles({});
+  await owner.reject('dispatch_work_package', { ...args, machine: 'another' }, 'review_in_progress');
+  const recovered = await owner.call('dispatch_work_package', args);
+  expect(recovered.work_package.review_id).toBe(id);
+  expect(await readFile(recovered.assignment_file, 'utf8')).toContain('EXCEPTION');
   const used = { ...continued, accepted_findings_heads: 5, exception_used: true, decisions: [first, retry] };
   await linked({ ...pause, next_action: 'split_or_redesign', convergence: used });
   await chief.reject('approve_review', exception, 'review_changed');

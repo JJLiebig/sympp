@@ -6,6 +6,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewAuthority do
 
   import Ecto.Query, only: [from: 2]
 
+  alias SymphonyElixir.SymphonyPlusPlus.Observer.Observation
   alias SymphonyElixir.SymphonyPlusPlus.Ownership
   alias SymphonyElixir.SymphonyPlusPlus.Ownership.Terminal
   alias SymphonyElixir.SymphonyPlusPlus.Planning.{Actor, ProgressEvent, Redactor, Repository}
@@ -164,38 +165,52 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewAuthority do
       else: fields
   end
 
-  @doc "A different mode or review host must not start a fresh allowance."
-  @spec replay(module(), WorkPackage.t(), String.t(), String.t() | nil) :: :ok | {:error, :review_in_progress}
-  def replay(_repo, %WorkPackage{status: "ended"}, _mode, _machine), do: :ok
-  def replay(_repo, %WorkPackage{review_id: nil}, _mode, _machine), do: :ok
-  def replay(_repo, %WorkPackage{review_mode: mode, launch_machine: machine}, mode, machine), do: :ok
-
-  def replay(repo, package, _mode, _machine) do
-    if unused?(Qualification.read_review(repo, package)) do
-      :ok
-    else
-      {:error, :review_in_progress}
-    end
+  @doc "Check fresh provider evidence against the ledger inside the write that would discard a review."
+  @spec unused?(module(), WorkPackage.t(), Qualification.review_result()) :: boolean()
+  def unused?(repo, package, result) do
+    previous = repo.get(Observation, package.id) |> Observation.last_review()
+    approvals(repo, package.id) == [] and unused_cycle?(package, result, previous)
   end
 
-  @doc "Check the reviewed dispatch again inside the ledger write."
-  @spec require_current(module(), WorkPackage.t(), WorkPackage.t(), keyword()) :: :ok | {:error, :review_in_progress}
-  def require_current(repo, package, checked, opts) do
-    replacing = package.review_mode != opts[:review_mode] or package.launch_machine != opts[:launch_machine]
-    same = package.review_id == checked.review_id and package.launch_machine == checked.launch_machine
+  defp unused_cycle?(%WorkPackage{review_id: nil}, :none, nil), do: true
+  defp unused_cycle?(_package, :not_started, nil), do: true
 
-    if replacing and (not same or approvals(repo, package.id) != []) do
-      {:error, :review_in_progress}
-    else
-      :ok
-    end
+  defp unused_cycle?(_package, {:ok, %{"done" => true, "status" => "passed", "provider_status" => "done"} = review}, previous),
+    do: not findings?(review) and not findings?(previous)
+
+  defp unused_cycle?(_package, _result, _previous), do: false
+
+  @doc false
+  @spec findings?(map() | nil) :: boolean()
+  def findings?(nil), do: false
+
+  def findings?(review) do
+    review["predecessor_used"] == true or review["status"] in ~w(awaiting_reply deadlock convergence_pause fast_cap) or
+      spent?(review["convergence"]) or comments?(review["comments"]) or comments?(review["deslop_comments"])
   end
 
-  defp unused?(:not_started), do: true
-  defp unused?({:ok, %{"status" => "convergence_pause"}}), do: false
-  defp unused?({:ok, %{"convergence" => %{"accepted_findings_heads" => 0, "decisions" => []}}}), do: true
-  defp unused?({:ok, review}), do: is_nil(review["convergence"])
-  defp unused?(_unavailable), do: false
+  # Review Suite omits convergence for an active allowance with zero corrections.
+  defp spent?(nil), do: false
+  defp spent?(%{"accepted_findings_heads" => 0, "decisions" => []}), do: false
+  defp spent?(_used_or_invalid), do: true
+
+  defp comments?(counts), do: Enum.any?(~w(open replied not_addressed deadlock addressed), fn key -> (counts[key] || 0) > 0 end)
+
+  # Keep evidence seen only by a refused replay without publishing it as a
+  # qualification result or replacing a finding with a delayed clean read.
+  @spec retain(module(), WorkPackage.t(), Qualification.review_result()) :: :ok
+  def retain(repo, package, {:ok, review}) do
+    observation = repo.get(Observation, package.id) || %Observation{work_package_id: package.id}
+
+    unless findings?(Observation.last_review(observation)) do
+      payload = Map.put(observation.review || %{}, "last_review", review)
+      observation |> Ecto.Changeset.change(review: payload, observed_at: DateTime.utc_now(:microsecond)) |> repo.insert_or_update!()
+    end
+
+    :ok
+  end
+
+  def retain(_repo, _package, _unavailable), do: :ok
 
   @spec verify(module(), String.t(), term()) :: term()
   def verify(repo, id, {:ok, review} = result) do
