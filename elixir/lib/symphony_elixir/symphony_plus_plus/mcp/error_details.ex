@@ -5,6 +5,13 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.ErrorDetails do
 
   @lifecycle_detail_fields ["state", "allowed_authoring_states", "current_contract_revision"]
 
+  @spec review_conflict(String.t(), tuple()) :: {:error, integer(), String.t(), map()}
+  def review_conflict(tool, {:review_in_progress, id}),
+    do: {:error, -32_009, "Keep the current review", %{"tool" => tool, "reason" => "review_in_progress", "work_package_id" => id, "next_action" => review_action(id)}}
+
+  @spec review_action(String.t()) :: String.t()
+  def review_action(id), do: "Continue on #{id} with its original branch and review. Use sync_pr there for a replacement PR, or define an independent deliverable."
+
   @spec ledger_busy(String.t()) :: {:error, integer(), String.t(), map()}
   def ledger_busy(tool),
     do: {:error, -32_000, "Ledger busy", %{"tool" => tool, "reason" => "database_busy", "remediation" => "Another ledger writer held the lock. Retry the call."}}

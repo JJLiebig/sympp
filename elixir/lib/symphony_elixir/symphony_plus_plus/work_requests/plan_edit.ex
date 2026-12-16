@@ -23,6 +23,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.PlanEdit do
 
   alias SymphonyElixir.SymphonyPlusPlus.ProductTree.{DependencyEdge, ExecutionGraph}
   alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.Lifecycle
+  alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewContinuity
   alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorkPackage
   alias SymphonyElixir.SymphonyPlusPlus.WorkRequests.{BlockerObservations, BlockerTarget}
   alias SymphonyElixir.SymphonyPlusPlus.WorkRequests.Phase
@@ -171,7 +172,8 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.PlanEdit do
          :ok <- require_revision(work_package, expected_revision),
          :ok <- require_mutable(work_package),
          :ok <- require_complete_contract(effective_contract(work_package, patch)),
-         {:ok, updated} <- update_work_package(context, work_package, expected_revision, patch) do
+         {:ok, updated} <- update_work_package(context, work_package, expected_revision, patch),
+         :ok <- ReviewContinuity.edit(context.repo, work_package, updated) do
       {:ok, context, %{"op" => "update_package", "work_package_id" => updated.id, "revision" => updated.contract_revision}}
     end
   end

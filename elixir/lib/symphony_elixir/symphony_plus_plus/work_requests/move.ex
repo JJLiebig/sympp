@@ -8,7 +8,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.Move do
   alias SymphonyElixir.SymphonyPlusPlus.Ownership.Terminal
   alias SymphonyElixir.SymphonyPlusPlus.Planning.{Actor, ProgressEvent}
   alias SymphonyElixir.SymphonyPlusPlus.Planning.Repository, as: PlanningRepository
-  alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.{Lifecycle, Qualification}
+  alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.{Lifecycle, Qualification, ReviewContinuity}
   alias SymphonyElixir.SymphonyPlusPlus.WorkRequests.{Phase, Repository, WorkRequest}
 
   @spec run(module(), String.t(), map(), Terminal.t()) :: {:ok, map()} | {:error, term()}
@@ -240,8 +240,10 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.Move do
           contract_revision: package.contract_revision + 1
         })
 
-      case repo.update(changeset) do
-        {:ok, _package} -> {:cont, :ok}
+      with {:ok, updated} <- repo.update(changeset),
+           :ok <- ReviewContinuity.edit(repo, package, updated) do
+        {:cont, :ok}
+      else
         {:error, reason} -> {:halt, {:error, reason}}
       end
     end)

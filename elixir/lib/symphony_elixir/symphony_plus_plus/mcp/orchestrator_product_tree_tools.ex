@@ -146,6 +146,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorProductTreeTools do
   defp op_error_reason({reason, _first, _second}) when is_atom(reason), do: Atom.to_string(reason)
   defp op_error_reason(reason), do: reason_text(reason)
 
+  defp op_error_details({:review_in_progress, id}), do: {%{"work_package_id" => id}, ErrorDetails.review_action(id)}
   defp op_error_details({:invalid_op, ops}), do: {%{"allowed_ops" => ops}, "Set op to one of the allowed ops."}
 
   defp op_error_details({:invalid_field, "depends_on"}),

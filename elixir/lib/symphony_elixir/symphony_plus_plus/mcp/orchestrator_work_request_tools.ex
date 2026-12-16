@@ -89,6 +89,9 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorWorkRequestTools do
       {:error, :not_found} ->
         not_found_error(tool)
 
+      {:error, {:review_in_progress, _} = reason} ->
+        ErrorDetails.review_conflict(tool, reason)
+
       {:error, :invalid_repo_remote} ->
         invalid_params_error(tool, "invalid_repo")
 
@@ -236,6 +239,8 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorWorkRequestTools do
     do: "Run launch_line, then read the worker's screen: approve Claude's trust prompt for this worktree only."
 
   defp launch_next_action(_agent, false), do: "Run launch_line."
+
+  defp dispatch_work_package_error({:review_in_progress, _} = reason), do: ErrorDetails.review_conflict("dispatch_work_package", reason)
 
   defp dispatch_work_package_error(:review_in_progress) do
     {:error, -32_009, "Keep the current review",

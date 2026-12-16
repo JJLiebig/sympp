@@ -79,7 +79,7 @@ test('plan edits are atomic, dispatch respects the effective graph and failed ha
   const { stdout } = await promisify(execFile)('sh', ['-c', command], { env: { PATH: `${root}${delimiter}${process.env.PATH}` } });
   expect(JSON.parse(stdout)).toEqual(['--id', recovered.work_package.review_id, '--mode', 'fast', '--cd', recovered.worktree.path, `--review-brief=${brief}`]);
 
-  const [sibling] = await orchestrator.addPackages([{ ...secondary, branch_pattern: 'feat/sibling' }]);
+  const [sibling] = await orchestrator.addPackages([{ ...secondary, branch_pattern: 'feat/sibling', goal: 'Recover client drafts after reconnect.' }]);
   const other = await orchestrator.call('dispatch_work_package', { ...args, work_package_id: sibling, target_repo_root: repo.checkout });
   const correction = { op: 'update_request', title: 'Corrected request', description: 'Current outcome',
     constraints: { approved_scope: 'Require exact timestamps.', rule: 'Current constraint', password: 'private fixture value',
@@ -118,7 +118,7 @@ test('plan edits are atomic, dispatch respects the effective graph and failed ha
   expect(approval.status).toBe(200);
   const amendment = exportProposal.scope_change.change;
   expect((await chief.readPackage(id, client)).approved_scope).toBe(`${scope}\n${amendment}`);
-  const [future] = await orchestrator.addPackages([{ ...secondary, branch_pattern: 'feat/export' }]);
+  const [future] = await orchestrator.addPackages([{ ...secondary, branch_pattern: 'feat/export', goal: 'Export local sale times.' }]);
   const later = await orchestrator.call('dispatch_work_package', { ...args, work_package_id: future, target_repo_root: repo.checkout });
   for (const file of [recovered.assignment_file, other.assignment_file, later.assignment_file]) {
     const current = await readFile(file, 'utf8');
