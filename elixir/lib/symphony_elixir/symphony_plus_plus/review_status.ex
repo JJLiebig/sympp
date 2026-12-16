@@ -85,12 +85,19 @@ defmodule SymphonyElixir.SymphonyPlusPlus.ReviewStatus do
         end
 
       result ->
-        result
+        carry_usage(result, payload["convergence"])
     end
   end
 
   defp follow(_context, %{"superseded_by" => _invalid}, _visited), do: :unknown
   defp follow(_context, payload, visited), do: {:ok, normalize(payload, visited)}
+
+  # A linked fallback has its own acceptance and can start at zero.
+  # Keep predecessor usage separate from the leaf's public decisions.
+  defp carry_usage({state, review}, %{"accepted_findings_heads" => n}) when is_integer(n) and n > 0,
+    do: {state, Map.update(review, "chain_count", n, &max(&1, n))}
+
+  defp carry_usage(result, _unused), do: result
 
   defp fetch({runner, machine, clock, deadline}, review_id) do
     remaining_ms = deadline - clock.()

@@ -232,6 +232,32 @@ test('linked review successors gate sync and the board without rewriting dispatc
   expect((await row(orchestrator, request, wp)).merge_eligibility.eligible).toBe(false);
 });
 
+test('a passed fallback qualifies on first sync without releasing predecessor corrections', async ({ watched: { factory, provider } }) => {
+  const owner = await factory.client();
+  const request = await owner.request('Retain the original correction');
+  const branch = 'feature/delivery-125';
+  const [wp] = await owner.addPackages([contract('Keep the fallback review', { branch_pattern: branch })]);
+  const args = { work_package_id: wp, review_mode: 'fast' };
+  const id = (await owner.call('dispatch_work_package', args)).work_package.review_id;
+  const review = await installReviewSuite(factory.home);
+  const fallback = 'rvw_fallback01';
+  const passed = { review: fallback, branch, mode: 'deep', status: 'done', done: true, accepted_head: head('a') };
+  const original = { review: id, branch, superseded_by: { review: fallback } };
+  const counted = { ...original, convergence: { accepted_findings_heads: 1, decisions: [] } };
+  provider.set(125, pr(125, head('a')));
+  await review.cycles({ [id]: counted, [fallback]: passed });
+  await sync(owner, wp, 125, head('a'));
+  expect((await row(owner, request, wp)).merge_eligibility.eligible).toBe(true);
+  await owner.reject('dispatch_work_package', { ...args, review_mode: 'none' }, 'review_in_progress');
+  await review.cycles({ [id]: original, [fallback]: passed });
+  await factory.tick('sweep');
+  expect((await row(owner, request, wp)).merge_eligibility.eligible).toBe(false);
+  await review.cycles({ [id]: counted, [fallback]: { ...passed, convergence: { accepted_findings_heads: 0, decisions: [] } } });
+  await sync(owner, wp, 125, head('a'));
+  expect((await row(owner, request, wp)).merge_eligibility.eligible).toBe(true);
+  await owner.reject('dispatch_work_package', { ...args, review_mode: 'deep' }, 'review_in_progress');
+});
+
 test('a delayed sync or a recreated root cannot replace an open linked review', async ({ watched: { factory, provider } }) => {
   const owner = await factory.client();
   const request = await owner.request('Keep linked findings');

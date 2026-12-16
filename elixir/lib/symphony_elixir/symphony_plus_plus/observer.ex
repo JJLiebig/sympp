@@ -58,7 +58,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Observer do
   @review_timeout_ms ReviewStatus.timeout_ms() + 1_000
   @type review_scope :: :all | {:request, String.t()} | {:package, String.t(), String.t()}
   @type review_candidate :: {WorkPackage.t(), Observation.t()}
-  @type display_review :: {{String.t(), String.t() | nil}, [Observation.t()]}
+  @type display_review :: {{String.t(), String.t() | nil}, [review_candidate()]}
 
   # The PR fields whose change is recorded as a new snapshot.
   @snapshot_fields ~w(state draft merged merged_at merge_commit_sha head_sha branch base_branch ci github_review)
@@ -205,7 +205,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Observer do
   end
 
   defp display_review_jobs(repo, candidates) do
-    observations = Map.new(candidates, fn {package, observation} -> {package.id, observation} end)
+    observations = Map.new(candidates, fn {package, _} = candidate -> {package.id, candidate} end)
     packages = Enum.map(candidates, &elem(&1, 0))
 
     for {cycle, ids} <- review_groups(repo, packages, []) do
@@ -214,7 +214,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Observer do
   end
 
   @doc false
-  @spec record_display_review(module(), [Observation.t()], ReviewStatus.result()) :: :ok
+  @spec record_display_review(module(), [review_candidate()], ReviewStatus.result()) :: :ok
   def record_display_review(repo, observations, result) do
     safely(fn -> publish_review_progress(repo, observations, result) end)
     :ok
@@ -574,7 +574,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Observer do
   end
 
   defp read_pre_pr_reviews(repo, candidates) do
-    observations = Map.new(candidates, fn {package, observation} -> {package.id, observation} end)
+    observations = Map.new(candidates, fn {package, _} = candidate -> {package.id, candidate} end)
     packages = Enum.map(candidates, &elem(&1, 0))
 
     # An unrelated slow worker must not hold up progress for this reader.
@@ -607,22 +607,18 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Observer do
   defp scope_review_query(query, {:package, request_id, id}),
     do: from(package in query, where: package.id == ^id and package.work_request_id == ^request_id)
 
-  defp store_review_progress(repo, observation, review) do
-    review = ReviewAuthority.verify(repo, observation.work_package_id, review)
-    attrs = Observation.review_attributes(observation, review)
+  defp store_review_progress(repo, {package, observation}, result) do
+    write = fn ->
+      with {:ok, _current, review} <- checked_review(repo, package, observation, result) do
+        attrs = Observation.review_attributes(observation, review)
+        repo.update(Ecto.Changeset.change(observation, attrs))
+      end
+    end
 
-    if Ecto.Changeset.change(observation, attrs).changes != %{} do
-      # A one-shot reader can run in another VM. A newer sweep owns its PR
-      # and review evidence, so only update the observation that was read.
-      query =
-        from(current in Observation,
-          where: current.work_package_id == ^observation.work_package_id,
-          where: current.updated_at == ^observation.updated_at and current.pr_absent
-        )
-
-      now = DateTime.utc_now(:microsecond)
-      {count, _} = repo.update_all(query, set: Map.to_list(Map.put(attrs, :updated_at, now)))
-      if count > 0, do: DashboardPubSub.broadcast_changed()
+    case repo.transact(write, mode: :immediate) do
+      {:ok, ^observation} -> :ok
+      {:ok, _change} -> DashboardPubSub.broadcast_changed()
+      {:error, _changed} -> :ok
     end
   end
 
@@ -644,19 +640,25 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Observer do
     end
   end
 
-  defp publish(repo, %{package: package, observation: observation} = item, result, stacked_on) do
+  # Preserve review evidence before checking whether delayed PR facts can apply.
+  defp checked_review(repo, package, observation, result) do
     with {:ok, current} <- fetch(repo, package),
          true <- WorkPackageDispatch.same_review?(current, package),
+         :ok <- ReviewAuthority.require_current(repo, package.id, observation, result) do
+      {:ok, current, ReviewAuthority.verify(repo, package.id, result)}
+    else
+      false -> {:error, :review_changed}
+      error -> error
+    end
+  end
+
+  defp publish(repo, %{package: package, observation: observation} = item, result, stacked_on) do
+    with {:ok, current, review} <- checked_review(repo, package, observation, result),
          :ok <- check_attachment(repo, package.id, item.attached),
-         :ok <- ReviewAuthority.require_current(repo, package.id, observation, result),
-         review = ReviewAuthority.verify(repo, package.id, result),
          stale = stale(item.github, review, stacked_on, observation),
          {:ok, changed?, merge} <- apply_snapshot(repo, current, item, review, stacked_on, stale),
          {:ok, stored?} <- store(repo, item, review, stacked_on, stale) do
       {:ok, {changed? or stored?, merge}}
-    else
-      false -> {:error, :review_changed}
-      error -> error
     end
   end
 

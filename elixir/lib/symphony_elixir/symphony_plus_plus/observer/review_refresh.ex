@@ -166,7 +166,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Observer.ReviewRefresh do
         ids = for {package, _observation} <- candidates, do: package.id
         missing = Enum.reject(candidates, fn {package, _observation} -> Map.has_key?(state.reads, package.id) end)
         jobs = Observer.display_reviews(Repo, missing)
-        pending = for {_route, observations} <- jobs, observation <- observations, do: observation.work_package_id
+        pending = for {_route, candidates} <- jobs, {package, _} <- candidates, do: package.id
         reads = Enum.reduce(pending, state.reads, &Map.put(&2, &1, :pending))
         queued = state.queued ++ Enum.map(jobs, fn {cycle, observations} -> {cycle, {:display, observations}} end)
         {ids, %{state | reads: reads, queued: queued, scopes: Map.put(state.scopes, scope, ids)}}
@@ -211,7 +211,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Observer.ReviewRefresh do
 
   defp complete_read(state, {:display, observations}, result) do
     :ok = Observer.record_display_review(Repo, observations, result)
-    ids = Enum.map(observations, & &1.work_package_id)
+    ids = for {package, _} <- observations, do: package.id
     reads = Enum.reduce(ids, state.reads, &Map.put(&2, &1, :done))
     {ready, waiting} = Map.split_with(state.waiters, fn {_token, {_from, ids}} -> complete?(ids, reads) end)
     Enum.each(ready, fn {_token, {from, _ids}} -> GenServer.reply(from, :ok) end)

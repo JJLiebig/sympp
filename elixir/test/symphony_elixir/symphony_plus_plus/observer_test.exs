@@ -128,7 +128,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.ObserverTest do
       package = package!(repo, "WP-OBS-REVIEW-ATTACH", branch_pattern: "agent/example", review_mode: "fast", review_id: "review-attach")
       :ok = sweep(repo, %{{:branch, "nextide", "repo", "agent/example", "main"} => {:ok, nil}})
       observed = repo.get!(Observation, package.id)
-      :ok = Observer.record_display_review(repo, [observed], :unknown)
+      :ok = Observer.record_display_review(repo, [{package, observed}], :unknown)
       [{_package, displayed}] = Observer.pre_pr_review_candidates(repo, {:request, package.work_request_id})
       assert displayed.stale == ["review"]
 
@@ -138,7 +138,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.ObserverTest do
                end)
 
       # Only a fresh check of the attached PR can clear the outage.
-      :ok = Observer.record_display_review(repo, [displayed], :not_started)
+      :ok = Observer.record_display_review(repo, [{package, displayed}], :not_started)
 
       assert %Observation{pr_absent: false, stale: ["review"]} = repo.get!(Observation, package.id)
     end
@@ -201,7 +201,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.ObserverTest do
 
       discover = fn [^branch] ->
         # A display reader records an outage after the sweep loaded its snapshot.
-        :ok = Observer.record_display_review(repo, [displayed], :unknown)
+        :ok = Observer.record_display_review(repo, [{package, displayed}], :unknown)
         %{branch => {:ok, pr(938, "head-a")}}
       end
 
@@ -237,7 +237,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.ObserverTest do
       package = package!(repo, "WP-SYNC-DISPLAY", branch_pattern: "agent/example", review_mode: "fast", review_id: "original")
       :ok = sweep(repo, %{{:branch, "nextide", "repo", "agent/example", "main"} => {:ok, nil}})
       displayed = repo.get!(Observation, package.id)
-      Process.put(:display_refresh, fn -> Observer.record_display_review(repo, [displayed], :not_started) end)
+      Process.put(:display_refresh, fn -> Observer.record_display_review(repo, [{package, displayed}], :not_started) end)
       Process.put(:ci, "passing")
       override_env(:sympp_github_client, SyncClient)
       pending = %{review: "original", status: "awaiting_reply", comments: %{open: 1}}
@@ -253,7 +253,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.ObserverTest do
       :ok = sweep(repo, %{{:branch, "nextide", "repo", "agent/example", "main"} => {:ok, nil}})
       attach!(repo, package!(repo, "WP-STACKING"), 942)
       displayed = repo.get!(Observation, package.id)
-      Process.put(:stacking_refresh, fn -> Observer.record_display_review(repo, [displayed], :unknown) end)
+      Process.put(:stacking_refresh, fn -> Observer.record_display_review(repo, [{package, displayed}], :unknown) end)
       Process.put(:ci, "passing")
       override_env(:sympp_github_client, SyncClient)
       pending = %{review: "original", status: "awaiting_reply", comments: %{open: 1}}
@@ -319,6 +319,49 @@ defmodule SymphonyElixir.SymphonyPlusPlus.ObserverTest do
       end
     end
 
+    for reader <- [:discovery, :display] do
+      test "manual attachment during an outage preserves the delayed #{reader} finding", %{repo: repo} do
+        branch = GitHubPullRequestFixtures.metadata(941, "head-a")["head"]["ref"]
+        package = package!(repo, "WP-DELAYED", branch_pattern: branch, review_mode: "fast", review_id: "original")
+        entry = {:branch, "nextide", "repo", branch, "main"}
+        :ok = sweep(repo, %{entry => {:ok, nil}})
+        owner = self()
+        override_env(:sympp_github_client, SyncClient)
+
+        override_env(:sympp_review_command, fn _, _, _ ->
+          if self() == owner do
+            :error
+          else
+            send(owner, {:pending, self()})
+            assert_receive :publish, 5_000
+            pending = %{review: "original", branch: branch, status: "awaiting_reply", comments: %{open: 1}}
+            {:ok, {Jason.encode!(pending), 0}}
+          end
+        end)
+
+        delayed =
+          Task.async(fn ->
+            if unquote(reader) == :display do
+              Observer.refresh_review_progress(repo, Observer.pre_pr_review_candidates(repo, :all))
+            else
+              snapshot = fn [^entry] -> %{entry => {:ok, pr(941, "old-head", %{"branch" => branch})}} end
+              Observer.sweep(repo, snapshot: snapshot)
+            end
+          end)
+
+        assert_receive {:pending, pid}, 5_000
+        actor = %Actor{id: "t1", type: "orchestrator", idempotency_scope: "terminal:core/t1"}
+        Process.put(:ci, "passing")
+        assert {:ok, %{status: "dispatched"}} = OrchestratorPRSync.sync(repo, actor, package, %{"number" => 941})
+        send(pid, :publish)
+        assert :ok = Task.await(delayed)
+        assert {:ok, %{payload: %{"head_sha" => "head-a"}}} = current_pr(repo, package.id)
+        assert %{stale: ["review"], review: %{"comments" => %{"open" => 1}}} = repo.get!(Observation, package.id)
+        override_env(:sympp_review_command, fn _, _, _ -> {:ok, {Jason.encode!(%{error: "unknown review cycle id"}), 2}} end)
+        assert {:error, :review_in_progress} = WorkPackageDispatch.dispatch(repo, package.work_request_id, package.id, review_mode: "none")
+      end
+    end
+
     test "discovery reads the cycle after a queued display refresh completes", %{repo: repo} do
       package = package!(repo, "WP-QUEUE", branch_pattern: "agent/example", review_mode: "fast", review_id: "original")
       branch = {:branch, "nextide", "repo", "agent/example", "main"}
@@ -356,7 +399,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.ObserverTest do
       pending = %{"evidence_id" => "original", "status" => "awaiting_reply", "comments" => %{"open" => 1}}
 
       discover = fn [^branch] ->
-        Observer.record_display_review(repo, [displayed], {:ok, pending})
+        Observer.record_display_review(repo, [{package, displayed}], {:ok, pending})
         %{branch => {:ok, pr(943, "head-a")}}
       end
 
@@ -409,9 +452,9 @@ defmodule SymphonyElixir.SymphonyPlusPlus.ObserverTest do
       :ok = sweep(repo, %{branch => {:ok, nil}})
       displayed = repo.get!(Observation, package.id)
       assert is_nil(displayed.review)
-      old_id = repo.reload!(package).review_id
+      old_package = repo.reload!(package)
       next = change.("deep")
-      Observer.record_display_review(repo, [displayed], {:ok, %{"evidence_id" => old_id, "status" => "awaiting_reply"}})
+      Observer.record_display_review(repo, [{old_package, displayed}], {:ok, %{"evidence_id" => old_package.review_id, "status" => "awaiting_reply"}})
       assert is_nil(repo.get!(Observation, package.id).review)
 
       snapshot = fn [^branch] -> %{branch => {:ok, pr(944, "head-a")}} end

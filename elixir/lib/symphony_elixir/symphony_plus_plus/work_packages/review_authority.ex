@@ -263,7 +263,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewAuthority do
   defp clear?(nil), do: true
 
   defp clear?(%{"status" => "passed", "done" => true} = review) do
-    not ReviewStatus.unresolved?(review) and
+    count(review) == 0 and not ReviewStatus.unresolved?(review) and
       (is_nil(review["convergence"]) or match?(%{"accepted_findings_heads" => 0, "decisions" => []}, review["convergence"]))
   end
 
@@ -272,7 +272,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewAuthority do
   defp continuous(%{} = previous, {state, review} = result) do
     cond do
       not linked?(previous, review) or previous["branch"] not in [nil, review["branch"]] -> :unknown
-      state == :unknown or count(review) < count(previous) -> incomplete(previous, review)
+      state == :unknown or lost_count?(previous, review) -> incomplete(previous, review)
       restarted?(previous, review) and not clear?(previous) -> :unknown
       true -> result
     end
@@ -285,14 +285,14 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewAuthority do
   defp incomplete(previous, review) do
     pending = %{"branch" => review["branch"], "required_chain" => chain(review), "done" => false, "status" => "unknown"}
 
-    evidence =
-      if count(review) > count(previous) do
-        Map.put(previous, "convergence", review["convergence"])
-      else
-        previous
-      end
+    {:unknown, Map.put(Map.merge(previous, pending), "chain_count", max(count(previous), count(review)))}
+  end
 
-    {:unknown, Map.merge(evidence, pending)}
+  defp lost_count?(previous, review) do
+    same = previous["evidence_id"] == review["evidence_id"]
+
+    count(review) < count(previous) or
+      ((same or review["done"] != true) and leaf_count(review) < leaf_count(previous))
   end
 
   defp restarted?(previous, review) do
@@ -300,7 +300,8 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewAuthority do
       previous["started_at"] != review["started_at"]
   end
 
-  defp count(cycle), do: get_in(cycle, ["convergence", "accepted_findings_heads"]) || 0
+  defp count(cycle), do: max(cycle["chain_count"] || 0, leaf_count(cycle))
+  defp leaf_count(cycle), do: get_in(cycle, ["convergence", "accepted_findings_heads"]) || 0
 
   # Older observations only identified the leaf.
   defp linked?(%{"required_chain" => required}, review), do: List.starts_with?(chain(review), required)
