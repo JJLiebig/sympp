@@ -23,11 +23,12 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewHold do
       repo.transaction(
         fn ->
           current = repo.get(WorkPackage, package.id)
+          previous = repo.get(Observation, package.id)
           verified = ReviewAuthority.verify(repo, package.id, result)
 
           if current && Lifecycle.in_flight?(current) && WorkPackageDispatch.same_review?(current, package) &&
-               invalid?(repo, current, head, verified) do
-            {verified, invalidate(repo, package.id, verified, head)}
+               invalid?(repo, current, previous, head, verified) do
+            {verified, invalidate(repo, package.id, previous, verified, head)}
           else
             {verified, nil}
           end
@@ -39,23 +40,27 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewHold do
     {verified, baseline(before, held)}
   end
 
-  # The attached head can change during the provider read. A pass for a
-  # different head cannot leave the previous merge prompt active.
-  defp invalid?(repo, current, head, {:ok, %{"accepted_head" => accepted}} = verified) do
-    case Qualification.candidate_head(repo, current) do
-      {:ok, candidate} ->
-        ReviewStatus.state(verified, accepted) != :done or
-          (is_binary(candidate) and candidate != accepted) or (is_binary(head) and head != accepted)
+  # A pass may still be checking stacking while dispatched. Check both
+  # the attachment and a replacement head observed before it is attached.
+  defp invalid?(repo, current, previous, head, {:ok, %{"accepted_head" => accepted}} = verified) do
+    case Qualification.attached_head(repo, current) do
+      {:ok, attached} ->
+        known = Enum.filter([attached, held_head(previous)], &is_binary/1)
+
+        ReviewStatus.state(verified, accepted) != :done or known == [] or
+          (is_binary(head) and head != accepted) or Enum.any?(known, &(&1 != accepted))
 
       _unavailable ->
         true
     end
   end
 
-  defp invalid?(_repo, _current, _head, _verified), do: true
+  defp invalid?(_repo, _current, _previous, _head, _verified), do: true
 
-  defp invalidate(repo, id, verified, head) do
-    previous = repo.get(Observation, id)
+  defp held_head(%{review_held: true, review: %{"done" => true, "accepted_head" => head}}), do: head
+  defp held_head(_observation), do: nil
+
+  defp invalidate(repo, id, previous, verified, head) do
     row = previous || %Observation{work_package_id: id, observed_at: DateTime.utc_now(:microsecond)}
     attrs = Observation.review_attributes(row, verified)
 

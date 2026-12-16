@@ -240,6 +240,35 @@ test('a reviewed head must match the recorded PR through manual sync, sweep and 
   await publish(head('b'), true);
   await factory.tick('sweep');
   await expectMerge(owner, request, wp, true);
+
+  // The refused command learns of C without changing the attachment at B.
+  await publish(head('b'), false);
+  await sync(owner, wp, 123, head('b'));
+  await publish(head('b'), true);
+  const concurrent = await factory.client(owner.terminal);
+  const pending = provider.pauseApiReply('pr/124');
+  const older = owner.reject('sync_pr', { work_package_id: wp, url: prUrl(123) }, 'review_changed');
+  await pending.started;
+  try {
+    const leaf = 'rvw_linked0123';
+    provider.set(123, pr(123, head('c')));
+    await review.cycles({
+      [id]: { review: id, branch, superseded_by: { review: leaf } },
+      [leaf]: { review: leaf, branch, done: true, status: 'done', accepted_head: head('c') },
+    });
+    await concurrent.reject('approve_review', {
+      ...impact, work_package_id: wp, decision: 'CONTINUE', reason: 'Complete the write.',
+    }, 'review_changed');
+    await expectMerge(concurrent, request, wp, false);
+  } finally {
+    pending.release();
+  }
+  await older;
+  await expectMerge(owner, request, wp, false);
+  expect((await current()).head_sha).toBe(head('b'));
+  await sync(owner, wp, 123, head('c'));
+  expect((await current()).head_sha).toBe(head('c'));
+  await expectMerge(owner, request, wp, true);
 });
 
 test('failed approval and replay reads hold merge until a full check of the successor passes', async ({ watched: { factory, provider } }) => {

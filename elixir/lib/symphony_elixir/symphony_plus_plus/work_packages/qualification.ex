@@ -96,7 +96,9 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.Qualification do
     if Lifecycle.ready?(package), do: attached_head(repo, package), else: {:ok, nil}
   end
 
-  defp attached_head(repo, %WorkPackage{} = package) do
+  @doc "The attached head even while the package is dispatched and waiting for qualification."
+  @spec attached_head(module(), WorkPackage.t()) :: {:ok, String.t() | nil} | {:error, term()}
+  def attached_head(repo, %WorkPackage{} = package) do
     with {:ok, attachments} <- PlanningRepository.pr_attachments(repo, [package.id]) do
       case attachments[package.id] do
         {:ok, %{head_sha: head_sha}} -> {:ok, head_sha}
