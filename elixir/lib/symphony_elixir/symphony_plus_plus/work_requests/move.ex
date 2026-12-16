@@ -88,7 +88,8 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.Move do
          :ok <- require_portable_attachments(attachments, allowed_source, target.key),
          {:ok, updated} <- repo.update(Changeset.change(request, repo: target.repo, base_branch: base)),
          {:ok, decision} <- record_decision(repo, request, updated, target.rationale, terminal),
-         :ok <- check_move(repo, packages, target, source.keys),
+         {:ok, snapshot} <- ReviewContinuity.snapshot(repo, request.id, source.keys, %{}),
+         :ok <- check_move(repo, packages, target, source.keys, snapshot),
          :ok <- move_packages(repo, packages, attachments, request, updated),
          :ok <- move_attachments(repo, attachments, source.key, target.renamed_to, decision.id, terminal) do
       if target.renamed_to, do: carry_ci(repo, source.key, target.key)
@@ -221,11 +222,11 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.Move do
   defp portable_attachment?({:error, _reason}, _allowed_source, _destination), do: false
 
   # Each package sees the same destination incumbents, independent of move order.
-  defp check_move(repo, packages, target, keys) do
+  defp check_move(repo, packages, target, keys, snapshot) do
     keys = Map.put(keys, target.repo, target.key)
 
     Enum.reduce_while(packages, :ok, fn package, :ok ->
-      case ReviewContinuity.edit(repo, package, %{package | repo: target.repo}, keys) do
+      case ReviewContinuity.edit(repo, package, %{package | repo: target.repo}, keys, snapshot) do
         :ok -> {:cont, :ok}
         error -> {:halt, error}
       end

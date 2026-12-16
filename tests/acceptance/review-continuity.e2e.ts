@@ -81,6 +81,29 @@ test('concurrent dispatch has one winner and a smaller independent slice cannot 
   expect(replay.work_package.review_id).toBe(results[index].result.structuredContent.work_package.review_id);
 });
 
+test('an atomic edit protects only published contracts and refuses conflicting final edits', async ({ delivery: { factory } }) => {
+  const owner = await factory.client();
+  await owner.request('Import customer data');
+  const csv = { goal: 'Import contacts', acceptance_criteria: ['Read CSV'] };
+  const products = { goal: 'Import products' };
+  const [source, independent, copy] = await owner.addPackages([
+    contract('Contact importer', csv), contract('Product importer', { ...csv, ...products }), contract('Prior work', csv),
+  ]);
+  const start = (work_package_id: string) => owner.call('dispatch_work_package', { work_package_id });
+  await start(source);
+  await owner.call('edit_plan', { ops: [
+    ...edit(source, products).ops, ...edit(source, { acceptance_criteria: ['Read JSON'] }, 2).ops,
+  ] });
+  await start(independent);
+  await owner.reject('dispatch_work_package', { work_package_id: copy }, 'review_in_progress');
+  await owner.reject('edit_plan', { ops: [
+    ...edit(source, full, 3).ops, ...edit(independent, full).ops,
+  ] }, 'review_in_progress');
+  await owner.reject('edit_plan', { ops: [
+    ...edit(source, full, 3).ops, ...edit(independent, { acceptance_criteria: ['Read JSON'] }).ops,
+  ] }, 'review_in_progress');
+});
+
 test('case and spaces within literal format tokens distinguish independent work', async ({ delivery: { factory } }) => {
   const owner = await factory.client();
   await owner.request('Format recording timestamps');

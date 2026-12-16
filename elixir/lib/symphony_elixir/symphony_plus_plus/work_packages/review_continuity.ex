@@ -25,76 +25,98 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewContinuity do
     (targets ++ repo.all(open)) |> Enum.uniq() |> Map.new(&{&1, FactoryRepos.scope_key(&1)})
   end
 
-  @spec edit(module(), WorkPackage.t(), WorkPackage.t(), map()) :: :ok | {:error, term()}
-  def edit(repo, old, updated, keys) do
-    cond do
-      not Lifecycle.in_flight?(old) -> :ok
-      not Map.has_key?(keys, old.repo) or not Map.has_key?(keys, updated.repo) -> {:error, :work_request_scope_changed}
-      old.repo == updated.repo and identity(old, keys) == identity(updated, keys) -> :ok
-      true -> claim(repo, updated, keys, [identity(old, keys)])
+  # Read all current and saved identities once per write. For an atomic plan
+  # edit the rows already hold the final contracts, so include their originals.
+  @spec snapshot(module(), String.t(), map(), map()) :: {:ok, map()} | {:error, term()}
+  def snapshot(repo, request, keys, originals) do
+    active =
+      repo.all(
+        from(p in WorkPackage,
+          left_join: a in Artifact,
+          on: a.work_package_id == p.id and a.kind == @contract,
+          where: p.work_request_id == ^request and p.status in ^Lifecycle.in_flight_statuses(),
+          select: {map(p, [:id, :repo, :goal, :acceptance_criteria]), a}
+        )
+      )
+
+    if Enum.all?(active, fn {p, _} -> Map.has_key?(keys, p.repo) end) and
+         Enum.all?(originals, fn {_, p} -> Map.has_key?(keys, p.repo) end) do
+      {:ok,
+       Map.new(active, fn {p, artifact} ->
+         current = identity(p, keys)
+         original = if old = originals[p.id], do: identity(old, keys), else: current
+         held = Enum.uniq([original | saved(artifact)])
+         {p.id, %{artifact: artifact, held: held, claims: Enum.uniq([current | held])}}
+       end)}
+    else
+      {:error, :work_request_scope_changed}
     end
   end
 
   @spec claim(module(), WorkPackage.t(), map()) :: :ok | {:error, term()}
-  def claim(repo, package, keys), do: claim(repo, package, keys, [])
+  def claim(repo, package, keys) do
+    with {:ok, snapshot} <- snapshot(repo, package.work_request_id, keys, %{}),
+         do: claim(repo, package, keys, snapshot)
+  end
 
-  defp claim(repo, package, keys, previous) do
-    query =
-      from(p in WorkPackage,
-        left_join: a in Artifact,
-        on: a.work_package_id == p.id and a.kind == @contract,
-        where: p.work_request_id == ^package.work_request_id and p.status in ^Lifecycle.in_flight_statuses(),
-        select: {map(p, [:id, :repo, :goal, :acceptance_criteria]), a.metadata}
-      )
+  @spec edit(module(), WorkPackage.t(), WorkPackage.t(), map(), map()) :: :ok | {:error, term()}
+  def edit(repo, old, updated, keys, snapshot) do
+    cond do
+      not Lifecycle.in_flight?(old) -> :ok
+      old.repo == updated.repo and identity(old, keys) == identity(updated, keys) -> :ok
+      true -> claim(repo, updated, keys, snapshot)
+    end
+  end
 
-    active = repo.all(query)
-
-    if Map.has_key?(keys, package.repo) and Enum.all?(active, fn {p, _} -> Map.has_key?(keys, p.repo) end) do
-      {own, siblings} = Enum.split_with(active, fn {p, _} -> p.id == package.id end)
-      saved = for {_, contract} <- own, contract != nil, do: contract
-      held = previous ++ saved
+  defp claim(repo, package, keys, snapshot) do
+    if Map.has_key?(keys, package.repo) do
+      own = Map.get(snapshot, package.id, %{held: [], artifact: nil})
       candidate = identity(package, keys)
 
-      case owner(siblings, keys, candidate, held) do
-        {p, _} -> {:error, {:review_in_progress, p.id}}
-        nil -> remember(repo, package, previous, candidate, saved)
+      owner =
+        Enum.find(snapshot, fn {id, sibling} ->
+          id != package.id and Enum.any?(sibling.claims, &takeover?(candidate, own.held, &1))
+        end)
+
+      case owner do
+        {id, _} -> {:error, {:review_in_progress, id}}
+        nil -> remember(repo, package, own, candidate)
       end
     else
       {:error, :work_request_scope_changed}
     end
   end
 
-  defp owner(siblings, keys, candidate, held) do
-    Enum.find(siblings, fn {p, prior} ->
-      takeover?(candidate, held, identity(p, keys)) or (prior != nil and takeover?(candidate, held, prior))
-    end)
-  end
+  defp saved(nil), do: []
+  defp saved(artifact), do: artifact.metadata["contracts"]
 
-  # Remote names are stable until edited. An imported checkout can change
-  # origin without a ledger edit, so capture its resolved identity on entry.
-  defp remember(repo, package, previous, candidate, saved) do
-    snapshots =
+  # An imported checkout can change origin without a ledger edit.
+  defp remember(repo, package, own, candidate) do
+    contracts =
       case FactoryRepos.repository_scope(package.repo) do
-        {:ok, _, _} -> previous
-        {:error, :invalid_repo_remote} -> [candidate | previous]
+        {:ok, _, _} -> own.held
+        {:error, :invalid_repo_remote} -> [candidate | own.held]
       end
+      |> Enum.uniq()
 
-    (Enum.uniq(snapshots) -- saved)
-    |> Enum.reduce_while(:ok, fn contract, :ok ->
-      attrs = %{
-        work_package_id: package.id,
-        path: "review-contract-#{package.contract_revision}-#{if contract == candidate, do: "current", else: "prior"}.json",
-        kind: @contract,
-        title: "Active review contract",
-        metadata: contract
-      }
-
-      case Repository.append_artifact(repo, attrs) do
-        {:ok, _} -> {:cont, :ok}
-        error -> {:halt, error}
-      end
-    end)
+    if MapSet.new(contracts) == MapSet.new(saved(own.artifact)) do
+      :ok
+    else
+      with {:ok, _} <- save(repo, package.id, own.artifact, %{"contracts" => contracts}), do: :ok
+    end
   end
+
+  defp save(repo, id, nil, metadata) do
+    Repository.append_artifact(repo, %{
+      work_package_id: id,
+      path: "review-contracts.json",
+      kind: @contract,
+      title: "Review contracts",
+      metadata: metadata
+    })
+  end
+
+  defp save(repo, _id, artifact, metadata), do: Repository.update_artifact(repo, artifact, %{metadata: metadata})
 
   defp identity(package, keys) do
     %{

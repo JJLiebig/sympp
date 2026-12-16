@@ -112,7 +112,14 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.PlanEdit do
   end
 
   defp apply_ops(repo, work_request_id, ops, created_by, repo_keys) do
-    context = %{repo: repo, work_request_id: work_request_id, created_by: created_by, keys: %{}, repo_keys: repo_keys}
+    context = %{
+      repo: repo,
+      work_request_id: work_request_id,
+      created_by: created_by,
+      keys: %{},
+      originals: %{},
+      updates: %{}
+    }
 
     ops
     |> Enum.with_index()
@@ -123,9 +130,34 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.PlanEdit do
       end
     end)
     |> case do
-      {:ok, _context, applied} -> {:ok, Enum.reverse(applied)}
+      {:ok, context, applied} -> check_updates(context, repo_keys, Enum.reverse(applied))
       {:error, _reason} = error -> error
     end
+  end
+
+  defp check_updates(context, _keys, applied) when map_size(context.updates) == 0, do: {:ok, applied}
+
+  defp check_updates(context, keys, applied) do
+    with {:ok, snapshot} <- ReviewContinuity.snapshot(context.repo, context.work_request_id, keys, context.originals) do
+      # Keep operation receipts in order, but check only the final revision.
+      final =
+        for {receipt, index} <- Enum.with_index(applied),
+            id = receipt["work_package_id"],
+            updated = context.updates[id],
+            receipt["revision"] == updated.contract_revision,
+            do: {index, context.originals[id], updated}
+
+      check_final(context.repo, final, keys, snapshot, applied)
+    end
+  end
+
+  defp check_final(repo, final, keys, snapshot, applied) do
+    Enum.reduce_while(final, {:ok, applied}, fn {index, old, updated}, result ->
+      case ReviewContinuity.edit(repo, old, updated, keys, snapshot) do
+        :ok -> {:cont, result}
+        {:error, reason} -> {:halt, {:error, {:op_failed, index, "update_package", reason}}}
+      end
+    end)
   end
 
   defp op_name(%{"op" => op}) when op in @ops, do: op
@@ -173,8 +205,14 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.PlanEdit do
          :ok <- require_revision(work_package, expected_revision),
          :ok <- require_mutable(work_package),
          :ok <- require_complete_contract(effective_contract(work_package, patch)),
-         {:ok, updated} <- update_work_package(context, work_package, expected_revision, patch),
-         :ok <- ReviewContinuity.edit(context.repo, work_package, updated, context.repo_keys) do
+         {:ok, updated} <- update_work_package(context, work_package, expected_revision, patch) do
+      context =
+        if Lifecycle.in_flight?(work_package) do
+          %{context | originals: Map.put_new(context.originals, work_package_id, work_package), updates: Map.put(context.updates, work_package_id, updated)}
+        else
+          context
+        end
+
       {:ok, context, %{"op" => "update_package", "work_package_id" => updated.id, "revision" => updated.contract_revision}}
     end
   end
