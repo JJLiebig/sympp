@@ -108,7 +108,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorPRSync do
       with {:ok, current} <- WorkPackageRepository.get(repo, work_package.id),
            :ok <- require_current_dispatch(repo, current, work_package, observation, result),
            {:ok, attached} <- require_handoff(repo, current, payload),
-           review = ReviewAuthority.verify(repo, current.id, result),
+           review = ReviewAuthority.verify(repo, current.id, observation, result),
            :ok <- ReviewAuthority.require_branch(repo, current.id, observation, review, payload["branch"], attached),
            pr_facts = with_review(pr_facts, review),
            {:ok, candidate_head} <- Qualification.candidate_head(repo, current),

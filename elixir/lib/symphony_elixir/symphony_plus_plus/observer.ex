@@ -645,7 +645,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Observer do
     with {:ok, current} <- fetch(repo, package),
          true <- WorkPackageDispatch.same_review?(current, package),
          :ok <- ReviewAuthority.require_current(repo, package.id, observation, result) do
-      {:ok, current, ReviewAuthority.verify(repo, package.id, result)}
+      {:ok, current, ReviewAuthority.verify(repo, package.id, observation, result)}
     else
       false -> {:error, :review_changed}
       error -> error

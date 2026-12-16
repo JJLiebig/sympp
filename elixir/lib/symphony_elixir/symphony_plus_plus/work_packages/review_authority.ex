@@ -179,23 +179,25 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewAuthority do
   @type check :: {Observation.t() | nil, Observation.review_result()}
 
   @spec read(module(), WorkPackage.t()) :: check()
-  def read(_repo, %WorkPackage{status: "ended"}), do: {nil, :none}
+  def read(_repo, %{status: status, review_id: id}) when status == "ended" or is_nil(id), do: {nil, :none}
   def read(repo, package), do: {repo.get(Observation, package.id), Qualification.read_review(repo, package)}
 
   @doc "Record even a refused replay. It may be the only witness to a finding."
   @spec replay(module(), WorkPackage.t(), WorkPackage.t(), check(), keyword()) ::
           :ok | {:ok, :review_in_progress} | {:error, term()}
+  def replay(_repo, package, checked, {_, :none}, _opts) do
+    if WorkPackageDispatch.same_review?(package, checked), do: :ok, else: {:error, :review_in_progress}
+  end
+
   def replay(repo, package, checked, {observation, result}, opts) do
     machine = opts[:launch_machine] || package.launch_machine
     replacing = package.review_mode != opts[:review_mode] or package.launch_machine != machine
 
     with true <- WorkPackageDispatch.same_review?(package, checked),
          :ok <- require_current(repo, package.id, observation, result) do
-      cond do
-        result == :none -> :ok
-        replacing and unused?(repo, package.id, result) -> remember(repo, package.id, observation, :none)
-        true -> retain(repo, package.id, observation, result, replacing)
-      end
+      if replacing and unused?(repo, package.id, result),
+        do: remember(repo, package.id, observation, :none),
+        else: retain(repo, package.id, observation, result, replacing)
     else
       {:ok, :review_changed} -> {:ok, :review_in_progress}
       _changed -> {:error, :review_in_progress}
@@ -212,7 +214,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewAuthority do
       :ok
     else
       with true <- Observation.last_review(current) == Observation.last_review(observation),
-           {_, review} = verified <- verify(repo, id, result),
+           {_, review} = verified <- verify(repo, id, current, result),
            false <- clear?(review),
            :ok <- remember(repo, id, current, verified) do
         {:ok, :review_changed}
@@ -330,10 +332,11 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewAuthority do
     end
   end
 
-  @spec verify(module(), String.t(), term()) :: term()
-  def verify(repo, id, result) do
-    previous = Observation.last_review(repo.get(Observation, id))
-    verify_decisions(repo, id, continuous(previous, result))
+  @spec verify(module(), String.t(), Observation.t() | nil, term()) :: term()
+  def verify(_repo, _id, _observation, result) when result in [:none, :deferred], do: result
+
+  def verify(repo, id, observation, result) do
+    verify_decisions(repo, id, continuous(Observation.last_review(observation), result))
   end
 
   defp verify_decisions(repo, id, {:ok, review} = result) do

@@ -201,7 +201,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.ReviewStatus do
     %{
       "evidence_id" => text(payload["review"]),
       "predecessors" => tl(visited),
-      "branch" => text(payload["branch"]),
+      "branch" => nonblank(payload["branch"]),
       "mode" => text(payload["mode"]),
       "status" => observed_status(payload),
       "provider_status" => text(payload["status"]),

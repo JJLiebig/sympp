@@ -124,6 +124,23 @@ defmodule SymphonyElixir.SymphonyPlusPlus.ObserverTest do
       assert {:ok, %{status: "ready"}} = sync.("passing")
     end
 
+    test "a PR observation cannot create a review hold on a package without a review cycle", %{repo: repo} do
+      package = package!(repo, "WP-UNREVIEWED")
+      check = ReviewAuthority.read(repo, package)
+      attach!(repo, package, 947)
+      :ok = sweep(repo, %{{:pr, "nextide", "repo", 947} => {:ok, pr(947, "head-a")}})
+      ready = repo.reload!(package)
+      assert :ok = ReviewAuthority.replay(repo, ready, package, check, review_mode: "none")
+
+      assert {:error, :review_in_progress} =
+               ReviewAuthority.replay(repo, %{ready | review_mode: "fast", review_id: "new"}, package, check, review_mode: "none")
+
+      ended = repo.update!(Ecto.Changeset.change(ready, status: "ended"))
+
+      assert {:error, {:invalid_work_package_status, "ended"}} =
+               WorkPackageDispatch.dispatch(repo, ended.work_request_id, ended.id, review_mode: "none")
+    end
+
     test "a PR attachment closes the pre-PR display read window", %{repo: repo} do
       package = package!(repo, "WP-OBS-REVIEW-ATTACH", branch_pattern: "agent/example", review_mode: "fast", review_id: "review-attach")
       :ok = sweep(repo, %{{:branch, "nextide", "repo", "agent/example", "main"} => {:ok, nil}})

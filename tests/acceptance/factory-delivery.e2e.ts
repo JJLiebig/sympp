@@ -235,7 +235,7 @@ test('linked review successors gate sync and the board without rewriting dispatc
 test('a passed fallback qualifies on first sync without releasing predecessor corrections', async ({ watched: { factory, provider } }) => {
   const owner = await factory.client();
   const request = await owner.request('Retain the original correction');
-  const branch = 'feature/delivery-125';
+  const branch = 'feature/' + 'x'.repeat(233);
   const [wp] = await owner.addPackages([contract('Keep the fallback review', { branch_pattern: branch })]);
   const args = { work_package_id: wp, review_mode: 'fast' };
   const id = (await owner.call('dispatch_work_package', args)).work_package.review_id;
@@ -244,7 +244,7 @@ test('a passed fallback qualifies on first sync without releasing predecessor co
   const passed = { review: fallback, branch, mode: 'deep', status: 'done', done: true, accepted_head: head('a') };
   const original = { review: id, branch, superseded_by: { review: fallback } };
   const counted = { ...original, convergence: { accepted_findings_heads: 1, decisions: [] } };
-  provider.set(125, pr(125, head('a')));
+  provider.set(125, pr(125, head('a'), { headRefName: branch }));
   await review.cycles({ [id]: counted, [fallback]: passed });
   await sync(owner, wp, 125, head('a'));
   expect((await row(owner, request, wp)).merge_eligibility.eligible).toBe(true);
