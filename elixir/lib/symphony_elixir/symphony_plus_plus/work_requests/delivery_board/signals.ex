@@ -442,7 +442,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.DeliveryBoard.Signals do
 
   defp convergence_activity(%{status: "unauthorized_review_decision", next_action: "approve_review"}), do: {"unauthorized_review_decision", "orchestrator", "approve_review"}
   defp convergence_activity(%{status: status, next_action: "split_or_redesign"}), do: {status, "orchestrator", "split_or_redesign"}
-  defp convergence_activity(%{decision: "EXCEPTION"}), do: {"convergence_pause", "chief", "approve_review"}
+  defp convergence_activity(%{decision: "EXCEPTION"}), do: {"convergence_pause", "chief", "decide_review"}
   defp convergence_activity(_review), do: {"convergence_pause", "orchestrator", "resolve_review_convergence"}
 
   # A worker that is idle or has exited can't act on failing CI or findings.

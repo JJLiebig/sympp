@@ -554,6 +554,9 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkRequestRead do
     |> Map.reject(fn {_action, hint} -> is_nil(hint) end)
   end
 
+  defp recovery("decide_review"),
+    do: "Read view package with work_package_id. Would you choose this design today? Use approve_review only if the design is sound and one correction can finish it."
+
   defp recovery(action) when action in ["resolve_review_convergence", "approve_review", "resolve_review_deadlock", "restart_mode"],
     do: "Read view package with work_package_id for approved scope and cited decisions before deciding."
 

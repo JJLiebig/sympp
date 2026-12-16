@@ -238,8 +238,12 @@ The owning orchestrator may call `approve_review` once per package with
 `work_package_id`, `decision: "CONTINUE"`, `approved_outcome`, `consequence`
 (reachable failure and effect) and `reason` (why the fix is necessary).
 Run `review.py --id <returned review> --convergence-decision continue` on the
-worker’s machine. Only a chief can allow one more corrective revision.
-Quote the reason safely and pass the exact receipt to `review.py --id <receipt.review> --convergence-decision exception --reason "<receipt.reason>"`.
+worker’s machine.
+
+At `decide_review`, ask the chief whether to drop, shrink, replace or keep
+the PR. Explain what keeps going wrong and recommend the smallest way to
+deliver the approved outcome. Only the chief can allow one final correction.
+If approved, quote the reason safely and pass the exact receipt to `review.py --id <receipt.review> --convergence-decision exception --reason "<receipt.reason>"`.
 If still blocked, stop revising this PR. Split or redesign only for an unmet
 requirement. Neither approval changes scope. Keep all review and CI gates.
 Settle technical questions yourself. Take material design changes outside the
