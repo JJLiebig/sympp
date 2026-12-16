@@ -40,7 +40,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Observer.Observation do
   @spec review_attributes(t(), review_result()) :: %{review: map() | nil, stale: [String.t()]}
   def review_attributes(%__MODULE__{} = observation, result) do
     stale =
-      if result == :unknown,
+      if ReviewStatus.unknown?(result),
         do: Enum.uniq(observation.stale ++ ["review"]),
         else: List.delete(observation.stale, "review")
 
@@ -56,6 +56,11 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Observer.Observation do
       nil -> %{"status" => "not_started"}
       previous -> %{"status" => "not_started", "last_review" => previous}
     end
+  end
+
+  def review_payload(:unknown_after_use, observation) do
+    previous = Map.put(last_review(observation) || %{}, "predecessor_used", true)
+    Map.put((observation && observation.review) || %{}, "last_review", previous)
   end
 
   def review_payload(:none, _observation), do: nil

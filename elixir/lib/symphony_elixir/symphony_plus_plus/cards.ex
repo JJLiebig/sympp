@@ -359,7 +359,8 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Cards do
         _unknown -> %{}
       end
 
-    stale = if(match?({:error, _reason}, github), do: ["github"], else: []) ++ if(review == :unknown, do: ["review"], else: [])
+    github_stale = if match?({:error, _reason}, github), do: ["github"], else: []
+    stale = if ReviewStatus.unknown?(review), do: github_stale ++ ["review"], else: github_stale
     Map.merge(live, %{stale: stale, review: review_payload(review, previous_review(card, Map.get(live, :review_id, card && card.review_id)))})
   end
 

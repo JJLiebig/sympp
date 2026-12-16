@@ -12,7 +12,8 @@ defmodule SymphonyElixir.SymphonyPlusPlus.ReviewStatus do
   Results:
     * `{:ok, review}` - the cycle's public status;
     * `:not_started` - the host answered and has no cycle with that id yet;
-    * `:unknown` - the host, the script or its answer was unusable.
+    * `:unknown` - the host, the script or its answer was unusable;
+    * `:unknown_after_use` - same, but a verified predecessor reported findings.
 
   The command runner is the `:sympp_review_command` application setting:
   `nil` disables reads (every result is `:unknown`), or a function
@@ -32,7 +33,10 @@ defmodule SymphonyElixir.SymphonyPlusPlus.ReviewStatus do
   @string_limit 240
   @comment_states ~w(open replied not_addressed deadlock addressed withdrawn decided_reject)
 
-  @type result :: {:ok, map()} | :not_started | :unknown
+  @type result :: {:ok, map()} | :not_started | :unknown | :unknown_after_use
+
+  @spec unknown?(term()) :: boolean()
+  def unknown?(result), do: result in [:unknown, :unknown_after_use]
 
   @doc "Maximum time for a complete status read, including linked cycles."
   @spec timeout_ms() :: pos_integer()
@@ -48,19 +52,19 @@ defmodule SymphonyElixir.SymphonyPlusPlus.ReviewStatus do
 
   defp read_with(runner, review_id, machine, clock) do
     context = {runner, machine, clock, clock.() + @read_timeout_ms}
-    resolve(context, review_id, nil, [], false)
+    resolve(context, review_id, nil, [])
   end
 
   # Only the provider's explicit link can replace a cycle. Missing, unreadable,
   # cyclic or cross-branch links must not revive a predecessor's acceptance.
-  defp resolve(context, review_id, branch, visited, used?) do
+  defp resolve(context, review_id, branch, visited) do
     if review_id in visited do
       :unknown
     else
       with {:ok, payload} <- fetch(context, review_id),
            true <- payload["review"] == review_id,
            true <- is_nil(branch) or payload["branch"] == branch do
-        follow(context, payload, [review_id | visited], used?)
+        follow(context, payload, [review_id | visited])
       else
         false -> :unknown
         :not_started when visited != [] -> :unknown
@@ -71,17 +75,26 @@ defmodule SymphonyElixir.SymphonyPlusPlus.ReviewStatus do
 
   # Only the leaf supplies acceptance and decisions. A fallback can have
   # zero corrections of its own even though a predecessor spent one.
-  defp follow(context, %{"superseded_by" => %{"review" => successor}, "branch" => branch} = payload, visited, used?)
-       when is_binary(successor) and successor != "" and is_binary(branch) and branch != "" do
-    resolve(context, successor, branch, visited, used? or ReviewAuthority.findings?(normalize(payload, visited)))
+  defp follow(context, %{"superseded_by" => link} = payload, visited) do
+    branch = payload["branch"]
+    used? = ReviewAuthority.findings?(normalize(payload, visited))
+
+    result =
+      case link do
+        %{"review" => successor} when is_binary(successor) and successor != "" and is_binary(branch) and branch != "" ->
+          resolve(context, successor, branch, visited)
+
+        _invalid ->
+          :unknown
+      end
+
+    if used?, do: carry_use(result), else: result
   end
 
-  defp follow(_context, %{"superseded_by" => _invalid}, _visited, _used?), do: :unknown
+  defp follow(_context, payload, visited), do: {:ok, normalize(payload, visited)}
 
-  defp follow(_context, payload, visited, used?) do
-    review = normalize(payload, visited)
-    {:ok, if(used?, do: Map.put(review, "predecessor_used", true), else: review)}
-  end
+  defp carry_use({:ok, review}), do: {:ok, Map.put(review, "predecessor_used", true)}
+  defp carry_use(_unknown), do: :unknown_after_use
 
   defp fetch({runner, machine, clock, deadline}, review_id) do
     remaining_ms = deadline - clock.()

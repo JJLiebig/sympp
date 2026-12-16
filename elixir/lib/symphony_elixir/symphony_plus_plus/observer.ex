@@ -722,7 +722,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Observer do
   # Unknown inputs only flag the package; a stale GitHub read changes nothing.
   defp stale(github, review, stacked_on, observation) do
     github_stale = match?({:error, _reason}, github)
-    review_stale = review == :unknown or (review == :deferred and "review" in ((observation && observation.stale) || []))
+    review_stale = ReviewStatus.unknown?(review) or (review == :deferred and "review" in ((observation && observation.stale) || []))
     stacking_stale = stacked_on == :unknown
 
     Enum.flat_map([{github_stale, "github"}, {review_stale, "review"}, {stacking_stale, "stacking"}], fn
@@ -862,7 +862,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Observer do
       pr_state: pr["state"],
       pr_draft?: pr["draft"] == true,
       ci_status: get_in(pr, ["ci", "status"]),
-      review: if(review == :unknown, do: :unknown, else: review_state(review, pr["head_sha"])),
+      review: review_state(review, pr["head_sha"]),
       head_sha: pr["head_sha"],
       base_matches?: base_matches?(package, pr),
       stacked_on: stacked_on
@@ -948,7 +948,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Observer do
   # row. Closing its pre-PR window publishes the sweep's current review facts.
   defp finish_pre_pr_review(changeset, %Observation{pr_absent: true}, %{pr_absent: false} = attrs, review) do
     changeset = Ecto.Changeset.force_change(changeset, :stale, attrs.stale)
-    if review == :unknown, do: changeset, else: Ecto.Changeset.force_change(changeset, :review, attrs.review)
+    if ReviewStatus.unknown?(review), do: changeset, else: Ecto.Changeset.force_change(changeset, :review, attrs.review)
   end
 
   defp finish_pre_pr_review(changeset, _observation, _attrs, _review), do: changeset

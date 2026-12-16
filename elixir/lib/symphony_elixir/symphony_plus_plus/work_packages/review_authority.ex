@@ -19,21 +19,20 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewAuthority do
     reason = String.trim(reason)
 
     with %WorkPackage{} = package <- repo.get(WorkPackage, id),
-         :ok <- authorize(repo, package, terminal, decision),
-         {:ok, review} <- Qualification.read_review(repo, package),
-         {:ok, expected, receipt} <- approval(review, decision, reason) do
+         :ok <- authorize(repo, package, terminal, decision) do
+      review = Qualification.read_review(repo, package)
       evidence = args |> Map.take(~w(approved_outcome consequence)) |> Map.put("reason", reason) |> Redactor.redact_output()
-      persist(repo, package, terminal, expected, receipt, evidence)
+      persist(repo, package, terminal, review, {decision, reason}, evidence)
     else
       {:error, reason} -> {:error, reason}
       _unavailable -> {:error, :review_changed}
     end
   end
 
-  defp approval(%{"convergence" => %{"decisions" => [%{"decision" => "CONTINUE"} = receipt]}}, "CONTINUE", _reason),
+  defp approval({:ok, %{"convergence" => %{"decisions" => [%{"decision" => "CONTINUE"} = receipt]}}}, "CONTINUE", _reason),
     do: {:ok, :consumed, receipt}
 
-  defp approval(%{"status" => "convergence_pause", "evidence_id" => review, "convergence" => pause}, decision, reason) do
+  defp approval({:ok, %{"status" => "convergence_pause", "evidence_id" => review, "convergence" => pause}}, decision, reason) do
     with %{"recommendations" => [^decision], "paused_head" => head, "decisions" => used} when is_binary(head) and head != "" <- pause,
          true <- next?(used, decision) do
       if decision == "EXCEPTION" and Redactor.redact_text(reason) != reason do
@@ -46,14 +45,13 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewAuthority do
 
   defp approval(_review, _decision, _reason), do: :unavailable
 
-  defp persist(repo, package, terminal, expected, receipt, evidence) do
+  defp persist(repo, package, terminal, review, {decision, reason}, evidence) do
     repo.transaction(
       fn ->
         with ^package <- repo.get(WorkPackage, package.id),
              true <- Lifecycle.in_flight?(package),
-             :ok <- authorize(repo, package, terminal, receipt["decision"]),
-             {:ok, result} <- record(repo, package.id, terminal, expected, receipt, evidence) do
-          {package, result}
+             :ok <- authorize(repo, package, terminal, decision) do
+          record_approval(repo, package, terminal, review, approval(review, decision, reason), evidence)
         else
           {:error, error} -> repo.rollback(error)
           _changed -> repo.rollback(:review_changed)
@@ -61,6 +59,26 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewAuthority do
       end,
       mode: :immediate
     )
+    |> case do
+      {:ok, {:error, reason}} -> {:error, reason}
+      result -> result
+    end
+  end
+
+  # A premature or mismatched approval may be the first read of a finding.
+  # Retain that evidence without granting a decision or qualifying the package.
+  defp record_approval(repo, package, terminal, review, approval, evidence) do
+    with {:ok, expected, receipt} <- approval,
+         {:ok, result} <- record(repo, package.id, terminal, expected, receipt, evidence) do
+      {package, result}
+    else
+      {:error, error} when error not in [:review_changed, :sensitive_reason] ->
+        repo.rollback(error)
+
+      refused ->
+        retain(repo, package, review)
+        if refused == {:error, :sensitive_reason}, do: refused, else: {:error, :review_changed}
+    end
   end
 
   defp authorize(repo, package, %Terminal{role: "orchestrator"} = terminal, "CONTINUE") do
@@ -210,6 +228,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewAuthority do
     :ok
   end
 
+  def retain(repo, package, :unknown_after_use), do: retain(repo, package, {:ok, %{"predecessor_used" => true}})
   def retain(_repo, _package, _unavailable), do: :ok
 
   @spec verify(module(), String.t(), term()) :: term()

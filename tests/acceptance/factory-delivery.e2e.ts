@@ -151,7 +151,9 @@ test('a pre-PR finding survives a missing review when the PR appears', async ({ 
   const owner = await factory.client();
   const request = await owner.request('Recover before PR');
   const branch = 'feature/delivery-116';
-  const [wp] = await owner.addPackages([contract('Repair findings', { branch_pattern: branch })]);
+  const [wp, other] = await owner.addPackages([
+    contract('Repair findings', { branch_pattern: branch }), contract('Check decision', { branch_pattern: 'feature/decision' }),
+  ]);
   const args = { work_package_id: wp, review_mode: 'fast' };
   const id = (await owner.call('dispatch_work_package', args)).work_package.review_id;
   const review = await installReviewSuite(factory.home);
@@ -163,6 +165,13 @@ test('a pre-PR finding survives a missing review when the PR appears', async ({ 
   provider.set(116, pr(116, head('a')));
   await factory.tick('sweep');
   await owner.reject('dispatch_work_package', { ...args, review_mode: 'none' }, 'review_in_progress');
+
+  // The first sight of a finding can also be a premature approval request.
+  const otherId = (await owner.call('dispatch_work_package', { ...args, work_package_id: other })).work_package.review_id;
+  await review.answer({ review: otherId, status: 'awaiting_reply', comments: { open: 1 } });
+  await owner.reject('approve_review', { ...impact, work_package_id: other, decision: 'CONTINUE', reason: 'Repair the write.' }, 'review_changed');
+  await review.cycles({});
+  await owner.reject('dispatch_work_package', { work_package_id: other, review_mode: 'none' }, 'review_in_progress');
 });
 
 const impact = {
@@ -228,10 +237,13 @@ test('a review continuation belongs to the owner and only a chief can grant a fi
   const id = launch.work_package.review_id;
   const review = await installReviewSuite(factory.home);
   const initial = { continue_used: false, exception_used: false, accepted_findings_heads: 2 };
-  await review.answer({ review: id, branch, status: 'awaiting_reply', convergence: initial });
-  await owner.reject('dispatch_work_package', { ...args, review_mode: 'deep' }, 'review_in_progress');
+  // The predecessor reported spend before its successor failed to load.
   await review.cycles({ [id]: { review: id, branch, convergence: initial, superseded_by: { review: 'rvw_missing0001' } } });
   await owner.reject('dispatch_work_package', { ...args, review_mode: 'none' }, 'review_in_progress');
+  await review.cycles({});
+  await owner.reject('dispatch_work_package', { ...args, review_mode: 'none' }, 'review_in_progress');
+  await review.answer({ review: id, branch, status: 'awaiting_reply', convergence: initial });
+  await owner.reject('dispatch_work_package', { ...args, review_mode: 'deep' }, 'review_in_progress');
   provider.set(117, pr(117, head('c')));
   const first = { decision: 'CONTINUE', review: id, head: head('a') };
   const proceed = { ...impact, work_package_id: wp, decision: first.decision, reason: 'Finish the required atomic write in this patch.' };
