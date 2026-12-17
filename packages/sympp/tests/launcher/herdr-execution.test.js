@@ -204,6 +204,15 @@ test("hand-started MCP bridges report native identity and require an authenticat
     const chiefLabels = state().terminal.labels;
     assert.equal(chiefLabels["sympp.session_id"], reporter.clientId);
     assert.equal(chiefLabels["sympp.session_role"], "chief");
+    const auxiliaryEnv = { ...process.env, SYMPP_MCP_HOST: "herdr", HC_TERMINAL_ID: "t9", HC_TERMINAL_SOCKET: "private-core-selector" };
+    const auxiliary = createReporter(auxiliaryEnv, connect);
+    const call = await auxiliary.attach(JSON.stringify({ method: "tools/call", params: { name: "read_work_request" } }));
+    assert.deepEqual(JSON.parse(call).params._meta.herdr, observed);
+    await auxiliary.report(chiefBinding, probe);
+    assert.deepEqual(fs.readdirSync(path.dirname(chiefLabels["sympp.session_receipt"])), [reporter.clientId + ".json"]);
+    auxiliary.close();
+    assert.deepEqual(state().terminal.labels, chiefLabels);
+
     const chief = await run(["check", "--receipt", chiefLabels["sympp.session_receipt"]]);
     assert.equal(chief.code, 0);
     assert.equal(chief.body.state, "live");
@@ -285,6 +294,11 @@ test("hand-started MCP bridges report native identity and require an authenticat
     await reporter.report({ role: "orchestrator", work_request_id: "resurrected" }, { pipe, token });
     assert.equal(fs.existsSync(labels["sympp.session_receipt"]), false);
     assert.equal((await run(args)).body.error, "input_unreadable");
+
+    const dispatched = state();
+    dispatched.terminal.labels["sympp.role"] = "worker";
+    save(dispatched);
+    assert.equal(await createReporter(auxiliaryEnv, connect).worker(), true);
   } finally {
     reporter.close();
     bridge.closeLivenessProbe();
