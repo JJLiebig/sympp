@@ -53,7 +53,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkRequestRead do
 
   defp with_launch(result, config, request) do
     with :ok <- Phase.require_writable(request),
-         {:ok, target} <- launch_target(Ownership.owner(config.repo, request.id), request, config) do
+         {:ok, target} <- launch_target(Ownership.launch_owner(config.repo, request.id), request, config) do
       {:ok, ToolResult.put_launch(result, target)}
     end
   end

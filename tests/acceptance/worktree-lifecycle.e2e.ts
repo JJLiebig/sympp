@@ -1,5 +1,5 @@
 import { expect } from 'e2e';
-import { access, mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { access, mkdir, readFile, realpath, rename, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { test, snapshot } from '../support/authority.js';
 import { installReviewSuite } from '../support/delivery.js';
@@ -33,7 +33,7 @@ test('Herdr resolves a checkout or owner and reuses an authorized worker dispatc
   expect(document).toEqual(normal);
   const target = _meta['herdr/launch'];
   expect(target.machine).toBeTruthy();
-  expect(target).toEqual({ machine: target.machine, cwd: checkout.checkout, name: request,
+  expect(target).toEqual({ machine: target.machine, cwd: await realpath(checkout.checkout), name: request,
     labels: { 'sympp.role': 'orchestrator', 'sympp.work_request_id': request } });
   expect((await launch(peer, 'read_work_request', read)).result._meta).toEqual(_meta);
   expect((await launch(peer, 'read_work_request', { work_request_id: request })).result._meta).toBeUndefined();
@@ -79,7 +79,7 @@ test('dispatch prepares and replays a scoped checkout at the current remote base
   const client = await factory.client();
   const local = await client.request('Local checkout', 'beta', repo.checkout);
   const lookup = await launch(client, 'read_work_request', { view: 'request', work_request_id: local });
-  expect(lookup.result._meta['herdr/launch'].cwd).toBe(repo.checkout);
+  expect(lookup.result._meta['herdr/launch'].cwd).toBe(await realpath(repo.checkout));
   const wp = await workPackage(client, repo.origin, 'feature/owned');
   await client.call('set_blocker', {
     work_package_id: wp, target: unknownRequest('prior'), active: true, summary: 'new delivery terms', blocked_step: 'Handoff',
