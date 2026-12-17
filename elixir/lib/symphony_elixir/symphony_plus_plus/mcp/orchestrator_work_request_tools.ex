@@ -147,10 +147,10 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorWorkRequestTools do
          {:ok, machine} <- optional_string_argument(arguments, "machine"),
          {:ok, target_repo_root} <- optional_string_argument(arguments, "target_repo_root"),
          {:ok, work_request, _work_package} <- WorkRequestScope.work_package_scope(config.repo, work_request_id, work_package_id),
-         {:ok, review_mode} <- effective_review_mode(review_mode, work_request),
          {:ok, dispatch} <-
            WorkPackageDispatch.dispatch(config.repo, work_request_id, work_package_id,
-             review_mode: review_mode,
+             review_mode: review_mode || work_request.default_review_mode,
+             reuse_assignment: opts[:herdr_launch],
              launch_machine: machine || HerdrCore.machine_name(),
              dispatched_by: Terminal.attribution(terminal)
            ) do
@@ -288,11 +288,6 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorWorkRequestTools do
 
   defp dispatch_next_action("ended"), do: "The package has ended; nothing to dispatch."
   defp dispatch_next_action(_status), do: "Read the WorkPackage before dispatching again."
-
-  # An explicit mode wins; otherwise the WorkRequest's default applies.
-  defp effective_review_mode(nil, %WorkRequest{default_review_mode: nil}), do: {:tool_error, "missing_review_mode"}
-  defp effective_review_mode(nil, %WorkRequest{default_review_mode: mode}), do: {:ok, mode}
-  defp effective_review_mode(mode, %WorkRequest{}), do: {:ok, mode}
 
   defp optional_enum_argument(arguments, key, allowed, default) do
     case Map.fetch(arguments, key) do

@@ -35,8 +35,8 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorkPackageDispatch do
         }
 
   @doc """
-  Dispatches or replays one package. Options: `review_mode` (required, one of
-  `WorkPackage.review_modes/0`), `launch_machine` and `dispatched_by`.
+  Dispatches or replays one package. A new dispatch needs a review mode.
+  With `reuse_assignment`, a replay keeps the stored mode and machine.
   """
   @spec dispatch(module(), String.t(), String.t(), keyword()) ::
           {:ok, dispatch_result()} | {:error, term()}
@@ -44,20 +44,35 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorkPackageDispatch do
       when is_atom(repo) and is_binary(work_request_id) and is_binary(work_package_id) and is_list(opts) do
     # Resolve the current cycle before taking a database write lock.
     with {:ok, package} <- Repository.get_work_package(repo, work_request_id, work_package_id),
+         {:ok, opts} <- dispatch_options(package, opts),
          :ok <- ReviewAuthority.replay(repo, package, opts[:review_mode], opts[:launch_machine] || package.launch_machine) do
       MCPRepository.write(repo, fn -> dispatch_transaction(repo, work_request_id, work_package_id, Keyword.put(opts, :checked, package)) end)
       |> DashboardPubSub.broadcast_changed_on_success()
     end
   end
 
-  defp dispatch_transaction(repo, work_request_id, work_package_id, opts) do
-    review_mode = Keyword.fetch!(opts, :review_mode)
+  # Another dispatch may have committed between the review check and the write.
+  defp dispatch_options(package, opts) do
+    cond do
+      opts[:reuse_assignment] && Lifecycle.in_flight?(package) ->
+        machine = package.launch_machine || opts[:launch_machine]
+        {:ok, Keyword.merge(opts, review_mode: package.review_mode, launch_machine: machine)}
 
+      is_nil(opts[:review_mode]) ->
+        {:error, :missing_review_mode}
+
+      true ->
+        {:ok, opts}
+    end
+  end
+
+  defp dispatch_transaction(repo, work_request_id, work_package_id, opts) do
     with {:ok, %WorkRequest{} = work_request} <- Repository.get(repo, work_request_id),
          :ok <- Phase.require_writable(work_request),
          {:ok, %WorkPackage{} = work_package} <- Repository.get_work_package(repo, work_request_id, work_package_id),
+         {:ok, opts} <- dispatch_options(work_package, opts),
          :ok <- ReviewAuthority.require_current(repo, work_package, opts[:checked], opts),
-         {:ok, dispatched, replay?} <- dispatch_package(repo, work_request, work_package, review_mode, opts) do
+         {:ok, dispatched, replay?} <- dispatch_package(repo, work_request, work_package, opts[:review_mode], opts) do
       {:ok, %{work_request: work_request, work_package: dispatched, replay?: replay?}}
     end
   end

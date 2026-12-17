@@ -39,7 +39,7 @@ test('Herdr resolves a checkout or owner and reuses an authorized worker dispatc
   expect((await launch(peer, 'read_work_request', { work_request_id: request })).result._meta).toBeUndefined();
 
   await client.call('set_report', { default_review_mode: 'fast' });
-  const [wp] = await client.addPackages([contract('Delegate one package')]);
+  const [wp, assigned] = await client.addPackages([contract('Delegate one package'), contract('Keep an assigned review')]);
   expect((await launch(peer, 'read_work_request', read)).result._meta['herdr/launch']).toEqual({
     owner: { core_id: 'acceptance-core', address: client.terminal, display_address: client.address },
   });
@@ -59,6 +59,19 @@ test('Herdr resolves a checkout or owner and reuses an authorized worker dispatc
   expect(retry.structuredContent.assignment_file).toBe(assignment_file);
   expect(retryTarget).toEqual(first._meta);
   expect(retry).toEqual((await client.tool(dispatch, args)).result);
+
+  await (await installReviewSuite(factory.home)).cycles({});
+  const original = await client.call(dispatch, { work_package_id: assigned, review_mode: 'normal' });
+  expect(original.work_package.review_mode).toBe('normal');
+  for (const machine of [undefined, 'suggested-host']) {
+    const resumed = (await launch(client, dispatch, { ...args, work_package_id: assigned, machine })).result;
+    expect(resumed.structuredContent.work_package).toEqual(original.work_package);
+    expect(resumed.structuredContent.assignment_file).toBe(original.assignment_file);
+    expect(resumed._meta['herdr/launch']).toEqual({
+      machine: original.worktree.machine, cwd: original.worktree.path, name: assigned,
+      labels: { ...labels, 'sympp.work_package_id': assigned, 'sympp.review_id': original.work_package.review_id },
+    });
+  }
 });
 
 test('dispatch prepares and replays a scoped checkout at the current remote base', async ({ processes }) => {
@@ -114,6 +127,8 @@ test('dispatch prepares and replays a scoped checkout at the current remote base
 
   // Omitting review_mode uses the WorkRequest default, which switches the package under a fresh review id.
   await client.reject('dispatch_work_package', { ...args, review_mode: undefined }, 'missing_review_mode');
+  const retained = await launch(client, 'dispatch_work_package', { ...args, review_mode: undefined });
+  expect(retained.result.structuredContent.work_package.review_id).toBe(reviewId);
   const request = client.workRequest;
   expect((await client.call('set_report', { work_request_id: request, default_review_mode: 'deep' })).applied).toEqual({ default_review_mode: 'set' });
   expect((await client.call('read_work_request', { work_request_id: request, view: 'request' })).work_request.default_review_mode).toBe('deep');
