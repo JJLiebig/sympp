@@ -184,6 +184,8 @@ function createReporter(env = process.env, connect = selected => connectCore(und
     clear,
     close() { closed = true; clear(); },
     report(binding, probe) {
+      // A transient Herdr call shares the terminal, but the resident bridge owns its panel binding.
+      if (env.SYMPP_MCP_HOST === "herdr") return Promise.resolve();
       if (!native || closed || !binding || !probe?.pipe || !probe?.token) return Promise.resolve();
       const current = ++revision;
       reports = reports.then(() => withCore(async (core, terminal) => {
