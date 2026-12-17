@@ -5,10 +5,10 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkRequestRead do
   import SymphonyElixir.SymphonyPlusPlus.MCP.ToolArguments, only: [optional_string_argument: 2, required_argument: 2]
   import SymphonyElixir.SymphonyPlusPlus.MCP.WorkRequestPayloads, only: [clip: 2, preview: 2]
 
-  alias SymphonyElixir.SymphonyPlusPlus.{Asks, Ownership, ProductTree}
+  alias SymphonyElixir.SymphonyPlusPlus.{Asks, HerdrCore, Ownership, ProductTree}
   alias SymphonyElixir.SymphonyPlusPlus.Asks.Ask
-  alias SymphonyElixir.SymphonyPlusPlus.MCP.CostlyWait
-  alias SymphonyElixir.SymphonyPlusPlus.MCP.{ToolCatalog, WorkRequestPayloads, WorkRequestReadPage, WorkRequestScope}
+  alias SymphonyElixir.SymphonyPlusPlus.MCP.{Config, CostlyWait, ToolCatalog, ToolResult}
+  alias SymphonyElixir.SymphonyPlusPlus.MCP.{WorkRequestPayloads, WorkRequestReadPage, WorkRequestScope, WorktreeScope}
   alias SymphonyElixir.SymphonyPlusPlus.Observer.ReviewRefresh
   alias SymphonyElixir.SymphonyPlusPlus.Ownership.Terminal
   alias SymphonyElixir.SymphonyPlusPlus.Planning.Redactor
@@ -30,13 +30,17 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkRequestRead do
   @package_row_fields ~w(id work_request_id sequence title group status contract_revision inserted_at updated_at dispatched_at owner_id review_mode)a
   @delivery_fields ~w(work_request_id work_package_id outcome legacy_status successor_work_package_id recorded_at pr_merged_at)a
 
-  @spec call(module(), map(), Terminal.t() | nil) :: {:ok, map()} | {:error, term()} | {:tool_error, String.t()}
-  def call(repo, arguments, terminal) do
+  @type result :: {:ok, map()} | {:error, term()} | {:tool_error, String.t()}
+  @spec call(Config.t(), map(), Terminal.t() | nil, keyword()) :: result()
+  def call(%Config{repo: repo} = config, arguments, terminal, opts) do
     with {:ok, view} <- view(arguments),
          {:ok, id} <- required_argument(arguments, "work_request_id"),
          {:ok, cursor} <- optional_string_argument(arguments, "cursor"),
-         {:ok, request} <- WorkRequestScope.scoped_work_request(repo, id) do
-      read(repo, request, view, cursor, arguments, terminal)
+         {:ok, request} <- WorkRequestScope.scoped_work_request(repo, id),
+         {:ok, result} <- read(repo, request, view, cursor, arguments, terminal) do
+      if view == "request" and opts[:herdr_launch],
+        do: with_launch(result, config, request),
+        else: {:ok, result}
     end
   rescue
     error in Exqlite.Error ->
@@ -45,6 +49,35 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkRequestRead do
       if String.contains?(String.downcase(message), ["busy", "locked"]),
         do: {:error, :database_busy},
         else: {:error, {:storage_failed, message}}
+  end
+
+  defp with_launch(result, config, request) do
+    with :ok <- Phase.require_writable(request),
+         {:ok, target} <- launch_target(Ownership.owner(config.repo, request.id), request, config) do
+      {:ok, ToolResult.put_launch(result, target)}
+    end
+  end
+
+  defp launch_target(nil, request, config) do
+    case WorktreeScope.existing_checkout(request.repo, config) do
+      nil ->
+        {:tool_error, "target_repo_root_required"}
+
+      cwd ->
+        labels = %{"sympp.role" => "orchestrator", "sympp.work_request_id" => request.id}
+        {:ok, %{machine: HerdrCore.machine_name(), cwd: cwd, name: request.id, labels: labels}}
+    end
+  end
+
+  defp launch_target(owner, _request, _config) do
+    case Terminal.split_key(owner.terminal_key) do
+      {core_id, address} ->
+        target = %{core_id: core_id, address: address, display_address: owner.display_address}
+        {:ok, %{owner: target}}
+
+      :error ->
+        {:tool_error, "invalid_owner_terminal"}
+    end
   end
 
   defp read(repo, request, view, cursor, _arguments, terminal) when view in @live_views do

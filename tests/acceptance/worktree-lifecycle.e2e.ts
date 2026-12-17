@@ -9,6 +9,58 @@ import { requestPath } from '../support/retention-history.js';
 
 const exists = async (path: string) => access(path).then(() => true, () => false);
 
+function launch(client: Client, name: string, args: object) {
+  const params = client.toolParams(name, args);
+  return client.rpc('tools/call', { ...params, _meta: { ...params._meta, 'herdr/launch': true } });
+}
+
+test('Herdr resolves a checkout or owner and reuses an authorized worker dispatch', async ({ processes }) => {
+  const { root } = processes;
+  const repos = join(root, 'repos');
+  await mkdir(repos);
+  const factory = processes.factory('launch', { env: { SYMPP_REPOS_ROOT: repos } });
+  const client = await factory.client();
+  const peer = await factory.client();
+  const request = await client.request('Delegate the existing request');
+  const read = { view: 'request', work_request_id: request };
+  const normal = (await client.tool('read_work_request', read)).result;
+  expect(normal._meta).toBeUndefined();
+  expect((await launch(client, 'read_work_request', read)).error.data.code).toBe('target_repo_root_required');
+  expect(await exists(join(repos, 'service'))).toBe(false);
+  const checkout = await repository(repos, 'renamed');
+  await githubOrigin(root, checkout, 'example/service');
+  const { _meta, ...document } = (await launch(client, 'read_work_request', read)).result;
+  expect(document).toEqual(normal);
+  const target = _meta['herdr/launch'];
+  expect(target.machine).toBeTruthy();
+  expect(target).toEqual({ machine: target.machine, cwd: checkout.checkout, name: request,
+    labels: { 'sympp.role': 'orchestrator', 'sympp.work_request_id': request } });
+  expect((await launch(peer, 'read_work_request', read)).result._meta).toEqual(_meta);
+  expect((await launch(peer, 'read_work_request', { work_request_id: request })).result._meta).toBeUndefined();
+
+  await client.call('set_report', { default_review_mode: 'fast' });
+  const [wp] = await client.addPackages([contract('Delegate one package')]);
+  expect((await launch(peer, 'read_work_request', read)).result._meta['herdr/launch']).toEqual({
+    owner: { core_id: 'acceptance-core', address: client.terminal, display_address: client.address },
+  });
+  const args = { work_package_id: wp, agent: 'claude', review_mode: undefined };
+  const dispatch = 'dispatch_work_package';
+  expect((await launch(await factory.client(null), dispatch, args)).error.data.code).toBe('read_only_outside_herdr');
+  expect((await launch(peer, dispatch, args)).error.data.code).toBe('owned_by_other_terminal');
+  const first = (await launch(client, dispatch, args)).result;
+  const { worktree, work_package, assignment_file, replay, launch_line } = first.structuredContent;
+  expect(replay).toBe(false);
+  expect(await readFile(assignment_file, 'utf8')).toContain(work_package.review_id);
+  const labels = { 'sympp.role': 'worker', 'sympp.work_package_id': wp, 'sympp.review_id': work_package.review_id };
+  expect(first._meta['herdr/launch']).toEqual({ machine: target.machine, cwd: worktree.path, name: wp, labels });
+  expect(launch_line).toContain(`--name ${wp} --label sympp.role=worker --label sympp.work_package_id=${wp} --label sympp.review_id=${work_package.review_id} -- claude`);
+  const { _meta: retryTarget, ...retry } = (await launch(client, dispatch, args)).result;
+  expect(retry.structuredContent.replay).toBe(true);
+  expect(retry.structuredContent.assignment_file).toBe(assignment_file);
+  expect(retryTarget).toEqual(first._meta);
+  expect(retry).toEqual((await client.tool(dispatch, args)).result);
+});
+
 test('dispatch prepares and replays a scoped checkout at the current remote base', async ({ processes }) => {
   const { root } = processes;
   const repo = await repository(root, 'source');
@@ -25,12 +77,17 @@ test('dispatch prepares and replays a scoped checkout at the current remote base
   expect(current).not.toBe(stale);
   const factory = processes.factory();
   const client = await factory.client();
+  const local = await client.request('Local checkout', 'beta', repo.checkout);
+  const lookup = await launch(client, 'read_work_request', { view: 'request', work_request_id: local });
+  expect(lookup.result._meta['herdr/launch'].cwd).toBe(repo.checkout);
   const wp = await workPackage(client, repo.origin, 'feature/owned');
   await client.call('set_blocker', {
     work_package_id: wp, target: unknownRequest('prior'), active: true, summary: 'new delivery terms', blocked_step: 'Handoff',
   });
   const args = { work_package_id: wp, review_mode: 'fast', target_repo_root: repo.checkout };
-  const refused = await client.call('dispatch_work_package', { ...args, target_repo_root: foreign.checkout });
+  const failed = (await launch(client, 'dispatch_work_package', { ...args, target_repo_root: foreign.checkout })).result;
+  expect(failed._meta).toBeUndefined();
+  const refused = failed.structuredContent;
   expect(refused.error.reason).toBe('target_repo_root_scope_mismatch');
   expect(refused.work_package.status).toBe('dispatched');
   const reviewId = refused.work_package.review_id;
