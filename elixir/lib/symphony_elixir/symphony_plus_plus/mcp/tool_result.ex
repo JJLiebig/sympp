@@ -36,6 +36,9 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.ToolResult do
   @spec receipt_result(map()) :: map()
   def receipt_result(payload), do: result(payload, WorkerContext.encode_tool_payload(payload))
 
+  @spec put_launch(map(), map()) :: map()
+  def put_launch(result, target), do: Map.put(result, "_meta", %{"herdr/launch" => target})
+
   @spec put_note(map(), String.t()) :: map()
   def put_note(%{"structuredContent" => payload, "content" => [%{"text" => text} = content]} = result, note) do
     line = WorkerContext.encode_tool_payload(%{"note" => note})

@@ -40,6 +40,27 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorktreeScope do
     end
   end
 
+  @spec existing_checkout(String.t(), Config.t()) :: String.t() | nil
+  def existing_checkout(repo, config) do
+    if FactoryRepos.enabled?() do
+      FactoryRepos.existing_checkout(repo)
+    else
+      repo
+      |> WorktreeTargetRoot.checkout_candidates(config.repo_root)
+      |> Enum.find_value(&local_checkout(&1, repo, config))
+    end
+  end
+
+  defp local_checkout(candidate, repo, config) do
+    with {:ok, path} <- PathSafety.canonicalize(candidate),
+         true <- WorktreeTargetRoot.git_metadata_present?(path),
+         true <- target_repo_root_matches_repo_scope?(path, repo, config) do
+      path
+    else
+      _missing -> nil
+    end
+  end
+
   @spec prepare_target_repo_root(String.t() | nil, WorkPackage.t(), Config.t()) ::
           target_repo_root_result() | {:tool_error, String.t(), map()}
   def prepare_target_repo_root(explicit_root, %WorkPackage{} = work_package, %Config{} = config) do

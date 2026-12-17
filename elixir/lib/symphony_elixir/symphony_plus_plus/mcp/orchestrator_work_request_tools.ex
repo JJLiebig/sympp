@@ -66,8 +66,8 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorWorkRequestTools do
     end
   end
 
-  defp call_tool("read_work_request", config, terminal, arguments, _opts) do
-    case WorkRequestRead.call(config.repo, arguments, terminal) do
+  defp call_tool("read_work_request", config, terminal, arguments, opts) do
+    case WorkRequestRead.call(config, arguments, terminal, opts) do
       {:ok, result} -> {:ok, result}
       {:tool_error, reason} -> {:error, -32_602, "Invalid params", %{"tool" => "read_work_request", "reason" => reason}}
       {:error, :not_found} -> not_found_error("read_work_request")
@@ -139,7 +139,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorWorkRequestTools do
   # hand-off fails the package stays dispatched, and the response carries the
   # error and its next action instead of a launch line; dispatching again
   # retries the hand-off.
-  defp call_tool("dispatch_work_package", config, terminal, arguments, _opts) do
+  defp call_tool("dispatch_work_package", config, terminal, arguments, opts) do
     with {:ok, work_request_id} <- required_argument(arguments, "work_request_id"),
          {:ok, work_package_id} <- required_argument(arguments, "work_package_id"),
          {:ok, review_mode} <- optional_enum_argument(arguments, "review_mode", WorkPackage.review_modes(), nil),
@@ -147,22 +147,21 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorWorkRequestTools do
          {:ok, machine} <- optional_string_argument(arguments, "machine"),
          {:ok, target_repo_root} <- optional_string_argument(arguments, "target_repo_root"),
          {:ok, work_request, _work_package} <- WorkRequestScope.work_package_scope(config.repo, work_request_id, work_package_id),
-         {:ok, review_mode} <- effective_review_mode(review_mode, work_request),
          {:ok, dispatch} <-
            WorkPackageDispatch.dispatch(config.repo, work_request_id, work_package_id,
-             review_mode: review_mode,
+             review_mode: review_mode || work_request.default_review_mode,
+             reuse_assignment: opts[:herdr_launch],
              launch_machine: machine || HerdrCore.machine_name(),
              dispatched_by: Terminal.attribution(terminal)
            ) do
-      payload =
-        case WorkPackageLaunch.hand_off(config, terminal, dispatch.work_package, agent, target_repo_root) do
-          {:ok, launch} -> launched_payload(dispatch, launch, agent)
-          error -> hand_off_failed_payload(dispatch, error)
-        end
+      case WorkPackageLaunch.hand_off(config, terminal, dispatch.work_package, agent, target_repo_root) do
+        {:ok, launch} ->
+          result = dispatch |> launched_payload(launch, agent) |> ToolResult.receipt_result()
+          {:ok, if(opts[:herdr_launch], do: ToolResult.put_launch(result, launch.target), else: result)}
 
-      # Text consumers need the whole launch line, which the summary profile would cut.
-      encode = fn -> WorkerContext.encode_tool_payload(payload) end
-      {:ok, ToolResult.with_text_profile(:full, fn -> ToolResult.agent_tool_result(payload, encode) end)}
+        error ->
+          {:ok, ToolResult.receipt_result(hand_off_failed_payload(dispatch, error))}
+      end
     else
       {:tool_error, reason} -> invalid_params_error("dispatch_work_package", reason)
       {:error, :not_found} -> not_found_error("dispatch_work_package")
@@ -289,11 +288,6 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorWorkRequestTools do
 
   defp dispatch_next_action("ended"), do: "The package has ended; nothing to dispatch."
   defp dispatch_next_action(_status), do: "Read the WorkPackage before dispatching again."
-
-  # An explicit mode wins; otherwise the WorkRequest's default applies.
-  defp effective_review_mode(nil, %WorkRequest{default_review_mode: nil}), do: {:tool_error, "missing_review_mode"}
-  defp effective_review_mode(nil, %WorkRequest{default_review_mode: mode}), do: {:ok, mode}
-  defp effective_review_mode(mode, %WorkRequest{}), do: {:ok, mode}
 
   defp optional_enum_argument(arguments, key, allowed, default) do
     case Map.fetch(arguments, key) do

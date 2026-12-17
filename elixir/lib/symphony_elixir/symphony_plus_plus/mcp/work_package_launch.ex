@@ -29,6 +29,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkPackageLaunch do
   @type hand_off :: %{
           worktree: map(),
           assignment_file: String.t(),
+          target: map(),
           launch_line: String.t()
         }
 
@@ -46,8 +47,9 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkPackageLaunch do
   def hand_off(%Config{} = config, %Terminal{} = terminal, %WorkPackage{} = work_package, agent, target_repo_root \\ nil) when agent in @agents do
     with {:ok, worktree} <- prepare_worktree(config, terminal, work_package, target_repo_root),
          {:ok, file} <- write_assignment(config.repo, worktree, {:dispatch, work_package}) do
-      line = launch_line(work_package, worktree.worktree_path, file, agent)
-      {:ok, %{worktree: worktree, assignment_file: file, launch_line: line}}
+      target = launch_target(work_package, worktree.worktree_path)
+      line = launch_line(target, file, agent)
+      {:ok, %{worktree: worktree, assignment_file: file, launch_line: line, target: %{target | labels: Map.new(target.labels)}}}
     end
   end
 
@@ -295,18 +297,17 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkPackageLaunch do
     """
   end
 
-  @doc false
-  @spec launch_line(WorkPackage.t(), String.t(), String.t(), String.t()) :: String.t()
-  def launch_line(%WorkPackage{} = work_package, worktree_path, assignment_file, agent) do
-    review_label = if work_package.review_id, do: ["--label", "sympp.review_id=" <> work_package.review_id], else: []
+  defp launch_target(package, cwd) do
+    labels = [{"sympp.role", "worker"}, {"sympp.work_package_id", package.id}]
+    labels = if package.review_id, do: labels ++ [{"sympp.review_id", package.review_id}], else: labels
+    %{machine: package.launch_machine, cwd: cwd, name: HerdrCore.worker_name(package.id), labels: labels}
+  end
 
-    machine = work_package.launch_machine
-    machine_args = if machine == HerdrCore.machine_name(), do: [], else: ["--on", machine]
+  defp launch_line(target, assignment_file, agent) do
+    machine_args = if target.machine == HerdrCore.machine_name(), do: [], else: ["--on", target.machine]
+    labels = Enum.flat_map(target.labels, fn {key, value} -> ["--label", key <> "=" <> value] end)
 
-    (["hc", "run", "--bg"] ++
-       machine_args ++
-       ["--cwd", worktree_path, "--name", HerdrCore.worker_name(work_package.id)] ++
-       ["--label", "sympp.role=worker", "--label", "sympp.work_package_id=" <> work_package.id] ++ review_label ++ ["--", agent])
+    (["hc", "run", "--bg"] ++ machine_args ++ ["--cwd", target.cwd, "--name", target.name] ++ labels ++ ["--", agent])
     |> Enum.map_join(" ", &shell_arg/1)
     |> Kernel.<>(" " <> prompt_arg(assignment_file))
   end

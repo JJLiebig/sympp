@@ -3,6 +3,7 @@ import { realpath } from 'node:fs/promises';
 import { Client, herdr, unknownRequest } from '../support/factory.js';
 import { initialize, packages, snapshot, test, tool } from '../support/authority.js';
 import { test as coreTest } from '../support/herdr-core.js';
+import { repository } from '../support/worktree-git.js';
 
 const description = 'Synthetic acceptance request; no external work is executed.';
 
@@ -177,7 +178,8 @@ test('HTTP client leases preserve local request boundaries and a clean detach en
 
 coreTest('ownership follows the factory core: a live owner keeps its request and a successor takes over only once the core reports it finished', async ({ core }) => {
   const owner = await core.client({}, { status: 'idle' });
-  const request = await owner.request('Liveness handover');
+  const { checkout } = await repository(core.root, 'service');
+  const request = await owner.request('Liveness handover', 'beta', checkout);
   await owner.call('set_report', { brief: 'Owned before handover' });
   const successor = await core.client();
   const early = await successor.reject('set_report', { work_request_id: request, brief: 'Too early' }, 'owned_by_other_terminal');
@@ -205,6 +207,11 @@ coreTest('ownership follows the factory core: a live owner keeps its request and
   core.host.terminals.get(owner.terminal!)!.state = 'finished';
   await core.restart();
   const resumed = await core.factory.client(successor.terminal);
+  const lookup = await resumed.rpc('tools/call', {
+    name: 'read_work_request', arguments: { work_request_id: request, view: 'request' },
+    _meta: { herdr: herdr(successor.terminal!), 'herdr/launch': true },
+  });
+  expect(lookup.result._meta['herdr/launch'].cwd).toBe(await realpath(checkout));
   await resumed.call('set_report', { work_request_id: request, brief: 'Taken over from a finished owner' });
   expect((await resumed.call('sympp.health')).caller.owns.map((entry: any) => entry.work_request_id)).toEqual([request]);
   // The handed-off request's live owner keeps it across the restart.

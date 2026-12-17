@@ -43,6 +43,16 @@ defmodule SymphonyElixir.SymphonyPlusPlus.FactoryRepos do
     end
   end
 
+  @spec existing_checkout(String.t()) :: String.t() | nil
+  def existing_checkout(repo) do
+    with {:ok, _scope, key} <- repository_scope(repo),
+         root when is_binary(root) <- Config.factory_repos_root() do
+      Map.get(local_checkouts(root), key)
+    else
+      _invalid -> nil
+    end
+  end
+
   # A board read must never clone a missing repository.
   @spec repo_signal(String.t(), keyword()) :: map()
   def repo_signal(repo, opts \\ []) do

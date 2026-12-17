@@ -334,18 +334,20 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.Server do
          :ok <- require_write_identity(name, arguments, terminal),
          :ok <- prepare_repository(config.repo, name),
          {:ok, arguments} <- tool_arguments(params, name) do
+      run = runner(name, params, terminal, server)
+
       if ToolCatalog.owner_gated_call?(name, arguments, terminal),
-        do: owner_gated(name, arguments, terminal, server),
-        else: run(name, arguments, terminal, server)
+        do: owner_gated(name, arguments, terminal, config, run),
+        else: run.(arguments)
     end
   end
 
-  defp owner_gated(name, arguments, %Terminal{} = terminal, %__MODULE__{config: config} = server) do
+  defp owner_gated(name, arguments, %Terminal{} = terminal, config, run) do
     case target_work_request_id(config.repo, arguments) do
       {:ok, work_request_id} ->
         arguments = Map.put(arguments, "work_request_id", work_request_id)
 
-        with_ownership(name, config.repo, work_request_id, terminal, fn -> run(name, arguments, terminal, server) end)
+        with_ownership(name, config.repo, work_request_id, terminal, fn -> run.(arguments) end)
         |> ownership_result(name)
 
       {:error, :missing_target} ->
@@ -418,8 +420,12 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.Server do
   defp ownership_result({:error, reason}, name) when is_atom(reason) or is_tuple(reason), do: service_error(name)
   defp ownership_result(result, _name), do: result
 
-  defp run(name, arguments, terminal, %__MODULE__{config: config}) when name in @work_request_tools,
-    do: OrchestratorWorkRequestTools.call(name, config, terminal, arguments)
+  defp runner(name, params, terminal, %{config: config}) when name in @work_request_tools do
+    launch? = match?(%{"_meta" => %{"herdr/launch" => true}}, params)
+    &OrchestratorWorkRequestTools.call(name, config, terminal, &1, herdr_launch: launch?)
+  end
+
+  defp runner(name, _params, terminal, server), do: &run(name, &1, terminal, server)
 
   defp run(name, arguments, terminal, %__MODULE__{config: config}) when name in @product_tree_tools,
     do: OrchestratorProductTreeTools.call(name, config, terminal, arguments)

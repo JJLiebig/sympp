@@ -395,6 +395,13 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Ownership do
   @spec owner(repo(), String.t()) :: WorkedOn.t() | nil
   def owner(repo, work_request_id), do: live_row(repo, @subject, work_request_id)
 
+  # A retry can arrive before the observer retires a finished terminal.
+  @spec launch_owner(repo(), String.t()) :: WorkedOn.t() | nil
+  def launch_owner(repo, work_request_id) do
+    row = owner(repo, work_request_id)
+    if row && finished_on_factory_core?(row), do: nil, else: row
+  end
+
   @doc "Checks the current owner without acquiring or changing ownership."
   @spec require_owner(repo(), String.t(), Terminal.t()) ::
           :ok | {:error, :work_request_unowned | {:owned_by_other_terminal, owner()}}
