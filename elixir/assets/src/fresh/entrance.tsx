@@ -185,10 +185,13 @@ function useBuild(phase: Phase, stageRef: RefObject<Stage>, buildRef: RefObject<
       return undefined;
     }
     buildRef.current = made;
-    void Promise.all(made.animations.map((animation) => animation.finished)).then(() => {
+    // A live update can cancel a piece's animation. Land the active board and ignore teardown of an older build.
+    const land = () => {
+      if (buildRef.current !== made) return;
       arrive();
       setPhase("done");
-    }, () => undefined);
+    };
+    void Promise.all(made.animations.map((animation) => animation.finished)).then(land, land);
     const stop = interrupt(made);
     return () => {
       stop();
@@ -447,7 +450,7 @@ function usePreview(phase: Phase, buildRef: RefObject<Build | null>, replay: () 
 
 function ReplayButton({ onReplay }: { onReplay: () => void }) {
   return (
-    <button className="fixed bottom-4 left-4 z-30 flex items-center gap-2 rounded border border-line bg-panel px-2.5 py-1.5 text-xs text-dim hover:text-ink" title="Play the entrance again (E)" type="button" onClick={onReplay}>
+    <button className="fixed bottom-[calc(4.5rem+env(safe-area-inset-bottom))] left-4 z-30 flex items-center gap-2 rounded border border-line bg-panel px-2.5 py-1.5 text-xs text-dim hover:text-ink sm:bottom-4" title="Play the entrance again (E)" type="button" onClick={onReplay}>
       Replay entrance
       <kbd className="rounded bg-line px-1 font-mono text-[10px] text-ink">E</kbd>
     </button>

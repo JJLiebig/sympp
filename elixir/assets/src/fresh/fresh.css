@@ -109,7 +109,7 @@ button {
 }
 
 .entrance-late {
-  animation: entrance-appear 220ms 250ms ease-out both;
+  animation: entrance-appear 0s 250ms backwards;
 }
 
 /* The table: darker than the page, with a pool of light where the board will stand. It lifts as the camera lands,
@@ -484,7 +484,6 @@ button {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .entrance,
   .entrance *,
   .entrance-over * {
     animation: none !important;
