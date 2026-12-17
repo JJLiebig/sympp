@@ -8,6 +8,7 @@ import { lanesOf, Rest } from "./board";
 import { Briefing } from "./briefing";
 import { Cards, visibleCards } from "./cards";
 import { Decisions } from "./decisions";
+import { Entrance } from "./entrance";
 import { answered, readDeliveriesWith, recheck, useUnarrived } from "./delivery";
 import { applyDemo, demoDelivery, demoLedger, type DemoLedger, type DemoVariant } from "./mock";
 import { buildBoard, liveCountAt, openAt, viewAt, type Board, type HistoryEvent, type Settings } from "./model";
@@ -102,82 +103,90 @@ export function App() {
   const View = current.view;
   useTabSignal(asks.length + unarrived.length);
 
-  if (!data) return <Unread failure={failure} />;
+  // The entrance stays in one place in the tree, so the board arriving beside it does not start it over.
+  const entrance = <Entrance failure={failure} ready={data !== null} />;
+  if (!data) return <>{null}{entrance}</>;
   // A phone gets its own arrangement of the same views; see phone.tsx.
   if (phone) {
     return (
-      <ActContext.Provider value={act}>
-        <SinceContext.Provider value={changes.notes}>
-          <PhoneBoard area={area} areas={areas} asks={asks} unarrived={unarrived} at={at} board={data.board} cards={cards} changes={changes} failure={failure} lanes={lanes} settings={data.settings} shownCards={shownCards} since={since} views={views} onArea={setArea} onSaved={read} onSeen={markSeen} />
-        </SinceContext.Provider>
-        <Toast className="left-4 right-4" note={note} />
-      </ActContext.Provider>
+      <>
+        <ActContext.Provider value={act}>
+          <SinceContext.Provider value={changes.notes}>
+            <PhoneBoard area={area} areas={areas} asks={asks} unarrived={unarrived} at={at} board={data.board} cards={cards} changes={changes} failure={failure} lanes={lanes} settings={data.settings} shownCards={shownCards} since={since} views={views} onArea={setArea} onSaved={read} onSeen={markSeen} />
+          </SinceContext.Provider>
+          <Toast className="left-4 right-4" note={note} />
+        </ActContext.Provider>
+        {entrance}
+      </>
     );
   }
 
   return (
-    <div className={`min-h-screen ${replay ? "pb-28" : "pb-10"}`}>
-      <header className="sticky top-0 z-20 border-b border-line bg-bg/95 px-4 backdrop-blur sm:px-8">
-        <div className="flex min-h-12 flex-wrap items-center gap-x-6 gap-y-1 py-1.5">
-          <BoardMenu settings={data.settings} onSaved={read} />
-          <nav className="flex shrink-0 gap-1">
-            {directions.map((entry, index) => (
-              <button key={entry.key} className={`rounded px-2.5 py-1 text-xs ${entry.key === current.key ? "bg-ink text-bg" : "text-dim hover:text-ink"}`} title={entry.hint} type="button" onClick={() => setDirection(DIRECTIONS.indexOf(entry))}>
-                <span className="mr-1.5 font-mono opacity-60">{index + 1}</span>
-                {entry.label}
-              </button>
-            ))}
-          </nav>
-          <nav className="flex min-w-0 max-w-full gap-1 overflow-x-auto whitespace-nowrap text-xs [scrollbar-width:none]">
-            {[null, ...areasWith(areas, area)].map((name) => (
-              <button key={name ?? "all"} className={`rounded px-2 py-1 ${name === area ? "bg-line text-ink" : "text-dim hover:text-ink"}`} type="button" onClick={() => setArea(name)}>
-                {name ?? "Everything"}
-              </button>
-            ))}
-          </nav>
-          <nav className="flex min-w-0 max-w-full items-center gap-1 overflow-x-auto whitespace-nowrap text-xs [scrollbar-width:none]">
-            <span className="mr-1 text-faint">Show</span>
-            {DENSITIES.map((entry) => (
-              <button key={entry.key} className={`rounded px-2 py-1 ${entry.key === density ? "bg-line text-ink" : "text-dim hover:text-ink"}`} title={entry.hint} type="button" onClick={() => setDensity(entry.key)}>
-                {entry.label}
-              </button>
-            ))}
-          </nav>
-          <span className="ml-auto flex shrink-0 items-center gap-4">
-            {data.replayable ? (
-              <button className={`whitespace-nowrap rounded px-2 py-1 font-mono text-[11px] hover:bg-line ${at >= data.now ? "text-faint" : "text-checks"}`} title={`Show or hide the replay bar. Showing ${stamp(at)}`} type="button" onClick={() => setReplay(!replay)}>
-                Replay
-              </button>
-            ) : null}
-            <Lost failure={failure} />
-            <Status needed={asks.length + unarrived.length} views={views} />
-          </span>
-        </div>
-      </header>
-      <main className="px-4 py-6 sm:px-8">
-        <SinceLine at={at} changes={changes} since={since} width={current.width} onPick={goToGoal} onSeen={markSeen} />
-        <ActContext.Provider value={act}>
-          <div className={`mx-auto ${current.width}`}>
-            <NeedsYou asks={asks} at={at} unarrived={unarrived} board={data.board} views={views} onGoal={goToGoal} />
-            <Decisions at={at} board={data.board} decisions={data.board.decisions.filter((entry) => entry.at <= at)} onGoal={goToGoal} />
+    <>
+      <div className={`min-h-screen ${replay ? "pb-28" : "pb-10"}`}>
+        <header className="sticky top-0 z-20 border-b border-line bg-bg/95 px-4 backdrop-blur sm:px-8">
+          <div className="flex min-h-12 flex-wrap items-center gap-x-6 gap-y-1 py-1.5">
+            <BoardMenu settings={data.settings} onSaved={read} />
+            <nav className="flex shrink-0 gap-1">
+              {directions.map((entry, index) => (
+                <button key={entry.key} className={`rounded px-2.5 py-1 text-xs ${entry.key === current.key ? "bg-ink text-bg" : "text-dim hover:text-ink"}`} title={entry.hint} type="button" onClick={() => setDirection(DIRECTIONS.indexOf(entry))}>
+                  <span className="mr-1.5 font-mono opacity-60">{index + 1}</span>
+                  {entry.label}
+                </button>
+              ))}
+            </nav>
+            <nav className="flex min-w-0 max-w-full gap-1 overflow-x-auto whitespace-nowrap text-xs [scrollbar-width:none]">
+              {[null, ...areasWith(areas, area)].map((name) => (
+                <button key={name ?? "all"} className={`rounded px-2 py-1 ${name === area ? "bg-line text-ink" : "text-dim hover:text-ink"}`} type="button" onClick={() => setArea(name)}>
+                  {name ?? "Everything"}
+                </button>
+              ))}
+            </nav>
+            <nav className="flex min-w-0 max-w-full items-center gap-1 overflow-x-auto whitespace-nowrap text-xs [scrollbar-width:none]">
+              <span className="mr-1 text-faint">Show</span>
+              {DENSITIES.map((entry) => (
+                <button key={entry.key} className={`rounded px-2 py-1 ${entry.key === density ? "bg-line text-ink" : "text-dim hover:text-ink"}`} title={entry.hint} type="button" onClick={() => setDensity(entry.key)}>
+                  {entry.label}
+                </button>
+              ))}
+            </nav>
+            <span className="ml-auto flex shrink-0 items-center gap-4">
+              {data.replayable ? (
+                <button className={`whitespace-nowrap rounded px-2 py-1 font-mono text-[11px] hover:bg-line ${at >= data.now ? "text-faint" : "text-checks"}`} title={`Show or hide the replay bar. Showing ${stamp(at)}`} type="button" onClick={() => setReplay(!replay)}>
+                  Replay
+                </button>
+              ) : null}
+              <Lost failure={failure} />
+              <Status needed={asks.length + unarrived.length} views={views} />
+            </span>
           </div>
-          {/* Switching the view, the area or the density draws the board afresh, so the switch itself never animates. */}
-          <Fragment key={`${current.key}:${area ?? ""}:${density}`}>
-            <SinceContext.Provider value={changes.notes}>
-              <DensityContext.Provider value={density}>
-                <View at={at} views={shown} />
-              </DensityContext.Provider>
-            </SinceContext.Provider>
+        </header>
+        <main className="px-4 py-6 sm:px-8">
+          <SinceLine at={at} changes={changes} since={since} width={current.width} onPick={goToGoal} onSeen={markSeen} />
+          <ActContext.Provider value={act}>
             <div className={`mx-auto ${current.width}`}>
-              <Cards at={at} cards={shownCards} />
-              <Rest at={at} lanes={lanes} />
+              <NeedsYou asks={asks} at={at} unarrived={unarrived} board={data.board} views={views} onGoal={goToGoal} />
+              <Decisions at={at} board={data.board} decisions={data.board.decisions.filter((entry) => entry.at <= at)} onGoal={goToGoal} />
             </div>
-          </Fragment>
-        </ActContext.Provider>
-      </main>
-      {replay ? <Scrubber at={at} data={data} onChange={setAt} /> : null}
-      <Toast className="left-1/2 max-w-xl -translate-x-1/2" note={note} />
-    </div>
+            {/* Switching the view, the area or the density draws the board afresh, so the switch itself never animates. */}
+            <Fragment key={`${current.key}:${area ?? ""}:${density}`}>
+              <SinceContext.Provider value={changes.notes}>
+                <DensityContext.Provider value={density}>
+                  <View at={at} views={shown} />
+                </DensityContext.Provider>
+              </SinceContext.Provider>
+              <div className={`mx-auto ${current.width}`}>
+                <Cards at={at} cards={shownCards} />
+                <Rest at={at} lanes={lanes} />
+              </div>
+            </Fragment>
+          </ActContext.Provider>
+        </main>
+        {replay ? <Scrubber at={at} data={data} onChange={setAt} /> : null}
+        <Toast className="left-1/2 max-w-xl -translate-x-1/2" note={note} />
+      </div>
+      {entrance}
+    </>
   );
 }
 
@@ -253,11 +262,6 @@ function Toast({ className, note }: { className: string; note: string | null }) 
   return <p className={`fixed bottom-24 z-30 rounded bg-ink px-3 py-2 text-sm text-bg ${className}`} role="status">{note}</p>;
 }
 
-// A board that has never loaded shows only that it is reading, or why it could not.
-function Unread({ failure }: { failure: string | null }) {
-  return <p className={`p-10 text-sm ${failure ? "text-fail" : "text-dim"}`}>{failure ?? "Reading the ledger…"}</p>;
-}
-
 // A failed read keeps what the board last showed and says so.
 function Lost({ failure }: { failure: string | null }) {
   if (!failure) return null;
@@ -285,8 +289,16 @@ async function demoSend(action: OperatorAction) {
   window.setTimeout(() => void recheck(), 1500);
 }
 
+// The preview can stand in for a slow or unreachable factory: `?load=slow` answers after a few seconds, `?load=fail` never does.
+async function demoRead() {
+  const wanted = LINKED.get("load");
+  if (wanted === "slow") await new Promise((resolve) => window.setTimeout(resolve, 4000));
+  if (wanted === "fail") throw new Error("Could not read the ledger");
+}
+
 async function load(shown: Fetched | null): Promise<Fresh> {
   if (DEMO) {
+    await demoRead();
     const { ledger, now } = demoNow();
     return { loaded: { board: buildBoard(ledger.hydrated, {}, ledger.archived).board, now, busiest: now, samples: [], replayable: false, settings: {} }, fetched: null };
   }

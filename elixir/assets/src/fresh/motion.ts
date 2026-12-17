@@ -1,5 +1,6 @@
-// Motion has one job here: make a change noticeable. Nothing moves on the first paint or a view switch,
-// and a reread of the ledger moves only what changed, because every list is diffed by key.
+// Motion has one job here: make a change noticeable. Nothing here moves on the first paint (the board's way in is
+// entrance.tsx) or a view switch, and a reread of the ledger moves only what changed, because every list is
+// diffed by key.
 import { Component, useCallback, useEffectEvent, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { flushSync } from "react-dom";
 
