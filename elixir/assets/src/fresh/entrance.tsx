@@ -81,7 +81,6 @@ export function Entrance({ failure, ready }: { failure: string | null; ready: bo
     return () => window.clearTimeout(timer);
   }, [hold, opened]);
   useHidden(phase);
-  useShield(phase);
   useSettle(phase, mode, opened, setPhase);
   useBuild(phase, stageRef, buildRef, setPhase);
   useLeave(phase, setPhase);
@@ -122,33 +121,28 @@ const stagedIn = (phase: Phase) => hiddenIn(phase) || phase === "building";
 // the scrollbar's gutter takes the table's edge, so no strip of page colour shows beside it.
 function useHidden(phase: Phase) {
   useLayoutEffect(() => {
+    // Presses that start during the entrance must never target a board action, even if released after landing.
+    root().inert = stagedIn(phase);
     root().style.opacity = hiddenIn(phase) ? "0" : "";
     document.documentElement.style.overflow = stagedIn(phase) ? "hidden" : "";
     document.documentElement.style.background = stagedIn(phase) ? "black" : "";
+    if (!stagedIn(phase)) return undefined;
+    // A browser can synthesize a click at touchend over a control that only just became interactive.
+    const suppressTap = (event: TouchEvent) => {
+      if (event.cancelable && event.touches.length === 1) event.preventDefault();
+    };
+    window.addEventListener("touchstart", suppressTap, { passive: false });
+    return () => window.removeEventListener("touchstart", suppressTap);
   }, [phase]);
   useEffect(
     () => () => {
+      root().inert = false;
       root().style.opacity = "";
       document.documentElement.style.overflow = "";
       document.documentElement.style.background = "";
     },
     [],
   );
-}
-
-// A press on the board while it cannot be seen would land on a control nobody chose, so it goes nowhere. While
-// the model plays, its own handler takes the press and hurries it instead.
-function useShield(phase: Phase) {
-  useEffect(() => {
-    if (!hiddenIn(phase)) return undefined;
-    const block = (event: Event) => {
-      event.preventDefault();
-      event.stopPropagation();
-    };
-    const names = ["pointerdown", "mousedown", "click", "auxclick", "dblclick"];
-    names.forEach((name) => window.addEventListener(name, block, { capture: true }));
-    return () => names.forEach((name) => window.removeEventListener(name, block, { capture: true }));
-  }, [phase]);
 }
 
 // The board waits only for its type, and for the operator to look at its tab; a plain entrance goes straight to it.
@@ -207,7 +201,6 @@ function remaining(made: Build) {
 }
 
 function interrupt(made: Build) {
-  let swallow = false;
   let hurried = false;
   // The first input sets the pace once; a scroll gesture's stream of events must not keep resetting it.
   const hurry = () => {
@@ -217,20 +210,6 @@ function interrupt(made: Build) {
     if (left > HURRY_MS) made.animations.forEach((animation) => animation.updatePlaybackRate(left / HURRY_MS));
   };
   const cut = () => made.animations.forEach((animation) => animation.finish());
-  // A press lands on a board still in the air, so it only hurries the model; once the board is down it goes through.
-  const press = (event: Event) => {
-    if (remaining(made) < 240) return;
-    swallow = true;
-    event.preventDefault();
-    event.stopPropagation();
-    hurry();
-  };
-  const click = (event: Event) => {
-    if (!swallow) return;
-    swallow = false;
-    event.preventDefault();
-    event.stopPropagation();
-  };
   // The model is the board itself, so new content simply shows in it; only a change that moves the board's
   // layout leaves the model's scenery behind, and then it cuts to the board.
   let frame = 0;
@@ -242,7 +221,7 @@ function interrupt(made: Build) {
     });
   });
   changed.observe(root(), { attributes: true, characterData: true, childList: true, subtree: true });
-  const events: Array<[string, EventListener]> = [["pointerdown", press], ["click", click], ["wheel", hurry], ["touchstart", hurry], ["keydown", hurry], ["resize", cut], ["scroll", cut]];
+  const events: Array<[string, EventListener]> = [["pointerdown", hurry], ["wheel", hurry], ["touchstart", hurry], ["keydown", hurry], ["resize", cut], ["scroll", cut]];
   events.forEach(([name, listener]) => window.addEventListener(name, listener, { capture: true }));
   return () => {
     cancelAnimationFrame(frame);
@@ -450,7 +429,7 @@ function usePreview(phase: Phase, buildRef: RefObject<Build | null>, replay: () 
 
 function ReplayButton({ onReplay }: { onReplay: () => void }) {
   return (
-    <button className="fixed bottom-[calc(4.5rem+env(safe-area-inset-bottom))] left-4 z-30 flex items-center gap-2 rounded border border-line bg-panel px-2.5 py-1.5 text-xs text-dim hover:text-ink sm:bottom-4" title="Play the entrance again (E)" type="button" onClick={onReplay}>
+    <button className="fixed bottom-[calc(4.5rem+env(safe-area-inset-bottom))] left-4 z-30 flex items-center gap-2 rounded border border-line bg-panel px-2.5 py-1.5 text-xs text-dim hover:text-ink [@media(width>640px)]:bottom-4" title="Play the entrance again (E)" type="button" onClick={onReplay}>
       Replay entrance
       <kbd className="rounded bg-line px-1 font-mono text-[10px] text-ink">E</kbd>
     </button>
