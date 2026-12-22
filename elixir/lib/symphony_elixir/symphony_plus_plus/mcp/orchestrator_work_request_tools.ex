@@ -232,7 +232,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorWorkRequestTools do
     do: "If a worker already holds this package, message it to re-read assignment_file; do not launch another. Otherwise: " <> launch_next_action(agent, false)
 
   defp launch_next_action("claude", false),
-    do: "Run launch_line, then read the worker's screen: approve Claude's trust prompt for this worktree only."
+    do: "Run launch_line. If Claude asks to trust the folder, approve it, then send the task if first_message.sent is false."
 
   defp launch_next_action(_agent, false), do: "Run launch_line."
 
