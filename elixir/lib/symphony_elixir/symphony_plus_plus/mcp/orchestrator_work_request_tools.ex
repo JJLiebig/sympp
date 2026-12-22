@@ -156,7 +156,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorWorkRequestTools do
            ) do
       case WorkPackageLaunch.hand_off(config, terminal, dispatch.work_package, agent, target_repo_root) do
         {:ok, launch} ->
-          result = dispatch |> launched_payload(launch, agent) |> ToolResult.receipt_result()
+          result = dispatch |> launched_payload(launch) |> ToolResult.receipt_result()
           {:ok, if(opts[:herdr_launch], do: ToolResult.put_launch(result, launch.target), else: result)}
 
         error ->
@@ -169,7 +169,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorWorkRequestTools do
     end
   end
 
-  defp launched_payload(%{work_package: work_package} = dispatch, launch, agent) do
+  defp launched_payload(%{work_package: work_package} = dispatch, launch) do
     dispatch
     |> dispatched_payload()
     |> Map.merge(%{
@@ -181,7 +181,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorWorkRequestTools do
       },
       "assignment_file" => launch.assignment_file,
       "launch_line" => launch.launch_line,
-      "next_action" => launch_next_action(agent, dispatch.replay?) <> " Run local launch lines on #{work_package.launch_machine}; --on requires a registered Herdr route from the command host."
+      "next_action" => launch_next_action(dispatch.replay?) <> " Run local launch lines on #{work_package.launch_machine}; --on requires a registered Herdr route from the command host."
     })
   end
 
@@ -228,13 +228,11 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorWorkRequestTools do
     }
   end
 
-  defp launch_next_action(agent, true),
-    do: "If a worker already holds this package, message it to re-read assignment_file; do not launch another. Otherwise: " <> launch_next_action(agent, false)
+  defp launch_next_action(true),
+    do: "If a worker already holds this package, message it to re-read assignment_file; do not launch another. Otherwise: " <> launch_next_action(false)
 
-  defp launch_next_action("claude", false),
-    do: "Run launch_line. If Claude asks to trust the folder, approve it, then send the task if first_message.sent is false."
-
-  defp launch_next_action(_agent, false), do: "Run launch_line."
+  defp launch_next_action(false),
+    do: "Run launch_line. If the harness asks to trust the folder, approve it, then send the task if first_message.sent is false."
 
   defp dispatch_work_package_error(:review_in_progress) do
     {:error, -32_009, "Keep the current review",
