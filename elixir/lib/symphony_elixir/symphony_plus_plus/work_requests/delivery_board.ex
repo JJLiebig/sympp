@@ -68,7 +68,8 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.DeliveryBoard do
              deliveries_by_slice_id,
              opts
            ),
-         {:ok, context} <- projection_context(repo, visible_work_packages, deliveries_by_slice_id, opts) do
+         context_packages = context_packages(visible_work_packages, execution_graphs, opts[:row_work_package_ids]),
+         {:ok, context} <- projection_context(repo, context_packages, deliveries_by_slice_id, opts) do
       context =
         context
         |> Map.put(:execution_graphs, execution_graphs)
@@ -499,9 +500,32 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.DeliveryBoard do
     |> Enum.reduce(%{}, &Map.merge/2)
   end
 
+  # `row_work_package_ids` limits the rows and counts a caller gets back. The
+  # graph, successors and visibility still cover every package. A row also reads
+  # the activity of its own unmet prerequisites, including ended ones.
+  defp context_packages(work_packages, _execution_graphs, nil), do: work_packages
+
+  defp context_packages(work_packages, execution_graphs, row_ids) do
+    context_ids =
+      for {_id, graph} <- execution_graphs,
+          unmet <- graph.unmet_dependencies,
+          MapSet.member?(row_ids, unmet.work_package_id),
+          id <- unmet.prerequisite_work_package_ids,
+          into: row_ids,
+          do: id
+
+    row_packages(work_packages, context_ids)
+  end
+
+  defp row_packages(work_packages, nil), do: work_packages
+  defp row_packages(work_packages, ids), do: Enum.filter(work_packages, &MapSet.member?(ids, &1.id))
+
   defp project_slices(work_packages, deliveries_by_slice_id, context, opts) do
     slices_by_scope = work_packages_by_scope(work_packages)
-    Enum.map(work_packages, &project_slice(&1, deliveries_by_slice_id, slices_by_scope, context, opts))
+
+    work_packages
+    |> row_packages(opts[:row_work_package_ids])
+    |> Enum.map(&project_slice(&1, deliveries_by_slice_id, slices_by_scope, context, opts))
   end
 
   defp project_slice(%WorkPackage{} = work_package, deliveries_by_slice_id, slices_by_scope, context, opts) do
