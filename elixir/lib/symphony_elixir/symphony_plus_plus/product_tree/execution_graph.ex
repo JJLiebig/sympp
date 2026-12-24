@@ -76,6 +76,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.ProductTree.ExecutionGraph do
     work_package_id_set = MapSet.new(work_package_ids)
     packages = Map.new(work_packages, &{value(&1, :id), &1})
     deliveries = Map.new(deliveries, &{value(&1, :work_package_id), &1})
+    delivered_at = if dependency_edges == [], do: %{}, else: Map.new(deliveries, fn {id, delivery} -> {id, timestamp(value(delivery, :pr_merged_at) || value(delivery, :recorded_at))} end)
 
     effective_edges =
       dependency_edges
@@ -85,7 +86,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.ProductTree.ExecutionGraph do
         &(MapSet.member?(work_package_id_set, &1.prerequisite_work_package_id) and
             MapSet.member?(work_package_id_set, &1.dependent_work_package_id))
       )
-      |> Enum.map(&delivery_state(&1, packages, deliveries, successors))
+      |> Enum.map(&delivery_state(&1, packages, deliveries, delivered_at, successors))
 
     resolutions = Enum.map(work_packages, &resolution(&1, packages, deliveries, successors))
 
@@ -197,7 +198,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.ProductTree.ExecutionGraph do
 
   # Whether the prerequisite delivered, what the dependent still waits for, and
   # whether a merged dependent landed only after its prerequisite delivered.
-  defp delivery_state(edge, packages, deliveries, successors) do
+  defp delivery_state(edge, packages, deliveries, delivered_at, successors) do
     prerequisite = edge.prerequisite_work_package_id
     delivered = DeliveryResolution.satisfies_dependents?(prerequisite, packages, deliveries, successors)
 
@@ -209,20 +210,20 @@ defmodule SymphonyElixir.SymphonyPlusPlus.ProductTree.ExecutionGraph do
     Map.merge(edge, %{
       delivered: delivered,
       waiting_for: waiting_for,
-      delivered_before: delivered_before?(prerequisite, Map.get(deliveries, edge.dependent_work_package_id), packages, deliveries, successors)
+      delivered_before: delivered_before?(prerequisite, Map.get(deliveries, edge.dependent_work_package_id), packages, deliveries, delivered_at, successors)
     })
   end
 
-  defp delivered_before?(_id, nil, _packages, _deliveries, _successors), do: true
+  defp delivered_before?(_id, nil, _packages, _deliveries, _delivered_at, _successors), do: true
 
-  defp delivered_before?(id, delivery, packages, deliveries, successors) do
+  defp delivered_before?(id, delivery, packages, deliveries, delivered_at, successors) do
     if value(delivery, :outcome) == "pr_merged" do
       merged_at = timestamp(value(delivery, :pr_merged_at))
 
       prior_deliveries =
-        Map.filter(deliveries, fn {_id, prerequisite} ->
-          delivered_at = timestamp(value(prerequisite, :pr_merged_at) || value(prerequisite, :recorded_at))
-          is_integer(merged_at) and is_integer(delivered_at) and delivered_at <= merged_at
+        Map.filter(deliveries, fn {prerequisite_id, _prerequisite} ->
+          prerequisite_at = Map.fetch!(delivered_at, prerequisite_id)
+          is_integer(merged_at) and is_integer(prerequisite_at) and prerequisite_at <= merged_at
         end)
 
       DeliveryResolution.satisfies_dependents?(id, packages, prior_deliveries, successors)
