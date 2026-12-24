@@ -162,7 +162,8 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Planning.Redactor do
       String.ends_with?(normalized, "_apikey")
   end
 
-  defp normalize_sensitive_key(key) do
+  @spec normalize_sensitive_key(String.t()) :: String.t()
+  def normalize_sensitive_key(key) do
     if canonical_key?(key, false) do
       key
     else
