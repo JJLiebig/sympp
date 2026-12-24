@@ -174,7 +174,12 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.Phase do
     work_request_ids
     |> Enum.chunk_every(@chunk_size)
     |> Enum.flat_map(fn chunk ->
-      repo.all(from(package in WorkPackage, where: package.work_request_id in ^chunk))
+      repo.all(
+        from(package in WorkPackage,
+          where: package.work_request_id in ^chunk,
+          select: struct(package, [:id, :work_request_id, :status, :updated_at])
+        )
+      )
     end)
   end
 

@@ -145,7 +145,12 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorkPackageActivity do
   end
 
   defp grouped_work_packages(repo, work_package_ids) do
-    repo.all(from(work_package in WorkPackage, where: work_package.id in ^work_package_ids))
+    repo.all(
+      from(work_package in WorkPackage,
+        where: work_package.id in ^work_package_ids,
+        select: struct(work_package, [:id, :status, :updated_at])
+      )
+    )
     |> Map.new(&{&1.id, &1})
   end
 
