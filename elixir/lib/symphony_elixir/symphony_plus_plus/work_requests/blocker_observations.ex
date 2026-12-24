@@ -75,7 +75,8 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.BlockerObservations do
   defp check_dependencies(repo, subject, targets, mode) do
     with edges when mode == :all or edges != [] <- targets(watch(repo, true)),
          {:ok, graph} <- dependency_graph(repo, edges),
-         false <- cyclic?(graph, subject, targets, mode == :all) do
+         # The caller's transaction keeps each plan unchanged during this one check.
+         false <- cyclic?(Map.put(graph, :plans, %{}), subject, targets, mode == :all) do
       :ok
     else
       [] -> :ok
@@ -117,27 +118,42 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.BlockerObservations do
   defp reaches?([{goal, true} | _rest], goal, _graph, _seen), do: true
   defp reaches?([{goal, false} | rest], goal, graph, seen), do: reaches?(rest, goal, graph, seen)
 
+  defp reaches?([step | rest], goal, graph, seen) when is_map_key(seen, step), do: reaches?(rest, goal, graph, seen)
+
   defp reaches?([step | rest], goal, graph, seen) do
-    next = if Map.has_key?(seen, step), do: rest, else: neighbours(step, graph) ++ rest
-    reaches?(next, goal, graph, Map.put(seen, step, true))
+    {next, graph} = neighbours(step, graph)
+    reaches?(next ++ rest, goal, graph, Map.put(seen, step, true))
   end
 
   defp neighbours({vertex, via_declaration?}, graph) do
     declared = for target <- Map.get(graph.declared, vertex, []), neighbor <- vertices(target, graph), do: {neighbor, true}
-    declared ++ Enum.map(prerequisites(vertex, graph), &{&1, via_declaration?})
+    {prerequisites, graph} = prerequisites(vertex, graph)
+    {declared ++ Enum.map(prerequisites, &{&1, via_declaration?}), graph}
   end
 
-  defp prerequisites({"work_request", id}, graph), do: package_vertices(Map.get(graph.packages, id, []))
+  defp prerequisites({"work_request", id}, graph), do: {package_vertices(Map.get(graph.packages, id, [])), graph}
 
   defp prerequisites({"work_package", id}, graph) do
     with request_id when is_binary(request_id) <- graph.parents[id],
-         {:ok, plan} <- ExecutionGraph.evaluate(graph.repo, request_id) do
-      for edge <- plan.effective_edges,
-          edge.dependent_work_package_id == id and BlockerTarget.dependency_state(edge.waiting_for) == "waiting",
-          wait <- edge.waiting_for,
-          do: {"work_package", wait.work_package_id}
+         {:ok, plan, graph} <- plan(request_id, graph) do
+      waits =
+        for edge <- plan.effective_edges,
+            edge.dependent_work_package_id == id and BlockerTarget.dependency_state(edge.waiting_for) == "waiting",
+            wait <- edge.waiting_for,
+            do: {"work_package", wait.work_package_id}
+
+      {waits, graph}
     else
-      _unavailable -> []
+      _unavailable -> {[], graph}
+    end
+  end
+
+  defp plan(request_id, %{plans: plans} = graph) when is_map_key(plans, request_id), do: {:ok, plans[request_id], graph}
+
+  # Only a check adds `plans`. The observer walks outside a transaction and reads afresh.
+  defp plan(request_id, graph) do
+    with {:ok, plan} <- ExecutionGraph.evaluate(graph.repo, request_id) do
+      {:ok, plan, if(graph[:plans], do: put_in(graph.plans[request_id], plan), else: graph)}
     end
   end
 
