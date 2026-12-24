@@ -392,7 +392,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkRequestRead do
     live_by_id = Map.new(live, &{&1.id, &1})
 
     # The builder still needs ended packages for dependency resolution. Only live
-    # packages need their documents and progress loaded to derive actionable state.
+    # packages need rows, or their documents and progress loaded.
     ended_contexts =
       for package <- packages, not Map.has_key?(live_by_id, package.id), into: %{} do
         {package.id, %{work_package: package, progress_events: []}}
@@ -403,10 +403,11 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkRequestRead do
              work_request: request,
              work_packages: packages,
              visible_work_package_ids: Enum.map(packages, & &1.id),
+             row_work_package_ids: MapSet.new(live, & &1.id),
              work_package_contexts: ended_contexts,
              deliveries_by_slice_id: Map.new(deliveries, fn {id, delivery} -> {{request.id, id}, delivery} end)
            ) do
-      {:ok, for(row <- board.work_packages, package = live_by_id[row.id], do: Map.put(row, :package, package))}
+      {:ok, Enum.map(board.work_packages, &Map.put(&1, :package, live_by_id[&1.id]))}
     end
   end
 
