@@ -174,7 +174,7 @@ export function ActionMenu<K extends string>({ className, items, label, onPick, 
 }
 
 // Completing, archiving, restoring or deleting a goal.
-export function GoalActions({ className, goal, phase }: { className?: string; goal: Goal; phase: Phase }) {
+export function GoalActions({ className, goal, phase }: { className?: string; goal: Pick<Goal, "id" | "title">; phase: Phase }) {
   const step = useGoalStep();
   return <ActionMenu className={className} items={actionsFor(phase)} label={`Actions for ${goal.title}`} onPick={(key, root) => void step(goal.id, key, root)} />;
 }
