@@ -476,7 +476,13 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Dashboard do
     lineage = context.lineage
     blockers = OperationalProjection.blockers(progress_events)
     runtime = OperationalProjection.runtime_summary(agent_runs)
-    metadata = MetadataProjection.metadata(progress_events)
+
+    # Board contexts already carry the metadata projected from these same progress events.
+    metadata =
+      case context do
+        %{card: %{metadata: metadata}} -> metadata
+        _direct_card -> MetadataProjection.metadata(progress_events)
+      end
 
     readiness_context =
       OperationalProjection.readiness_context(repo, work_package, plan_nodes, progress_events, artifacts)
