@@ -124,12 +124,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.AgentFormat.WorkerContext do
   defp redact_agent_sensitive_values(value), do: value
 
   defp sensitive_agent_key?(key) do
-    normalized =
-      key
-      |> camel_to_snake()
-      |> String.downcase()
-      |> String.replace(~r/[^a-z0-9]+/, "_")
-      |> String.trim("_")
+    normalized = Redactor.normalize_sensitive_key(key)
 
     MapSet.member?(@sensitive_agent_keys, normalized) or
       Enum.any?(@sensitive_agent_suffixes, &String.ends_with?(normalized, &1))
@@ -140,11 +135,5 @@ defmodule SymphonyElixir.SymphonyPlusPlus.AgentFormat.WorkerContext do
   rescue
     ArgumentError ->
       Toon.encode(%{"format" => "compact_json_fallback", "json" => Jason.encode!(payload)})
-  end
-
-  defp camel_to_snake(key) do
-    key
-    |> String.replace(~r/([A-Z]+)([A-Z][a-z])/, "\\1_\\2")
-    |> String.replace(~r/([a-z0-9])([A-Z])/, "\\1_\\2")
   end
 end
