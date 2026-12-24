@@ -226,13 +226,16 @@ test('asks and decisions preserve provenance and redact their responses', async 
   const request = await orchestrator.request('Redacted ask authority');
   await orchestrator.call('set_report', { brief: 'Reviewing the questions.' });
   const asked = await chief.call('ask', { work_request_id: request, question: 'Avoid Bearer raw_secret_synthetic',
-    decision_prompt: { tl_dr: 'Choose scope', details: 'A bounded decision is required.',
+    decision_prompt: { tl_dr: 'Choose scope', details: 'See https://example.invalid/evidence?page=2',
       options: [{ id: 'continue', label: 'Continue', answer: 'Proceed with the bounded scope.' }],
     },
   });
   const first = asked.ask.id;
   expect(asked.ask.asked_by).toBe(chief.address);
   expect(JSON.stringify(asked)).not.toContain('raw_secret_synthetic');
+  // The board hides text with any URL query, even without a recognizable token.
+  const shown = await orchestrator.inspect(`/api/v1/sympp/operator/work-requests/${request}`);
+  expect(shown.asks[0].decision_prompt.details).toBe('[REDACTED]');
   const parking = { targets: [{ kind: 'ask', id: first }], summary: 'the scope decision' };
   await orchestrator.reject('set_report', { parking }, 'invalid_operator_report_parking');
   await orchestrator.call('set_report', { parking: { ...parking, blocked_step: 'Planning' } });

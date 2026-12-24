@@ -58,10 +58,8 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Dashboard.Sanitizer do
   def redacted_text(nil), do: nil
 
   def redacted_text(value) when is_binary(value) do
-    redacted = redact_signed_url_text(value)
-
     cond do
-      redacted != value -> "[REDACTED]"
+      signed_url_text?(value) -> "[REDACTED]"
       sensitive_text?(value) -> "[REDACTED]"
       true -> value
     end
@@ -91,8 +89,9 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Dashboard.Sanitizer do
 
   def redacted_uri(value), do: value
 
-  defp redact_signed_url_text(value) do
-    Regex.replace(~r/https?:\/\/[^\s<>"']+\?[^\s<>"']*/i, value, "[REDACTED_URL]")
+  # Every match contains "?", and checking for it is much cheaper than loading the regex.
+  defp signed_url_text?(value) do
+    String.contains?(value, "?") and String.match?(value, ~r/https?:\/\/[^\s<>"']+\?[^\s<>"']*/i)
   end
 
   @spec timestamp_sort_value(term()) :: integer()
