@@ -1,10 +1,10 @@
 import { Check, ChevronRight, Circle, CircleAlert, CircleDashed, CircleQuestionMark, Hourglass, Minus, X } from "lucide-react";
-import { useState, type ReactNode } from "react";
+import { memo, useState, type ReactNode } from "react";
 
 import { GoalActions, GoalRefusal, ShelfCleanup } from "./actions";
 import { areaLabel } from "./areas";
 import { blockedOn, type BlockedOn, type BlockerTarget } from "./blocked";
-import { deployAt, inRepos, span, type Ci, type DeployStep, type Goal, type GoalView, type Outcome, type Pkg, type Pr, type PkgView, type Review, type Stage } from "./model";
+import { deployAt, inRepos, span, type Ci, type DeployStep, type Goal, type GoalView, type Outcome, type Phase, type Pkg, type Pr, type PkgView, type Review, type Stage } from "./model";
 import { focusAsk, focusGoal, focusPkg, liftFilterFor, POP, Presence, useFlash } from "./motion";
 import { Reveal } from "./reveal";
 
@@ -334,6 +334,25 @@ function shelfCount(view: GoalView) {
   return total === 0 ? "not sliced" : `${view.done.length}/${total} done`;
 }
 
+type ShelfRowProps = { age: string; area: string; count: string; id: string; parked?: string; phase: Phase; ref: (node: HTMLElement | null) => void; repo: string; time: string; title: string };
+
+// A shelf can hold hundreds of goals, so a row draws again only when something it shows changes. Its props are plain
+// values for that reason, and Presence hands a row the same `ref` every time.
+const ShelfRow = memo(function ShelfRow({ age, area, count, id, parked, phase, ref, repo, time, title }: ShelfRowProps) {
+  return (
+    <li ref={ref} className="flex flex-wrap items-center justify-between gap-x-4" data-goal={id}>
+      <span className="min-w-0 truncate">{title}</span>
+      <span className="shrink-0 text-[11px] uppercase tracking-[0.12em] text-faint" title={repo}>{area}</span>
+      <span className="min-w-0 flex-1 truncate text-faint">{parked}</span>
+      <span className="shrink-0 font-mono text-xs text-faint">
+        {count} · {age} {time}
+      </span>
+      <GoalActions goal={{ id, title }} phase={phase} />
+      <GoalRefusal className="basis-full" goalId={id} />
+    </li>
+  );
+});
+
 // `age` says what the time on each row means, for example "idle" or "done".
 export function Shelf({ age, at, cleanup, hint, label, views }: { age: string; at: number; cleanup?: boolean; hint?: string; label: string; views: GoalView[] }) {
   return (
@@ -351,16 +370,19 @@ export function Shelf({ age, at, cleanup, hint, label, views }: { age: string; a
         <ul className="mt-2 max-w-[900px] space-y-1">
           <Presence items={views} keyOf={(view) => view.goal.id}>
             {({ item: view, key, ref }) => (
-            <li key={key} ref={ref} className="flex flex-wrap items-center justify-between gap-x-4" data-goal={view.goal.id}>
-              <span className="min-w-0 truncate">{view.goal.title}</span>
-              <span className="shrink-0 text-[11px] uppercase tracking-[0.12em] text-faint" title={view.goal.repo}>{areaLabel(view.goal.area)}</span>
-              <span className="min-w-0 flex-1 truncate text-faint">{view.goal.report?.parked?.text}</span>
-              <span className="shrink-0 font-mono text-xs text-faint">
-                {shelfCount(view)} · {age} {span(at - (view.goal.archivedAt ?? view.goal.report?.parked?.at ?? view.lastMoveAt))}
-              </span>
-              <GoalActions phase={view.phase} goal={view.goal} />
-              <GoalRefusal className="basis-full" goalId={view.goal.id} />
-            </li>
+              <ShelfRow
+                key={key}
+                ref={ref}
+                age={age}
+                area={areaLabel(view.goal.area)}
+                count={shelfCount(view)}
+                id={view.goal.id}
+                parked={view.goal.report?.parked?.text}
+                phase={view.phase}
+                repo={view.goal.repo}
+                time={span(at - (view.goal.archivedAt ?? view.goal.report?.parked?.at ?? view.lastMoveAt))}
+                title={view.goal.title}
+              />
             )}
           </Presence>
         </ul>
