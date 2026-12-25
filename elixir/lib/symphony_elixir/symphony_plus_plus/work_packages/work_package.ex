@@ -180,7 +180,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorkPackage do
       :contract_revision,
       :dispatched_at
     ])
-    |> Title.validate()
+    |> Title.validate(:goal)
     |> normalize_group()
     |> validate_required([:id, :kind, :title, :repo, :base_branch, :acceptance_criteria, :status])
     |> validate_inclusion(:kind, @kinds)

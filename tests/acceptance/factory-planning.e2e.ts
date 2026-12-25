@@ -38,8 +38,17 @@ test('plan edits are atomic, dispatch respects the effective graph and failed ha
   expect(refusal.op_index).toBe(1);
   expect((await orchestrator.call('read_work_request', { work_request_id: id })).work_packages).toEqual([]);
 
+  const longTitle = 'é'.repeat(41);
+  const titleError = (op_index: number, field: string) => ({
+    op_index, validation_errors: [{ field: 'title', message: expect.stringContaining(`put detail in the ${field}`) }],
+  });
+  expect(await orchestrator.reject('edit_plan', { ops: [{ op: 'update_request', title: longTitle }] }, 'invalid_work_request'))
+    .toMatchObject(titleError(0, 'description'));
+  expect(await orchestrator.reject('edit_plan', add(contract('Valid prefix'), { ...secondary, title: longTitle }), 'invalid_work_package'))
+    .toMatchObject(titleError(1, 'goal'));
+
   const [client, api] = await orchestrator.addPackages([secondary, contract('Primary API', { branch_pattern: 'feature/delivery-501' })]);
-  expect(await orchestrator.readPackage(id, client)).toMatchObject({ repo: 'example/client', base_branch: 'beta' });
+  expect(await orchestrator.readPackage(id, client)).toMatchObject({ repo: 'example/client', base_branch: 'beta', goal: secondary.goal });
   expect(await orchestrator.readPackage(id, api)).toMatchObject({ repo: 'example/service', base_branch: 'main' });
   await orchestrator.call('edit_plan', { ops: [
     { op: 'set_dependency', from: api, to: client, reason: 'client fixtures', blocked_step: 'Server contract tests' },
@@ -49,10 +58,13 @@ test('plan edits are atomic, dispatch respects the effective graph and failed ha
   await orchestrator.call('edit_plan', { ops: [{ op: 'remove_dependency', from: client, to: api }] });
   await orchestrator.reject('dispatch_work_package', { work_package_id: api }, 'unmet_work_package_dependencies');
 
-  const edit = (title: string) => ({ ops: [{ op: 'update_package', work_package_id: client, expected_revision: 1, patch: { title } }] });
-  await orchestrator.call('edit_plan', edit('Refined client scope'));
-  await orchestrator.reject('edit_plan', edit('Lost update'), 'revision_conflict');
-  expect(await orchestrator.readPackage(id, client)).toMatchObject({ revision: 2, title: 'Refined client scope' });
+  const edit = (patch: { title: string, goal?: string }) => ({ ops: [{ op: 'update_package', work_package_id: client, expected_revision: 1, patch }] });
+  expect(await orchestrator.reject('edit_plan', edit({ title: longTitle }), 'invalid_work_package'))
+    .toMatchObject(titleError(0, 'goal'));
+  const refinedGoal = `${secondary.goal} Keep whitespace.`;
+  await orchestrator.call('edit_plan', edit({ title: 'Refined client scope', goal: refinedGoal }));
+  await orchestrator.reject('edit_plan', edit({ title: 'Lost update' }), 'revision_conflict');
+  expect(await orchestrator.readPackage(id, client)).toMatchObject({ revision: 2, title: 'Refined client scope', goal: refinedGoal });
 
   const args = { work_package_id: client, review_mode: 'fast' };
   const failed = await orchestrator.call('dispatch_work_package', args);
@@ -84,7 +96,7 @@ test('plan edits are atomic, dispatch respects the effective graph and failed ha
   const correction = { op: 'update_request', title: 'Corrected request', description: 'Current outcome',
     constraints: { approved_scope: 'Require exact timestamps.', rule: 'Current constraint', password: 'private fixture value',
       refs: ['Decisions 1 and 6', 'Decisions 4, 7, and 5'] } };
-  await orchestrator.reject('edit_plan', { ops: [correction, ...edit('Lost update').ops] }, 'revision_conflict');
+  await orchestrator.reject('edit_plan', { ops: [correction, ...edit({ title: 'Lost update' }).ops] }, 'revision_conflict');
   expect(await readFile(recovered.assignment_file, 'utf8')).toBe(assignment);
 
   // Git detaches HEAD during conflict resolution. The same pointer must still work.

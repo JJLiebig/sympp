@@ -179,7 +179,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.WorkRequest do
       :archived_at,
       :archive_reason
     ])
-    |> Title.validate()
+    |> Title.validate(:description)
     |> validate_required([
       :id,
       :title,
