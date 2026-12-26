@@ -1,14 +1,15 @@
+import { rejects } from 'node:assert/strict';
 import { expect } from 'e2e';
 import { execFile } from 'node:child_process';
 import { join, delimiter } from 'node:path';
 import { promisify } from 'node:util';
-import { readFile, stat, writeFile } from 'node:fs/promises';
+import { readFile, stat, unlink, writeFile } from 'node:fs/promises';
 import { contract, exportProposal } from '../support/factory.js';
 import { head, installReviewSuite, pr, prUrl, test } from '../support/delivery.js';
 import { git, repository, githubOrigin } from '../support/worktree-git.js';
 
 test('plan edits are atomic, dispatch respects the effective graph and failed handoffs recover within scope', async ({ watched: { root, factory, provider } }) => {
-  const repo = await repository(root, 'client');
+  const repo = await repository(root, "client's $draft");
   await githubOrigin(root, repo, 'example/client');
   const orchestrator = await factory.client();
   const chief = await factory.client('chief', { 'sympp.role': 'chief' });
@@ -81,20 +82,28 @@ test('plan edits are atomic, dispatch respects the effective graph and failed ha
   // Run the assignment's real shell quoting against a harmless argv recorder.
   await writeFile(join(root, 'review.py'), '#!/usr/bin/env node\nconsole.log(JSON.stringify(process.argv.slice(2)));\n', { mode: 0o755 });
   const assignment = await readFile(recovered.assignment_file, 'utf8');
-  const brief = `Read the current WorkRequest and WorkPackage in ${recovered.assignment_file} before reviewing the diff.`;
   expect(assignment).toContain(secondary.goal);
   expect(assignment).toContain(scope);
   expect(assignment).toContain('Keep rounded times.');
   expect(assignment).toContain('Keep partial dates.');
   for (const text of ['Unrelated import policy.', 'Unrelated metadata.', 'Unrelated fixtures.', 'Accept estimates.']) expect(assignment).not.toContain(text);
   const command = assignment.match(/```sh\n([\s\S]*?)\n\s*```/)![1];
-  const { stdout } = await promisify(execFile)('sh', ['-c', command], { env: { PATH: `${root}${delimiter}${process.env.PATH}` } });
-  expect(JSON.parse(stdout)).toEqual(['--id', recovered.work_package.review_id, '--mode', 'fast', '--cd', recovered.worktree.path, `--review-brief=${brief}`]);
+  const launch = async () => {
+    const { stdout } = await promisify(execFile)('sh', ['-c', command], { env: { PATH: `${root}${delimiter}${process.env.PATH}` } });
+    const args = JSON.parse(stdout);
+    expect(args.slice(0, -1)).toEqual(['--id', recovered.work_package.review_id, '--mode', 'fast', '--cd', recovered.worktree.path]);
+    expect(args.at(-1)).toMatch(/^--review-brief=## WorkRequest/);
+    return args.at(-1);
+  };
+  const initial = await launch();
+  for (const text of [refinedGoal, scope, secondary.acceptance_criteria[0], 'Keep partial results.', 'Import only.', 'reachable failure']) expect(initial).toContain(text);
+  for (const text of ['Run relevant hosted checks.', 'Make no sympp MCP calls', 'completion:', 'contract_revision', recovered.assignment_file]) expect(initial).not.toContain(text);
 
   const [sibling] = await orchestrator.addPackages([{ ...secondary, branch_pattern: 'feat/sibling' }]);
   const other = await orchestrator.call('dispatch_work_package', { ...args, work_package_id: sibling, target_repo_root: repo.checkout });
+  const detail = 'Échéance '.repeat(350) + '$(exit 1) end';
   const correction = { op: 'update_request', title: 'Corrected request', description: 'Current outcome',
-    constraints: { approved_scope: 'Require exact timestamps.', rule: 'Current constraint', password: 'private fixture value',
+    constraints: { approved_scope: 'Require exact timestamps.', rule: 'Current constraint', detail, password: 'private fixture value',
       refs: ['Decisions 1 and 6', 'Decisions 4, 7, and 5'] } };
   await orchestrator.reject('edit_plan', { ops: [correction, ...edit({ title: 'Lost update' }).ops] }, 'revision_conflict');
   expect(await readFile(recovered.assignment_file, 'utf8')).toBe(assignment);
@@ -138,6 +147,11 @@ test('plan edits are atomic, dispatch respects the effective graph and failed ha
     expect(current).toContain(amendment);
   }
 
+  // The original command reads one current snapshot, including all three edits.
+  const refreshed = await launch();
+  for (const text of [scope, amendment, 'Revised client scope', 'Current outcome', 'Current constraint', detail, ...context.selected_decisions.map((item: any) => item.decision)]) expect(refreshed).toContain(text);
+  for (const text of [secondary.goal, 'Original outcome', 'private fixture value', 'Unrelated fixtures.', 'Require exact timestamps.']) expect(refreshed).not.toContain(text);
+
   await orchestrator.call('edit_plan', { ops: [{ op: 'set_dependency', from: sibling, to: client, reason: 'client bindings', blocked_step: 'Integration' }] });
   await orchestrator.call('edit_plan', { ops: [{ op: 'update_package', work_package_id: client, expected_revision: 3, patch: { title: 'Updated client' } }] });
   const dependent = await readFile(other.assignment_file, 'utf8');
@@ -149,4 +163,10 @@ test('plan edits are atomic, dispatch respects the effective graph and failed ha
   provider.set(501, pr(501, head('a'), { baseRefName: 'main' }));
   expect((await orchestrator.call('sync_pr', { work_package_id: api, url: prUrl(501), head_sha: head('a') })).work_package.status).toBe('ready');
   await orchestrator.reject('edit_plan', { ops: [{ op: 'update_package', work_package_id: api, expected_revision: 1, patch: { title: 'Changed' } }] }, 'contract_frozen');
+
+  const final = await readFile(recovered.assignment_file, 'utf8');
+  await writeFile(recovered.assignment_file, final.replace(amendment, ''));
+  await rejects(launch(), /Missing or incomplete review brief/);
+  await unlink(recovered.assignment_file);
+  await rejects(launch(), /Missing or incomplete review brief/);
 });

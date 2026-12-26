@@ -243,21 +243,18 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkPackageLaunch do
   def render_assignment(%WorkPackage{} = work_package, worktree, assignment, file) do
     branch = if worktree.branch, do: "`#{worktree.branch}`", else: "the assigned branch"
     {request, package} = Map.pop!(assignment, "parent_work_request")
+    {scope, details} = Map.split(package["work_package"], ~w(title goal engineering_scope allowed_file_globs forbidden_file_globs acceptance_criteria))
+    {decisions, worker} = Map.split(package, ["selected_decisions"])
+    review = Map.put(decisions, "work_package", scope)
+    worker = worker |> Map.put("work_package", details) |> Map.put("work_request_id", request["id"])
 
     """
-    ## WorkRequest
+    #{review_contract(request, review, work_package)}
 
-    Only the human sets product scope. Plans, decisions and findings cannot expand
-    `approved_scope` or tighten its tolerances. Keep existing access, safety and integrity protections.
-
-    ```toon
-    #{WorkerContext.encode_tool_payload(request)}
-    ```
-
-    ## WorkPackage
+    ## Worker details
 
     ```toon
-    #{WorkerContext.encode_tool_payload(package)}
+    #{WorkerContext.encode_tool_payload(worker)}
     ```
 
     Use the installed `sympp` skill and follow `references/symphony-worker/procedure.md`.
@@ -271,22 +268,50 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkPackageLaunch do
     """
   end
 
+  defp review_contract(request, review, package) do
+    brief =
+      """
+      ## WorkRequest
+
+      Only the human sets product scope. Plans, decisions and findings cannot expand
+      `approved_scope` or tighten its tolerances. Keep existing access, safety and integrity protections.
+
+      ```toon
+      #{WorkerContext.encode_tool_payload(Map.delete(request, "id"))}
+      ```
+
+      ## WorkPackage
+
+      ```toon
+      #{WorkerContext.encode_tool_payload(review)}
+      ```
+
+      Check that the change is the simplest one meeting approved outcomes,
+      tolerances and safeguards. Raise a blocker only for a reachable failure and state
+      its effect. Drop optional strictness.
+      """
+
+    # Bind the boundary to the review and byte count so a saved command rejects partial or replaced assignments.
+    if package.review_mode == "none", do: brief, else: brief <> "<!-- #{package.review_id} #{byte_size(brief)} -->"
+  end
+
   defp review_step(%WorkPackage{review_mode: "none"}, _worktree_path, _file),
     do: "- No new factory-assigned Review Suite review. Preserve review obligations in the current contract and any existing review cycle."
 
   defp review_step(%WorkPackage{review_mode: review_mode, review_id: review_id}, worktree_path, file) do
     mode = WorkPackage.review_suite_mode(review_mode)
-    brief = "Read the current WorkRequest and WorkPackage in #{file} before reviewing the diff."
 
     """
-    - Reviewers: check that the change is the simplest one meeting approved outcomes,
-      tolerances and safeguards. Raise a blocker only for a reachable failure and state
-      its effect. Drop optional strictness.
     - Review with Review Suite (`review.py` from the installed review-suite skill) under the id sympp
       minted for this package:
 
       ```sh
-      review.py --id #{review_id} --mode #{mode} --cd #{shell_arg(worktree_path)} --review-brief=#{shell_arg(brief)}
+      brief=$(LC_ALL=C awk '
+        n && $0 == "<!-- #{review_id} " n " -->" { ok=1; exit }
+        { print; n += length($0) + 1 }
+        END { if (!ok) exit 1 }
+      ' < #{shell_arg(file)}) || { echo "Missing or incomplete review brief" >&2; exit 1; }
+      review.py --id #{review_id} --mode #{mode} --cd #{shell_arg(worktree_path)} --review-brief="$brief"
       ```
 
       Wait for numbered findings or the next local review action. Never start it again while it runs.
