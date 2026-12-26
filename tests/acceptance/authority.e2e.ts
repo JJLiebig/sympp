@@ -197,10 +197,15 @@ test('package documents stay redacted and blocker history is attributed to the o
     [{ target: unknownRequest('no-step'), active: true, summary: 'Client API', blocked_step: '  ' }, 'missing_blocked_step'],
     [{ target: unknownRequest('not-boolean'), active: 'yes', summary: 'Invalid state' }, 'invalid_active'],
     [{ target: unknownRequest('forged'), active: true, summary: 'Cannot forge audit identity', blocked_step: 'Audit', id: 'caller-progress-id', created_at: '2000-01-01T00:00:00Z', actor_id: 'forged-worker' }, 'unexpected_argument'],
-  ] as const) await orchestrator.reject('set_blocker', own(args), reason);
+  ] as const) {
+    const { error } = await orchestrator.tool('set_blocker', own(args));
+    expect(error).toMatchObject({ code: -32602, message: 'Invalid params', data: { code: reason } });
+  }
   const declaration = own({ active: true, summary: 'Recorded blocker sk-synthetic-progress-token', blocked_step: 'Audit' });
   for (const args of [declaration, { ...declaration, target: { kind: 'work_request' } }]) {
     const { error } = await orchestrator.tool('set_blocker', args);
+    expect(error.message).toBe(`Invalid params: ${error.data.message}`);
+    expect(error.message).not.toContain('sk-synthetic-progress-token');
     expect(error).toMatchObject({ code: -32602, data: {
       code: 'invalid_blocker_target', next_action: 'fix_arguments',
       message: expect.stringMatching(/\btarget\b.*\bkind\b.*\bid\b.*clear.*active: false.*same target.*without a target.*blocker_id/),

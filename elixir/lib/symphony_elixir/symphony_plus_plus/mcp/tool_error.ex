@@ -1,8 +1,8 @@
 defmodule SymphonyElixir.SymphonyPlusPlus.MCP.ToolError do
   @moduledoc """
   The one shape of a tool error. The JSON-RPC error keeps its numeric code
-  and class message. Precondition failures also include the reason and next
-  step in the JSON-RPC message for clients that only display that field.
+  and class message. Precondition failures, invalid request views and invalid
+  blocker targets include recovery guidance for message-only clients.
   The error's `data` always carries:
 
   - `code`: the machine reason, such as `owned_by_other_terminal`;
@@ -19,11 +19,14 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.ToolError do
   """
 
   alias SymphonyElixir.SymphonyPlusPlus.Asks.Ask
+  alias SymphonyElixir.SymphonyPlusPlus.MCP.ToolCatalog
   alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.Lifecycle
   alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorkPackage
   alias SymphonyElixir.SymphonyPlusPlus.WorkRequests.Phase
   alias SymphonyElixir.SymphonyPlusPlus.WorkRequests.WorkRequest
 
+  @blocker_guidance "Pass target as an object with kind and id. To clear, use active: false with the same target. " <>
+                      "For holds without a target, use blocker_id instead."
   @replaced ["reason", "tool", "resource"]
   # Callers refused before they may read the ledger learn nothing about it;
   # neither do calls refused before authorization, which set `state` to nil.
@@ -41,19 +44,25 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.ToolError do
     target = if needs_target?(code, data), do: target(repo, tool, arguments)
 
     data =
-      data
-      |> Map.drop(@replaced)
-      |> Map.merge(%{
+      Map.merge(data, %{
         "code" => reason,
         "message" => data["message"] || message(reason, code, data),
         "state" => state || target_state(target),
         "next_action" => next_action || default_next_action(code, target)
       })
 
-    {:error, code, rpc_message(code, message, data), data}
+    {:error, code, rpc_message(code, message, data), Map.drop(data, @replaced)}
   end
 
   def contract(result, _tool, _arguments, _repo), do: result
+
+  defp rpc_message(-32_602, message, %{"tool" => "read_work_request", "code" => "invalid_view"}) do
+    "#{message}: choose a view from #{Enum.join(ToolCatalog.work_request_views(), ", ")}."
+  end
+
+  defp rpc_message(-32_602, message, %{"tool" => "set_blocker", "code" => "invalid_blocker_target"}) do
+    "#{message}: #{@blocker_guidance}"
+  end
 
   defp rpc_message(-32_009, message, %{"code" => "ending_not_allowed", "state" => state, "outcome" => outcome, "allowed_outcomes" => [_ | _] = allowed}) do
     "#{message}: package is #{state} and cannot close as #{outcome}; allowed outcomes: #{Enum.join(allowed, ", ")}"
@@ -124,10 +133,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.ToolError do
   defp message("unexpected_argument", _code, %{"arguments" => [_ | _] = names}), do: "Unknown arguments: #{Enum.join(names, ", ")}."
   defp message("invalid_field", _code, %{"field" => field}), do: "#{field} has an invalid value."
 
-  defp message("invalid_blocker_target", -32_602, %{"tool" => "set_blocker"}),
-    do:
-      "Pass target as an object with kind and id. To clear, use active: false with the same target. " <>
-        "For holds without a target, use blocker_id instead."
+  defp message("invalid_blocker_target", -32_602, %{"tool" => "set_blocker"}), do: @blocker_guidance
 
   defp message("missing_" <> field, -32_602, _data), do: "#{field} is required."
   defp message("invalid_" <> field, -32_602, _data), do: "#{field} has an invalid value."

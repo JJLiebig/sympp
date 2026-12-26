@@ -150,11 +150,16 @@ test('overview distinguishes gated steps from independent work after dispatch', 
 
   const catalog = await owner.rpc('tools/list');
   const reader = catalog.result.tools.find((tool: any) => tool.name === 'read_work_request');
-  const refusal = await owner.reject('read_work_request', { work_request_id: request, view: 'packages' }, 'invalid_view');
-  expect(refusal.next_action).toBe('fix_arguments');
-  expect(refusal.validation_errors).toEqual([
-    { field: 'view', reason: 'invalid_value', allowed_values: reader.inputSchema.properties.view.enum },
-  ]);
+  const views = reader.inputSchema.properties.view.enum;
+  const { error } = await owner.tool('read_work_request', { work_request_id: request, view: 'packages' });
+  expect(error).toMatchObject({
+    code: -32602,
+    message: `Invalid params: choose a view from ${views.join(', ')}.`,
+    data: {
+      code: 'invalid_view', next_action: 'fix_arguments',
+      validation_errors: [{ field: 'view', reason: 'invalid_value', allowed_values: views }],
+    },
+  });
 
   const overview = async () => (await read(owner, request, 'overview')).payload;
   const before = await overview();
