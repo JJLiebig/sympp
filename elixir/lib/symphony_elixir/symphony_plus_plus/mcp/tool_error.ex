@@ -125,7 +125,9 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.ToolError do
   defp message("invalid_field", _code, %{"field" => field}), do: "#{field} has an invalid value."
 
   defp message("invalid_blocker_target", -32_602, %{"tool" => "set_blocker"}),
-    do: "Pass target as an object with kind and id, or clear an existing blocker with active: false and its blocker_id."
+    do:
+      "Pass target as an object with kind and id. To clear, use active: false with the same target. " <>
+        "For holds without a target, use blocker_id instead."
 
   defp message("missing_" <> field, -32_602, _data), do: "#{field} is required."
   defp message("invalid_" <> field, -32_602, _data), do: "#{field} has an invalid value."

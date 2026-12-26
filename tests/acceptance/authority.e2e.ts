@@ -203,7 +203,7 @@ test('package documents stay redacted and blocker history is attributed to the o
     const { error } = await orchestrator.tool('set_blocker', args);
     expect(error).toMatchObject({ code: -32602, data: {
       code: 'invalid_blocker_target', next_action: 'fix_arguments',
-      message: expect.stringMatching(/\btarget\b.*\bkind\b.*\bid\b.*clear.*active: false.*blocker_id/),
+      message: expect.stringMatching(/\btarget\b.*\bkind\b.*\bid\b.*clear.*active: false.*same target.*without a target.*blocker_id/),
     } });
   }
   expect((await orchestrator.inspect(`/api/v1/sympp/operator/work-packages/${wp}`)).progress).toEqual(progressBefore);
