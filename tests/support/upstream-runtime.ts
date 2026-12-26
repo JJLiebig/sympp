@@ -1,7 +1,7 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { once } from 'node:events';
 import { createWriteStream } from 'node:fs';
-import { cp, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { cp, mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import { expect, test as base } from 'e2e';
@@ -45,7 +45,13 @@ export class UpstreamRuntime {
     };
     for (const [section, values] of Object.entries(patch)) Object.assign(config[section], values);
     // JSON is a YAML subset. This avoids a new fixture dependency.
-    await writeFile(this.workflow, `---\n${JSON.stringify(config)}\n---\n${prompt}\n`);
+    await this.writeWorkflow(`---\n${JSON.stringify(config)}\n---\n${prompt}\n`);
+  }
+  async writeWorkflow(content: string) {
+    // An empty file during reload would select the default polling interval.
+    const pending = `${this.workflow}.tmp`;
+    await writeFile(pending, content);
+    await rename(pending, this.workflow);
   }
   async start(args?: string[]) {
     this.generation++;
