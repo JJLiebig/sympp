@@ -55,7 +55,8 @@ test('plan edits are atomic, dispatch respects the effective graph and failed ha
     { op: 'set_dependency', from: api, to: client, reason: 'client fixtures', blocked_step: 'Server contract tests' },
     { op: 'set_dependency', from: client, to: api, reason: 'the API schema', blocked_step: 'Client generation' },
   ] });
-  await orchestrator.reject('dispatch_work_package', { work_package_id: client }, 'execution_graph_cycle');
+  expect(await orchestrator.reject('dispatch_work_package', { work_package_id: client }, 'execution_graph_cycle'))
+    .toMatchObject({ cycles: [[client, api].sort()], next_action: expect.stringContaining('edit_plan with remove_dependency') });
   await orchestrator.call('edit_plan', { ops: [{ op: 'remove_dependency', from: client, to: api }] });
   await orchestrator.reject('dispatch_work_package', { work_package_id: api }, 'unmet_work_package_dependencies');
 
