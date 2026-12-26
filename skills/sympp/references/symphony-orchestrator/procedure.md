@@ -255,10 +255,11 @@ if an unmet requirement needs an independently deliverable slice or a different
 approach. Create one successor in the same WorkRequest. In its goal, explain
 what changes and why, cite the saved commit and preserve review history as
 described under Close. Carry over any prerequisites it still needs.
+Existing dependents follow the successor automatically. Check each blocked
+step first. Use `set_dependency` for any input another package must deliver.
 Use `close_work_package` on the original with `outcome: "superseded"`,
-`successor_work_package_id` and `rationale`. Existing dependents follow that
-link automatically. Dispatch the successor with the original review depth and
-CI requirements.
+`successor_work_package_id` and `rationale`. Dispatch the successor with
+the original review depth and CI requirements.
 
 Settle technical questions yourself. Take material design changes outside the
 contract or authority conflicts to the chief before approving work.

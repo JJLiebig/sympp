@@ -597,6 +597,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkRequestRead do
   defp recovery("split_or_redesign"),
     do:
       "Stop revising this PR. Commit and push outstanding work before cleanup. Create one successor in the same WorkRequest only for an independent split or a different approach. " <>
+        "Dependents follow it automatically. Add dependencies for any inputs it omits. " <>
         "Use close_work_package on the original with outcome superseded, successor_work_package_id and rationale. Preserve review history, depth and CI requirements."
 
   defp recovery(action) when action in ["resolve_review_convergence", "approve_review", "resolve_review_deadlock", "restart_mode"],
