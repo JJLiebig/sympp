@@ -148,6 +148,14 @@ test('overview distinguishes gated steps from independent work after dispatch', 
   provider.set(803, pr(803, head('c')));
   await sync(owner, client, 803, head('c'));
 
+  const catalog = await owner.rpc('tools/list');
+  const reader = catalog.result.tools.find((tool: any) => tool.name === 'read_work_request');
+  const refusal = await owner.reject('read_work_request', { work_request_id: request, view: 'packages' }, 'invalid_view');
+  expect(refusal.next_action).toBe('fix_arguments');
+  expect(refusal.validation_errors).toEqual([
+    { field: 'view', reason: 'invalid_value', allowed_values: reader.inputSchema.properties.view.enum },
+  ]);
+
   const overview = async () => (await read(owner, request, 'overview')).payload;
   const before = await overview();
   expect(before.next_cursor).toBeUndefined();

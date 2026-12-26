@@ -69,7 +69,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorWorkRequestTools do
   defp call_tool("read_work_request", config, terminal, arguments, opts) do
     case WorkRequestRead.call(config, arguments, terminal, opts) do
       {:ok, result} -> {:ok, result}
-      {:tool_error, reason} -> {:error, -32_602, "Invalid params", %{"tool" => "read_work_request", "reason" => reason}}
+      {:tool_error, reason} -> invalid_params_error("read_work_request", reason)
       {:error, :not_found} -> not_found_error("read_work_request")
       {:error, reason} -> orchestrator_error(reason, "read_work_request")
     end
