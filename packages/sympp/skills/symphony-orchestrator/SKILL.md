@@ -234,8 +234,7 @@ closes it and review advances when ready. Reopen only on new evidence.
 Keep the same work on its original package, branch, worktree and review.
 Use `sync_pr` there for a replacement PR. Use linked recovery when needed.
 At the fast-mode cap, follow the emitted Action within repository rules.
-Start a fresh review only for an independently deliverable slice or a redesign.
-For a redesign, name what changes and why.
+Routine fixes and mode changes never reset the review allowance.
 
 Before CONTINUE, a split or replacement work, judge the base branch without
 the PR. Which approved outcome or safeguard is missing? If none, stop.
@@ -253,8 +252,20 @@ At `decide_review`, ask the chief whether to drop, shrink, replace or keep
 the PR. Explain what keeps going wrong and recommend the smallest way to
 deliver the approved outcome. Only the chief can allow one final correction.
 If approved, quote the reason safely and pass the exact receipt to `review.py --id <receipt.review> --convergence-decision exception --reason "<receipt.reason>"`.
-If still blocked, stop revising this PR. Split or redesign only for an unmet
-requirement. Neither approval changes scope. Keep all review and CI gates.
+Neither approval changes scope. Keep all review and CI gates.
+
+At `split_or_redesign`, stop revising this PR. Commit and push outstanding work
+before closing the package triggers worktree cleanup. Start a fresh review only
+if an unmet requirement needs an independently deliverable slice or a different
+approach. Create one successor in the same WorkRequest. In its goal, explain
+what changes and why, cite the saved commit and preserve review history as
+described under Close. Carry over any prerequisites it still needs.
+Existing dependents follow the successor automatically. Check each blocked
+step first. Use `set_dependency` for any input another package must deliver.
+Use `close_work_package` on the original with `outcome: "superseded"`,
+`successor_work_package_id` and `rationale`. Dispatch the successor with
+the original review depth and CI requirements.
+
 Settle technical questions yourself. Take material design changes outside the
 contract or authority conflicts to the chief before approving work.
 

@@ -251,6 +251,10 @@ test('a review continuation belongs to the owner and only a chief can grant a fi
   await factory.tick('sweep');
   expect((await row(owner, request, wp)).review_signal.next_action).toBe('split_or_redesign');
   expect(await overview()).toMatchObject({ next_action: 'split_or_redesign', next_actor: owner.address });
+  const handoff = (await owner.board(request)).recovery.split_or_redesign;
+  expect(handoff).toContain('Commit and push outstanding work');
+  expect(handoff).toContain('same WorkRequest');
+  expect(handoff).toContain('successor_work_package_id');
   await linked({ ...passed, convergence: { ...used, decisions: [first, { ...last, reason: 'Another fix' }] } });
   expect((await sync(owner, wp, 117, head('c'))).work_package.status).toBe('dispatched');
   await linked({ ...passed, convergence: used });
