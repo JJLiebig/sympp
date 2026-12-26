@@ -352,7 +352,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Observer do
 
     watched =
       Enum.map(watched, fn item ->
-        result = Map.get(github, item.package.id, {:error, :not_watched})
+        result = package_result(item, Map.get(github, item.package.id, {:error, :not_watched}))
         fresh? = match?({:ok, %{}}, result) and usable?(item.package, item.attached, elem(result, 1))
         Map.merge(item, %{github: result, github_failure: github_failure(result, read_at), fresh?: fresh?, pr: current_pr(item, result, item.observation && item.observation.pr, opts)})
       end)
@@ -479,6 +479,18 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Observer do
 
     {packages, results}
   end
+
+  # A reused branch can still resolve to a previous package's merge.
+  defp package_result(%{attached: nil, package: %{dispatched_at: %DateTime{} = dispatched}}, {:ok, %{"merged" => true, "merged_at" => at}} = result) when is_binary(at) do
+    with {:ok, merged, _offset} <- DateTime.from_iso8601(at),
+         :lt <- DateTime.compare(merged, dispatched) do
+      {:ok, nil}
+    else
+      _ -> result
+    end
+  end
+
+  defp package_result(_item, result), do: result
 
   defp github_failure({:error, {:rate_limited, until_ms}}, at) do
     %{"category" => "rate_limited", "failed_at" => at, "retry_after" => DateTime.from_unix!(until_ms, :millisecond) |> DateTime.to_iso8601()}
