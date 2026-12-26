@@ -504,6 +504,31 @@ test('attached PRs cannot create blocker cycles, including a PR discovered after
   expect((await row(orchestrator, request, late)).blockers).toMatchObject([{ state: 'impossible', next_action: 'replan' }]);
 });
 
+test('the watcher ignores an old merge on a reused branch until a new PR lands between sweeps', async ({ watched: { factory, provider } }) => {
+  const owner = await factory.client();
+  const request = await owner.request('Reuse a delivery branch');
+  const branch = 'feature/delivery-902';
+  const [wp, next] = await owner.addPackages([contract('Second change', { branch_pattern: branch }), contract('Verify')]);
+  await owner.call('edit_plan', { ops: [{ op: 'set_dependency', from: next, to: wp, blocked_step: 'Verify', reason: 'Needs second change' }] });
+  provider.set(902, pr(902, head('a'), { state: 'MERGED', mergedAt: '2025-01-01T00:00:00Z', mergeCommit: { oid: head('b') } }));
+  await owner.call('dispatch_work_package', { work_package_id: wp });
+  provider.terminal({ address: 't7', name: wp, state: 'live', status: 'done', labels: { 'sympp.role': 'worker', 'sympp.work_package_id': wp } });
+  await factory.tick('terminals');
+  await factory.tick('sweep');
+  await factory.tick('terminals');
+  expect(provider.terminals.get('t7')?.state).toBe('live');
+  expect(await row(owner, request, wp)).toMatchObject({ status: 'dispatched', delivery: null });
+  await owner.reject('dispatch_work_package', { work_package_id: next }, 'unmet_work_package_dependencies');
+
+  provider.replies.delete(902);
+  provider.set(903, pr(903, head('c'), { headRefName: branch, state: 'MERGED', mergedAt: new Date().toISOString(), mergeCommit: { oid: head('d') } }));
+  await factory.tick('sweep');
+  await factory.tick('terminals');
+  expect(provider.terminals.get('t7')?.state).toBe('finished');
+  expect((await row(owner, request, wp)).delivery).toMatchObject({ outcome: 'pr_merged', merge_commit_sha: head('d') });
+  await owner.call('dispatch_work_package', { work_package_id: next });
+});
+
 test('the watcher carries a dispatched package through ready to a recorded merge with no orchestrator call, and a restart replays nothing', async ({ watched: { factory, provider, restart } }) => {
   let orchestrator = await factory.client();
   const request = await orchestrator.request('Watched delivery');
@@ -637,7 +662,7 @@ test('the watcher unqualifies a retargeted, closed or elsewhere-merged PR and wa
   // Reopened and synced by the orchestrator, it is watched again.
   provider.set(921, pr(921, head('b')));
   expect((await orchestrator.call('sync_pr', { work_package_id: closing, url: prUrl(921) })).work_package.status).toBe('ready');
-  provider.set(921, pr(921, head('b'), { state: 'MERGED', mergedAt: new Date().toISOString(), mergeCommit: { oid: head('f') } }));
+  provider.set(921, pr(921, head('b'), { state: 'MERGED', mergedAt: '2025-01-01T00:00:00Z', mergeCommit: { oid: head('f') } }));
   await factory.tick('sweep');
   expect(((await row(orchestrator, request, closing)).delivery?.outcome ?? null)).toBe('pr_merged');
 });
