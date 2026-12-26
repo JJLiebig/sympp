@@ -1,4 +1,18 @@
 # Extends the owning installed-runtime journey with connected bridges and real releases.
+function Get-StableRuntimeManifest {
+  # The publisher briefly removes this asset during gh release upload --clobber.
+  for ($attempt = 1; ; $attempt++) {
+    try {
+      $manifest = Invoke-RestMethod 'https://github.com/JJLiebig/sympp/releases/download/sympp-runtime-stable/sympp-runtime-artifacts-stable.json'
+      if (-not $manifest.launcher_contract.mcp_contract_fingerprint) { throw 'Stable manifest lacks an MCP contract fingerprint.' }
+      return $manifest
+    } catch [Microsoft.PowerShell.Commands.HttpResponseException] {
+      if ($_.Exception.Response.StatusCode -ne 404 -or $attempt -ge 3) { throw }
+      Start-Sleep -Seconds 2
+    }
+  }
+}
+
 function Get-CheckoutInstallerEntry {
   $installer = Join-Path $repoRoot 'scripts/install-sympp-checkout-runtime.ps1'
   if ($HostedProcessCreation) {

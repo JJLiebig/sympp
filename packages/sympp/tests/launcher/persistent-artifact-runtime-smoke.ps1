@@ -301,7 +301,8 @@ try {
     $candidateManifest = Get-Content -LiteralPath $ArtifactManifest -Raw | ConvertFrom-Json
     $candidateManifest.artifact.file = Join-Path (Split-Path -Parent $ArtifactManifest) $candidateManifest.artifact.file
     $candidateManifest.artifact.relative_path = $candidateManifest.artifact.file
-    $published = Invoke-RestMethod 'https://github.com/JJLiebig/sympp/releases/download/sympp-runtime-stable/sympp-runtime-artifacts-stable.json'
+    & (Join-Path $PSScriptRoot 'stable-manifest-tests.ps1')
+    $published = Get-StableRuntimeManifest
     $publishedCompatible = $published.launcher_contract.mcp_contract_fingerprint -eq $install.contract_fingerprint
     $manifest = if ($publishedCompatible) { $published } else { $candidateManifest }
     if (-not $publishedCompatible) {
