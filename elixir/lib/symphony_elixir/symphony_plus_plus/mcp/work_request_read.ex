@@ -30,7 +30,10 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkRequestRead do
   @package_row_fields ~w(id work_request_id sequence title group status contract_revision inserted_at updated_at dispatched_at owner_id review_mode)a
   @delivery_fields ~w(work_request_id work_package_id outcome legacy_status successor_work_package_id recorded_at pr_merged_at)a
 
-  @type result :: {:ok, map()} | {:error, term()} | {:tool_error, String.t()}
+  @type result ::
+          {:ok, map()}
+          | {:error, term()}
+          | {:tool_error, String.t() | {:invalid_enum, String.t(), [String.t()]}}
   @spec call(Config.t(), map(), Terminal.t() | nil, keyword()) :: result()
   def call(%Config{repo: repo} = config, arguments, terminal, opts) do
     with {:ok, view} <- view(arguments),
@@ -110,7 +113,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.WorkRequestRead do
   defp view(arguments) do
     case Map.get(arguments, "view", "overview") do
       view when view in @views -> {:ok, view}
-      _other -> {:tool_error, "invalid_view"}
+      _other -> {:tool_error, {:invalid_enum, "view", @views}}
     end
   end
 
