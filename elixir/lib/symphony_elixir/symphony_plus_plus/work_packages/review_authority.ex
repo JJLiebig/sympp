@@ -164,8 +164,10 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewAuthority do
       else: fields
   end
 
+  @typep review_conflict :: {:error, {:review_in_progress, String.t() | nil, String.t() | nil}}
+
   @doc "A different mode or review host must not start a fresh allowance."
-  @spec replay(module(), WorkPackage.t(), String.t(), String.t() | nil) :: :ok | {:error, :review_in_progress}
+  @spec replay(module(), WorkPackage.t(), String.t(), String.t() | nil) :: :ok | review_conflict()
   def replay(_repo, %WorkPackage{status: "ended"}, _mode, _machine), do: :ok
   def replay(_repo, %WorkPackage{review_id: nil}, _mode, _machine), do: :ok
   def replay(_repo, %WorkPackage{review_mode: mode, launch_machine: machine}, mode, machine), do: :ok
@@ -174,18 +176,18 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewAuthority do
     if unused?(Qualification.read_review(repo, package)) do
       :ok
     else
-      {:error, :review_in_progress}
+      {:error, {:review_in_progress, package.review_mode, package.launch_machine}}
     end
   end
 
   @doc "Check the reviewed dispatch again inside the ledger write."
-  @spec require_current(module(), WorkPackage.t(), WorkPackage.t(), keyword()) :: :ok | {:error, :review_in_progress}
+  @spec require_current(module(), WorkPackage.t(), WorkPackage.t(), keyword()) :: :ok | review_conflict()
   def require_current(repo, package, checked, opts) do
     replacing = package.review_mode != opts[:review_mode] or package.launch_machine != opts[:launch_machine]
     same = package.review_id == checked.review_id and package.launch_machine == checked.launch_machine
 
     if replacing and (not same or approvals(repo, package.id) != []) do
-      {:error, :review_in_progress}
+      {:error, {:review_in_progress, package.review_mode, package.launch_machine}}
     else
       :ok
     end

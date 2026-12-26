@@ -186,7 +186,13 @@ test('a review continuation belongs to the owner and only a chief can grant a fi
   const review = await installReviewSuite(factory.home);
   const initial = { continue_used: false, exception_used: false, accepted_findings_heads: 2 };
   await review.answer({ review: id, branch, status: 'awaiting_reply', convergence: initial });
-  await owner.reject('dispatch_work_package', { ...args, review_mode: 'deep' }, 'review_in_progress');
+  const conflict = await owner.reject('dispatch_work_package', { ...args, review_mode: 'deep', machine: 'other' }, 'review_in_progress');
+  expect(conflict).toMatchObject({
+    review_mode: 'normal', machine: launch.worktree.machine,
+    next_action: expect.stringContaining(`dispatch_work_package with review_mode "normal" and machine "${launch.worktree.machine}"`),
+  });
+  expect(await owner.call('dispatch_work_package', { ...args, review_mode: conflict.review_mode, machine: conflict.machine }))
+    .toMatchObject({ replay: true, work_package: { review_id: id } });
   await review.cycles({ [id]: { review: id, branch, convergence: initial, superseded_by: { review: 'rvw_missing0001' } } });
   await owner.reject('dispatch_work_package', { ...args, review_mode: 'none' }, 'review_in_progress');
   provider.set(117, pr(117, head('c')));

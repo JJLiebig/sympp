@@ -234,12 +234,15 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorWorkRequestTools do
   defp launch_next_action(false),
     do: "Run launch_line. If the harness asks to trust the folder, approve it, then send the task if first_message.sent is false."
 
-  defp dispatch_work_package_error(:review_in_progress) do
+  defp dispatch_work_package_error({:review_in_progress, mode, machine}) do
     {:error, -32_009, "Keep the current review",
      %{
        "tool" => "dispatch_work_package",
        "reason" => "review_in_progress",
-       "next_action" => "Reuse the current review mode and machine. Check the live review and resolve any pause before upgrading with --restart-mode."
+       "review_mode" => mode,
+       "machine" => machine,
+       "next_action" =>
+         "Replay dispatch_work_package with review_mode #{inspect(mode)} and machine #{inspect(machine)}. For an upgrade, resolve any pause and use --restart-mode on the current review."
      }}
   end
 
@@ -253,7 +256,8 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorWorkRequestTools do
      %{
        "tool" => "dispatch_work_package",
        "reason" => "execution_graph_cycle",
-       "cycles" => cycles
+       "cycles" => cycles,
+       "next_action" => "Use edit_plan with remove_dependency to break each cycle before dispatching again. Use `from` for the waiting package and `to` for its prerequisite."
      }}
   end
 
