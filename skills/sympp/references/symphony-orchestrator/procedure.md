@@ -81,6 +81,11 @@ require a stop. Read the full decision when a summary leaves any of this out.
 Cite applicable decisions by stable ID or explicit number (such as `Decisions 4–5`)
 in acceptance so the assignment and review include their rationale and scope.
 
+When a split could blur ownership, add one short sentence to acceptance saying
+what a user or caller can rely on even if the next package never ships. Name
+the owner of adjacent behaviour only if confirmed. This package still owns
+any regressions it introduces.
+
 Replace superseded instructions in `validation_steps` and keep all checks still
 required. Record results in the PR or a linked test report.
 
