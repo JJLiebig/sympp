@@ -198,8 +198,16 @@ test('package documents stay redacted and blocker history is attributed to the o
     [{ target: unknownRequest('not-boolean'), active: 'yes', summary: 'Invalid state' }, 'invalid_active'],
     [{ target: unknownRequest('forged'), active: true, summary: 'Cannot forge audit identity', blocked_step: 'Audit', id: 'caller-progress-id', created_at: '2000-01-01T00:00:00Z', actor_id: 'forged-worker' }, 'unexpected_argument'],
   ] as const) await orchestrator.reject('set_blocker', own(args), reason);
+  const declaration = own({ active: true, summary: 'Recorded blocker sk-synthetic-progress-token', blocked_step: 'Audit' });
+  for (const args of [declaration, { ...declaration, target: { kind: 'work_request' } }]) {
+    const { error } = await orchestrator.tool('set_blocker', args);
+    expect(error).toMatchObject({ code: -32602, data: {
+      code: 'invalid_blocker_target', next_action: 'fix_arguments',
+      message: expect.stringMatching(/\btarget\b.*\bkind\b.*\bid\b.*clear.*active: false.*blocker_id/),
+    } });
+  }
   expect((await orchestrator.inspect(`/api/v1/sympp/operator/work-packages/${wp}`)).progress).toEqual(progressBefore);
-  const redacted = await orchestrator.tool('set_blocker', own({ target: unknownRequest('redacted'), active: true, summary: 'Recorded blocker sk-synthetic-progress-token', blocked_step: 'Audit' }));
+  const redacted = await orchestrator.tool('set_blocker', { ...declaration, target: unknownRequest('redacted') });
   expect(redacted.result.structuredContent.blocker.summary).toContain('[REDACTED]');
   const history = (await orchestrator.inspect(`/api/v1/sympp/operator/work-packages/${wp}`)).progress;
   const audit = history.find((entry: any) => entry.summary === redacted.result.structuredContent.blocker.summary);
@@ -214,6 +222,8 @@ test('package documents stay redacted and blocker history is attributed to the o
     for (const secret of ['sk-synthetic-progress-token', ...reviewValues]) expect(text).not.toContain(secret);
   }
   expect(redacted.result.content[0].text).not.toContain('sk-synthetic-progress-token');
+  const cleared = await orchestrator.call('set_blocker', own({ active: false, blocker_id: redacted.result.structuredContent.blocker.id, summary: 'Audit complete' }));
+  expect(cleared.blocker.active).toBe(false);
   // Another terminal cannot change this request's blockers.
   const peer = await factory.client();
   await peer.reject('set_blocker', own({ target: unknownRequest('foreign'), active: true, summary: 'Refused', blocked_step: 'Audit' }), 'owned_by_other_terminal');

@@ -123,6 +123,10 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.ToolError do
   defp message("ci_failing", _code, _data), do: "CI is failing on this head; ci_override never skips failing checks."
   defp message("unexpected_argument", _code, %{"arguments" => [_ | _] = names}), do: "Unknown arguments: #{Enum.join(names, ", ")}."
   defp message("invalid_field", _code, %{"field" => field}), do: "#{field} has an invalid value."
+
+  defp message("invalid_blocker_target", -32_602, %{"tool" => "set_blocker"}),
+    do: "Pass target as an object with kind and id, or clear an existing blocker with active: false and its blocker_id."
+
   defp message("missing_" <> field, -32_602, _data), do: "#{field} is required."
   defp message("invalid_" <> field, -32_602, _data), do: "#{field} has an invalid value."
   defp message(_reason, code, _data), do: class_message(code)
