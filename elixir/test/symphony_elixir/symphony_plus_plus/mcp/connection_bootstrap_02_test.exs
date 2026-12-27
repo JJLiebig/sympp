@@ -24,8 +24,19 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.ConnectionBootstrap02Test do
       |> put_in(ops ++ ["items", "oneOf", Access.all(), "description"], "New variant help")
       |> update_in(ops ++ ["items", "oneOf"], &Enum.reverse/1)
 
-    reordered = [revised | Enum.reverse(List.delete(tools, edit))]
+    sync = Enum.find(tools, &(&1["name"] == "sync_pr"))
+    number = ["inputSchema", "properties", "number", "anyOf"]
+
+    revised_sync =
+      sync
+      |> put_in(number ++ [Access.at(0), "description"], "New number help")
+      |> update_in(number, &Enum.reverse/1)
+
+    reordered = [revised, revised_sync | Enum.reverse(tools -- [edit, sync])]
     assert Health.mcp_contract_fingerprint(reordered) == Health.mcp_contract_identity()["fingerprint"]
+
+    stricter = put_in(sync, number ++ [Access.filter(&(&1["type"] == "integer")), "minimum"], 2)
+    refute Health.mcp_contract_fingerprint([stricter]) == Health.mcp_contract_fingerprint([sync])
   end
 
   test "the description input, its constraints and tool access affect compatibility" do

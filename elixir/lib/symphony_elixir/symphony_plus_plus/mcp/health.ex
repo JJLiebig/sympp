@@ -166,7 +166,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.Health do
     |> Map.new(fn
       {"properties", fields} -> {"properties", Map.new(fields, fn {name, field} -> {name, schema_contract(field)} end)}
       {"items", items} -> {"items", schema_contract(items)}
-      {"oneOf", choices} -> {"oneOf", choices |> Enum.map(&schema_contract/1) |> Enum.sort()}
+      {key, choices} when key in ["oneOf", "anyOf"] -> {key, choices |> Enum.map(&schema_contract/1) |> Enum.sort()}
       {key, values} when key in ["required", "enum", "type"] and is_list(values) -> {key, Enum.sort(values)}
       entry -> entry
     end)
