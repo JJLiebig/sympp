@@ -145,7 +145,9 @@ runtime, dashboard, and GitHub delivery workflow alongside that behavior.
 [`mcp_contract.json`](../elixir/priv/symphony_plus_plus/mcp_contract.json) exports
 the artifact fingerprint and complete tool-name sets for non-Elixir release
 smoke tests. A runtime test keeps those names aligned with `ToolCatalog`; the
-artifact does not duplicate schemas.
+artifact does not duplicate schemas. The fingerprint covers protocol, inputs,
+constraints, access and ownership. Tool and schema help can change without
+changing compatibility. Start a fresh session to see updated help.
 
 Every chief, orchestrator or card terminal is served the same tools, one schema
 each; worker terminals get none. A refused tool call's `error.data` carries

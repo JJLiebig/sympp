@@ -125,7 +125,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.Health do
     case :persistent_term.get(@mcp_contract_identity_key, :unset) do
       :unset ->
         identity = %{
-          "fingerprint" => mcp_contract_fingerprint(mcp_contract_material()),
+          "fingerprint" => mcp_contract_fingerprint(ToolCatalog.tool_specs()),
           "schema_version" => @mcp_contract_schema_version
         }
 
@@ -137,20 +137,39 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.Health do
     end
   end
 
-  defp mcp_contract_material do
+  defp mcp_contract_material(tools) do
     %{
       "capabilities" => %{
         "resources" => %{},
         "tools" => %{}
       },
-      "health_result_fields" => @mcp_contract_health_fields,
+      "health_result_fields" => Enum.sort(@mcp_contract_health_fields),
       "client_lease_protocol" => 2,
       "protocol_version" => @protocol_version,
       "resources" => resource_contract_material(),
       "schema_version" => @mcp_contract_schema_version,
-      "tools" => ToolCatalog.tool_specs(),
-      "owner_gated_tools" => Enum.filter(ToolCatalog.tools(), &ToolCatalog.owner_gated_call?(&1, %{}))
+      "tools" => tools |> Enum.map(&tool_contract/1) |> Enum.sort_by(& &1["name"]),
+      "owner_gated_tools" => ToolCatalog.tools() |> Enum.filter(&ToolCatalog.owner_gated_call?(&1, %{})) |> Enum.sort()
     }
+  end
+
+  defp tool_contract(tool) do
+    tool
+    |> Map.delete("description")
+    |> Map.update!("inputSchema", &schema_contract/1)
+  end
+
+  # Only strip help on schema nodes. A property named description is an input.
+  defp schema_contract(schema) do
+    schema
+    |> Map.delete("description")
+    |> Map.new(fn
+      {"properties", fields} -> {"properties", Map.new(fields, fn {name, field} -> {name, schema_contract(field)} end)}
+      {"items", items} -> {"items", schema_contract(items)}
+      {key, choices} when key in ["oneOf", "anyOf"] -> {key, choices |> Enum.map(&schema_contract/1) |> Enum.sort()}
+      {key, values} when key in ["required", "enum", "type"] and is_list(values) -> {key, Enum.sort(values)}
+      entry -> entry
+    end)
   end
 
   defp resource_contract_material do
@@ -171,7 +190,10 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.Health do
     }
   end
 
-  defp mcp_contract_fingerprint(material) do
+  @spec mcp_contract_fingerprint([ToolCatalog.tool_spec()]) :: String.t()
+  def mcp_contract_fingerprint(tools) do
+    material = mcp_contract_material(tools)
+
     :sha256
     |> :crypto.hash(:erlang.term_to_binary(canonical_contract_term(material)))
     |> Base.encode16(case: :lower)
@@ -619,7 +641,6 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.Health do
     [
       %{
         "uri" => @version_resource,
-        "name" => "sympp version",
         "mimeType" => "application/json"
       }
     ]
