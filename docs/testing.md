@@ -75,8 +75,9 @@ registration from `config.toml` in a terminal of a test-only `hc` that serves
 it, and checks that the worker terminal's server lists no tools. The task
 launcher journey uses the same `hc` and a test-only Codex config API. These
 qualify sympp's use of the host, Herdr and Git protocols, not live Codex, Herdr
-or a tailnet factory. Linux runs in native acceptance; macOS is a best-effort job
-in its own non-blocking `macos-best-effort` workflow.
+or a tailnet factory. Linux runs in native acceptance. The optional
+`macos-best-effort` workflow runs on pushes to `main` and manual dispatches
+only. Docs-only pushes skip the macOS installed client job.
 
 Keep precise lower-level checks for ownership races and herdr-core liveness,
 along with stored authority and transaction qualifications. A repository-backed
