@@ -11,7 +11,7 @@ dependencies and use the full contract and applicable
 decisions for the outcome, constraints and required proof, even when the summary
 omits them. If essential context is missing, ask your parent before proceeding
 with the affected work. Respect the assigned worktree, paths and stop conditions.
-If a PR grows past about 300 added backend lines or 1,000 added UI lines, excluding tests, generated files, lockfiles and snapshots, ask your parent once whether to split before going on.
+If a PR grows past about 300 added backend lines or 1,000 added UI lines, excluding tests, generated files, lockfiles and snapshots, ask your parent whether to split before going on. Ask again if the counted lines grow materially beyond the size your parent approved.
 Branch from the base and target it; never merge or cherry-pick another unmerged
 branch. Once handed off, leave the branch alone unless your parent asks.
 
