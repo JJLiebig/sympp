@@ -1,7 +1,6 @@
 name: macOS best effort
 
 on:
-  pull_request:
   workflow_dispatch:
   push:
     branches:
@@ -14,15 +13,13 @@ jobs:
     outputs:
       runtime: ${{ steps.paths.outputs.runtime }}
     steps:
-      - name: Checkout candidate and PR history
+      - name: Check out full history
         uses: actions/checkout@9f698171ed81b15d1823a05fc7211befd50c8ae0 # v6.0.3
         with:
           fetch-depth: 0
       - name: Select runtime qualification
         id: paths
         env:
-          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           PUSH_BEFORE_SHA: ${{ github.event.before }}
         run: node scripts/ci/windows-paths.mjs
 
@@ -38,7 +35,7 @@ jobs:
       E2E_TELEMETRY_DISABLED: '1'
       DO_NOT_TRACK: '1'
     steps:
-      - name: Checkout candidate combined tree
+      - name: Check out candidate
         uses: actions/checkout@9f698171ed81b15d1823a05fc7211befd50c8ae0 # v6.0.3
       - name: Set up candidate toolchain
         uses: jdx/mise-action@dba19683ed58901619b14f395a24841710cb4925 # v4.1.0
