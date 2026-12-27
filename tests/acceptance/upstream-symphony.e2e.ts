@@ -112,7 +112,7 @@ test('upstream reload keeps the last valid workflow and applies new prompts with
   p.issues = [issue('RELOAD-1')];
   await u.start();
   await u.worker('RELOAD-1');
-  await writeFile(u.workflow, '---\ntracker: [\n---\nBroken workflow\n');
+  await u.writeWorkflow('---\ntracker: [\n---\nBroken workflow\n');
   await expect.poll(() => u.runtimeLog()).toContain('keeping last known good configuration');
   p.issues[0].state.name = 'Review';
   p.issues.push(issue('RELOAD-2'));
