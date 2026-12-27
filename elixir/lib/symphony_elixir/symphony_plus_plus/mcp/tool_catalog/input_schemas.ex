@@ -258,7 +258,8 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.ToolCatalog.InputSchemas do
         "ops" => %{
           "type" => "array",
           "minItems" => 1,
-          "description" => "Ops apply in order. A failure rolls back the batch and reports the op index. Package references use IDs or keys from earlier add_package ops.",
+          "description" =>
+            "Ops run in order. Failure rolls back the batch and reports the op index. Use package IDs or earlier add_package keys. For add_package and update_package, limit titles to 40 characters after trimming. Put details in goal.",
           "items" => %{
             "oneOf" => [
               update_request_op_schema(),
