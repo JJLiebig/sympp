@@ -1,0 +1,108 @@
+namespace sympp.worktree;
+
+priv fn live_head(path: str) -> (str, str) needs { sympp.Runtime } {
+    if path.is_empty() || !exists("${path}/.git") { return ("","") }
+    let status = read_git(path, ["status","--porcelain=v2","--branch","--untracked-files=no"])
+    let branch = ""
+    let sha = ""
+    for line in status.lines() {
+        if line.starts_with("# branch.head ") { branch = line[14..].clone() }
+        if line.starts_with("# branch.oid ") { sha = line[13..].clone() }
+    }
+    if branch == "(detached)" || !sympp.domain.regex_match(r"\A[0-9a-fA-F]{40,64}\z", sha) { return ("","") }
+    (branch, std.text.ascii_lower_str(sha))
+}
+
+pub fn live_branch(path: str) -> str needs { sympp.Runtime } fails { sympp.Error } {
+    let (branch, _) = live_head(path)
+    branch
+}
+
+priv fn template(pattern: str) -> Vec<Vec<str>> needs { sympp.domain.Pcre } {
+    sympp.domain.regex_scan(r"\{\{\s*([a-zA-Z0-9_]+)\s*\}\}", pattern)
+}
+
+priv fn replacement(pkg: std.json.Value, field: str) -> (str, str) {
+    let id = sympp.text(pkg,"id")
+    let known = field == "phase_id" || field == "parent_id" || field == "owner_id"
+    let literal = if known { sympp.text(pkg, field).trim() } else if field == "work_package_id" || field == "id" { id.clone() } else { "" }
+    let value = if literal.is_empty() { id.clone() } else { literal.clone() }
+    let input = if known { std.text.join([value, id.clone()],"\0") } else { id.clone() }
+    (literal, compact(input))
+}
+
+pub fn prepare_branch(pkg: std.json.Value) -> str needs { sympp.Runtime } fails { sympp.Error } {
+    let pattern = sympp.text(pkg,"branch_pattern").trim()
+    if pattern.is_empty() {
+        let id = sympp.text(pkg,"id")
+        if slug(id).is_empty() { fail sympp.err("invalid_work_package_id") }
+        return compact(id)
+    }
+    for part in template(pattern) {
+        let (_, segment) = replacement(pkg, part[1])
+        pattern = pattern.replace(part[0], segment)
+    }
+    pattern
+}
+
+priv fn quote_regex(value: str) -> str {
+    let body = value.replace(r"\E", r"\E\\E\Q")
+    "\\Q${body}\\E"
+}
+
+pub fn require_local_branch_pattern_scope(pkg: std.json.Value, branch: str, prepared: bool) needs { sympp.Runtime } fails { sympp.Error } {
+    let pattern = sympp.text(pkg,"branch_pattern").trim()
+    if pattern.is_empty() { return }
+    if pattern.contains("*") {
+        let reason = "unsupported_branch_pattern_wildcard"
+        let error = sympp.obj([("field", sympp.s("branch_pattern")), ("value", sympp.s(pattern)), ("reason", sympp.s(reason)), ("message", sympp.s(sympp.domain.branch_pattern_error(pattern)))])
+        fail sympp.detail(reason, sympp.obj([("validation_errors", sympp.arr([error]))]))
+    }
+    let parts = template(pattern)
+    if parts.is_empty() {
+        if branch == pattern { return }
+    } else if prepared {
+        let source = "^"
+        let cursor: u64 = 0
+        for part in parts {
+            let index = pattern.find_from(part[0], cursor) ?? pattern.len()
+            source.push(quote_regex(pattern[cursor..index].clone()))
+            let (literal, segment) = replacement(pkg, part[1])
+            if literal.is_empty() { source.push("[^/]+") }
+            else { source.push("(?:${quote_regex(literal)}|${segment})") }
+            cursor = index + part[0].len()
+        }
+        source.push(quote_regex(pattern[cursor..].clone()))
+        source.push(r"$")
+        if sympp.domain.regex_match(source, branch) { return }
+    }
+    fail sympp.err("branch_scope_mismatch")
+}
+
+pub fn require_local_branch_scope(pkg: std.json.Value, branch: str, path: str) needs { sympp.Runtime } fails { sympp.Error } {
+    let actual = live_branch(path)?
+    if !path.is_empty() && exists("${path}/.git") && (actual.is_empty() || actual != branch) { fail sympp.err("branch_scope_mismatch") }
+    require_local_branch_pattern_scope(pkg, branch, !actual.is_empty())?
+}
+
+pub fn prepared_branch(pkg: std.json.Value) -> str needs { sympp.Runtime } fails { sympp.Error } {
+    let path = sympp.text(pkg,"worktree_path")
+    let actual = live_branch(path)?
+    if actual.is_empty() {
+        if !path.is_empty() && exists("${path}/.git") { fail sympp.err("branch_scope_mismatch") }
+        fail sympp.err("missing_branch")
+    }
+    require_local_branch_pattern_scope(pkg, actual, true)?
+    actual
+}
+
+pub fn require_live_review_head(ctx: sympp.Context, pkg: std.json.Value, branch: str, head_sha: str) needs { sympp.Runtime } fails { sympp.Error } {
+    let path = sympp.text(pkg,"worktree_path")
+    if path.is_empty() { fail sympp.err("worktree_scope_required") }
+    let _ = target(ctx, pkg,"")?
+    require_local_branch_pattern_scope(pkg, branch, true)?
+    let (actual, sha) = live_head(path)
+    if actual.is_empty() { fail sympp.err("invalid_worktree_path") }
+    if actual != branch { fail sympp.err("worktree_branch_mismatch") }
+    if sha != std.text.ascii_lower_str(head_sha.trim()) { fail sympp.err("worktree_head_mismatch") }
+}

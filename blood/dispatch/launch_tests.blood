@@ -1,0 +1,122 @@
+namespace sympp.dispatch
+
+test "assignment binds the complete review scope in bytes before worker-only details" {
+    let data = sympp.parse(r#"{"parent_work_request":{"id":"wr1","approved_scope":"ßeta"},"work_package":{"goal":"change","validation_steps":["test"]},"selected_decisions":["keep"]}"#)
+    let pkg = sympp.parse(r#"{"review_mode":"normal","review_id":"rvw_12345678","worktree_path":"/tmp/a b","base_branch":"main"}"#)
+    let content = render(pkg, data, "branch", "/tmp/a b/.git/assignment")
+    let brief = content.split("<!--")[0].clone()
+    assert brief.starts_with("## WorkRequest\n")
+    assert brief.contains("ßeta") && brief.contains("keep")
+    assert !brief.contains("validation_steps")
+    assert content.contains("<!-- rvw_12345678 ${brief.len()} -->")
+    assert content.contains("review.py --id rvw_12345678 --mode base --cd '/tmp/a b' --review-brief=\"$$brief\"")
+    assert content.contains("n += length($$0) + 1")
+    assert content.contains("validation_steps")
+}
+
+test "launch quotes untrusted labels and paths as single arguments on remote routes" {
+    let target = sympp.parse(r#"{"machine":"node","name":"worker","cwd":"/a ' b","labels":{"sympp.role":"worker","sympp.work_package_id":"a; exit"}}"#)
+    let line = launch_line(target, "/a ' b/file", "claude", "local")
+    assert line == r"hc run --bg --on node --cwd '/a '\'' b' --name worker --label sympp.role=worker --label 'sympp.work_package_id=a; exit' -- claude 'Read /a '\'' b/file'"
+}
+
+test "refresh only replaces a regular assignment with a matching Git backlink" {
+    provide { std.sys.Host, sympp.db.Sqlite, std.tasks.PoolTasks, sympp.domain.Pcre } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.path()
+        let gitdir = dir.join("metadata")?
+        std.sys.Fs.make_dir_all(gitdir)?
+        let file = "$gitdir/sympp-assignment.md"
+        std.sys.write_text("$path/.git","gitdir: $gitdir")?
+        std.sys.write_text("$gitdir/gitdir","../.git\n")?
+        assert !existing(gitdir, file, path)
+        replace_file(file, "complete assignment")?
+        assert existing(gitdir, file, path)
+        std.sys.write_text("$gitdir/gitdir","$path/.git\n")?
+        assert existing(gitdir, file, path)
+        replace_file(file, "new assignment")?
+        assert std.sys.Fs.read_text(file)? == "new assignment"
+        std.sys.write_text("$gitdir/gitdir","$file\n")?
+        assert !existing(gitdir, file, path)
+    }
+}
+
+priv fn seed_ready(ctx: sympp.Context) needs { sympp.db.Sqlite } fails { sympp.Error } {
+    ctx.db.script("CREATE TABLE sympp_work_packages(id,work_request_id,status,review_mode,review_id,launch_machine,dispatched_at,updated_at); INSERT INTO sympp_work_packages VALUES('p','w','ready','fast','rvw_12345678','remote','original','previous')")?
+}
+
+test "ready replay keeps the review and dispatch timestamp until the mode changes" {
+    provide { std.sys.Host, sympp.db.Sqlite, std.tasks.PoolTasks, sympp.domain.Pcre } {
+        let ctx = sympp.Context { db: sympp.db.open(":memory:")? }
+        defer ctx.db.close()
+        seed_ready(ctx)?
+        let pkg = find(ctx, "w", "p")?
+        let (mode, machine) = options(pkg, "none", "local", true)?
+        assert update(ctx, pkg, mode, machine)?
+        let replay = find(ctx, "w", "p")?
+        assert sympp.text(replay, "status") == "dispatched"
+        assert sympp.text(replay, "dispatched_at") == "original"
+        assert same_review(pkg, replay)
+        assert update(ctx, replay, "normal", "local")?
+        let changed = find(ctx, "w", "p")?
+        assert sympp.text(changed, "review_id").starts_with("rvw_")
+        assert sympp.text(changed, "review_id") != sympp.text(pkg, "review_id")
+        assert update(ctx, changed, "none", "local")?
+        assert sympp.get(find(ctx, "w", "p")?, "review_id") == .Null
+    }
+}
+
+test "invalid dispatch mode returns choices before any ledger write" {
+    let raw = sympp.parse(r#"{"work_package_id":" wp1 ","work_request_id":"wr1","review_mode":"base"}"#)
+    let .Err(problem) = try validate(raw) else { assert false; return }
+    assert problem.code == "invalid_review_mode"
+    let errors = sympp.items(sympp.get(problem.data, "validation_errors"))
+    assert errors.len() == 1
+    assert sympp.get(errors[0],"allowed_values") == sympp.parse(r#"["fast","normal","deep","none"]"#)
+    sympp.put(mut raw, "review_mode", sympp.s(" normal "))
+    let args = validate(raw)?
+    assert sympp.text(args, "work_package_id") == "wp1"
+    assert sympp.text(args, "review_mode") == "normal"
+}
+
+test "failed assignment rename gives callers the filesystem cause without the path" {
+    provide { std.sys.Host, sympp.db.Sqlite, std.tasks.PoolTasks, sympp.domain.Pcre } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let file = dir.join("sympp-assignment.md")?
+        std.sys.Fs.make_dir_all(file)?
+        let .Err(problem) = try replace_file(file, "updated") else { assert false; return }
+        assert problem.code == "{:assignment_write_failed, :eisdir}"
+        assert std.sys.Fs.list(dir.path())?.len() == 1
+    }
+}
+
+test "a competing writer after dispatch returns a retryable audit failure receipt" {
+    provide { std.sys.Host, sympp.db.Sqlite, std.tasks.PoolTasks, sympp.domain.Pcre } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("ledger.db")?
+        let ctx = sympp.Context { db: sympp.db.open(path)? }
+        defer ctx.db.close()
+        seed_ready(ctx)?
+        ctx.db.script("PRAGMA busy_timeout=0; BEGIN IMMEDIATE")?
+        let replay = update(ctx, find(ctx, "w", "p")?, "none", "local")?
+        ctx.db.script("COMMIT")?
+        let pkg = find(ctx, "w", "p")?
+        assert sympp.text(pkg, "status") == "dispatched"
+        let writer = sympp.db.open(path)?
+        defer writer.close()
+        writer.script("BEGIN IMMEDIATE")?
+        defer sympp.rollback(writer)
+        let .Err(problem) = try record_audit(ctx, pkg, sympp.obj([])) else { assert false; return }
+        let receipt = sympp.obj([("replay", .Bool(replay)), ("work_package", pkg)])
+        let result = sympp.get(failed(receipt, problem, "none"), "receipt")
+        let error = sympp.get(result, "error")
+        assert sympp.text(error, "stage") == "worktree_progress"
+        assert sympp.text(error, "resource") == "dispatch_work_package"
+        assert sympp.text(error, "reason") == "ledger_unavailable"
+        assert sympp.get(result, "replay") == .Bool(true)
+        assert sympp.text(result, "next_action").contains("review_mode none")
+    }
+}

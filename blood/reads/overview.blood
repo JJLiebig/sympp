@@ -1,0 +1,122 @@
+namespace sympp.reads;
+
+priv fn package_action(rows: Vec<std.json.Value>, prerequisites: Set<str>, waiting_only: bool) -> (std.json.Value, std.json.Value) {
+    let fallback = if waiting_only || rows.is_empty() { (sympp.s("wait"), std.json.Value.Null) } else { activity(rows[0], "") }
+    for row in rows {
+        if waiting_only && !prerequisites.contains(sympp.text(row, "id")) { continue }
+        let (action, actor) = activity(row, "")
+        if action.is_null() || action == sympp.s("wait") { continue }
+        if action != sympp.s("deliver_prerequisites") { return (action, actor) }
+        fallback = (action, actor)
+    }
+    fallback
+}
+
+priv fn request_action(ctx: sympp.Context, phase: str, has_asks: bool, blockers: Vec<std.json.Value>, rows: Vec<std.json.Value>) -> (std.json.Value, std.json.Value) needs { sympp.Runtime } {
+    if phase == "archived" { return (sympp.s("restore"), sympp.s("operator")) }
+    if phase == "done" { return (sympp.s("done"), .Null) }
+    if phase == "unresolved" { return (sympp.s("complete_or_archive"), sympp.s("operator")) }
+    if has_asks { return (sympp.s("answer_ask"), sympp.s("operator")) }
+    let action = sympp.signals.blocker_action(blockers)
+    if action == "replan" || action == "reclassify" { return (sympp.s(action), sympp.s("orchestrator")) }
+    let ids: Set<str> = Set.new()
+    if action == "wait" {
+        for blocker in blockers {
+            let target = sympp.get(blocker, "target")
+            if sympp.text(blocker, "state") != "waiting" || sympp.text(target, "kind") != "work_package" { continue }
+            let waits = sympp.requests.waiting_for(ctx, sympp.text(target, "id")) ?? []
+            for wait in waits {
+                if sympp.get(wait, "ended_as").is_null() {
+                    let _ = ids.insert(sympp.text(wait, "work_package_id"))
+                }
+            }
+        }
+    } else if phase == "intake" {
+        return (sympp.s("edit_plan"), sympp.s("orchestrator"))
+    }
+    package_action(rows, ids, action == "wait")
+}
+
+priv fn report_preview(report: std.json.Value) -> std.json.Value needs { sympp.domain.Pcre } {
+    if report.is_null() { return .Null }
+    let result = sympp.obj([])
+    let fields: Vec<(str,str,u64)> = [("brief","text",320), ("eta","text",100), ("parking","reason",140)]
+    for field in fields {
+        let (name, prop, limit) = field
+        let entry = sympp.get(report, name)
+        if entry is .Object { keys, values } {
+            let section = sympp.obj([])
+            for i in 0..keys.len() {
+                if keys[i] == "targets" { continue }
+                if keys[i] == prop || keys[i] == "hold" {
+                    sympp.put(mut section, keys[i], preview(values[i], limit))
+                } else {
+                    sympp.put(mut section, keys[i], values[i].clone())
+                }
+            }
+            sympp.put(mut result, name, section)
+        }
+    }
+    result
+}
+
+priv fn overview_row(row: std.json.Value, phase: str) -> std.json.Value needs { sympp.domain.Pcre } {
+    let (action, actor) = activity(row, phase)
+    let signal = sympp.get(sympp.get(row, "operational_state"), "activity_signal")
+    let status = sympp.get(row, "raw_status")
+    let summary = sympp.get(row, "work_package")
+    let result = sympp.obj([
+        ("id", sympp.get(row, "id")),
+        ("title", preview(sympp.get(row, "title"), 70)),
+        ("status", status.clone()),
+        ("next_action", preview(action, 140)),
+    ])
+    if sympp.get(signal, "stage") != status { present(mut result, "stage", sympp.get(signal, "stage")) }
+    present(mut result, "pr_url", sympp.get(pull_request(summary), "url"))
+    if status != sympp.s("dispatched") { return result }
+    let count: u64 = 0
+    for blocker in sympp.items(sympp.get(summary, "blockers")) {
+        let target = sympp.get(sympp.get(blocker, "target"), "id")
+        if sympp.text(blocker, "state") != "waiting" || target.is_null() { continue }
+        let ids: Vec<std.json.Value> = if blocker.get_view("waiting_for").is_some() { sympp.items(sympp.get(blocker, "waiting_for")) } else { [target] }
+        if count == 0 && !ids.is_empty() {
+            present(mut result, "next_actor", actor)
+            sympp.put(mut result, "waiting_for", sympp.arr([ids[0].clone()]))
+            present(mut result, "waiting_reason", preview(sympp.get(blocker, "summary"), 120))
+            if sympp.get(blocker, "unknown").as_bool() ?? false { sympp.put(mut result, "unknown", .Bool(true)) }
+        }
+        count += ids.len()
+    }
+    if count > 1 { sympp.put(mut result, "more_prerequisites", sympp.n(count - 1)) }
+    result
+}
+
+priv fn overview(ctx: sympp.Context, request: std.json.Value, move payload: std.json.Value, phase: str, rows: Vec<std.json.Value>, blockers: Vec<std.json.Value>, cursor: str) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    let id = sympp.text(request, "id")
+    let asks = ctx.db.rows("SELECT id,question FROM sympp_asks WHERE work_request_id=? AND state='open' ORDER BY inserted_at DESC,id DESC", [sympp.s(id)])?
+    for ask in mut asks {
+        let question = preview(sympp.get(ask, "question"), 100)
+        sympp.put(mut ask, "question", question)
+    }
+    let decisions = ctx.db.rows("SELECT id,decision,flagged,review_state FROM sympp_work_request_decision_logs WHERE work_request_id=? ORDER BY flagged DESC,sequence DESC LIMIT 3", [sympp.s(id)])?
+    let total = ctx.db.one("SELECT COUNT(*) AS total FROM sympp_work_request_decision_logs WHERE work_request_id=?", [sympp.s(id)])?
+    let (action, actor) = request_action(ctx, phase, !asks.is_empty(), blockers, rows)
+    if actor == sympp.s("orchestrator") {
+        let owner = sympp.ownership.owner(ctx, id)?
+        if !owner.is_null() { actor = sympp.get(owner, "display_address") }
+    }
+    let summary = sympp.get(payload, "work_request")
+    sympp.put(mut summary, "title", preview(sympp.get(request, "title"), 100))
+    sympp.put(mut summary, "repo", preview(sympp.get(request, "repo"), 240))
+    sympp.put(mut summary, "next_action", preview(action, 140))
+    present(mut summary, "next_actor", actor)
+    present(mut summary, "operator_report", report_preview(sympp.requests.public_report(decoded(request, "report"))))
+    present(mut summary, "default_review_mode", sympp.get(request, "default_review_mode"))
+    sympp.put(mut payload, "work_request", summary)
+    sympp.put(mut payload, "work_packages", sympp.arr(rows.map { row => overview_row(row, phase) }))
+    sympp.put(mut payload, "blockers", blocker_rows(blockers, [], phase))
+    sympp.put(mut payload, "asks", sympp.arr(asks))
+    sympp.put(mut payload, "decisions", sympp.arr(decisions.map { row => headline(row) }))
+    sympp.put(mut payload, "older_decision_count", sympp.n((sympp.get(total, "total").as_u64() ?? 0) - decisions.len()))
+    row_page(payload, id, "overview", cursor, [["asks"], ["blockers"], ["work_packages"]])?
+}

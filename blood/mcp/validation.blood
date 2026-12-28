@@ -1,0 +1,58 @@
+namespace sympp.mcp
+
+// Like ToolArguments, validate required fields here. Domain handlers validate
+// optional parameters because several tools distinguish null, blank and absent.
+pub fn validate(name: str, args: std.json.Value) -> std.json.Value fails { sympp.Error } {
+    if !args.is_object() { fail sympp.err("invalid_tool_arguments") }
+    let schema = sympp.get(spec(name), "inputSchema")
+    if schema.is_null() { fail sympp.err("method_not_found") }
+    let props = sympp.get(schema, "properties")
+    let allow_extra = sympp.get(schema, "additionalProperties") == .Bool(true)
+    let unknown: Vec<std.json.Value> = []
+    let filtered = sympp.obj([])
+    for key in fields(args) {
+        if name == "record_decision" && key == "source_type" { continue }
+        if props.get_view(key).is_some() {
+            sympp.put(mut filtered, key, sympp.get(args, key))
+        } else if !allow_extra {
+            unknown.push(sympp.s(key))
+        }
+    }
+    if !unknown.is_empty() {
+        fail sympp.detail("unexpected_argument", sympp.obj([("arguments", sympp.arr(move unknown))]))
+    }
+    for entry in sympp.items(sympp.get(schema, "required")) {
+        let key = entry.as_str() ?? ""
+        let value = sympp.get(filtered, key)
+        let rule = sympp.get(props, key)
+        if value.is_null() { fail sympp.err("missing_$key") }
+        let valid = match sympp.text(rule, "type") {
+            "string" => {
+                if value.is_str() && sympp.domain.trim(value.as_str() ?? "").is_empty() { fail sympp.err("missing_$key") }
+                value.is_str()
+            }
+            "integer" => {
+                let .Some(number) = value.as_i64() else { fail sympp.err("invalid_$key") }
+                number >= (sympp.get(rule, "minimum").as_i64() ?? std.i64.MIN)
+            }
+            "boolean" => value.is_bool()
+            "object" => value.is_object()
+            "array" => {
+                if !value.is_array() { fail sympp.err("invalid_$key") }
+                if value.len() == 0 && (sympp.get(rule, "minItems").as_u64() ?? 0) > 0 {
+                    fail sympp.err("missing_$key")
+                }
+                let strings = sympp.text(sympp.get(rule, "items"), "type") == "string"
+                for item in sympp.items(value) {
+                    if strings {
+                        if sympp.domain.trim(item.as_str() ?? "").is_empty() { fail sympp.err("invalid_$key") }
+                    } else if !item.is_object() { fail sympp.err("invalid_$key") }
+                }
+                true
+            }
+            _ => false
+        }
+        if !valid { fail sympp.err("invalid_$key") }
+    }
+    filtered
+}

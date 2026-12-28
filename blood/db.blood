@@ -3,6 +3,7 @@ namespace sympp.db
 // SQLite handles and borrowed C pointers are machine words on Linux x86_64.
 // Copy result buffers before the next step or finalize invalidates them.
 pub shareable extern service Sqlite {
+    fn config(option: i32, ...enabled: i32) -> i32 = "sqlite3_config"
     fn connect(path: std.ffi.CStr, mut db: u64, flags: i32, vfs: u64) -> i32 = "sqlite3_open_v2"
     fn close(db: u64) -> i32 = "sqlite3_close_v2"
     fn message(db: u64) -> u64 = "sqlite3_errmsg"
@@ -76,6 +77,14 @@ priv fn connect(path: str, readonly: bool) -> Db needs { Sqlite } fails { sympp.
         db.script("PRAGMA busy_timeout=2000; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON; PRAGMA cache_size=-64000; PRAGMA temp_store=MEMORY;")?
     }
     db
+}
+
+/// Call once from main before any SQLite operation or task starts.
+/// Disabling SQLITE_CONFIG_MEMSTATUS removes contention between connections
+/// on allocation. SQLite heap limits and memory counters require this accounting,
+/// so revisit this choice before relying on either. False leaves SQLite unchanged.
+pub fn initialize() -> bool needs { Sqlite } {
+    Sqlite.config(9, 0) == 0
 }
 
 pub fn open(path: str) -> Db needs { Sqlite } fails { sympp.Error } {
