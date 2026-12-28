@@ -1,0 +1,88 @@
+namespace sympp.process;
+
+pub struct Output {
+    status: i64,
+    stdout: str,
+    stderr: str,
+}
+
+priv fn environment(overrides: Vec<(str, str)>) -> Option<Vec<str>> needs { std.sys.Env } fails { sympp.Error } {
+    if overrides.is_empty() { return .None }
+    let vars: Map<str, str> = Map.new()
+    for entry in std.sys.Env.vars_bytes() {
+        let key = entry.key.to_str() ?? fail sympp.err("process_failed")
+        let value = entry.value.to_str() ?? fail sympp.err("process_failed")
+        vars.insert(move key, move value)
+    }
+    for (key, value) in overrides {
+        if key.is_empty() || key.contains("=") { fail sympp.err("process_failed") }
+        vars.insert(key.clone(), value.clone())
+    }
+    let entries: Vec<str> = []
+    for key in vars.keys_view() {
+        let value = vars.get(key) ?? fail sympp.err("process_failed")
+        entries.push("$key=$value")
+    }
+    .Some(move entries)
+}
+
+priv fn io_failure(kind: std.sys.IoKind) -> sympp.Error {
+    if kind is .TimedOut { return sympp.err("process_timeout") }
+    sympp.err("process_failed")
+}
+
+priv fn command(program: str, args: Vec<str>, cwd: str, timeout_ms: u64) -> std.sys.Command fails { sympp.Error } {
+    if timeout_ms > std.u64.MAX / 1_000_000 {
+        fail sympp.err("process_timeout")
+    }
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.cwd = cwd.clone()
+    cmd.timeout_ns = timeout_ms * 1_000_000
+    cmd
+}
+
+priv fn exit_code(status: std.sys.Exit) -> i64 fails { sympp.Error } {
+    match status {
+        .Code(code) => code.to_i64(),
+        .Signal(number) => 128 + number.to_i64(),
+        .Unknown => fail sympp.err("process_failed"),
+    }
+}
+
+/// Run an argv directly. The piped child owns its process group and the same
+/// deadline covers stdin, draining both streams and waiting for termination.
+pub fn run(program: str, args: Vec<str>, cwd: str, env: Vec<(str, str)>, stdin: str, timeout_ms: u64) -> Output needs { std.sys.Process, std.sys.Env } fails { sympp.Error } {
+    let cmd = command(program, args, cwd, timeout_ms)?
+    cmd.env = environment(env)?
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch {
+        std.sys.IoError { kind, .. } => fail io_failure(kind)
+    }
+    child.write_all(stdin) catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.IoChild.abort(move child)
+            fail io_failure(kind)
+        }
+    }
+    let result = std.sys.IoChild.close(move child) catch {
+        std.sys.IoError { kind, .. } => fail io_failure(kind)
+    }
+    if result.timed_out { fail sympp.err("process_timeout") }
+    let status = exit_code(result.status)?
+    Output { status, stdout: result.stdout, stderr: result.stderr }
+}
+
+/// Enforce a byte limit per stream during capture, before decoding.
+pub fn run_limited(program: str, args: Vec<str>, cwd: str, timeout_ms: u64, limit: u64) -> Output needs { std.sys.Process } fails { sympp.Error } {
+    let cmd = command(program, args, cwd, timeout_ms)?
+    let result = std.sys.run_bytes(cmd, limit) catch {
+        std.sys.IoError { kind, .. } => fail io_failure(kind)
+    }
+    if result.timed_out { fail sympp.err("process_timeout") }
+    if result.truncated { fail sympp.err("process_truncated") }
+    Output {
+        status: exit_code(result.status)?,
+        stdout: std.text.from_utf8_lossy(result.stdout),
+        stderr: std.text.from_utf8_lossy(result.stderr),
+    }
+}
