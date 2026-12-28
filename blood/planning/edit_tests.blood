@@ -93,3 +93,47 @@ test "a secondary repository requires its own base and nested review credentials
         assert !e.data.encode().contains("private")
     }
 }
+
+test "legacy long titles do not block regrouping and nested progress follows caller rollback" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic, sympp.db.Sqlite } {
+        let ctx = ledger()?
+        defer ctx.db.close()
+        let pid = add_package(ctx, "request", package_op("legacy"))?
+        let previous = "Existing package title from before the limit was added"
+        let _ = ctx.db.exec("UPDATE sympp_work_packages SET title=?", [sympp.s(previous)])?
+        let row = ctx.db.one("SELECT * FROM sympp_work_packages", [])?
+        assert update_package(ctx, row, 1, sympp.parse(r#"{"group":"Moved"}"#))? == 2
+        let moved = ctx.db.one("SELECT * FROM sympp_work_packages", [])?
+        assert sympp.text(moved, "title") == previous
+        assert sympp.text(moved, "group") == "Moved"
+
+        ctx.db.script("BEGIN IMMEDIATE")?
+        let attrs = sympp.obj([("work_package_id", sympp.s(pid)), ("title", .Str("Task")), ("summary", .Str("Started"))])
+        let _ = append_plan_node(ctx, attrs)?
+        let _ = append_event(ctx, pid, attrs)?
+        ctx.db.script("ROLLBACK")?
+        assert ctx.db.one("SELECT * FROM sympp_plan_nodes", [])?.is_null()
+        assert ctx.db.one("SELECT * FROM sympp_progress_events", [])?.is_null()
+    }
+}
+
+test "progress reads archive and replay state only after acquiring the writer" {
+    provide { std.sys.Host, sympp.db.Sqlite } {
+        let temp = std.r#test.TempDir.with_prefix("plan-write")?
+        defer std.r#test.TempDir.close(move temp) ?? ()
+        let path = temp.join("ledger.sqlite")?
+        let first = sympp.db.open(path)?
+        defer first.close()
+        first.script("CREATE TABLE sympp_work_packages(status TEXT)")?
+        let second = sympp.db.open(path)?
+        defer second.close()
+        second.script("PRAGMA busy_timeout=0")?
+        first.script("SAVEPOINT planning_append")?
+        lock_append(first)?
+        let contender = try second.script("BEGIN IMMEDIATE")
+        let .Err(e) = contender else { assert false; return }
+        assert e.code == "database_busy"
+        cancel_append(first)
+        second.script("BEGIN IMMEDIATE; COMMIT")?
+    }
+}

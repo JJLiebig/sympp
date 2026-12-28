@@ -49,7 +49,9 @@ priv fn validated(contract: std.json.Value, changes: std.json.Value) -> std.json
         sympp.put(mut data, "base_branch", sympp.s(sympp.domain.base_branch(sympp.text(contract, "base_branch"))))
     }
     let errors: Vec<std.json.Value> = []
-    sympp.put(mut data, "title", title(sympp.get(contract, "title"), "goal", mut errors))
+    if changes.get_view("title").is_some() {
+        sympp.put(mut data, "title", title(sympp.get(contract, "title"), "goal", mut errors))
+    }
     sympp.put(mut data, "group", normalize_group(sympp.get(contract, "group"), mut errors))
     for field in ["id", "repo", "base_branch", "branch_pattern", "product_description", "engineering_scope", "worktree_path",
                   "worktree_target_repo_root", "worktree_cleanup_proof", "parent_id", "phase_id", "owner_id", "policy_template"] {

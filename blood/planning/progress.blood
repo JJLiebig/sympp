@@ -42,7 +42,27 @@ priv fn require_writable(ctx: sympp.Context, pid: str) needs { sympp.Runtime } f
     if !sympp.get(row, "archived_at").is_null() { fail sympp.err("work_request_archived") }
 }
 
+// SAVEPOINT works both standalone and inside dispatch or delivery. Acquire
+// SQLite's writer before looking up replay or archive state. The zero-row
+// update starts the write transaction without changing a row or firing triggers.
+priv fn lock_append(db: sympp.db.Db) needs { sympp.db.Sqlite } fails { sympp.Error } {
+    db.script("UPDATE sympp_work_packages SET status=status WHERE 0")?
+}
+
+priv fn cancel_append(db: sympp.db.Db) needs { sympp.db.Sqlite } {
+    db.script("ROLLBACK TO planning_append; RELEASE planning_append") ?? ()
+}
+
 pub fn append_plan_node(ctx: sympp.Context, attrs: std.json.Value) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    ctx.db.script("SAVEPOINT planning_append")?
+    errdefer cancel_append(ctx.db)
+    lock_append(ctx.db)?
+    let row = write_plan_node(ctx, attrs)?
+    ctx.db.script("RELEASE planning_append")?
+    row
+}
+
+priv fn write_plan_node(ctx: sympp.Context, attrs: std.json.Value) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
     let pid = required(attrs, "work_package_id")?
     require_writable(ctx, pid)?
     let data = attrs.clone()
@@ -92,6 +112,15 @@ priv fn author(ctx: sympp.Context, attrs: std.json.Value) -> Author {
 /// Internal callers pass audit attributes, never a raw tool argument object.
 /// Attributed replay precedes the archive check so old receipts stay readable.
 pub fn append_event(ctx: sympp.Context, pid: str, attrs: std.json.Value) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    ctx.db.script("SAVEPOINT planning_append")?
+    errdefer cancel_append(ctx.db)
+    lock_append(ctx.db)?
+    let row = write_event(ctx, pid, attrs)?
+    ctx.db.script("RELEASE planning_append")?
+    row
+}
+
+priv fn write_event(ctx: sympp.Context, pid: str, attrs: std.json.Value) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
     let actor = author(ctx, attrs)
     let direct = actor.scope == "direct"
     if direct { require_writable(ctx, pid)? }
