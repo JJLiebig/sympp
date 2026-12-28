@@ -1,0 +1,67 @@
+namespace sympp.domain;
+
+pub fn sha256(value: str) -> str {
+    return std.enc.hex_32(std.crypto.sha256(value))
+}
+
+pub fn sha256_url(value: str) -> str {
+    return std.enc.base64_str(std.crypto.sha256(value), .UrlNoPad)
+}
+
+pub fn base64url(value: str) -> str {
+    return std.enc.base64_str(value, .UrlNoPad)
+}
+
+pub fn base64url_decode(value: str) -> str {
+    let bytes = std.enc.base64_decode_vec(value, .UrlNoPad) ?? []
+    return std.text.from_utf8(bytes) ?? ""
+}
+
+pub fn trim(value: str) -> str {
+    let start: u64 = value.len()
+    let end: u64 = 0
+    let pos: u64 = 0
+    while pos < value.len() {
+        let c = std.text.decode_char(value, pos)
+        if !std.text.is_whitespace(c.c) {
+            if start == value.len() { start = pos }
+            end = pos + c.len
+        }
+        pos = pos + c.len
+    }
+    if end == 0 { return "" }
+    return value[start..end].clone()
+}
+
+pub fn base_branch(value: str) -> str {
+    let name = trim(value)
+    match name {
+        "refs/heads/main" | "origin/main" | "refs/remotes/origin/main" => "main",
+        _ => name,
+    }
+}
+
+pub fn equivalent_refs(value: str) -> Vec<str> {
+    let name = base_branch(value)
+    if name == "main" { return ["main", "refs/heads/main", "origin/main", "refs/remotes/origin/main"] }
+    return [name]
+}
+
+pub fn title_error(title: str, detail_field: str) -> str {
+    let n = std.text.grapheme_count(trim(title))
+    if n <= 40 { return "" }
+    return "Title is $n characters; keep it to 2–5 words (max 40) and put detail in the $detail_field."
+}
+
+pub fn branch_pattern_error(pattern: str) -> str {
+    if !pattern.contains("*") { return "" }
+    return "must be an exact branch or a {{placeholder}} template; '*' wildcards are not supported"
+}
+
+pub fn canonicalize_attrs(attrs: std.json.Value) -> std.json.Value {
+    let result = attrs.clone()
+    if sympp.get(attrs, "base_branch") is .Str(value) {
+        sympp.put(mut result, "base_branch", .Str(base_branch(value)))
+    }
+    return result
+}
