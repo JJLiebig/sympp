@@ -150,3 +150,32 @@ priv fn append_log(log_file: str, mut s: LogState, line: str) needs { std.sys.Fs
     std.sys.Fs.close_quiet(move fd)
     s.size += line.len()
 }
+
+priv fn service_log(path: str) -> std.sync.Shared<std.sync.Mutex<LogState>> needs { std.sys.Fs, std.sys.Clock } {
+    let sink = shared_log(path)
+    if path.is_empty() { return sink }
+    let line = log_line("info", "Starting sympp service")
+    std.sync.Shared.with_mutex(sink, { mut state => append_log(path, mut state, line) })
+    sink
+}
+
+/// Packaged servers share the upstream log format and rotation. Cockpits
+/// and watchers use only their console. Losing a console reader must not
+/// terminate the HTTP service with SIGPIPE.
+pub layer ServiceLog(path: str): std.sys.Stdio needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+    let sink: std.sync.Shared<std.sync.Mutex<LogState>> = service_log(path)
+    fn eprintln(s: str) {
+        if !path.is_empty() {
+            let line = log_line("warning", s)
+            std.sync.Shared.with_mutex(sink, { mut state => append_log(path, mut state, line) })
+        }
+        std.sys.Stdio.write_err_bytes_no_sigpipe("${scrub(s)}\n") ?? ()
+    }
+    fn is_tty(fd: i32) -> bool { std.sys.Stdio.is_tty(fd) }
+    fn read_in(mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { std.sys.Stdio.read_in(mut into)? }
+    fn read_in_max(mut into: std.bytes.Bytes, limit: u64) -> u64 fails { std.sys.IoError } { std.sys.Stdio.read_in_max(mut into, limit)? }
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } { std.sys.Stdio.write_out_no_sigpipe(bytes)? }
+    fn write_err_bytes(bytes: [u8]) fails { std.sys.IoError } { std.sys.Stdio.write_err_bytes_no_sigpipe(bytes)? }
+    fn write_out_no_sigpipe(bytes: [u8]) fails { std.sys.IoError } { std.sys.Stdio.write_out_no_sigpipe(bytes)? }
+    fn write_err_bytes_no_sigpipe(bytes: [u8]) fails { std.sys.IoError } { std.sys.Stdio.write_err_bytes_no_sigpipe(bytes)? }
+}

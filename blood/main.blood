@@ -9,11 +9,11 @@ pub fn main() -> u8 {
         provide { std.sys.Env.Snapshot, std.tasks.PoolTasks } {
             run(std.os.args()) catch {
                 sympp.tasks.Raise { message } => {
-                    std.sys.Stdio.eprintln("** (Mix) $message")
+                    std.sys.Stdio.write_err_bytes_no_sigpipe("** (Mix) $message\n") ?? ()
                     1
                 },
                 Error { code, .. } => {
-                    std.sys.Stdio.eprintln("sympp failed: $code")
+                    std.sys.Stdio.write_err_bytes_no_sigpipe("sympp failed: $code\n") ?? ()
                     1
                 },
             }
@@ -47,12 +47,12 @@ priv fn run(argv: Vec<str>) -> u8 needs { Runtime, std.os.Libc, std.sys.Tty, sym
             if stdio_options(args)? is .Some(opts) {
                 let root = ""
                 if opts.text("repo-root") is .Some(path) { root = sympp.tasks.expanded(path)? }
-                launch(Launch { database: opts.text("database"), root, http: false })?
+                return launch(Launch { database: opts.text("database"), root, http: false })?
             }
         },
         "sympp.cockpit" => {
             if sympp.tasks.cockpit(args)? is .Some(options) {
-                launch(Launch { database: options.database.clone(), port: options.port, cockpit: .Some(options) })?
+                return launch(Launch { database: options.database.clone(), port: options.port, cockpit: .Some(options) })?
             }
         },
         "start" => {
@@ -60,14 +60,14 @@ priv fn run(argv: Vec<str>) -> u8 needs { Runtime, std.os.Libc, std.sys.Tty, sym
             let port = packaged_port()?
             let database = packaged_database()
             let service: Option<sympp.tasks.Service> = if sympp.tasks.offline() { .None } else { sympp.tasks.service()? }
-            launch(Launch { database, port, service, packaged: true })?
+            return launch(Launch { database, port, service, packaged: true })?
         },
         "watcher" => {
             if !args.is_empty() { fail sympp.tasks.refuse(USAGE) }
             let database = std.sys.Env.var_non_empty("SYMPP_DATABASE") ?? fail sympp.tasks.refuse("SYMPP_DATABASE is required")
             if database.trim().is_empty() { fail sympp.tasks.refuse("SYMPP_DATABASE is required") }
             let github_api = std.sys.Env.var_non_empty("ACCEPTANCE_GITHUB") ?? fail sympp.tasks.refuse("ACCEPTANCE_GITHUB is required")
-            launch(Launch { database: .Some(database), github_api, packaged: true })?
+            return launch(Launch { database: .Some(database), github_api, packaged: true })?
         },
         "--help" | "-h" => sympp.tasks.info(USAGE),
         _ => fail sympp.tasks.refuse(USAGE),
@@ -108,13 +108,39 @@ priv fn migrated(database: str, shared: bool) -> sympp.db.Db needs { Runtime } f
     db
 }
 
-priv fn launch(opts: Launch) needs { Runtime, std.os.Libc } fails { Error, sympp.tasks.Raise } {
+priv fn launch(opts: Launch) -> u8 needs { Runtime, std.os.Libc } fails { Error, sympp.tasks.Raise } {
     let root = source_root()?
     let database = ledger_path(opts.database.clone() ?? "")?
     sympp.tasks.verify_snapshot(database)?
     if opts.cockpit is .Some(options) {
         sympp.tasks.cockpit_assets(options, std.path.join(root, "elixir"))?
     }
+    if !opts.http {
+        on_ledger(opts, root, database)?
+        return 0
+    }
+    let log_path = ""
+    if opts.packaged && opts.github_api.is_empty() {
+        let dir = std.path.join(sympp.tasks.expanded(env("SYMPP_LOGS_ROOT").trim())?, "log")
+        std.sys.Fs.make_dir_all(dir) catch { _ => fail sympp.tasks.refuse("Cannot create the packaged service log directory.") }
+        log_path = std.path.join(dir, "symphony.log")
+    }
+    provide { sympp.upstream.ServiceLog(log_path) } {
+        on_ledger(opts, root, database) catch {
+            sympp.tasks.Raise { message } => {
+                std.sys.Stdio.eprintln("** (Mix) $message")
+                return 1
+            },
+            Error { code, .. } => {
+                std.sys.Stdio.eprintln("sympp failed: $code")
+                return 1
+            },
+        }
+    }
+    0
+}
+
+priv fn on_ledger(opts: Launch, root: str, database: str) needs { Runtime, std.os.Libc } fails { Error, sympp.tasks.Raise } {
     // The signal watcher must be installed before migration spawns its
     // heartbeat thread. STDIO clients control lifetime through EOF instead.
     let core: Option<std.sync.Shared<sympp.transport.Core>> = if opts.http { .Some(sympp.transport.core()?) } else { .None }
@@ -127,7 +153,7 @@ priv fn launch(opts: Launch) needs { Runtime, std.os.Libc } fails { Error, sympp
     let db = migrated(database, opts.http)?
     defer db.close()
     let ctx = Context {
-        db: db.clone(), database, root: opts.root.clone(), home: env("HOME"),
+        db: db.clone(), database: database.clone(), root: opts.root.clone(), home: env("HOME"),
         offline: sympp.tasks.offline(), http: opts.http, packaged: opts.packaged, explicit_database: opts.database.is_some(),
         github_api: opts.github_api.clone(), version: "0.1.0", revision: source_revision(root),
         mode: if opts.http { "http" } else { "stdio" },
