@@ -4,7 +4,7 @@ defmodule SymphonyElixir.Codex.AppServer do
   """
 
   require Logger
-  alias SymphonyElixir.{Codex.DynamicTool, Config, PathSafety, Shell, SSH}
+  alias SymphonyElixir.{Codex.DynamicTool, Config, PathSafety, Shell, SSH, Workspace}
 
   @initialize_id 1
   @thread_start_id 2
@@ -215,11 +215,7 @@ defmodule SymphonyElixir.Codex.AppServer do
   end
 
   defp remote_launch_command(workspace) when is_binary(workspace) do
-    [
-      "cd #{shell_escape(workspace)}",
-      "exec #{Config.settings!().codex.command}"
-    ]
-    |> Enum.join(" && ")
+    Workspace.remote_enter_script(workspace) <> "\nexec #{Config.settings!().codex.command}"
   end
 
   defp port_metadata(port, worker_host) when is_port(port) do
@@ -1026,10 +1022,6 @@ defmodule SymphonyElixir.Codex.AppServer do
   end
 
   defp maybe_set_usage(metadata, _payload), do: metadata
-
-  defp shell_escape(value) when is_binary(value) do
-    "'" <> String.replace(value, "'", "'\"'\"'") <> "'"
-  end
 
   defp default_on_message(_message), do: :ok
 

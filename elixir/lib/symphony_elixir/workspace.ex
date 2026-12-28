@@ -64,7 +64,7 @@ defmodule SymphonyElixir.Workspace do
         "  mkdir -p \"$workspace\"",
         "  created=1",
         "fi",
-        "cd \"$workspace\"",
+        remote_enter_script(workspace),
         "printf '%s\\t%s\\t%s\\n' '#{@remote_workspace_marker}' \"$created\" \"$(pwd -P)\""
       ]
       |> Enum.reject(&(&1 == ""))
@@ -177,7 +177,7 @@ defmodule SymphonyElixir.Workspace do
         :ok
 
       command ->
-        run_hook(command, workspace, issue_context, "before_run", worker_host)
+        run_contained_hook(command, workspace, issue_context, "before_run", worker_host)
     end
   end
 
@@ -191,7 +191,7 @@ defmodule SymphonyElixir.Workspace do
         :ok
 
       command ->
-        run_hook(command, workspace, issue_context, "after_run", worker_host)
+        run_contained_hook(command, workspace, issue_context, "after_run", worker_host)
         |> ignore_hook_failure()
     end
   end
@@ -331,7 +331,7 @@ defmodule SymphonyElixir.Workspace do
           [
             remote_shell_assign("workspace", workspace),
             "if [ -d \"$workspace\" ]; then",
-            "  cd \"$workspace\"",
+            remote_enter_script(workspace),
             "  #{command}",
             "fi"
           ]
@@ -355,6 +355,24 @@ defmodule SymphonyElixir.Workspace do
         end
         |> ignore_hook_failure()
     end
+  end
+
+  # An earlier hook or the agent may have replaced the workspace directory since it was created.
+  # SSH hooks make this check on the remote host.
+  defp run_contained_hook(command, workspace, issue_context, hook_name, nil) do
+    case validate_workspace_path(workspace, nil) do
+      :ok ->
+        run_hook(command, workspace, issue_context, hook_name, nil)
+
+      {:error, reason} ->
+        Logger.warning("Workspace hook refused hook=#{hook_name} #{issue_log_context(issue_context)} workspace=#{workspace} worker_host=local error=#{inspect(reason)}")
+
+        {:error, reason}
+    end
+  end
+
+  defp run_contained_hook(command, workspace, issue_context, hook_name, worker_host) do
+    run_hook(command, workspace, issue_context, hook_name, worker_host)
   end
 
   defp ignore_hook_failure(:ok), do: :ok
@@ -391,7 +409,7 @@ defmodule SymphonyElixir.Workspace do
 
     Logger.info("Running workspace hook hook=#{hook_name} #{issue_log_context(issue_context)} workspace=#{workspace} worker_host=#{worker_host}")
 
-    case run_remote_command(worker_host, "cd #{shell_escape(workspace)} && #{command}", timeout_ms) do
+    case run_remote_command(worker_host, remote_enter_script(workspace) <> "\n" <> command, timeout_ms) do
       {:ok, cmd_result} ->
         handle_hook_command_result(cmd_result, workspace, issue_context, hook_name)
 
@@ -479,13 +497,32 @@ defmodule SymphonyElixir.Workspace do
     end
   end
 
+  @doc """
+  Shell lines that enter `workspace` on an SSH host, or exit with status 1 unless it resolves to a
+  directory below the configured workspace root.
+  """
+  @spec remote_enter_script(Path.t()) :: String.t()
+  def remote_enter_script(workspace) when is_binary(workspace) do
+    [
+      remote_shell_assign("symphony_root", Config.settings!().workspace.root),
+      remote_shell_assign("symphony_workspace", workspace),
+      "symphony_root=$(cd \"$symphony_root\" && pwd -P) || exit 1",
+      "cd \"$symphony_workspace\" || exit 1",
+      "case \"$(pwd -P)\" in",
+      "  \"${symphony_root%/}\"/?*) ;;",
+      "  *) echo 'workspace is outside its root' >&2; exit 1 ;;",
+      "esac"
+    ]
+    |> Enum.join("\n")
+  end
+
   defp remote_shell_assign(variable_name, raw_path)
        when is_binary(variable_name) and is_binary(raw_path) do
     [
       "#{variable_name}=#{shell_escape(raw_path)}",
       "case \"$#{variable_name}\" in",
       "  '~') #{variable_name}=\"$HOME\" ;;",
-      "  '~/'*) " <> variable_name <> "=\"$HOME/${" <> variable_name <> "#~/}\" ;;",
+      "  '~/'*) " <> variable_name <> "=\"$HOME/${" <> variable_name <> "#??}\" ;;",
       "esac"
     ]
     |> Enum.join("\n")
