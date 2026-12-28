@@ -318,18 +318,18 @@ priv fn prepare_remote(workspace: str, issue: IssueRef, host: str, run: u64, s: 
 /// Runs the before_remove hook if there is one; its failure never keeps a workspace.
 pub fn run_before_remove(workspace: str, host: str) needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs, Daemon } {
     let s = settings() catch { Fault { .. } => return () }
-    let command = match s.before_remove { .Some(c) => native_hook(c), .None => return () }
+    let command = match s.before_remove { .Some(c) => if host.is_empty() { native_hook(c) } else { c.clone() }, .None => return () }
     let who = IssueRef { id: .None, identifier: std.path.file_name(workspace) ?? "" }
     if host.is_empty() {
         if dir_at(workspace) { run_hook(command, workspace, who, "before_remove", "", 0) ?? () }
         return ()
     }
     let script = "${remote_assign("workspace", workspace)}\nif [ -d \"$$workspace\" ]; then\n  cd \"$$workspace\"\n  $command\nfi"
-    let ran = exec_remote(host, script, s.hook_timeout_ms, 0) catch { _ => return () }
+    let ran = exec_remote(host, script, s.hook_timeout_ms, 0) catch { Halt.Timeout | Halt.Stopped | Halt.Failed { .. } => return () }
     check_hook(ran, workspace, who, "before_remove") ?? ()
 }
 
-/// The shipped hook names a Mix task that this program carries itself; any other hook runs as written.
+/// The shipped hook names a Mix task that this program carries itself; any other hook, and any hook on an SSH host, runs as written.
 priv fn native_hook(command: str) -> str needs { std.sys.Process } {
     if command.trim() != "cd elixir && mise exec -- mix workspace.before_remove" { return command.clone() }
     let me = std.sys.Process.self_path() catch { std.sys.IoError { .. } => return command.clone() }
@@ -352,6 +352,6 @@ pub fn remove_workspaces(identifier: str, host: str) needs { std.sys.Process, st
     for h in hosts {
         let workspace = workspace_for(identifier, h, s) catch { Fault { .. } => continue }
         run_before_remove(workspace, h)
-        let _ = exec_remote(h, "${remote_assign("workspace", workspace)}\nrm -rf \"$$workspace\"", s.hook_timeout_ms, 0) catch { _ => continue }
+        let _ = exec_remote(h, "${remote_assign("workspace", workspace)}\nrm -rf \"$$workspace\"", s.hook_timeout_ms, 0) catch { Halt.Timeout | Halt.Stopped | Halt.Failed { .. } => continue }
     }
 }

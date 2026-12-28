@@ -8,6 +8,7 @@ pub enum Msg {
     Exit { run: u64, issue: str, failure: Option<str> }
     Snapshot { ticket: u64 }
     Refresh { ticket: u64 }
+    Listening { port: i64 }
     WebFailed { reason: str }
 }
 

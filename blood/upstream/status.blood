@@ -24,6 +24,7 @@ pub struct Entry {
 
 pub struct Retry { id: str, identifier: str, attempt: i64, due: u64, error: str, host: str, workspace: str }
 
+@derive(Copy)
 pub struct Totals { input: i64 = 0, output: i64 = 0, total: i64 = 0, seconds: i64 = 0 }
 
 /// `next_ms` is absent while a poll runs. `Retry.due` counts milliseconds from now here.
@@ -250,7 +251,7 @@ priv fn say_usage(v: std.json.Value) -> str {
 
 priv fn whole(v: std.json.Value) -> Option<i64> {
     if v.as_i64() is .Some(n) { return .Some(n) }
-    match v.as_str() { .Some(s) => { let n = s.trim().parse_i64() catch { _ => return .None }; .Some(n) }, .None => .None }
+    match v.as_str() { .Some(s) => { let n = s.trim().parse_i64() catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }; .Some(n) }, .None => .None }
 }
 
 /// Digits in groups of three.

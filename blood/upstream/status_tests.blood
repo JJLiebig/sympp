@@ -1,0 +1,6 @@
+namespace sympp.upstream
+
+test "terminal escapes and control bytes from Codex never reach the operator's terminal" {
+    let said = humanize("other_message", js("cmd: \u{1b}[31mRED\u{1b}[0m\0 after\nline"))
+    assert(said == "cmd: RED after line")
+}

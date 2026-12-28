@@ -228,7 +228,7 @@ pub fn provider_api(args: Vec<str>) -> u8 needs { sympp.Runtime } {
                 jobj([("status", js("ok"))])
             }
         } catch { Fault { text } => jobj([("status", js("error")), ("reason", js(text))]) }
-        std.sys.Stdio.write_out("${jobj([("provider_result", result)]).encode()}\n") catch { _ => return 1 }
+        std.sys.Stdio.write_out("${jobj([("provider_result", result)]).encode()}\n") catch { std.sys.IoError { .. } => return 1 }
         0
     }
 }

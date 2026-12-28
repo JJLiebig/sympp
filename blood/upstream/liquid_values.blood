@@ -233,7 +233,68 @@ priv fn escape_html(s: str) -> str {
 }
 
 /// `args` follow the filter's input; a wrong count reports the filter as undefined.
-pub fn lq_filter(name: str, v: Lq, args: Vec<Lq>, named: Vec<(str, Lq)>) -> Filtered {
+/// How many values each filter takes, the filtered one included. The last is the number an error names.
+priv fn filter_takes(name: str) -> Vec<u64> {
+    let one = " abs capitalize ceil upcase downcase first floor last lstrip reverse rstrip size sort sort_natural strip uniq strip_newlines newline_to_br strip_html url_encode url_decode escape escape_once base64_encode base64_decode base64_url_safe_encode base64_url_safe_decode "
+    let two = " append at_least at_most date divided_by concat split map minus modulo plus prepend remove remove_first remove_last times "
+    let key = " $name "
+    if one.contains(key) { return [1] }
+    if two.contains(key) { return [2] }
+    if " compact join round sum ".contains(key) { return [1, 2] }
+    if " replace replace_first where ".contains(key) { return [2, 3] }
+    if " replace_last slice ".contains(key) { return [3] }
+    if " default truncate truncatewords ".contains(key) { return [1, 2, 3] }
+    []
+}
+
+/// Deletes from every `open` to the `close` after it.
+priv fn drop_spans(s: str, open: str, close: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    loop {
+        let from = s.find_from(open, at) catch { std.NotFound {} => break }
+        let to = s.find_from(close, from + open.len()) catch { std.NotFound {} => break }
+        out.push(cut(s, at, from))
+        at = to + close.len()
+    }
+    out.push(cut(s, at, s.len()))
+    out
+}
+
+/// Escapes HTML, leaving entities that are already there.
+priv fn escape_once(s: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) != 38 {
+            let next = i + 1
+            while next < s.len() && s.byte(next) != 38 { next += 1 }
+            out.push(escape_html(cut(s, i, next)))
+            i = next
+            continue
+        }
+        let n = i + 1
+        let number = n < s.len() && s.byte(n) == 35
+        if number { n += 1 }
+        let from = n
+        while n < s.len() && (if number { std.text.is_ascii_digit(s.byte(n)) } else { std.text.is_ascii_alpha(s.byte(n)) }) { n += 1 }
+        let entity = n > from && n < s.len() && s.byte(n) == 59
+        out.push(if entity { "&" } else { "&amp;" })
+        i += 1
+    }
+    out
+}
+
+priv fn from_base64(s: str, alphabet: std.enc.Base64, name: str) -> Filtered {
+    let raw = std.enc.base64_decode_vec(std.bytes.of_str(s).view_of(), alphabet) catch { std.Malformed { .. } => return .Failed("invalid base64 provided to $name") }
+    words(std.text.from_utf8_lossy(raw))
+}
+
+pub fn lq_filter(name: str, v: Lq, args: Vec<Lq>, named: Vec<(str, Lq)>, now_us: i64) -> Filtered {
+    let takes = filter_takes(name)
+    let given = args.len() + 1 + (if named.is_empty() { 0 } else { 1 })
+    if !takes.is_empty() && !takes.contains(given) { return .Failed("wrong number of arguments (given $given, expected ${takes[0]})") }
+    if name == "date" { return .Done(lq_date(v, args[0], now_us)) }
     let n = args.len()
     let j = lq_json(v)
     let a0: Lq = if n > 0 { args[0].clone() } else { .J(std.json.Value.Null) }
@@ -250,6 +311,17 @@ pub fn lq_filter(name: str, v: Lq, args: Vec<Lq>, named: Vec<(str, Lq)>) -> Filt
         if name == "strip_newlines" { return words(t.replace("\r\n", "").replace("\n", "")) }
         if name == "newline_to_br" { return words(t.replace("\r\n", "\n").replace("\n", "<br />\n")) }
         if name == "escape" { return words(escape_html(t)) }
+        if name == "escape_once" { return words(escape_once(t)) }
+        if name == "strip_html" { return words(drop_spans(drop_spans(drop_spans(drop_spans(t, "<script", "</script>"), "<!--", "-->"), "<style", "</style>"), "<", ">")) }
+        if name == "url_decode" {
+            let plain = ""
+            std.enc.push_percent_decode_form_lossy(mut plain, t)
+            return words(plain)
+        }
+        if name == "base64_encode" { return words(std.enc.base64_str(std.bytes.of_str(t).view_of(), .Standard)) }
+        if name == "base64_url_safe_encode" { return words(std.enc.base64_str(std.bytes.of_str(t).view_of(), .Url)) }
+        if name == "base64_decode" { return from_base64(t, .Standard, name) }
+        if name == "base64_url_safe_decode" { return from_base64(t, .Url, name) }
         if name == "abs" {
             let (x, real) = num(v)
             return number(if x < 0.0 { 0.0 - x } else { x }, real)

@@ -33,6 +33,7 @@ priv enum LqNode {
     If { negate: bool, branches: Vec<LqBranch>, otherwise: Vec<LqNode> }
     Case { arg: LqArg, whens: Vec<LqWhen> }
     For { name: str, over: LqArg, reversed: bool, limit: Vec<LqArg>, offset: Vec<LqArg>, body: Vec<LqNode>, otherwise: Vec<LqNode>, line: u64 }
+    Table { name: str, over: LqArg, params: Vec<(str, LqArg)>, body: Vec<LqNode>, line: u64 }
     Count { name: str, up: bool }
     Cycle { group: Vec<LqArg>, values: Vec<LqArg> }
     Break
@@ -509,6 +510,8 @@ priv fn parse_tag(mut p: LqParser, name: str, line: u64) -> LqNode fails { Fault
     if name == "if" || name == "unless" { return parse_if(mut p, mut c, name)? }
     if name == "case" { return parse_case(mut p, mut c)? }
     if name == "for" { return parse_for(mut p, mut c, line)? }
+    if name == "render" { return .Text("This liquid context does not allow includes.") }
+    if name == "tablerow" { return parse_table(mut p, mut c, line)? }
     fail bad(line, "Unexpected tag '$name'")
 }
 
@@ -602,18 +605,20 @@ priv struct LqState {
     marks: Map<str, u64>
     errors: Vec<str>
     strict: bool
+    now_us: i64
 }
 
+@derive(Copy)
 priv enum Flow { Go, Break, Continue }
 
 /// Renders `template` with `vars` (an object). Fails with the parse error, or with every undefined
 /// variable and filter that was reached.
-pub fn render_prompt(template: str, vars: std.json.Value) -> str fails { Fault } {
+pub fn render_prompt(template: str, vars: std.json.Value, now_us: i64) -> str fails { Fault } {
     let p = LqParser { src: template.clone(), at: 0, line: 1, liquid: false }
     let (nodes, _) = parse_block(mut p, [], "")?
     let globals: Map<str, Lq> = Map.new()
     for v in pairs_of(vars) { let _ = globals.put(v.0.clone(), Lq.J(v.1.clone())) }
-    let st = LqState { out: "", vars: Map.new(), globals, loops: Map.new(), cycles: Map.new(), marks: Map.new(), errors: [], strict: false }
+    let st = LqState { out: "", vars: Map.new(), globals, loops: Map.new(), cycles: Map.new(), marks: Map.new(), errors: [], strict: false, now_us }
     let _ = run_nodes(nodes, mut st)
     if st.strict { fail Fault { text: "${st.errors.len()} error(s) found while rendering\n${std.text.join(st.errors, "\n")}" } }
     st.out
@@ -690,7 +695,7 @@ priv fn run_node(n: LqNode, mut st: LqState) -> Flow {
         }
         .For { .. } => return run_for(n, mut st)
         .Count { name, up } => {
-            let now = match st.globals.get_cloned(name) { .Some(v) => lq_int(v) ?? 0, .None => 0 }
+            let now = match st.globals.get_view(name) { .Some(v) => lq_int(v.to_owned()) ?? 0, .None => 0 }
             let next = if up { now + 1 } else { now - 1 }
             st.out.push("${if up { now } else { next }}")
             let _ = st.globals.put(name.clone(), Lq.J(ji(next)))
@@ -707,6 +712,7 @@ priv fn run_node(n: LqNode, mut st: LqState) -> Flow {
             let v = eval_arg(values[at], mut st)
             st.out.push(lq_text(v))
         }
+        .Table { .. } => return run_table(n, mut st)
         .Break => return .Break
         .Continue => return .Continue
         .Comment => ()
@@ -772,6 +778,67 @@ priv fn run_for(n: LqNode, mut st: LqState) -> Flow {
     .Go
 }
 
+priv fn parse_table(mut p: LqParser, mut c: Cur, line: u64) -> LqNode fails { Fault } {
+    let target = parse_var(mut c)?
+    if !(peek(c).k == "id" && peek(c).s == "in") { fail bad(peek(c).line, "Expected 'in'") }
+    c.at += 1
+    let over = parse_arg(mut c)?
+    let params: Vec<(str, LqArg)> = []
+    loop {
+        let _ = eat(mut c, ",")
+        let t = peek(c)
+        if t.k == "end" { break }
+        if t.k != "id" || peek_kind(c, 1) != ":" || (t.s != "limit" && t.s != "offset" && t.s != "cols") { fail bad(t.line, "Expected parameters are offset, limit and cols") }
+        c.at += 2
+        let value = parse_arg(mut c)?
+        params.push((t.s.clone(), value))
+    }
+    let (body, _) = parse_block(mut p, ["endtablerow"], "Expected endtablerow")?
+    .Table { name: target.name, over, params, body: tidy(body), line }
+}
+
+priv fn run_table(n: LqNode, mut st: LqState) -> Flow {
+    match n {
+        .Table { name, over, params, body, line } => {
+            let items = lq_each(eval_arg(over, mut st))
+            let total = items.len()
+            let start: i64 = 0
+            let count: i64 = total.to_i64() + 1
+            let cols: i64 = total.to_i64()
+            for x in params {
+                let value = lq_int(eval_arg(x.1, mut st))
+                if value is .Some(i) {
+                    if x.0 == "limit" { count = i } else if x.0 == "offset" { start = i } else { cols = i }
+                } else if x.0 == "limit" { return for_error(line, mut st) }
+            }
+            let chosen: Vec<Lq> = []
+            for i in 0..total { if i.to_i64() >= start && (i.to_i64() < start + count) { chosen.push(items[i].clone()) } }
+            if chosen.is_empty() { return .Go }
+            if cols < 1 { cols = 1 }
+            let width = cols.to_u64()
+            for i in 0..chosen.len() {
+                let (row, col) = (i / width + 1, i % width + 1)
+                if col == 1 { st.out.push(if row == 1 { "<tr class=\"row1\">\n" } else { "<tr class=\"row$row\">" }) }
+                let _ = st.loops.put(name.clone(), chosen[i].clone())
+                let _ = st.loops.put("tablerowloop", Lq.J(jobj([
+                    ("col", ju(col)), ("col0", ju(col - 1)), ("col_first", std.json.Value.Bool(col == 1)), ("col_last", std.json.Value.Bool(col == width)),
+                    ("first", std.json.Value.Bool(i == 0)), ("row", ju(row)), ("index", ju(i + 1)), ("index0", ju(i)), ("last", std.json.Value.Bool(i + 1 == total)),
+                    ("length", ju(total)), ("rindex", ju(total - i)), ("rindex0", ju(total - i - 1)),
+                ])))
+                st.out.push("<td class=\"col$col\">")
+                let flow = run_nodes(body, mut st)
+                st.out.push("</td>")
+                if col == width || i + 1 == chosen.len() || (flow is .Break) { st.out.push("</tr>\n") }
+                if flow is .Break { break }
+            }
+            let _ = st.loops.remove(name)
+            let _ = st.loops.remove("tablerowloop")
+        }
+        _ => ()
+    }
+    .Go
+}
+
 priv fn for_error(line: u64, mut st: LqState) -> Flow {
     let message = "Liquid error (line $line): invalid integer"
     st.errors.push(message.clone())
@@ -786,7 +853,7 @@ priv fn eval_expr(e: LqExpr, mut st: LqState) -> Lq {
         for a in f.args { args.push(eval_arg(a, mut st)) }
         let named: Vec<(str, Lq)> = []
         for a in f.named { named.push((a.0.clone(), eval_arg(a.1, mut st))) }
-        match lq_filter(f.name, v, args, named) {
+        match lq_filter(f.name, v, args, named, st.now_us) {
             .Done(next) => v = next
             .Failed(reason) => {
                 let message = "Liquid error (line ${f.line}): $reason"

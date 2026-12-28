@@ -67,10 +67,10 @@ priv fn turns(mut session: Session, job: Job, workspace: str, max_turns: i64, ou
     }
 }
 
-pub fn first_prompt(issue: Issue, attempt: Option<i64>) -> str needs { Daemon } fails { Fault } {
+pub fn first_prompt(issue: Issue, attempt: Option<i64>) -> str needs { std.sys.Clock, Daemon } fails { Fault } {
     let prompt = Daemon.workflow()?.prompt
     if prompt.trim().is_empty() { prompt = DEFAULT_PROMPT.clone() }
-    render_prompt(prompt, jobj([("attempt", match attempt { .Some(n) => ji(n), .None => std.json.Value.Null }), ("issue", issue.view.clone())]))?
+    render_prompt(prompt, jobj([("attempt", match attempt { .Some(n) => ji(n), .None => std.json.Value.Null }), ("issue", issue.view.clone())]), wall_us())?
 }
 
 priv fn next_prompt(turn: i64, max_turns: i64) -> str {

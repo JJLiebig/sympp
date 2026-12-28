@@ -1,0 +1,20 @@
+namespace sympp.upstream
+
+priv fn shown_by(template: str) -> str {
+    let vars = jobj([("attempt", std.json.Value.Null), ("issue", jobj([("title", js("Fix <b>")), ("labels", jlist([js("bug"), js("api")])), ("n", ji(7)), ("created_at", js("2026-03-05T14:07:09Z"))]))])
+    render_prompt(template, vars, 0) catch { Fault { text } => "FAILED $text" }
+}
+
+/// Expected texts are what the Elixir library prints for the same template.
+test "prompts render as the Elixir template library renders them" {
+    let cases: Vec<(str, str)> = [
+        ("{{ issue.title | escape }} {{ issue.labels | join: \", \" | upcase }}", "Fix &lt;b&gt; BUG, API"),
+        ("{% if attempt %}again{% else %}first{% endif %} {{ issue.created_at | date: '%d %b %Y' }}", "first 05 Mar 2026"),
+        ("{% for l in issue.labels reversed %}{{ forloop.index }}{{ l }}{% unless forloop.last %}-{% endunless %}{% endfor %}", "1api-2bug"),
+        ("a {%- assign x = issue.n | plus: 1 -%} {{ x | divided_by: 3 }}{% case x %}{% when 7, 8 %}!{% endcase %}", "a2!"),
+        ("{{ 'a' | upcase: 1 }}", "Liquid error (line 1): wrong number of arguments (given 2, expected 1)"),
+    ]
+    for c in cases { assert(shown_by(c.0) == c.1) }
+    assert(shown_by("{{ missing }}{{ 1 | nope }}").starts_with("FAILED 2 error(s) found while rendering"))
+    assert(shown_by("{% if x %}").starts_with("FAILED Expected 'endif'"))
+}

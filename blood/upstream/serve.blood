@@ -1,6 +1,8 @@
 /// The upstream command: its options, its HTTP routes, and the loop that ties workers together.
 namespace sympp.upstream
 
+/// How long a request to end may wait for the loop.
+priv const SIGNAL_MS: u64 = 200
 priv const ANSWER_NS: u64 = 15000000000
 priv const USAGE: str = "Usage: symphony [--logs-root <path>] [--port <port>] [path-to-WORKFLOW.md]"
 priv const ACKNOWLEDGE: str = "--i-understand-that-this-will-be-running-without-the-usual-guardrails"
@@ -143,7 +145,7 @@ priv fn banner() -> str {
 }
 
 /// `sympp upstream …`: runs Symphony until it is told to stop.
-pub fn main(args: Vec<str>) -> u8 needs { sympp.Runtime } {
+pub fn main(args: Vec<str>) -> u8 needs { sympp.Runtime, std.sys.Tty } {
     try {
         let o = read_options(args)?
         let path = expand_path(o.workflow)
@@ -176,8 +178,11 @@ priv fn listen(host: str, port: i64) -> std.os.Fd needs { std.sys.Net, std.sys.D
     std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 1024 }) catch { std.sys.IoError { kind, .. } => fail fault(":${posix(kind)}") }
 }
 
-priv fn run(s: Settings, port: Option<i64>) needs { sympp.Runtime, Daemon } fails { Fault } {
+priv fn run(s: Settings, port: Option<i64>) needs { sympp.Runtime, std.sys.Tty, Daemon } fails { Fault } {
     let core = new_core(s)
+    let board = new_board()
+    // Opened before any task starts, so that every thread leaves these signals to the loop.
+    let signals = std.sys.Signals.open([.Term, .Int]) catch { std.sys.IoError { kind, .. } => fail fault(":${posix(kind)}") }
     startup_cleanup()
     let inbox = std.sync.Channel.unbounded<Msg>()
     let answers = std.sync.Channel.unbounded<Answer>()
@@ -192,14 +197,21 @@ priv fn run(s: Settings, port: Option<i64>) needs { sympp.Runtime, Daemon } fail
             tasks.push_linear(move web)
         }
         loop {
+            if (std.sys.Signals.try_recv(signals) ?? .None) is .Some(_) {
+                show_offline()
+                std.sys.Process.exit(0)
+            }
             step(mut core)
+            draw(mut board, core)
             for job in core.launch {
                 let _ = std.sync.Channel.send(jobs, job.clone())
                 let t = fork { provide { std.sys.Env.Snapshot, std.tasks.PoolTasks } { worker(jobs, out) } }
                 tasks.push_linear(move t)
             }
             core.launch = []
-            match std.sync.Channel.recv_timeout(inbox, idle_ms(core) * 1000000) {
+            let wait = frame_ms(board, idle_ms(core))
+            if wait > SIGNAL_MS { wait = SIGNAL_MS }
+            match std.sync.Channel.recv_timeout(inbox, wait * 1000000) {
                 .Err(_) => {}
                 .Ok(m) => match m {
                     .Runtime { run, host, workspace, .. } => on_runtime(mut core, run, host, workspace)
@@ -207,6 +219,7 @@ priv fn run(s: Settings, port: Option<i64>) needs { sympp.Runtime, Daemon } fail
                     .Exit { run, issue, failure } => on_exit(mut core, run, issue, failure)
                     .Snapshot { ticket } => { let _ = std.sync.Channel.send(answers, .Snap { ticket, snap: snapshot(core) }) }
                     .Refresh { ticket } => { let _ = std.sync.Channel.send(answers, .Refresh { ticket, coalesced: request_poll(mut core), at: wall_us() }) }
+                    .Listening { port: bound } => board.port = .Some(bound)
                     .WebFailed { reason } => {
                         failure = reason
                         break
@@ -217,6 +230,7 @@ priv fn run(s: Settings, port: Option<i64>) needs { sympp.Runtime, Daemon } fail
         for e in core.running { Daemon.stop(e.run) }
         Vec.drain_with(move tasks, { move t => std.tasks.Task.join_ok(move t) })
     }
+    std.sys.Signals.close(move signals) ?? ()
     std.sync.Sink.release(move out)
     std.sync.Channel.release(move inbox)
     std.sync.Channel.release(move answers)
@@ -229,6 +243,7 @@ priv fn web(host: str, port: i64, out: std.sync.Sink<Msg>, answers: std.sync.Cha
     let reason = try {
         let listener = listen(host, port)?
         let bound = std.sys.Net.local_port(listener) ?? 0
+        let _ = out.send(.Listening { port: bound.to_i64() })
         info("Running SymphonyElixirWeb.Endpoint at ${if host.contains(":") { "[$host]" } else { host.clone() }}:$bound (http)")
         provide { Routes(out, answers, tickets) } {
             http.serve_on(listener, http.ServeOptions {}, { _ => .Continue }) ?? ()
