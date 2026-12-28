@@ -9,7 +9,7 @@ pub fn for_terminal(ctx: sympp.Context, key: str) -> std.json.Value needs { symp
     if card.is_null() { return .Null }
     let asks: Vec<std.json.Value> = []
     for ask in sympp.asks.recent_by_card(ctx, sympp.text(card, "id"))? {
-        asks.push(sympp.asks.public_ask(ask))
+        asks.push(sympp.asks.public_ask(ask)?)
     }
     sympp.put(mut card, "asks", sympp.arr(asks))
     card
@@ -57,7 +57,7 @@ priv fn public_card(ctx: sympp.Context, id: str, members: Vec<std.json.Value>, w
     }
     asks.sort_by { a, b => newest(a, b, "inserted_at") }
     for ask in mut asks {
-        ask = sympp.asks.public_ask(ask)
+        ask = sympp.asks.public_ask(ask)?
         sympp.put(mut ask, "card_id", sympp.s(id))
     }
 
@@ -69,7 +69,7 @@ priv fn public_card(ctx: sympp.Context, id: str, members: Vec<std.json.Value>, w
     for key in ["inserted_at", "updated_at", "ended_at"] {
         let value = sympp.text(card, key)
         let field = if key == "inserted_at" { "since" } else { key.clone() }
-        if value != "" { sympp.put(mut out, field, .Str("${value}Z")) }
+        if value != "" { sympp.put(mut out, field, .Str(sympp.board.iso(value))) }
     }
     if !worker.is_null() { sympp.put(mut out, "worked_on", sympp.ownership.public_owner(ctx, worker)?) }
     let pr = sympp.parse(sympp.text(card, "pr"))

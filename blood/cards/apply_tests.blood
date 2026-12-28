@@ -28,6 +28,7 @@ test "operator dismissal beats an in-flight PR observation for the whole branch"
         let board = list(ctx, 30)?
         assert board.len() == 1
         assert sympp.text(board[0], "id") == id
+        assert sympp.timestamp(sympp.text(board[0], "ended_at")) > 0
         for card in ctx.db.rows("SELECT state,pr FROM sympp_cards", [])? {
             assert sympp.text(card, "state") == "dismissed"
             assert sympp.text(sympp.parse(sympp.text(card, "pr")), "head_sha") == "h1"
