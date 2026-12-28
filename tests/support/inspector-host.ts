@@ -3,6 +3,7 @@ import { createServer, type Socket } from 'node:net';
 import { once } from 'node:events';
 import { appendFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
+import { childPath } from './backend.js';
 
 // A protocol boundary host, never evidence of a live Herdr desktop.
 export class InspectorHost {
@@ -47,7 +48,7 @@ export class InspectorHost {
     for (const pane of this.snapshot.panes) if (pane.tokens?.sympp_work_request_id) pane.tokens.sympp_endpoint = endpoint;
     this.process = spawn(process.execPath, [resolve('packages/sympp/herdr/dist/sympp-herdr.mjs')], {
       env: {
-        PATH: process.env.PATH, HOME: this.root, USERPROFILE: this.root, TMPDIR: this.root,
+        PATH: childPath(this.root), HOME: this.root, USERPROFILE: this.root, TMPDIR: this.root,
         HERDR_PLUGIN_ENTRYPOINT_ID: 'execution-inspector', HERDR_SOCKET_PATH: this.socketPath,
         HERDR_PANE_ID: 'inspector', SYMPP_TARGET_TAB_ID: 'tab-a', SYMPP_TARGET_PANE_ID: 'owner-a',
       }, stdio: 'pipe',
