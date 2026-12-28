@@ -67,11 +67,7 @@ pub fn record_pr(ctx: sympp.Context, pkg: std.json.Value, payload: std.json.Valu
     if previous.is_object() && sympp.text(previous,"head") != sympp.text(payload,"head_sha") {
         let _ = ctx.db.exec("UPDATE sympp_work_packages SET ci_override=NULL,updated_at=? WHERE id=?",[sympp.s(sympp.now()),sympp.s(pid)])?
     }
-    if watcher {
-        let _ = ctx.db.exec("UPDATE sympp_work_package_observations SET pr_absent=0 WHERE work_package_id=? AND pr_absent=1",[sympp.s(pid)])?
-    } else {
-        sympp.observer.record_observation(ctx,pid,review)?
-    }
+    sympp.observer.record_observation(ctx,pid,review)?
     note_repository_ci(ctx,payload)?
 }
 

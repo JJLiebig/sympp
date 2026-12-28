@@ -1,0 +1,70 @@
+namespace sympp.delivery
+
+test "an unknown input preserves readiness only for the qualified head" {
+    let pkg = sympp.obj([("status",.Str("ready"))])
+    let facts = sympp.obj([("pr_state",.Str("open")),("review",.Str("unknown")),("head_sha",.Str("new")),("ci_status",.Str("unknown")),("stacked_on",.Str("unknown"))])
+    assert sympp.text(decision(pkg,facts,"new",true,[]),"decision") == "hold"
+    let moved = decision(pkg,facts,"old",true,[])
+    assert sympp.text(moved,"decision") == "unqualify"
+    assert sympp.items(sympp.get(moved,"reasons")).contains(.Str("stacking_unknown"))
+    assert sympp.text(decision(pkg,facts,"new",false,[]),"decision") == "unqualify"
+}
+
+test "overrides cannot qualify failures or pending checks on another head" {
+    let pkg = sympp.obj([("status",.Str("dispatched")),("ci_override",sympp.s(sympp.obj([("head",.Str("a"))]).encode()))])
+    let facts = sympp.obj([("pr_state",.Str("open")),("review",.Str("none")),("head_sha",.Str("a")),("ci_status",.Str("pending"))])
+    assert sympp.text(decision(pkg,facts,"",true,[]),"decision") == "qualify"
+    sympp.put(mut facts,"ci_status",.Str("failing"))
+    assert sympp.text(decision(pkg,facts,"",true,[]),"decision") == "hold"
+    sympp.put(mut facts,"ci_status",.Str("pending"))
+    sympp.put(mut facts,"head_sha",.Str("b"))
+    assert sympp.text(decision(pkg,facts,"",true,[]),"decision") == "hold"
+}
+
+test "a provider decision cannot grant authority or expose an exception reason" {
+    let head = "abcdef0123456789abcdef0123456789abcdef01"
+    let first = receipt("CONTINUE","root",head,.Null)
+    let last = receipt("EXCEPTION","leaf",head,.Null)
+    sympp.put(mut last,"reason",.Str("provider reason"))
+    let raw = sympp.obj([("continue_used",.Bool(true)),("exception_used",.Bool(true)),("decisions",sympp.arr([first.clone(),move last]))])
+    let state = convergence(raw,["leaf","root"])
+    assert !state.encode().contains("provider reason")
+    let review = sympp.obj([("done",.Bool(true)),("convergence",move state)])
+    assert sympp.get(verified(review,[first.clone()]),"done") == .Bool(false)
+    let correct = receipt("EXCEPTION","leaf",head,.Str("provider reason"))
+    assert verified(review,[first.clone(),move correct]) == review
+    let wrong = receipt("EXCEPTION","leaf",head,.Str("different"))
+    assert sympp.get(verified(review,[move first,move wrong]),"done") == .Bool(false)
+}
+
+
+test "a legacy continued cycle still needs the original dispatch approval" {
+    let item = sympp.obj([("decision",.Str("CONTINUE")),("reason",.Str("budget_exhausted"))])
+    let data = sympp.obj([("decisions",sympp.arr([move item])),("continue_used",.Bool(true)),("exception_used",.Bool(false))])
+    let state = convergence(data,["leaf","root"])
+    let review = sympp.obj([("done",.Bool(true)),("convergence",move state)])
+    assert sympp.text(verified(review,[]),"next_action") == "approve_review"
+    let (expected,legacy) = approval(review,"CONTINUE","finish")?
+    assert expected == .Str("consumed")
+    assert sympp.text(legacy,"review") == "root"
+    assert legacy.get_view("head").is_none()
+    assert verified(review,[move legacy]) == review
+}
+
+test "invalid convergence flags cannot be mistaken for an unused review" {
+    let state = convergence(sympp.obj([("continue_used",.Bool(true)),("exception_used",.Bool(false))]),["root"])
+    let review = sympp.obj([("done",.Bool(true)),("convergence",move state)])
+    assert sympp.text(verified(review,[]),"next_action") == "split_or_redesign"
+    assert (try approval(review,"CONTINUE","finish")).is_err()
+}
+
+test "only an identical manual close can be replayed with another actor or key" {
+    let row = sympp.obj([("outcome",.Str("completed_no_pr")),("no_pr_evidence",.Str("audit")),("recorded_by",.Str("owner")),("idempotency_key",.Str("one"))])
+    let retry = row.clone()
+    sympp.put(mut retry,"recorded_by",.Str("chief"))
+    sympp.put(mut retry,"idempotency_key",.Str("two"))
+    assert same_delivery(row,retry,true)
+    assert !same_delivery(row,retry,false)
+    sympp.put(mut retry,"no_pr_evidence",.Str("changed"))
+    assert !same_delivery(row,retry,true)
+}

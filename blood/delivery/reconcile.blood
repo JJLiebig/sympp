@@ -1,0 +1,88 @@
+namespace sympp.delivery
+
+priv fn skipped(pid: str, reason: str) -> std.json.Value {
+    sympp.obj([("status",.Str("skipped")),("reason",sympp.s(reason)),("work_package_id",sympp.s(pid)),("applied_count",sympp.n(0))])
+}
+
+priv fn first_text(rows: Vec<std.json.Value>, key: str) -> str {
+    for row in rows {
+        let value = sympp.text(row,key).trim()
+        if !value.is_empty() { return value }
+    }
+    ""
+}
+
+priv fn missing(pid: str, field: str) -> std.json.Value {
+    let result = skipped(pid,"missing_strong_pr_evidence")
+    sympp.put(mut result,"missing",sympp.s(field))
+    result
+}
+
+// Only the most recent snapshot and merge event for the attached PR can
+// supply evidence. A replacement attachment supersedes the previous PR.
+pub fn reconcile_work_package(ctx: sympp.Context, pid: str, recorded_by: str) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    let pkg = ctx.db.one("SELECT * FROM sympp_work_packages WHERE id=?",[sympp.s(pid)])?
+    let id = sympp.text(pkg,"work_request_id")
+    if id.is_empty() {
+        return sympp.obj([("status",.Str("not_linked")),("work_package_id",sympp.s(pid)),("applied_count",sympp.n(0))])
+    }
+    let existing = existing_delivery(ctx,pid)?
+    if !existing.is_null() {
+        let result = skipped(pid,"already_closeout")
+        sympp.put(mut result,"delivery_outcome",sympp.get(existing,"outcome"))
+        return result
+    }
+    if sympp.text(pkg,"status")=="planned" { return skipped(pid,"not_dispatched") }
+    let history = events(ctx,pid)?
+    let absent = "no_structured_pr_merge_evidence"
+    let state = sympp.gh.current_pr_state(history,false) catch {
+        error => return skipped(pid,if error.code=="missing_attached_pr" { absent } else { error.code }),
+    }
+    let reference = sympp.get(state,"ref")
+    let attachment = sympp.get(state,"payload")
+    let snapshot = std.json.Value.Null
+    let merge = std.json.Value.Null
+    for event in history {
+        let candidate = sympp.get(event,"payload")
+        let kind = sympp.text(candidate,"type")
+        let source = sympp.text(candidate,"source_tool")
+        if kind=="pr" && source=="sync_pr" && sympp.gh.same_pr(candidate,reference) {
+            snapshot = candidate.clone()
+        }
+        if kind=="github_pr_merge_reconciliation" && source=="operator_sync_prs" && sympp.gh.merged(candidate) && sympp.gh.same_pr(candidate,reference) {
+            merge = candidate.clone()
+        }
+    }
+    if !sympp.gh.merged(attachment) && !sympp.gh.merged(snapshot) && merge.is_null() { return skipped(pid,absent) }
+    let repo = sympp.text(pkg,"repo")
+    let repository = sympp.text(reference,"repository")
+    if repo.trim().is_empty() || repository.trim().is_empty() { return skipped(pid,"missing_repository") }
+    if !sympp.gh.scope_match(ctx,repo,repository)? { return skipped(pid,"repository_mismatch") }
+    let base = first_text([snapshot.clone(),attachment.clone()],"base_branch")
+    let expected = sympp.text(pkg,"base_branch").trim()
+    if base.is_empty() || expected.is_empty() || base!=expected {
+        let result = skipped(pid,if base.is_empty() || expected.is_empty() { "missing_base_branch" } else { "base_branch_mismatch" })
+        sympp.put(mut result,"expected_base_branch",if expected.is_empty() { .Null } else { sympp.s(expected) })
+        sympp.put(mut result,"actual_base_branch",if base.is_empty() { .Null } else { sympp.s(base) })
+        return result
+    }
+
+
+    let head = first_text([merge.clone(),snapshot.clone(),attachment.clone()],"head_sha")
+    let sources: Vec<std.json.Value> = [move snapshot,move merge,move attachment]
+    let merged_at = first_text(sources,"merged_at")
+    let instant = std.time.parse_rfc3339(merged_at) catch {
+        std.Malformed { .. } => return missing(pid,"pr_merged_at"),
+    }
+    let sha = first_text(sources,"merge_commit_sha")
+    if sha.is_empty() { return missing(pid,"merge_commit_sha") }
+    let url = sympp.text(reference,"url")
+    let fingerprint = sympp.domain.sha256_url("$id:$pid:$url:$head:$sha")
+    let actor = if recorded_by.is_empty() { "work_request_delivery_reconciler" } else { recorded_by.clone() }
+    let attrs = sympp.obj([("outcome",.Str("pr_merged")),("idempotency_key",.Str("delivery_reconciler:$fingerprint")),
+        ("recorded_by",sympp.s(actor)),("pr_url",sympp.s(url)),("pr_number",sympp.get(reference,"number")),
+        ("pr_repository",sympp.s(repository)),("pr_merged_at",sympp.s(sympp.datetime(instant.ns/1000))),("merge_commit_sha",sympp.s(sha))])
+    let delivery = record(ctx,id,pid,attrs)?
+    sympp.obj([("status",.Str("applied")),("reason",.Str("github_pr_merged")),("work_package_id",sympp.s(pid)),
+        ("delivery_id",sympp.get(delivery,"id")),("applied_count",sympp.n(1))])
+}

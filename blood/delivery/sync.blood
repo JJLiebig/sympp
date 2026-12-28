@@ -119,7 +119,14 @@ priv fn sync(ctx: sympp.Context, pkg: std.json.Value, args: std.json.Value) -> s
     let repo = sympp.text(pkg,"repo")
     let reference = sympp.gh.parse(input,repo)?
     let metadata = sympp.gh.fetch_pull_request(ctx,reference)?
-    let payload = sympp.gh.provider_snapshot(metadata,reference,expected)?
+    let payload = sympp.gh.provider_snapshot(metadata,reference,expected) catch {
+        error => {
+            if error.code != "provider_head_mismatch" { fail error }
+            fail sympp.detail("provider_head_mismatch",sympp.obj([
+                ("expected_head_sha",sympp.get(error.data,"expected")),
+                ("actual_head_sha",sympp.get(error.data,"actual"))]))
+        },
+    }
     if !sympp.gh.scope_match(ctx,repo,sympp.text(payload,"repository"))? { fail sympp.err("repository_mismatch") }
     if sympp.domain.base_branch(sympp.text(pkg,"base_branch")) != sympp.domain.base_branch(sympp.text(payload,"base_branch")) { fail sympp.err("base_branch_mismatch") }
     if !expected.is_empty() && expected != sympp.text(payload,"head_sha") { fail sympp.err("provider_head_mismatch") }
