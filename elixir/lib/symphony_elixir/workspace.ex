@@ -395,24 +395,16 @@ defmodule SymphonyElixir.Workspace do
 
     Logger.info("Running workspace hook hook=#{hook_name} #{issue_log_context(issue_context)} workspace=#{workspace} worker_host=local")
 
-    task =
-      Task.async(fn ->
-        case local_hook_shell() do
-          nil -> {:error, :shell_not_found}
-          shell -> System.cmd(shell, ["-lc", command], cd: workspace, stderr_to_stdout: true)
-        end
-      end)
+    task = Task.async(fn -> run_local_hook(command, workspace, timeout_ms) end)
 
-    case Task.yield(task, timeout_ms) do
-      {:ok, cmd_result} ->
-        handle_hook_command_result(cmd_result, workspace, issue_context, hook_name)
-
-      nil ->
-        Task.shutdown(task, :brutal_kill)
-
+    case Task.await(task, :infinity) do
+      :timeout ->
         Logger.warning("Workspace hook timed out hook=#{hook_name} #{issue_log_context(issue_context)} workspace=#{workspace} worker_host=local timeout_ms=#{timeout_ms}")
 
         {:error, {:workspace_hook_timeout, hook_name, timeout_ms}}
+
+      cmd_result ->
+        handle_hook_command_result(cmd_result, workspace, issue_context, hook_name)
     end
   end
 
@@ -449,6 +441,67 @@ defmodule SymphonyElixir.Workspace do
     Logger.warning("Workspace hook failed hook=#{hook_name} #{issue_log_context(issue_context)} workspace=#{workspace} status=#{status} output=#{inspect(sanitized_output)}")
 
     {:error, {:workspace_hook_failed, hook_name, status, output}}
+  end
+
+  defp run_local_hook(command, workspace, timeout_ms) do
+    case local_hook_shell() do
+      nil ->
+        {:error, :shell_not_found}
+
+      shell ->
+        Process.send_after(self(), :timeout, timeout_ms)
+
+        port =
+          Port.open({:spawn_executable, shell}, [
+            :binary,
+            :exit_status,
+            :stderr_to_stdout,
+            :hide,
+            cd: workspace,
+            args: ["-lc", command]
+          ])
+
+        collect_hook_output(port, [])
+    end
+  end
+
+  defp collect_hook_output(port, output) do
+    receive do
+      {^port, {:data, chunk}} ->
+        collect_hook_output(port, [output, chunk])
+
+      {^port, {:exit_status, status}} ->
+        {IO.iodata_to_binary(output), status}
+
+      :timeout ->
+        case Port.info(port, :os_pid) do
+          nil ->
+            :ok
+
+          {:os_pid, pid} ->
+            stop_local_hook(Integer.to_string(pid))
+        end
+
+        :timeout
+    end
+  end
+
+  # Closing a BEAM port alone leaves the shell and its children running.
+  # On Unix the port starts a new process group led by the shell.
+  defp stop_local_hook(pid) do
+    {program, args} =
+      case :os.type() do
+        {:unix, _} -> {"/bin/sh", ["-c", "kill -KILL -$1", "kill", pid]}
+        {:win32, _} -> {Path.join(System.fetch_env!("SystemRoot"), "System32/taskkill.exe"), ["/F", "/T", "/PID", pid]}
+      end
+
+    case System.cmd(program, args, stderr_to_stdout: true) do
+      {_, 0} -> :ok
+      {_, status} -> Logger.warning("Failed to stop local workspace hook pid=#{pid} status=#{status}")
+    end
+  rescue
+    error in [ErlangError, System.EnvError] ->
+      Logger.warning("Failed to stop local workspace hook pid=#{pid} error=#{Exception.message(error)}")
   end
 
   defp local_hook_shell do

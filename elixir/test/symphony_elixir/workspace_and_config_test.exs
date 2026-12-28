@@ -217,6 +217,30 @@ defmodule SymphonyElixir.WorkspaceAndConfigTest do
     end
   end
 
+  if match?({:unix, _}, :os.type()) do
+    @tag :tmp_dir
+    test "a timed out hook releases the workspace even with a blocked child", %{tmp_dir: root} do
+      {"", 0} = System.cmd("mkfifo", ["signal", "gate"], cd: root)
+
+      # Both shells hold the writer. The reader sees EOF only when both have stopped.
+      reader = Port.open({:spawn_executable, System.find_executable("cat")}, [:binary, :exit_status, cd: root, args: ["signal"]])
+
+      write_workflow_file!(Workflow.workflow_file_path(),
+        workspace_root: root,
+        hook_timeout_ms: 500,
+        hook_after_create: """
+        exec 3>../signal
+        sh -c 'echo ready >&3; read line < ../gate'
+        echo late > written
+        """
+      )
+
+      assert {:error, {:workspace_hook_timeout, "after_create", 500}} = Workspace.create_for_issue("MT-TIMEOUT")
+      assert_receive {^reader, {:data, "ready\n"}}, 1_000
+      assert_receive {^reader, {:exit_status, 0}}, 1_000
+    end
+  end
+
   test "workspace does not rerun after_create hook while one is in flight" do
     test_root =
       Path.join(
