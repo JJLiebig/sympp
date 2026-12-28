@@ -662,7 +662,11 @@ pub fn project(ctx: sympp.Context, request: std.json.Value, opts: Options) -> st
 /// Board rows of the packages that have not ended, each with its raw row under
 /// `package`. Ended packages only resolve dependencies.
 pub fn live(ctx: sympp.Context, request: std.json.Value) -> Vec<std.json.Value> needs { sympp.Runtime } fails { sympp.Error } {
-    let packages = load_packages(ctx, sympp.text(request, "id"))?
+    let id = sympp.get(request, "id")
+    let packages = ctx.db.rows("""
+        SELECT id,work_request_id,sequence,title,"group",status,contract_revision,inserted_at,updated_at,dispatched_at,owner_id,review_mode
+        FROM sympp_work_packages WHERE work_request_id=? ORDER BY sequence,id
+        """, [id.clone()])?
     let open: Vec<str> = []
     let ended = std.json.object()
     for package in packages {
@@ -672,13 +676,18 @@ pub fn live(ctx: sympp.Context, request: std.json.Value) -> Vec<std.json.Value> 
         } else { open.push(id) }
     }
     if open.is_empty() { return [] }
+    // Long requests keep many ended packages, so only open ones load their documents.
+    let known = keyed(ctx.db.rows("SELECT * FROM sympp_work_packages WHERE work_request_id=? AND status<>'ended'", [id])?, "id")
+    for i in 0..packages.len() {
+        let full = found_in(known, sympp.text(packages[i], "id"))
+        if !full.is_null() { packages[i] = full }
+    }
     let board = project(ctx, request, Options {
         visible: .Some(row_ids_of(packages))
         row_ids: .Some(open)
         contexts: ended.finish()
         packages: sympp.arr(packages.clone())
     })?
-    let known = keyed(packages, "id")
     let out: Vec<std.json.Value> = []
     for row in sympp.items(sympp.get(board, "work_packages")) {
         let full = row.clone()
