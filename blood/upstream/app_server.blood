@@ -60,7 +60,7 @@ priv fn session_cwd(workspace: str, host: str, root: str) -> str needs { std.sys
 
 /// Hooks have run since the workspace was prepared, so where it leads is checked again in the shell that starts Codex.
 priv fn remote_launch(cwd: str, s: Settings) -> str {
-    "${remote_assign("root", s.root)}\n${remote_assign("workspace", cwd)}\n$REMOTE_ENTER\nexec ${s.command}"
+    "${remote_enter(s.root, cwd)}\nexec ${s.command}"
 }
 
 /// Starts Codex in `workspace` and opens a thread.
