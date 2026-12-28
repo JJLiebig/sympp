@@ -1,0 +1,46 @@
+namespace sympp.board
+
+/// A stored UTC timestamp in the API's form: microseconds and a trailing Z.
+pub fn iso(stored: str) -> str {
+    if stored.len() < 19 { return stored.clone() }
+    let out: str = stored[0..10].clone()
+    out.push("T")
+    out.push(stored[11..19])
+    out.push(".")
+    let digits: u64 = 0
+    if stored.len() > 20 && stored.byte(19) == '.' {
+        let i: u64 = 20
+        while i < stored.len() && digits < 6 && stored.byte(i) >= '0' && stored.byte(i) <= '9' {
+            out.push(stored[i..i + 1])
+            digits += 1
+            i += 1
+        }
+    }
+    while digits < 6 {
+        out.push("0")
+        digits += 1
+    }
+    out.push("Z")
+    out
+}
+
+pub fn timestamp(v: std.json.Value) -> std.json.Value {
+    if v is .Str(text) { .Str(iso(text)) } else { .Null }
+}
+
+/// Microseconds since the epoch, or -1 when missing or invalid.
+pub fn time_us(v: std.json.Value) -> i64 {
+    if v is .Str(text) { str_us(text) } else { -1 }
+}
+
+priv fn str_us(stored: str) -> i64 {
+    let parsed = try std.time.parse_rfc3339(iso(stored))
+    match parsed {
+        .Ok(at) => at.ns / 1000,
+        .Err(_) => -1
+    }
+}
+
+priv fn us_iso(us: i64) -> str {
+    iso(std.time.format_rfc3339(std.time.Timestamp { ns: us * 1000 }))
+}

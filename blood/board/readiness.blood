@@ -1,0 +1,71 @@
+namespace sympp.board
+
+/// The gates a package's policy template requires, or None for an unknown template.
+priv fn policy_gates(package: std.json.Value) -> Option<Vec<str>> {
+    let template = sympp.text(package, "policy_template")
+    let key = if template.len() > 0 { template } else { sympp.text(package, "kind") }
+    match key {
+        "quick_fix" | "docs" | "investigation" => .Some([]),
+        "hotfix" => .Some(["human_merge"]),
+        "adapter" | "standard_pr" | "mcp" | "skill" | "hooks" => .Some(["package_acceptance", "human_merge"]),
+        "mcp_current_pr_state" => .Some(["package_acceptance", "human_merge", "current_pr_state"]),
+        _ => .None
+    }
+}
+
+priv fn merge_kind(package: std.json.Value) -> bool {
+    match sympp.text(package, "kind") {
+        "hotfix" | "adapter" | "mcp" | "skill" | "hooks" => true,
+        _ => false
+    }
+}
+
+pub fn required_gate(package: std.json.Value, gate: str) -> bool {
+    if policy_gates(package) is .Some(gates) { gates.contains(gate) } else { false }
+}
+
+pub fn merge_required(package: std.json.Value) -> bool {
+    if policy_gates(package) is .Some(gates) {
+        gates.contains("human_merge") || gates.contains("orchestrator_merge")
+    } else { merge_kind(package) }
+}
+
+pub fn pr_required(package: std.json.Value) -> bool {
+    if policy_gates(package) is .Some(gates) { gates.contains("human_merge") } else { merge_kind(package) }
+}
+
+priv fn readiness_failure(gate: str, message: str) -> std.json.Value {
+    let out = std.json.object()
+    out.push("gate", .Str(gate.clone()))
+    out.push("code", .Str(gate.clone()))
+    out.push("message", .Str(message.clone()))
+    out.finish()
+}
+
+/// Every readiness gate the package's events do not satisfy.
+pub fn readiness_failures(package: std.json.Value, events: Vec<std.json.Value>) -> Vec<std.json.Value> {
+    let sorted = chronological(events)
+    let out: Vec<std.json.Value> = []
+    let active: Map<str, bool> = Map.new()
+    for event in sorted {
+        if is_blocker_event(event) { active.insert(blocker_id(event), is_true(payload_of(event), "active")) }
+    }
+    let blocked: bool = false
+    for on in active.values_view() { blocked = blocked || on }
+    if blocked {
+        out.push(readiness_failure("no_active_blockers", "Active blockers must be resolved before readiness."))
+    }
+    if !merge_required(package) { return out }
+    let head = head_sha(sorted)
+    if !recorded_for_head(sorted, "branch", head) {
+        out.push(readiness_failure("branch_attached", "Current branch metadata is missing."))
+    }
+    if !pr_required(package) { return out }
+    if !recorded_for_head(sorted, "pr", head) {
+        out.push(readiness_failure("pr_attached", "Current PR metadata is missing."))
+    }
+    if required_gate(package, "current_pr_state") && !pr_state_for_head(sorted, head) {
+        out.push(readiness_failure("current_pr_state", "Current synced PR state is missing."))
+    }
+    out
+}

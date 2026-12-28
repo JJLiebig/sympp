@@ -1,0 +1,20 @@
+namespace sympp.board
+
+test "redacts credentials and signed URLs but keeps ordinary text" {
+    assert redacted_str("use Bearer abc") == "[REDACTED]"
+    assert redacted_str("bearer ") == "bearer "
+    assert redacted_str("see https://example.com/a?sig=1") == "[REDACTED]"
+    assert redacted_str("see https://example.com/a") == "see https://example.com/a"
+    assert redacted_str("task-list sk-12345678") == "[REDACTED]"
+    assert redacted_uri_str("https://example.com/a?") == "https://example.com/a?"
+    assert redacted_uri_str("https://example.com/a#b?c=1") == "https://example.com/a#b?c=1"
+    let v = std.json.Value.parse("{\"url\":\"/a?b=1\",\"commit_hash\":\"x\",\"n\":[1,\"ghp_12345678\"]}")?
+    assert redacted_json(v).encode() == "{\"url\":\"[REDACTED]\",\"commit_hash\":\"[REDACTED]\",\"n\":[1,\"[REDACTED]\"]}"
+}
+
+test "stored timestamps gain microseconds and a zone" {
+    assert iso("2026-12-28T20:43:43") == "2026-12-28T20:43:43.000000Z"
+    assert iso("2026-12-28T20:43:43.123456") == "2026-12-28T20:43:43.123456Z"
+    assert time_us(.Str("1970-01-01T00:00:01.000002")) == 1000002
+    assert time_us(.Null) == -1
+}
