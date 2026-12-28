@@ -11,6 +11,8 @@ pub bundle Runtime = {
 pub struct Context {
     pub db: sympp.db.Db
     pub database: str = ""
+    /// Which file `database` was when `db` was opened, where another may take its place.
+    pub file: str = ""
     pub home: str = ""
     pub root: str = ""
     pub offline: bool = false

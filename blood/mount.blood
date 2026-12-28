@@ -8,10 +8,14 @@ priv struct Active {
     path: str
     /// Whether this server created or migrated it. Otherwise it may only be read.
     owned: bool
+    /// Which file it is. Another one may take its place.
+    file: str
 }
 
 priv struct Ledger {
     active: std.sync.Mutex<Active>
+    /// Held while a ledger is created or migrated, which can take long. Only requests for that wait here.
+    making: std.sync.Mutex<bool>
     /// Places whose directory looked possible to make, but was not.
     barred: std.sync.Mutex<Vec<str>>
     /// Set once a ledger can be read, and when the server stops.
@@ -56,13 +60,14 @@ pub fn host(bind: (str, u64), workers: u64, core: std.sync.Shared<sympp.transpor
 }
 
 priv fn new_ledger() -> std.sync.Shared<Ledger> {
-    std.sync.Shared.new(Ledger { active: std.sync.Mutex.new(Active { path: "", owned: false }), barred: std.sync.Mutex.new<Vec<str>>([]), opened: std.sync.WaitFlag.new() })
+    std.sync.Shared.new(Ledger { active: std.sync.Mutex.new(Active { path: "", owned: false, file: "" }), making: std.sync.Mutex.new(false), barred: std.sync.Mutex.new<Vec<str>>([]), opened: std.sync.WaitFlag.new() })
 }
 
 priv fn release_ledger(move ledger: std.sync.Shared<Ledger>) {
     std.sync.Shared.release_with(move ledger) { move l =>
-        let Ledger { active: a, barred: b, .. } = move l
+        let Ledger { active: a, making: m, barred: b, .. } = move l
         let _ = std.sync.Mutex.into_inner(move a)
+        let _ = std.sync.Mutex.into_inner(move m)
         let _ = std.sync.Mutex.into_inner(move b)
     }
 }
@@ -74,6 +79,7 @@ layer Mounted(web: std.sync.Shared<sympp.web.State>, ledger: std.sync.Shared<Led
     fn handle(ctx: Context, req: sympp.transport.Request) -> sympp.transport.Reply {
         let mcp = sympp.web.mcp_path(req.path)
         let (route, parts): (sympp.web.Route, Vec<str>) = if mcp { (sympp.web.Route.Missing, []) } else { sympp.web.route_of(req) }
+        if !mcp && route_use(route, parts, req) == .None { return provide { sympp.web.Live(web) } { sympp.transport.App.handle(ctx, req) } }
         // Chosen once, so the ledger a session is checked against is the one the request then uses.
         let path = usable(ledger, places)
         let use = if mcp { mcp_use(ledger, path, req) } else { route_use(route, parts, req) }
@@ -106,7 +112,7 @@ layer Mounted(web: std.sync.Shared<sympp.web.State>, ledger: std.sync.Shared<Led
         }
     }
     fn after(ctx: Context, work: std.json.Value) {
-        let own = existing(base, text(work, "ledger")) catch { e => { background_error("ledger", e); return } }
+        let own = existing(base, text(work, "ledger"), "") catch { e => { background_error("ledger", e); return } }
         defer own.db.close()
         provide { sympp.web.Live(web) } { sympp.transport.App.after(own, get(work, "work")) }
     }
@@ -114,7 +120,7 @@ layer Mounted(web: std.sync.Shared<sympp.web.State>, ledger: std.sync.Shared<Led
         let now = in_use(ledger)
         // What it finds out is stored, so a ledger that may only be read has to go without.
         if !now.owned { return }
-        let own = existing(base, now.path) catch { e => { background_error("ledger", e); return } }
+        let own = existing(base, now.path, now.file) catch { e => { background_error("ledger", e); return } }
         defer own.db.close()
         provide { sympp.web.Live(web) } { sympp.transport.App.refresh(own, key) }
     }
@@ -137,7 +143,7 @@ layer Mounted(web: std.sync.Shared<sympp.web.State>, ledger: std.sync.Shared<Led
         while !sympp.transport.Hub.wait(0) {
             let now = in_use(ledger)
             // Building views only reads. The review job stores what it finds.
-            let own = (if now.owned { existing(base, now.path)? } else if name.starts_with("web:") { reading(base, now.path)? } else { fail err("storage_failed") }) catch { Error { .. } => {
+            let own = (if now.owned { existing(base, now.path, now.file)? } else if name.starts_with("web:") { reading(base, now.path)? } else { fail err("storage_failed") }) catch { Error { .. } => {
                 // Not there at the moment. The next request that needs it says why.
                 let _ = sympp.transport.Hub.wait(1000)
                 continue
@@ -233,35 +239,46 @@ priv fn opened(ledger: std.sync.Shared<Ledger>, base: Context, path: str, use: U
     if use == .Read {
         let own = reading(base, path)?
         std.sync.Shared.with(ledger) { l =>
-            std.sync.Mutex.with(l.active) { mut now => if now.path != path { now = Active { path: path.clone(), owned: false } } }
+            std.sync.Mutex.with(l.active) { mut now => if now.path != path || now.file != own.file { now = Active { path: path.clone(), owned: false, file: own.file.clone() } } }
             l.opened.notify_all()
         }
         return own
     }
-    let made: Result<Option<sympp.db.Db>, Error> = std.sync.Shared.with(ledger) { l => std.sync.Mutex.with(l.active) { mut now =>
-        if use != .Create || (now.owned && now.path == path && sympp.tasks.kind_at(path) is .Some(.File)) { return .Ok(.None) }
+    if use == .Write { return existing(base, path, in_use(ledger).file)? }
+    let made: Result<Option<sympp.db.Db>, Error> = std.sync.Shared.with(ledger) { l => std.sync.Mutex.with(l.making) { mut _busy =>
+        let now = in_use(ledger)
+        if now.owned && now.path == path && !now.file.is_empty() && now.file == file_id(path) { return .Ok(.None) }
         match try created(path) {
             .Ok(db) => {
-                now = Active { path: path.clone(), owned: true }
+                std.sync.Mutex.with(l.active) { mut now => now = Active { path: path.clone(), owned: true, file: file_id(path) } }
                 l.opened.notify_all()
                 .Ok(.Some(db))
             },
             .Err(e) => .Err(e),
         }
     } }
-    match made { .Ok(.Some(db)) => bound(base, path, db), .Ok(.None) => existing(base, path)?, .Err(e) => fail e }
+    match made { .Ok(.Some(db)) => bound(base, path, db), .Ok(.None) => existing(base, path, "")?, .Err(e) => fail e }
 }
 
-priv fn bound(base: Context, path: str, db: sympp.db.Db) -> Context {
+/// Tells the file at `path` from any other, or "" without one.
+priv fn file_id(path: str) -> str needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { std.sys.IoError { .. } => return "" }
+    if st.kind == .File { "${st.dev}:${st.inode}" } else { "" }
+}
+
+priv fn bound(base: Context, path: str, db: sympp.db.Db) -> Context needs { std.sys.Fs } {
     let own = base.clone()
     own.db = db.clone()
     own.database = path.clone()
+    own.file = file_id(path)
     own
 }
 
-/// A ledger that this server initialized. Does not bring back one that is gone.
-priv fn existing(base: Context, path: str) -> Context needs { Runtime } fails { Error } {
-    if !(sympp.tasks.kind_at(path) is .Some(.File)) { fail err("storage_failed") }
+/// A ledger that this server initialized. Does not bring back one that is gone, nor take another file for
+/// `file` unless that is empty.
+priv fn existing(base: Context, path: str, file: str) -> Context needs { Runtime } fails { Error } {
+    let now = file_id(path)
+    if now.is_empty() || (!file.is_empty() && file != now) { fail err("storage_failed") }
     bound(base, path, verified(path) catch { sympp.tasks.Raise { .. } => fail err("storage_failed"), Error { code, internal } => fail Error { code, internal } })
 }
 

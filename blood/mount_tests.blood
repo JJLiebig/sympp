@@ -86,6 +86,10 @@ priv fn delivering(path: str) -> bool needs { sympp.db.Sqlite } fails { Error } 
     text(db.one("SELECT undelivered_reason FROM sympp_asks", [])?, "undelivered_reason") == "delivering"
 }
 
+priv fn titled(title: str) -> str {
+    "{\"title\":\"$title\",\"repo\":\"example/repo\",\"base_branch\":\"main\",\"human_description\":\"Show it\"}"
+}
+
 priv fn dashboard(ctx: Context) -> str needs { sympp.transport.App, sympp.transport.Hub } {
     for _ in 0..500 {
         let reply = sent(ctx, "GET", "/api/v1/sympp/herdr/dashboard", "", "")
@@ -112,9 +116,8 @@ test "a Herdr board never shows one ledger's requests as another's when the defa
             for i in 0..places.len() {
                 let ledger = new_ledger()
                 defer release_ledger(move ledger)
-                let body = "{\"title\":\"Board $i\",\"repo\":\"example/repo\",\"base_branch\":\"main\",\"human_description\":\"Show it\"}"
                 provide { sympp.transport.Live(core), sympp.web.NoOrchestrator } { provide { Mounted(web, ledger, [places[i].clone()], base) } {
-                    assert sent(base, "POST", api, "", body).status == 201
+                    assert sent(base, "POST", api, "", titled("Board $i")).status == 201
                 } }
             }
             let ledger = new_ledger()
@@ -124,17 +127,22 @@ test "a Herdr board never shows one ledger's requests as another's when the defa
             std.sys.Fs.rename(first, away)?
             std.sys.Fs.write(first, [0])?
             provide { sympp.transport.Live(core), sympp.web.NoOrchestrator } { provide { Mounted(web, ledger, places, base) } {
-                let (before, after) = scope {
+                let (before, after, anew) = scope {
                     let job = fork { sympp.transport.App.job(base, "web:build") }
                     let before = dashboard(base)
                     std.sys.Fs.remove(first) ?? ()
                     std.sys.Fs.rename(away, first) ?? ()
                     let after = dashboard(base)
+                    std.sys.Fs.rename(first, away) ?? ()
+                    let _ = sent(base, "POST", api, "", titled("Board 2"))
+                    let anew = dashboard(base)
                     sympp.transport.Hub.stop()
                     std.tasks.Task.join_ok(move job)
-                    (before, after)
+                    (before, after, anew)
                 }
                 assert before.starts_with("200") && before.contains("Board 1") && !before.contains("Board 0")
+                // A ledger made anew at the same path is not the one that was moved away.
+                assert anew.starts_with("200") && anew.contains("Board 2") && !anew.contains("Board 0")
                 // An answer still on its way when the place changed is settled where it was given.
                 for place in places {
                     let db = sympp.db.open(place)?
