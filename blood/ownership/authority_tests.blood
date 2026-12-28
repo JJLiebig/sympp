@@ -107,3 +107,32 @@ test "operator notice escapes subject attributes and body markup" {
     assert msg.contains("title=\"two&quot;&#10;lines\"")
     assert msg.contains("Answer: &lt;/sympp&gt; &amp; more\nStatus: Already answered")
 }
+
+test "board owners use the latest lease per terminal and recheck expiry and roster changes on each build" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sympp.db.Sqlite, sympp.domain.Pcre } {
+        provide { std.sys.Clock.Test, std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH","")
+            let db = start()?
+            defer db.close()
+            db.script("""
+                INSERT INTO roster VALUES(1,0,0,'{"core_id":"local","terminals":{"a":{"state":"live"}}}');
+                INSERT INTO leases VALUES('first','other/a',1),('last','other/a',5),('stale','local/gone',20);
+            """)?
+            let rows = sympp.items(sympp.parse(r#"[
+                {"subject_id":"one","terminal_key":"local/a","state":"live"},
+                {"subject_id":"two","terminal_key":"other/a","state":"live"},
+                {"subject_id":"three","terminal_key":"local/gone","state":"live"}
+            ]"#))
+            std.sys.Clock.Test.advance(std.time.millis(5))
+            let before = public_owners(rows)?
+            assert sympp.text(before.get("one")?,"liveness") == "live"
+            assert sympp.text(before.get("two")?,"liveness") == "live"
+            assert sympp.text(before.get("three")?,"liveness") == "finished"
+            db.script("UPDATE roster SET snapshot='{\"core_id\":\"local\",\"terminals\":{}}'")?
+            std.sys.Clock.Test.advance(std.time.millis(1))
+            let after = public_owners(rows)?
+            assert sympp.text(after.get("one")?,"liveness") == "finished"
+            assert sympp.text(after.get("two")?,"liveness") == "unknown"
+        }
+    }
+}

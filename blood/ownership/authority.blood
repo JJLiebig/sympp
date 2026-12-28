@@ -28,10 +28,32 @@ pub fn liveness(ctx: sympp.Context, row: std.json.Value) -> str needs { sympp.Ru
 
 pub fn public_owner(ctx: sympp.Context, row: std.json.Value) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
     if row.is_null() { return .Null }
+    owner_payload(row, liveness(ctx,row)?)
+}
+
+// A dashboard projects all live WorkRequest owners together. Keep the read
+// inputs local to that projection, never shared with a write or a later read.
+pub fn public_owners(rows: Vec<std.json.Value>) -> Map<str, std.json.Value> needs { sympp.Runtime } fails { sympp.Error } {
+    let out: Map<str, std.json.Value> = Map.new()
+    if rows.is_empty() { return out }
+    let core = current()?
+    let leases = lease_deadlines()?
+    for row in rows {
+        let target = sympp.text(row,"terminal_key")
+        let state = state_in(core,target)
+        let status = if state == "live" || state == "finished" { state }
+            else if leases.lookup(target) is .Some(until) && until >= now_ms() { "live" }
+            else { "unknown" }
+        out.insert(sympp.text(row,"subject_id"), owner_payload(row,status))
+    }
+    out
+}
+
+priv fn owner_payload(row: std.json.Value, status: str) -> std.json.Value {
     let result = sympp.obj([
         ("address",sympp.get(row,"display_address")),
         ("role",sympp.get(row,"role")),
-        ("liveness",.Str(liveness(ctx,row)?)),
+        ("liveness",sympp.s(status)),
         ("since",.Str(sympp.datetime(sympp.timestamp(sympp.text(row,"started_at")))))
     ])
     let domain = sympp.get(row,"domain")

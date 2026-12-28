@@ -16,6 +16,17 @@ priv fn lease_live(target: str) -> bool needs { sympp.Runtime } fails { sympp.Er
     !row.is_null()
 }
 
+priv fn lease_deadlines() -> Map<str,u64> needs { sympp.Runtime } fails { sympp.Error } {
+    let db = start()?
+    defer db.close()
+    let rows = cache_attempt() {
+        try db.rows("SELECT terminal, max(expires) AS expires FROM leases WHERE terminal IS NOT NULL AND expires>=? GROUP BY terminal", [sympp.n(now_ms())])
+    }?
+    let deadlines: Map<str,u64> = Map.new()
+    for row in rows { deadlines.insert(sympp.text(row,"terminal"),stamp(row,"expires")) }
+    deadlines
+}
+
 pub fn active_count(ctx: sympp.Context) -> u64 needs { sympp.Runtime } fails { sympp.Error } {
     let db = start()?
     defer db.close()

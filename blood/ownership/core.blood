@@ -58,7 +58,8 @@ priv fn state_in(core: std.json.Value, target: str) -> str {
     let (id,address) = split_key(target)
     if id == "" || core.is_null() { return "unknown" }
     if sympp.text(core,"core_id") != id { return "unseen" }
-    let record = sympp.get(sympp.get(core,"terminals"),address)
+    let .Some(terminals) = core.get_view("terminals") else { return "finished" }
+    let .Some(record) = terminals.get_view(address) else { return "finished" }
     if sympp.text(record,"state") == "live" { "live" } else { "finished" }
 }
 
