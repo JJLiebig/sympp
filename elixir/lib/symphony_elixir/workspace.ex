@@ -12,9 +12,6 @@ defmodule SymphonyElixir.Workspace do
 
   @max_hook_output_bytes 2_048
   @credential_words "token|secret|passw|passphrase|[_-]pass\\b|api[_-]?key|access[_-]?key|private[_-]?key|credential|authorization|cookie"
-  @field_mark ~S/["'\\]*+[ \t]*+(?:=>|[:=])[ \t]*+/
-  @quoted ~S/(?:\$?"(?:[^"\\]++|\\.)*+"|\$?'[^']*+')?/
-  @field_value "(?s:#{@quoted}(?:[= \\t]#{@quoted}|[^\\n= \\t]++)*+)"
 
   @type worker_host :: String.t() | nil
 
@@ -494,9 +491,7 @@ defmodule SymphonyElixir.Workspace do
     |> String.replace(~r/-----BEGIN [^\n]*PRIVATE KEY.*?(?:-----END [^\n]*|\z)/s, "[REDACTED]")
     |> String.replace(~r{(://)[^\s/]*@}, "\\1[REDACTED]@")
     |> Redactor.redact_text()
-    |> String.replace(named_block_pattern(), "\\1[REDACTED]")
-    |> String.replace(record_value_pattern(), "\\1[REDACTED]")
-    |> String.replace(named_value_pattern(), "\\1[REDACTED]")
+    |> String.replace(credential_pattern(), "\\1\\4[REDACTED]")
     |> truncate_hook_output()
     |> String.replace_invalid()
   end
@@ -514,30 +509,30 @@ defmodule SymphonyElixir.Workspace do
   defp known_secret_pattern(secret) when byte_size(secret) < 8, do: ~r/(?<!\w)#{Regex.escape(secret)}(?!\w)/
   defp known_secret_pattern(secret), do: secret
 
-  # Matches an uppercase shell assignment, a credential flag before a space, or a credential name before
-  # `=`, `:` or `=>`. The value runs to the end of its line, because `env` prints values unquoted, and past
-  # line breaks inside quoted values. The atomic group and (*SKIP) try each name once, which keeps a long
-  # run of credential words linear.
-  defp named_value_pattern do
-    name = ~S/(?<!\w)[A-Z_][A-Z0-9_]*+=/
-    flag = "(?<![\\w-])(?=-)(?>[\\w.-]*?(?i:#{@credential_words}))[\\w.-]*+[ \\t]++"
-    credential = "(?i:#{@credential_words})[\\w.-]*+(*SKIP)#{@field_mark}"
+  # Matches credentials in one pass from left to right, because separate passes could take away the quote that
+  # ends another value. A value runs to the end of its line, because `env` prints values unquoted, and past
+  # line breaks inside quoted values. The atomic group and (*SKIP) try each name once, which keeps a long run
+  # of credential words linear.
+  defp credential_pattern do
+    name = ~S/(?>[\w.-]*?/ <> "(?i:#{@credential_words}))" <> ~S/[\w.-]*+/
+    mark = ~S/["'\\]*+[ \t]*+(?:=>|[:=])[ \t]*+/
+    quoted = ~S/(?:\$?"(?:[^"\\]++|\\.)*+"|\$?'[^']*+')?/
+    value = "#{quoted}(?:[= \\t]#{quoted}|[^\\n= \\t]++)*+"
 
-    ~r/(#{name}|#{flag}|#{credential})#{@field_value}/
-  end
+    # A YAML or JSON field with its value in the deeper lines or list items below. The field itself is empty or
+    # opens a block, so the stack trace of a `TokenError: text` stays. Behind a `- ` a field starts two columns
+    # further in, so its siblings stay as well.
+    block_field = ~S/^(([ \t]*)(- +)?["'\\]*+/ <> "(?:[Vv]alue|#{name})#{mark})"
+    block = "(?:(?=[|>&!#\\[{])#{value})?" <> ~S/(?:\s*\n\2(?(3)[ ]{2})(?:[ \t]|- )[ \t]*+/ <> "#{value})+"
 
-  # Matches the `value` field of a name/value record, which is an assignment whatever its name.
-  defp record_value_pattern do
-    ~r/((?:^|[{,])[ \t]*+(?:- +)?["'\\]*+[Vv]alue#{@field_mark})#{@field_value}/m
-  end
+    # The `value` field of a name/value record is an assignment whatever its name. Behind other words only
+    # `value=` counts, so `invalid value: text` stays.
+    record = ~S/(?:^|[{,])[ \t]*+(?:- +)?["'\\]*+[Vv]alue/ <> mark <> ~S/|[ \t][Vv]alue=/
+    assignment = ~S/(?<!\w)[A-Z_][A-Z0-9_]*+=/
+    flag = ~S/(?<![\w.-])(?=-)/ <> name <> ~S/[ \t]++/
+    field = "(?i:#{@credential_words})" <> ~S/[\w.-]*+(*SKIP)/ <> mark
 
-  # Matches a YAML or JSON field that starts its line and has its value in the deeper lines or list items
-  # below. The field itself is empty or opens a block, so the stack trace of a `TokenError: text` stays.
-  # A field behind a `- ` starts two columns further in, so its siblings stay as well.
-  defp named_block_pattern do
-    field = "(?:[Vv]alue|(?>[\\w.-]*?(?i:#{@credential_words}))[\\w.-]*+)#{@field_mark}"
-
-    ~r/^(([ \t]*)(- +)?["'\\]*+#{field})(?:[|>&!#\[{].*)?(?:\s*\n\2(?(3)[ ]{2})(?:[ \t]|- ).*)+/m
+    ~r/#{block_field}#{block}|(#{record}|#{assignment}|#{flag}|#{field})#{value}/ms
   end
 
   defp truncate_hook_output(output) when byte_size(output) <= @max_hook_output_bytes, do: output

@@ -200,6 +200,10 @@ defmodule SymphonyElixir.WorkspaceAndConfigTest do
       DATABASE_DSN=sentinel one two
       declare -x SETTINGS="first
       sentinel second"
+      CONFIG='
+      host: sentinel
+      password:
+        third'
       + MODE=ci DEPLOY_KEY='first
       sentinel' ./deploy
       {"apiKey": "sentinel", "n": 1}
@@ -214,6 +218,7 @@ defmodule SymphonyElixir.WorkspaceAndConfigTest do
         optional: false
         value: sentinel
       - {"value": "sentinel", "name": "SMTP_PASS"}
+      level=debug name=SMTP_PASS value=sentinel
       api_key: |
         sentinel
 
@@ -226,6 +231,8 @@ defmodule SymphonyElixir.WorkspaceAndConfigTest do
       }
       secret:
       - sentinel
+      - OTHER='first
+      sentinel'
       zone: east
       fatal: unable to access 'https://user:sentinel+A=@example.test/repo.git/'
       -----BEGIN PRIVATE KEY-----
