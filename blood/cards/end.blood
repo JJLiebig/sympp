@@ -1,0 +1,60 @@
+namespace sympp.cards
+
+priv fn dismissal_members(ctx: sympp.Context, id: str) -> Vec<std.json.Value> needs { sympp.Runtime } fails { sympp.Error } {
+    if !id.starts_with("branch_") {
+        return ctx.db.rows("SELECT id,state FROM sympp_cards WHERE id=?", [sympp.s(id)])?
+    }
+    let pair = sympp.items(sympp.parse(sympp.domain.base64url_decode(id[7..id.len()])))
+    if pair.len() != 2 || !pair[0].is_str() || !pair[1].is_str() { return [] }
+    ctx.db.rows("SELECT id,state FROM sympp_cards WHERE lower(repository)=? AND branch=?", pair)?
+}
+
+// The operator owns this transaction. Dismissing the branch must end all of
+// its member terminals' open asks and worked-on rows together.
+pub fn dismiss(ctx: sympp.Context, id: str) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    let members = dismissal_members(ctx, id)?
+    if members.is_empty() { fail sympp.err("not_found") }
+    let now = sympp.s(sympp.now())
+    for card in members {
+        if sympp.text(card, "state") == "dismissed" { continue }
+        let _ = ctx.db.exec("UPDATE sympp_cards SET state='dismissed',ended_at=coalesce(ended_at,?),observed_at=?,updated_at=? WHERE id=?",
+            [now.clone(), now.clone(), now.clone(), sympp.get(card, "id")])?
+        end_card(ctx, sympp.text(card, "id"))?
+    }
+    sympp.obj([("id", sympp.s(id)), ("state", sympp.s("dismissed"))])
+}
+
+priv fn gone(key: str) -> bool needs { sympp.Runtime } {
+    let slash = key.find("/") ?? key.len()
+    if slash == 0 || slash + 1 >= key.len() { return true }
+    let status = sympp.ownership.view(key, true) ?? "unknown"
+    status == "finished" || status == "unseen"
+}
+
+pub fn delete_expired(ctx: sympp.Context, days: u64, now: str) -> u64 needs { sympp.Runtime } fails { sympp.Error } {
+    if ctx.offline { return 0 }
+    let before = sympp.s(cutoff(now, days))
+    let candidates = ctx.db.rows("SELECT id,terminal_key,ended_at FROM sympp_cards WHERE state IN ('merged','done','dismissed') AND ended_at<=?", [before])?
+    let expired: Vec<std.json.Value> = []
+    for row in candidates {
+        if gone(sympp.text(row, "terminal_key")) { expired.push(row.clone()) }
+    }
+    if expired.is_empty() { return 0 }
+
+    // Liveness checks run outside the write lock. Recheck the ending to
+    // protect a new branch opened by the observer in the meantime.
+    ctx.db.script("BEGIN IMMEDIATE")?
+    errdefer sympp.rollback(ctx.db)
+    let count: u64 = 0
+    for row in expired {
+        let id = sympp.text(row, "id")
+        let args: Vec<std.json.Value> = [sympp.s(id), sympp.get(row, "ended_at")]
+        let current = ctx.db.one("SELECT id FROM sympp_cards WHERE id=? AND ended_at=? AND state IN ('merged','done','dismissed')", args)?
+        if current.is_null() { continue }
+        sympp.asks.delete_for_cards(ctx, [id.clone()])?
+        sympp.ownership.delete_subject(ctx, "card", id)?
+        count += ctx.db.exec("DELETE FROM sympp_cards WHERE id=?", [sympp.s(id)])?
+    }
+    ctx.db.script("COMMIT")?
+    count
+}
