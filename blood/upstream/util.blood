@@ -188,9 +188,7 @@ pub fn scrub(s: str) -> str {
         let two = if last_end > at && from - last_end < 3 && cut(raw, last_end, from).trim().is_empty() { last } else { from }
         last = from
         last_end = i
-        let part = i
-        while part > from && raw.byte(part - 1) != 46 { part -= 1 }
-        if ![from, two, part].any({ at => sympp.domain.sensitive_key(cut(raw, at, i)) }) { continue }
+        if !names_secret(raw, from, i) && !names_secret(raw, two, i) { continue }
         let .Some(found) = secret_after(raw, from, i, true) else { continue }
         let (start, stop) = found
         // A key block in plain text spans lines.
@@ -209,6 +207,13 @@ pub fn scrub(s: str) -> str {
     }
     out.push(cut(raw, at, raw.len()))
     out
+}
+
+/// Whether the name at `from..end`, or its last dotted part, is a credential's.
+priv fn names_secret(raw: str, from: u64, end: u64) -> bool {
+    let part = end
+    while part > from && raw.byte(part - 1) != 46 { part -= 1 }
+    sympp.domain.sensitive_key(cut(raw, from, end)) || sympp.domain.sensitive_key(cut(raw, part, end))
 }
 
 priv fn in_name(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == 95 || b == 45 || b == 46 }
@@ -268,7 +273,11 @@ priv fn tagged(raw: str, from: u64, end: u64) -> Option<(u64, u64)> {
         stop = raw.find_from(close, stop) catch { std.NotFound {} => return .Some((start, raw.len())) }
         let after = stop + close.len()
         // </tokenType> does not close <token>.
-        if after == raw.len() || raw.byte(after) == 62 || raw.byte(after) <= 32 { return .Some((start, stop)) }
+        if after == raw.len() || raw.byte(after) == 62 || raw.byte(after) <= 32 {
+            // An element inside one of its own name may close first.
+            if cut(raw, start, stop).contains("<${cut(raw, tag, end)}>") { stop = raw.len() }
+            return .Some((start, stop))
+        }
         stop = after
     }
 }
@@ -296,7 +305,7 @@ priv fn record_value(raw: str, end: u64) -> Option<(u64, u64)> {
         i = mark + 1
         if i < raw.len() && (raw.byte(i) == 62 || raw.byte(i) == 61) { i += 1 }
         i = gap_end(raw, i, false)
-        if first is .None && sympp.domain.sensitive_key(cut(raw, from, stop)) { first = .Some(i) }
+        if first is .None && names_secret(raw, from, stop) { first = .Some(i) }
         let after = quoted_end(raw, i)
         if after == i { while after < raw.len() && raw.byte(after) != 44 && raw.byte(after) != 10 && raw.byte(after) != 92 && !is_closer(raw.byte(after)) { after += 1 } }
         i = after
