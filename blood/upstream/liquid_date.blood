@@ -1,0 +1,112 @@
+/// The Liquid `date` filter.
+namespace sympp.upstream
+
+/// A wall-clock time in seconds, its fraction, and "Z" when it is known to be UTC.
+priv struct Moment { seconds: i64, micros: str, zone: str }
+
+/// Formats `v` as `format` says. Text that is no time stays as it is.
+pub fn lq_date(v: Lq, format: Lq, now_us: i64) -> Lq {
+    let fmt = lq_text(format)
+    let source = lq_json(v)
+    if fmt.is_empty() || !lq_json(format).is_str() { return v.clone() }
+    let at: Moment = Moment { seconds: 0, micros: "", zone: "" }
+    if source.as_i64() is .Some(n) { at = Moment { seconds: n, micros: "", zone: "Z" } }
+    else if source.as_str() is .Some(s) {
+        if s == "now" || s == "today" { at = Moment { seconds: now_us / 1000000, micros: cut("${1000000 + now_us % 1000000}", 1, 7), zone: "" } }
+        else { at = match read_moment(s) { .Some(m) => m, .None => return v.clone() } }
+    } else { return v.clone() }
+    .J(js(write_moment(at, fmt) ?? ""))
+}
+
+priv fn read_moment(raw: str) -> Option<Moment> {
+    let s = raw.trim()
+    if digits(s) { return if s.len() == 10 || s.len() == 11 { .Some(Moment { seconds: s.parse_i64() ?? 0, micros: "", zone: "Z" }) } else { .None } }
+    if s.len() < 10 { return .None }
+    let day = cut(s, 0, 10).replace("/", "-")
+    let rest = cut(s, 10, s.len()).trim()
+    if rest.starts_with("T") || rest.starts_with("t") { rest = cut(rest, 1, rest.len()) }
+    let n: u64 = 0
+    while n < rest.len() && (std.text.is_ascii_digit(rest.byte(n)) || rest.byte(n) == 58 || rest.byte(n) == 46) { n += 1 }
+    let zone = cut(rest, n, rest.len()).trim()
+    let clock = cut(rest, 0, n)
+    let micros = ""
+    if clock.contains(".") {
+        let dot = clock.find(".") ?? 0
+        micros = cut(clock, dot + 1, clock.len())
+        if micros.len() > 6 { micros = cut(micros, 0, 6) }
+        clock = cut(clock, 0, dot)
+    }
+    if clock.is_empty() { clock = "00:00:00" }
+    if clock.len() == 5 { clock = "$clock:00" }
+    if !zone.is_empty() && zone != "Z" && zone != "z" && zone != "UTC" && !((zone.starts_with("+") || zone.starts_with("-")) && zone.len() == 6) { return .None }
+    let t = std.time.parse_rfc3339("${day}T${clock}Z") catch { std.Malformed { .. } => return .None }
+    .Some(Moment { seconds: t.ns / 1000000000, micros, zone: if zone.is_empty() || zone.len() == 6 { "" } else { "Z" } })
+}
+
+priv fn seconds_text(seconds: i64) -> str { cut(std.time.format_rfc3339(std.time.Timestamp { ns: seconds * 1000000000 }), 0, 19) }
+
+priv fn digits_at(t: str, from: u64, to: u64) -> i64 { cut(t, from, to).parse_i64() ?? 0 }
+
+/// Follows `fmt`, or answers nothing when it holds an unknown directive.
+priv fn write_moment(m: Moment, fmt: str) -> Option<str> {
+    let t = seconds_text(m.seconds)
+    let (year, month, day) = (digits_at(t, 0, 4), digits_at(t, 5, 7), digits_at(t, 8, 10))
+    let (hour, minute, second) = (digits_at(t, 11, 13), digits_at(t, 14, 16), digits_at(t, 17, 19))
+    let days = (m.seconds - (hour * 3600 + minute * 60 + second)) / 86400
+    let first = std.time.parse_rfc3339("${cut(t, 0, 4)}-01-01T00:00:00Z") catch { std.Malformed { .. } => return .None }
+    let weekday = ((days + 3) % 7 + 7) % 7
+    let day_names: Vec<str> = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+    let month_names: Vec<str> = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+    let day_name = day_names[weekday.to_u64()].clone()
+    let month_name = month_names[(month - 1).to_u64()].clone()
+    let half = if hour % 12 == 0 { 12 } else { hour % 12 }
+    let out = ""
+    let i: u64 = 0
+    while i < fmt.len() {
+        if fmt.byte(i) != 37 {
+            let next = i + 1
+            while next < fmt.len() && !fmt.is_char_boundary(next) { next += 1 }
+            out.push(cut(fmt, i, next))
+            i = next
+            continue
+        }
+        i += 1
+        let pad = ""
+        if i < fmt.len() && (fmt.byte(i) == 45 || fmt.byte(i) == 95 || fmt.byte(i) == 48) {
+            pad = cut(fmt, i, i + 1)
+            i += 1
+        }
+        let from = i
+        while i < fmt.len() && std.text.is_ascii_digit(fmt.byte(i)) { i += 1 }
+        let width: i64 = if i > from { cut(fmt, from, i).parse_i64() ?? 0 } else { 0 - 1 }
+        if i >= fmt.len() { return .None }
+        let next = i + 1
+        while next < fmt.len() && !fmt.is_char_boundary(next) { next += 1 }
+        let what = cut(fmt, i, next)
+        i = next
+        let numbers: Vec<(str, i64, i64)> = [
+            ("Y", year, 4), ("y", year % 100, 2), ("m", month, 2), ("d", day, 2), ("H", hour, 2), ("I", half, 2), ("M", minute, 2), ("S", second, 2),
+            ("j", days - first.ns / 86400000000000 + 1, 3), ("u", weekday + 1, 1), ("q", (month - 1) / 3 + 1, 1),
+        ]
+        let names: Vec<(str, str)> = [
+            ("a", cut(day_name, 0, 3)), ("A", day_name.clone()), ("b", cut(month_name, 0, 3)), ("B", month_name.clone()),
+            ("p", if hour < 12 { "AM" } else { "PM" }), ("P", if hour < 12 { "am" } else { "pm" }), ("%", "%"),
+            ("c", "${cut(t, 0, 10)} ${cut(t, 11, 19)}"), ("x", cut(t, 0, 10)), ("X", cut(t, 11, 19)), ("f", if m.micros.is_empty() { "0" } else { m.micros.clone() }),
+            ("z", if m.zone.is_empty() { "" } else { "+0000" }), ("Z", if m.zone.is_empty() { "" } else { "UTC" }),
+        ]
+        let text = ""
+        let fill = " "
+        if numbers.find({ x => x.0 == what }) is .Some(x) {
+            text = "${x.1}"
+            fill = "0"
+            if width < 0 { width = x.2 }
+        } else if names.find({ x => x.0 == what }) is .Some(x) { text = x.1.clone() }
+        else if what == "s" { text = "${m.seconds}" }
+        else { return .None }
+        if pad == "_" { fill = " " }
+        if pad == "0" { fill = "0" }
+        if pad != "-" { while text.len().to_i64() < width { text = "$fill$text" } }
+        out.push(text)
+    }
+    .Some(out)
+}
