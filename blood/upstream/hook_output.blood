@@ -128,7 +128,11 @@ priv fn named_value(s: str, from: u64, end: u64) -> u64 {
     let mark = end
     while mark < s.len() && (is_quote(s.byte(mark)) || s.byte(mark) == 92) { mark += 1 }
     mark = gap_end(s, mark, false)
-    if mark >= s.len() || (s.byte(mark) != 58 && s.byte(mark) != 61) { return 0 }
+    if mark >= s.len() { return 0 }
+    if s.byte(mark) != 58 && s.byte(mark) != 61 {
+        // {"name": "DB_PASS", "value": "x"}
+        return match record_value(s, end) { .Some(found) => found.0, .None => 0 }
+    }
     let arrow = s.byte(mark) == 61 && mark + 1 < s.len() && s.byte(mark + 1) == 62
     let start = gap_end(s, if arrow { mark + 2 } else { mark + 1 }, false)
     if mark == end && s.byte(mark) == 58 && is_complaint(s, from, name, start) { return 0 }
@@ -162,7 +166,7 @@ priv fn block_end(s: str, from: u64, start: u64, end: u64) -> u64 {
     while mark > from && is_gap(s.byte(mark)) { mark -= 1 }
     let field = s.byte(mark) == 58 || s.byte(mark) == 62
     let opens = [("{", "}"), ("[", "]"), ("(", ")")].any({ x => head.ends_with(x.0) || (head.starts_with(x.0) && !head.ends_with(x.1) && !head.ends_with("${x.1},")) })
-    if !opens && !(field && (head.is_empty() || head.starts_with("#") || head.starts_with("|") || head.starts_with(">"))) { return end }
+    if !opens && !(field && (head.is_empty() || ["#", "|", ">", "&", "!"].any({ x => head.starts_with(x) }))) { return end }
     let line = from
     while line > 0 && s.byte(line - 1) != 10 { line -= 1 }
     let depth = gap_end(s, line, false) - line
