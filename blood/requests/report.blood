@@ -1,0 +1,167 @@
+namespace sympp.requests
+
+priv fn report_text(value: std.json.Value, field: str) -> str fails { sympp.Error } {
+    let text = sympp.domain.redact_text((value.as_str() ?? "").trim())
+    if text.is_empty() || std.text.grapheme_count(text) > 4000 { fail sympp.err("invalid_operator_report_$field") }
+    text
+}
+
+priv fn parking_patch(p: std.json.Value) -> std.json.Value fails { sympp.Error } {
+    let invalid = sympp.err("invalid_operator_report_parking")
+    if p.get_view("hold").is_some() {
+        if p.get_view("targets").is_some() { fail invalid }
+        return sympp.obj([("hold",sympp.s(report_text(sympp.get(p,"hold"),"parking")?))])
+    }
+    let missing = report_text(sympp.get(p,"summary"),"parking")?
+    let step = report_text(sympp.get(p,"blocked_step"),"parking")?
+    let targets = Vec.new<std.json.Value>()
+    for raw in sympp.items(sympp.get(p,"targets")) {
+        let target = normalize_target(raw) ?? .Null
+        if target.is_null() { fail invalid }
+        if !targets.contains(target) { targets.push(target) }
+    }
+    if targets.is_empty() { fail invalid }
+    sympp.obj([("targets",sympp.arr(targets)),("summary",sympp.s("$step requires $missing"))])
+}
+
+priv fn normalize_patch(args: std.json.Value, chief: bool) -> std.json.Value fails { sympp.Error } {
+    if !chief && sympp.get(args,"parking").get_view("hold").is_some() { fail sympp.err("hold_requires_chief") }
+    let patch = sympp.obj([])
+    for key in ["brief","default_review_mode","eta","parking"] {
+        let .Some(value) = args.get_view(key) else { continue }
+        if value.is_null() {
+            sympp.put(mut patch,key,.Null)
+        } else if key == "parking" {
+            sympp.put(mut patch,key,parking_patch(value)?)
+        } else if key == "default_review_mode" {
+            if !valid_mode(value.as_str() ?? "") { fail sympp.err("invalid_operator_report_default_review_mode") }
+            sympp.put(mut patch,key,value.to_owned())
+        } else {
+            sympp.put(mut patch,key,sympp.s(report_text(value,key)?))
+        }
+    }
+    if patch.len() == 0 { fail sympp.err("empty_operator_report") }
+    patch
+}
+
+priv fn open_interval(p: std.json.Value) -> bool {
+    p.get_view("resumed_at").is_some() && sympp.get(p,"resumed_at").is_null()
+}
+
+priv fn known_state(t: std.json.Value) -> std.json.Value {
+    if t.get_view("last_known_state").is_some() { sympp.get(t,"last_known_state") } else { sympp.get(t,"state") }
+}
+
+priv fn remember(targets: Vec<std.json.Value>, parking: std.json.Value) -> Vec<std.json.Value> {
+    if !open_interval(parking) || !sympp.get(parking,"targets").is_array() { return targets.clone() }
+    let previous = Map.new<str,std.json.Value>()
+    for t in sympp.items(sympp.get(parking,"targets")) { previous.insert(target_id(t),known_state(t)) }
+    let result = Vec.new<std.json.Value>()
+    for t in targets {
+        let next = without(t,"last_known_state")
+        if sympp.text(t,"state") == "unknown" {
+            sympp.put(mut next,"last_known_state",previous.get(target_id(t)) ?? .Null)
+        }
+        result.push(next)
+    }
+    result
+}
+
+priv fn evaluate(ctx: sympp.Context, targets: Vec<std.json.Value>, snapshots: std.json.Value) -> Vec<std.json.Value> needs { sympp.Runtime } fails { sympp.Error } {
+    let result = Vec.new<std.json.Value>()
+    for t in targets {
+        let next = t.clone()
+        if sympp.text(t,"state") != "cleared" { sympp.put(mut next,"state",sympp.s(state(ctx,t,snapshots)?)) }
+        result.push(next)
+    }
+    result
+}
+
+priv fn apply_patch(report: std.json.Value, patch: std.json.Value, now: str) -> std.json.Value {
+    let next = report.clone()
+    for field in ["brief","eta"] {
+        let .Some(text) = patch.get_view(field) else { continue }
+        if text.is_null() { next = without(next,field) }
+        else { sympp.put(mut next,field,sympp.obj([("text",text.to_owned()),("written_at",sympp.s(now))])) }
+    }
+    if patch.get_view("parking").is_some() {
+        let previous = sympp.get(report,"parking")
+        let p = sympp.get(patch,"parking")
+        if !p.is_null() {
+            let start = if open_interval(previous) { sympp.get(previous,"parked_at") } else { sympp.s(now) }
+            sympp.put(mut p,"parked_at",start)
+            sympp.put(mut p,"resumed_at",.Null)
+            sympp.put(mut next,"parking",p)
+        } else if open_interval(previous) {
+            sympp.put(mut previous,"resumed_at",sympp.s(now))
+            sympp.put(mut next,"parking",previous)
+        }
+    }
+    sympp.put(mut next,"updated_at",sympp.s(now))
+    next
+}
+
+priv fn store_patch(ctx: sympp.Context, id: str, patch: std.json.Value, snapshots: std.json.Value) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    let row = writable(ctx,id)?
+    let report = sympp.parse(sympp.text(row,"report"))
+    let fields = without(patch,"default_review_mode")
+    let parking = sympp.get(fields,"parking")
+    let targets = sympp.items(sympp.get(parking,"targets"))
+    if !targets.is_empty() {
+        for t in targets {
+            if sympp.text(t,"kind") != "work_package" { continue }
+            let package = ctx.db.one("SELECT id FROM sympp_work_packages WHERE id=? AND work_request_id=?",[sympp.get(t,"id"),sympp.s(id)])?
+            if package.is_null() { fail sympp.err("blocker_package_outside_request") }
+        }
+        let observed = remember(evaluate(ctx,targets,snapshots)?,sympp.get(report,"parking"))
+        require_acyclic(ctx,"work_request",id,observed,false)?
+        sympp.put(mut parking,"targets",sympp.arr(observed))
+        sympp.put(mut fields,"parking",parking)
+    }
+    let now = sympp.now()
+    let stored = if fields.len() == 0 { sympp.get(row,"report") } else { sympp.s(apply_patch(report,fields,now).encode()) }
+    let mode = if patch.get_view("default_review_mode").is_some() { sympp.get(patch,"default_review_mode") } else { sympp.get(row,"default_review_mode") }
+    if stored != sympp.get(row,"report") || mode != sympp.get(row,"default_review_mode") {
+        let _ = ctx.db.exec("UPDATE sympp_work_requests SET report=?,default_review_mode=?,updated_at=? WHERE id=?",[stored,mode,sympp.s(now),sympp.s(id)])?
+    }
+    let applied = std.json.object()
+    for key in ["brief","default_review_mode","eta","parking"] {
+        if patch.get_view(key).is_some() { applied.push(key,sympp.s(if sympp.get(patch,key).is_null() { "cleared" } else { "set" })) }
+    }
+    sympp.obj([("work_request_id",sympp.s(id)),("applied",applied.finish())])
+}
+
+pub fn public_report(report: std.json.Value) -> std.json.Value {
+    let result = sympp.obj([])
+    for field in ["brief","eta","parking"] {
+        let .Some(value) = report.get_view(field) else { continue }
+        let output = value.to_owned()
+        if field == "parking" && sympp.get(value,"targets").is_array() {
+            let targets = Vec.new<std.json.Value>()
+            for t in sympp.items(sympp.get(value,"targets")) { targets.push(without(t,"last_known_state")) }
+            sympp.put(mut output,"targets",sympp.arr(targets))
+        }
+        sympp.put(mut result,field,output)
+    }
+    if result.len() == 0 { .Null } else { sympp.domain.redact_output(result) }
+}
+
+pub fn blockers(report: std.json.Value) -> Vec<std.json.Value> {
+    let parking = sympp.get(report,"parking")
+    if !open_interval(parking) { return [] }
+    let entries = Vec.new<std.json.Value>()
+    if sympp.get(parking,"targets").is_array() {
+        for t in sympp.items(sympp.get(parking,"targets")) {
+            let target = target_ref(sympp.text(t,"kind"),sympp.text(t,"id"))
+            let entry = present(target,sympp.text(t,"state"),sympp.get(parking,"summary"))
+            sympp.put(mut entry,"id",sympp.s(target_id(target)))
+            entries.push(entry)
+        }
+    } else if parking.get_view("hold").is_some() || parking.get_view("reason").is_some() {
+        let legacy = parking.get_view("hold").is_none()
+        let summary = sympp.domain.redact_text(sympp.text(parking,if legacy { "reason" } else { "hold" }))
+        entries.push(sympp.obj([("id",sympp.s("hold")),("summary",sympp.s(summary)),("state",sympp.s("waiting")),
+            ("hold",sympp.s(if legacy { "legacy" } else { "operator" })),("next_action",sympp.s(if legacy { "reclassify" } else { "wait" }))]))
+    }
+    entries
+}

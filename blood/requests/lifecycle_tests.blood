@@ -1,0 +1,28 @@
+namespace sympp.requests
+
+test "parking rejects indirect cycles atomically and preserves prior fields" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sympp.db.Sqlite } {
+        let ctx = sympp.Context { db: sympp.db.open(":memory:")?, offline: true }
+        defer ctx.db.close()
+        sympp.schema.migrate(ctx.db)?
+        let attrs = sympp.parse(r#"{"id":"first","repo":"owner/repo","base_branch":"origin/main","title":" First ","work_type":"feature","human_description":"Goal","desired_dispatch_shape":"single_package","constraints":{"approved_scope":"Explicit scope","limit":3}}"#)
+        let first = create(ctx,attrs)?
+        assert sympp.text(first,"base_branch") == "main"
+        assert sympp.text(first,"approved_scope") == "Explicit scope"
+        assert sympp.parse(sympp.text(first,"constraints")) == sympp.parse(r#"{"limit":3}"#)
+        sympp.put(mut attrs,"id",sympp.s("second"))
+        let _ = create(ctx,attrs)?
+        let _ = call(ctx,"set_report",sympp.parse(r#"{"work_request_id":"first","parking":{"summary":"second request","blocked_step":"Launch","targets":[{"kind":"work_request","id":"second"}]}}"#))?
+        let _ = call(ctx,"set_report",sympp.parse(r#"{"work_request_id":"second","brief":"Keep this"}"#))?
+        let cycle = sympp.parse(r#"{"work_request_id":"second","brief":null,"parking":{"summary":"first request","blocked_step":"Start","targets":[{"kind":"work_request","id":"first"}]}}"#)
+        let result = try call(ctx,"set_report",cycle)
+        assert result.is_err()
+        assert result.err().unwrap_or(sympp.err("unexpected_success")).code == "blocker_cycle"
+        let report = sympp.parse(sympp.text(request(ctx,"second")?,"report"))
+        assert sympp.text(sympp.get(report,"brief"),"text") == "Keep this"
+        let _ = call(ctx,"set_report",sympp.parse(r#"{"work_request_id":"first","parking":null}"#))?
+        let resumed = sympp.parse(sympp.text(request(ctx,"first")?,"report"))
+        assert !open_interval(sympp.get(resumed,"parking"))
+        assert blockers(resumed).is_empty()
+    }
+}
