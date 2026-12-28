@@ -67,10 +67,29 @@ pub fn shutdown_due() -> bool needs { sympp.Runtime } fails { sympp.Error } {
 }
 
 pub fn revision() -> u64 needs { sympp.Runtime } fails { sympp.Error } {
+    cache_attempt() { try read_revision() }?
+}
+
+priv fn read_revision() -> u64 needs { sympp.Runtime } fails { sympp.Error } {
     let db = start()?
     defer db.close()
-    let _ = db.exec("DELETE FROM leases WHERE expires<?",[sympp.n(now_ms())])?
-    // Expiry changes the board even if there is no new roster or ledger write.
-    let _ = db.exec("UPDATE roster SET good=NULL,snapshot=NULL WHERE snapshot IS NOT NULL AND good+120000<=?",[sympp.n(now_ms())])?
+    // Concurrent warm boards need only a shared read lock. Clean expired
+    // inputs once so their triggers invalidate the board without a ledger write.
+    let now = sympp.n(now_ms())
+    let row = db.one("""
+        SELECT rev,
+               EXISTS(SELECT 1 FROM leases WHERE expires<?1) AS stale_lease,
+               EXISTS(SELECT 1 FROM roster WHERE snapshot IS NOT NULL AND good+120000<=?1) AS stale_roster
+        FROM activity
+        """,[now.clone()])?
+    let stale_lease = stamp(row,"stale_lease") != 0
+    let stale_roster = stamp(row,"stale_roster") != 0
+    if !stale_lease && !stale_roster { return stamp(row,"rev") }
+    if stale_lease {
+        let _ = db.exec("DELETE FROM leases WHERE expires<?",[now.clone()])?
+    }
+    if stale_roster {
+        let _ = db.exec("UPDATE roster SET good=NULL,snapshot=NULL WHERE snapshot IS NOT NULL AND good+120000<=?",[now])?
+    }
     stamp(db.one("SELECT rev FROM activity",[])?,"rev")
 }
