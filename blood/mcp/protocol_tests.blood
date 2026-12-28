@@ -1,0 +1,77 @@
+namespace sympp.mcp
+
+priv fn initialize() -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\",\"clientInfo\":{},\"capabilities\":{}}}"
+}
+
+priv fn data_of(body: str) -> std.json.Value {
+    sympp.get(sympp.get(sympp.parse(body), "error"), "data")
+}
+
+test "only standalone initialization changes stdio state and notification replies are dropped" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sympp.db.Sqlite } {
+        let db = sympp.db.open(":memory:")?
+        defer db.close()
+        let ctx = sympp.Context { db: db.clone(), database: ":memory:", mode: "stdio" }
+        let initialized = false
+        let call = "{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"resources/list\"}"
+        let first = stdio(ctx, mut initialized, "[${initialize()},$call]")?
+        assert sympp.text(data_of(first), "reason") == "initialize_must_be_standalone"
+        assert !initialized
+        assert sympp.text(data_of(stdio(ctx, mut initialized, call)?), "reason") == "server_not_initialized"
+        let response = stdio(ctx, mut initialized, initialize())?
+        assert initialized
+        assert sympp.text(sympp.get(sympp.parse(response), "result"), "protocolVersion") == "2025-03-26"
+        let batch_reply = stdio(ctx, mut initialized, "[{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"},$call,3]")?
+        let items = sympp.items(sympp.parse(batch_reply))
+        assert items.len() == 2
+        assert sympp.get(sympp.get(items[0], "result"), "resources").len() == 1
+        assert sympp.text(sympp.get(sympp.get(items[1], "error"), "data"), "reason") == "request_must_be_object"
+    }
+}
+
+test "catalog validates required types while dropping tolerated keys" {
+    assert tools().len() == 18
+    let bad = try validate("set_blocker", sympp.parse("{\"work_package_id\":\"wp\",\"active\":\"false\"}"))
+    let .Err(error) = bad else {
+        assert false
+        return
+    }
+    assert error.code == "invalid_active"
+    let clean = validate("read_work_request", sympp.parse("{\"work_request_id\":\"wr\",\"other\":\"ignored\"}"))?
+    assert clean == sympp.obj([("work_request_id", sympp.s("wr"))])
+}
+
+test "HTTP refuses batches and lost sessions and persists each failed tool once without arguments" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sympp.db.Sqlite } {
+        let ctx = sympp.Context { db: sympp.db.open(":memory:")?, database: ":memory:", mode: "http", http: true }
+        defer ctx.db.close()
+        ctx.db.script("CREATE TABLE sympp_failed_calls(day, tool, reason, layer, count INTEGER, last_at, UNIQUE(day, tool, reason, layer))")?
+        let anchor = start()?
+        let call = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"unsupported\",\"arguments\":{\"id\":\"private-marker\"}}}"
+        let headers = sympp.obj([])
+        let missing = http(ctx, headers, call)?
+        assert missing.status == 400
+        assert sympp.text(data_of(missing.body), "reason") == "missing_session_id"
+        let init = http(ctx, headers, initialize())?
+        assert init.status == 200 && init.session.len() == 43
+        sympp.put(mut headers, "mcp-session-id", sympp.s(init.session))
+        let accepted = http(ctx, headers, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")?
+        assert accepted.status == 202 && accepted.body.is_empty() && accepted.session == init.session
+        let rejected = http(ctx, headers, "[$call,$call]")?
+        assert rejected.status == 400 && sympp.text(data_of(rejected.body), "reason") == "batch_not_supported"
+        let unknown = http(ctx, headers, call)?
+        assert unknown.status == 200 && sympp.text(data_of(unknown.body), "code") == "method_not_found"
+        anchor.close()
+        let fresh = start()?
+        defer fresh.close()
+        let stale = http(ctx, headers, call)?
+        assert stale.status == 404 && sympp.text(data_of(stale.body), "reason") == "unknown_state_key"
+        let failures = summary(ctx, sympp.obj([("tool", sympp.s("unknown"))]))?
+        assert sympp.get(failures, "total") == sympp.n(5)
+        let rows = sympp.items(sympp.get(failures, "failures"))
+        assert rows.len() == 4
+        assert sympp.text(rows[0], "reason") == "batch_not_supported"
+        assert !failures.encode().contains("private-marker")
+    }
+}

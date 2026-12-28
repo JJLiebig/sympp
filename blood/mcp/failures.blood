@@ -1,0 +1,53 @@
+namespace sympp.mcp
+
+priv fn safe_reason(reason: str) -> str {
+    if reason.is_empty() || reason.len() > 64 || !std.text.is_ascii_lower(reason.byte(0)) { return "other" }
+    for i in 1..reason.len() {
+        let b = reason.byte(i)
+        if !std.text.is_ascii_lower(b) && !std.text.is_ascii_digit(b) && b != 95 { return "other" }
+    }
+    reason.clone()
+}
+
+// Count at the layer that rejected the call, before dropping notification
+// responses. Telemetry failure cannot replace the original response.
+priv fn record(ctx: sympp.Context, v: std.json.Value, reason: str, boundary: str) needs { sympp.Runtime } {
+    if v.is_array() {
+        for item in sympp.items(v) { record(ctx, item, reason, boundary) }
+        return
+    }
+    if !tool_request(v) { return }
+    let name = sympp.text(sympp.get(v, "params"), "name")
+    let key = if spec(name).is_null() { "unknown" } else { name.clone() }
+    let now = sympp.now()
+    let sql = "INSERT INTO sympp_failed_calls(day, tool, reason, layer, count, last_at) VALUES(?, ?, ?, ?, 1, ?) ON CONFLICT(day, tool, reason, layer) DO UPDATE SET count=count+1, last_at=excluded.last_at"
+    let _ = ctx.db.exec(sql, [
+        sympp.s(now[0..10].clone()), sympp.s(key), sympp.s(safe_reason(reason)), sympp.s(boundary), sympp.s(now)
+    ]) ?? 0
+}
+
+pub fn summary(ctx: sympp.Context, args: std.json.Value) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    let sql = "SELECT day, tool, reason, layer, count, last_at FROM sympp_failed_calls WHERE 1"
+    let params: Vec<std.json.Value> = []
+    if !sympp.get(args, "since").is_null() {
+        let date = sympp.text(args, "since").trim()
+        let .Ok(day) = try std.time.parse_date(date) else { fail sympp.err("invalid_since") }
+        sql.push(" AND day >= ?")
+        params.push(sympp.s(std.time.format_date(day)))
+    }
+    let filter = sympp.get(args, "tool")
+    if !filter.is_null() {
+        if !filter.is_str() { fail sympp.err("invalid_tool") }
+        sql.push(" AND tool = ?")
+        params.push(sympp.s(sympp.text(args, "tool").trim()))
+    }
+    sql.push(" ORDER BY day DESC, count DESC, tool, reason, layer")
+    let rows = ctx.db.rows(sql, params)?
+    let total: u64 = 0
+    for row in mut rows {
+        total += sympp.get(row, "count").as_u64() ?? 0
+        let stamp = sympp.text(row, "last_at").replace(" ", "T")
+        if !stamp.ends_with("Z") { sympp.put(mut row, "last_at", sympp.s("${stamp}Z")) }
+    }
+    sympp.obj([("total", sympp.n(total)), ("failures", sympp.arr(move rows))])
+}
