@@ -710,8 +710,8 @@ defmodule Mix.Tasks.Sympp.Cockpit do
   defp invalid_dashboard_origin?(nil), do: false
 
   defp invalid_dashboard_origin?(origin) when is_binary(origin) do
-    case URI.parse(String.trim(origin)) do
-      %URI{scheme: "http", host: host} when is_binary(host) -> not local_dashboard_host?(host)
+    case URI.new(String.trim(origin)) do
+      {:ok, %URI{scheme: "http", host: host}} when is_binary(host) -> not local_dashboard_host?(host)
       _origin -> true
     end
   end

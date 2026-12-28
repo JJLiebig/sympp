@@ -279,8 +279,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorProductTreeTools do
     })
   end
 
-  defp orchestrator_error(:database_busy, "edit_plan" = tool), do: ErrorDetails.ledger_busy(tool)
-  defp orchestrator_error(:database_busy, tool), do: service_error(:database_busy, tool)
+  defp orchestrator_error(:database_busy, tool), do: ErrorDetails.ledger_busy(tool)
   defp orchestrator_error({:storage_failed, _reason} = reason, tool), do: service_error(reason, tool)
   defp orchestrator_error({:migration_failed, _reason} = reason, tool), do: service_error(reason, tool)
 
