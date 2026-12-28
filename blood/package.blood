@@ -1,0 +1,8 @@
+Package {
+    name: "sympp"
+    version: "0.1.0"
+    ffi: Ffi {
+        symbols: ["sqlite3_*", "memcpy", "strlen", "pcre2_*"]
+        linux: Link { libs: ["sqlite3", "pcre2-8"] }
+    }
+}
