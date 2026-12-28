@@ -1,0 +1,57 @@
+namespace sympp.schema
+
+// Share the Elixir lock protocol during mixed-version launches. SQLite's
+// write transaction also serializes callers that use different path aliases.
+pub fn migrate(db: sympp.db.Db) needs { sympp.Runtime } fails { sympp.Error } {
+    let database = sympp.text(db.one("SELECT file FROM pragma_database_list WHERE name = 'main'", [])?, "file")
+    if database.is_empty() { return apply_pending(db)? }
+    let path = "$database.migration.lock"
+    let token = sympp.id("migration")?
+    let fd = acquire(path, token)?
+    defer { std.sys.Fs.close_quiet(move fd) }
+    defer { release(path, token) }
+    scope {
+        let beat = fork { heartbeat(fd, token) }
+        let outcome = try apply_pending(db)
+        std.tasks.Task.cancel(move beat)
+        outcome?
+    }
+}
+
+priv fn acquire(path: str, token: str) -> std.os.Fd needs { std.sys.Fs, std.sys.Clock } fails { sympp.Error } {
+    loop {
+        match try std.sys.Fs.open(path, .CreateNew) {
+            .Ok(fd) => {
+                errdefer { std.sys.Fs.close_quiet(move fd) }
+                if (try std.sys.Fs.write_all(fd, "$token\n")).is_err() {
+                    std.sys.Fs.remove(path) ?? ()
+                    fail sympp.err("migration_lock_failed")
+                }
+                return move fd
+            }
+            .Err(e) => {
+                if e.kind != .Exists { fail sympp.err("migration_lock_failed") }
+                if (try std.sys.Fs.lstat(path)) is .Ok(st) {
+                    if st.kind == .File && std.sys.Clock.wall().ns / 1000000000 - st.modified.ns / 1000000000 > 30 {
+                        if (try std.sys.Fs.remove(path)).is_ok() { continue }
+                    }
+                }
+                std.sys.Clock.sleep(std.time.millis(100))
+            }
+        }
+    }
+}
+
+priv fn release(path: str, token: str) needs { std.sys.Fs } {
+    let .Ok(bytes) = try std.sys.Fs.read_regular_bounded_nofollow(path,token.len()+1) else { return }
+    if (bytes.to_str() ?? "") == "$token\n" {
+        std.sys.Fs.remove(path) ?? ()
+    }
+}
+
+priv fn heartbeat(fd: std.os.Fd, token: str) needs { std.sys.Fs, std.tasks.Tasks } {
+    loop {
+        if (try std.tasks.sleep(std.time.millis(1000))).is_err() { return }
+        let _ = std.sys.Fs.write_at(fd, 0, "$token\n") ?? 0
+    }
+}
