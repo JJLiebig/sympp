@@ -91,7 +91,7 @@ test "only loopback http origins reach the cockpit" {
     for origin in ["http://localhost:5174", " HTTP://127.0.0.1/ ", "http://[::1]:80", "http://app.localhost", "http://user@localhost:1"] {
         assert is_local_origin(origin)
     }
-    for origin in ["https://localhost", "localhost:5174", "http://localhost.example.com", "http://localhost@example.com", "http://127.0.0.1.example.com", "http://[::1", "http://", "http://example.com\\@localhost"] {
+    for origin in ["https://localhost", "localhost:5174", "http://localhost.example.com", "http://localhost@example.com", "http://127.0.0.1.example.com", "http://[::1", "http://", "http:/localhost:5174", "http://example.com\\@localhost"] {
         assert !is_local_origin(origin)
     }
 }

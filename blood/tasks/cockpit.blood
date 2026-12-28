@@ -22,8 +22,9 @@ priv fn is_loopback(host: str) -> bool {
 
 // Read as a browser reads it, since the browser opens this address.
 priv fn is_local_origin(origin: str) -> bool {
-    let .Ok(url) = try std.url.parse(origin.trim()) else { return false }
-    url.scheme == "http" && (is_loopback(url.host) || url.host.ends_with(".localhost"))
+    let text = origin.trim()
+    let .Ok(url) = try std.url.parse(text) else { return false }
+    std.text.lower(text).starts_with("http://") && (is_loopback(url.host) || url.host.ends_with(".localhost"))
 }
 
 /// .None after printing the usage for --help.
