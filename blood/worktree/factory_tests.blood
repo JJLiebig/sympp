@@ -102,3 +102,21 @@ test "bare-name scope rejects unrelated subgroups and network scope recognizes b
         }
     }
 }
+
+test "a missing checkout reports a null target root when neither caller nor server supplied one" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic, sympp.db.Sqlite, sympp.domain.Pcre } {
+        let tmp = std.r#test.TempDir.with_prefix("sympp-no-checkout")?
+        defer tmp.close_quiet()
+        let env = std.sys.EnvMap.from([("HOME", tmp.path())])?
+        provide { std.sys.Env.Fixed(move env) } {
+            let db = sympp.db.open(":memory:")?
+            defer db.close()
+            let ctx = sympp.Context { db: db.clone() }
+            let pkg = sympp.obj([("repo", sympp.s("example/missing-checkout"))])
+            let result = try prepare(ctx, pkg, "")
+            let error = result.err().unwrap_or(sympp.err("unexpected"))
+            assert error.code == "target_repo_root_required"
+            assert error.data.get("target_repo_root")? == .Null
+        }
+    }
+}

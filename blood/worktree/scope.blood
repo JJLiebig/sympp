@@ -81,7 +81,7 @@ priv fn scope_error(code: str, repo: str, root: str, factory: bool) -> sympp.Err
     let label = repo.split("?")[0].split("#")[0].clone()
     let user = sympp.domain.regex_scan(r"\A(?:[A-Za-z]+://)?([^/@\s]+@)", label)
     if !user.is_empty() { label = label.replace(user[0][1],"") }
-    let details = sympp.obj([("expected_repo", sympp.s(label)), ("target_repo_root", sympp.s(root)), ("recovery", sympp.s(recovery))])
+    let details = sympp.obj([("expected_repo", sympp.s(label)), ("target_repo_root", if root.is_empty() { .Null } else { sympp.s(root) }), ("recovery", sympp.s(recovery))])
     sympp.detail(code, sympp.domain.redact_output(details))
 }
 
