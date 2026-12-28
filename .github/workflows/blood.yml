@@ -61,9 +61,14 @@ jobs:
           sha256sum blood/bin/sympp blood/bin/sympp-linux-x86_64.tar.gz > evidence/sha256.txt
           printf 'head=%s\nbase=%s\nrun=%s\n' "$HEAD_SHA" "$BASE_SHA" "$GITHUB_RUN_ID" > evidence/inputs.txt
           echo "ACCEPTANCE_CHECKOUT_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
-          echo "SYMPP_BLOOD_BIN=$PWD/blood/bin/sympp" >> "$GITHUB_ENV"
+          mkdir "$RUNNER_TEMP/deployed"
+          tar -xzf blood/bin/sympp-linux-x86_64.tar.gz -C "$RUNNER_TEMP/deployed"
+          echo "SYMPP_BLOOD_BIN=$RUNNER_TEMP/deployed/blood/bin/sympp" >> "$GITHUB_ENV"
           npm ci --ignore-scripts
+      - name: Verify the unpacked service and board assets without a checkout on PATH
+        run: node blood/check_release.mjs "$RUNNER_TEMP/deployed"
       - name: Run the shared API journeys
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
           trap 'mv .e2e evidence/api' EXIT
           npm run test:e2e
@@ -81,10 +86,6 @@ jobs:
         env:
           SYMPP_BROWSER_ACCEPTANCE: '1'
         run: |
-          mkdir "$RUNNER_TEMP/deployed"
-          tar -xzf blood/bin/sympp-linux-x86_64.tar.gz -C "$RUNNER_TEMP/deployed"
-          export SYMPP_BLOOD_BIN="$RUNNER_TEMP/deployed/blood/bin/sympp"
-          node blood/check_release.mjs "$RUNNER_TEMP/deployed"
           npm --prefix elixir/assets run build:herdr
           npm exec -- e2e-web install chromium --with-deps
           trap 'mv .e2e evidence/browser' EXIT
