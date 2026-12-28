@@ -59,10 +59,15 @@ defmodule SymphonyElixirWeb.SymppDashboardApi.Runtime do
     |> Kernel.||(Endpoint.config(:sympp_repo))
   end
 
-  defp with_configured_sympp_repo(fun, migrate?) do
-    database_path = Repo.database_path()
+  defp prepare_database_path do
+    {:ok, Repo.database_path()}
+  rescue
+    error in File.Error -> {:error, {:storage_failed, error.reason}}
+  end
 
-    with {:ok, pid, owner} <- configured_sympp_repo(database_path) do
+  defp with_configured_sympp_repo(fun, migrate?) do
+    with {:ok, database_path} <- prepare_database_path(),
+         {:ok, pid, owner} <- configured_sympp_repo(database_path) do
       with_optional_migrated_repo(
         migrate?,
         pid,
@@ -155,9 +160,8 @@ defmodule SymphonyElixirWeb.SymppDashboardApi.Runtime do
   end
 
   defp with_started_dynamic_dashboard_repo(fun, migrate?) do
-    database_path = Repo.database_path()
-
-    with {:ok, pid, owner} <- ensure_repo_started(database_path) do
+    with {:ok, database_path} <- prepare_database_path(),
+         {:ok, pid, owner} <- ensure_repo_started(database_path) do
       with_optional_migrated_repo(
         migrate?,
         pid,

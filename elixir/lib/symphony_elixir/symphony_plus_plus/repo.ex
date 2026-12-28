@@ -49,6 +49,34 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Repo do
     |> normalize_database_path_without_side_effects()
   end
 
+  # Before the first open, prefer a missing home directory over an existing
+  # fallback. Once the repo is open, use only the selected ledger's identity.
+  @doc false
+  @spec default_session_database_path() :: String.t()
+  def default_session_database_path do
+    root = configured_default_database_root() || session_database_root()
+    Path.expand(@default_database_file, root)
+  end
+
+  defp session_database_root do
+    [preferred | _] = roots = candidate_database_roots(System.user_home(), System.tmp_dir())
+    Enum.find(roots, preferred, &available_root?/1)
+  end
+
+  defp available_root?(root, creating? \\ false) do
+    case File.stat(root) do
+      {:ok, %{type: :directory, access: access}} ->
+        not creating? or access in [:write, :read_write]
+
+      {:error, :enoent} ->
+        parent = Path.dirname(root)
+        parent != root and available_root?(parent, true)
+
+      _unavailable ->
+        false
+    end
+  end
+
   @doc false
   @spec default_database_help_text() :: String.t()
   def default_database_help_text, do: @default_database_help_text
