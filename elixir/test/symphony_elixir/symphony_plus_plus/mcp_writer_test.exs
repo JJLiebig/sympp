@@ -216,6 +216,31 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCPWriterTest do
     assert {:error, :stale_dispatch} = result
   end
 
+  test "a busy decision can be retried through the writer queue without consuming a sequence", %{request: request} do
+    record = fn -> call("record_decision", request.id, %{"decision" => "Keep scope", "rationale" => "Approved", "scope_impact" => "None"}) end
+    %{rows: [[path]]} = Repo.query!("SELECT file FROM pragma_database_list WHERE name = 'main'")
+    {:ok, writer} = Exqlite.Sqlite3.open(path)
+
+    try do
+      :ok = Exqlite.Sqlite3.execute(writer, "BEGIN IMMEDIATE")
+      assert %{"error" => %{"code" => -32_000, "data" => %{"code" => "database_busy", "next_action" => "retry"}}} = record.()
+    after
+      :ok = Exqlite.Sqlite3.close(writer)
+    end
+
+    MCPHarness.observe_lock_requests()
+
+    {:ok, retry} =
+      Repository.write(Repo, fn ->
+        retry = Task.async(record)
+        MCPHarness.assert_lock_requested(retry)
+        {:ok, retry}
+      end)
+
+    assert %{"result" => %{"structuredContent" => %{"decision_log_entry" => %{"sequence" => 1, "id" => id}}}} = Task.await(retry)
+    assert {:ok, [%{id: ^id, sequence: 1}]} = Requests.list_decisions(Repo, request.id)
+  end
+
   defp handoff_after(fixture, package, prior) do
     {:ok, {writer, handoff}} =
       Repository.write(Repo, fn ->
