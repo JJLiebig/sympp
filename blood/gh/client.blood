@@ -14,7 +14,7 @@ priv fn cli_error(raw: str) -> str {
     "request_failed"
 }
 
-priv fn cli(args: Vec<str>) -> str needs { sympp.Runtime } fails { sympp.Error } {
+priv fn cli(args: Vec<str>) -> str needs { Api } fails { sympp.Error } {
     let output = sympp.process.run("gh", args, "", [], "", 5000) catch {
         sympp.Error { .. } => fail sympp.err("gh_unavailable"),
     }
@@ -32,7 +32,7 @@ priv fn env_token() -> str needs { std.sys.Env } {
     (std.sys.Env.var("GITHUB_TOKEN") ?? (std.sys.Env.var("GH_TOKEN") ?? "")).trim()
 }
 
-pub fn auth_status(ctx: sympp.Context, local_only: bool) needs { sympp.Runtime } fails { sympp.Error } {
+pub fn auth_status(ctx: sympp.Context, local_only: bool) needs { Api } fails { sympp.Error } {
     if ctx.offline { fail sympp.err("offline_sandbox") }
     let command = if local_only { "token" } else { "status" }
     if (try cli(["auth", command, "--hostname", "github.com"])).is_err() && env_token() == "" {
@@ -40,7 +40,7 @@ pub fn auth_status(ctx: sympp.Context, local_only: bool) needs { sympp.Runtime }
     }
 }
 
-pub fn fetch_pull_request(ctx: sympp.Context, pr_ref: std.json.Value) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+pub fn fetch_pull_request(ctx: sympp.Context, pr_ref: std.json.Value) -> std.json.Value needs { Api } fails { sympp.Error } {
     if ctx.offline { fail sympp.err("offline_sandbox") }
     let name = text(pr_ref, "repository")
     let number = field(pr_ref, "number")
