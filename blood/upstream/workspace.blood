@@ -299,15 +299,15 @@ pub fn run_hook(command: str, workspace: str, issue: IssueRef, hook: str, host: 
             fail halted(h, if host.is_empty() { hook } else { "remote_command" }, limit)
         }
     }
-    check_hook(ran, workspace, issue, hook)?
+    check_hook(ran, workspace, issue, hook, s.api_key)?
 }
 
-priv fn check_hook(ran: Ran, workspace: str, issue: IssueRef, hook: str) needs { Daemon } fails { Fault } {
+priv fn check_hook(ran: Ran, workspace: str, issue: IssueRef, hook: str, api_key: Option<str>) needs { Daemon, std.sys.Env } fails { Fault } {
     if ran.status == 0 { return () }
-    let output = scrub(ran.output)
+    let output = scrub_hook(ran.output, api_key)
     let shown = if output.len() <= 2048 { output.clone() } else { "${cut(output, 0, output.floor_char_boundary(2048))}... (truncated)" }
     warn("Workspace hook failed hook=$hook ${issue_log(issue)} workspace=$workspace status=${ran.status} output=${inspect_str(shown)}")
-    fail fault("{:workspace_hook_failed, ${inspect_str(hook)}, ${ran.status}, ${inspect_str(output)}}")
+    fail fault("{:workspace_hook_failed, ${inspect_str(hook)}, ${ran.status}, ${inspect_str(shown)}}")
 }
 
 pub fn remote_assign(name: str, path: str) -> str {
@@ -328,7 +328,7 @@ priv fn prepare_remote(workspace: str, issue: IssueRef, host: str, run: u64, s: 
         "printf '%s\\t%s\\t%s\\n' '__SYMPHONY_WORKSPACE__' \"$$created\" \"$$(pwd -P)\"",
     ], "\n")
     let ran = exec_remote(host, script, s.hook_timeout_ms, run) catch { h => fail halted(h, "remote_command", s.hook_timeout_ms) }
-    if ran.status != 0 { fail fault("{:workspace_prepare_failed, ${inspect_str(host)}, ${ran.status}, ${inspect_str(scrub(ran.output))}}") }
+    if ran.status != 0 { fail fault("{:workspace_prepare_failed, ${inspect_str(host)}, ${ran.status}, ${inspect_str(scrub_hook(ran.output, s.api_key))}}") }
     for line in ran.output.split("\n") {
         let parts = line.splitn("\t", 3)
         if parts.len() != 3 || parts[0] != "__SYMPHONY_WORKSPACE__" || parts[2].is_empty() { continue }
@@ -337,7 +337,7 @@ priv fn prepare_remote(workspace: str, issue: IssueRef, host: str, run: u64, s: 
         if parts[1] == "1" { if s.after_create is .Some(command) { run_hook(command, path, issue, "after_create", host, run)? } }
         return path
     }
-    fail fault("{:workspace_prepare_failed, :invalid_output, ${inspect_str(scrub(ran.output))}}")
+    fail fault("{:workspace_prepare_failed, :invalid_output, ${inspect_str(scrub_hook(ran.output, s.api_key))}}")
 }
 
 /// Runs the before_remove hook if there is one; its failure never keeps a workspace.
@@ -351,7 +351,7 @@ pub fn run_before_remove(workspace: str, host: str) needs { std.sys.Process, std
     }
     let script = "${remote_assign("root", s.root)}\n${remote_assign("workspace", workspace)}\nif [ -d \"$$workspace\" ]; then\n$REMOTE_ENTER\n  $command\nfi"
     let ran = exec_remote(host, script, s.hook_timeout_ms, 0) catch { Halt.Timeout | Halt.Stopped | Halt.Failed { .. } => return () }
-    check_hook(ran, workspace, who, "before_remove") ?? ()
+    check_hook(ran, workspace, who, "before_remove", s.api_key) ?? ()
 }
 
 /// The shipped hook names a Mix task that this program carries itself; any other hook, and any hook on an SSH host, runs as written.

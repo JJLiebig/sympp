@@ -1,0 +1,185 @@
+/// What failed hook output may show. It reaches the log, errors and the retry state.
+namespace sympp.upstream
+
+/// `output` without credentials: values this process holds, key blocks, URL logins, and whatever is named
+/// like one. Names go last because they take whole lines. Cut the text only after this, or a part of a
+/// credential can stay.
+pub fn scrub_hook(output: str, api_key: Option<str>) -> str needs { std.sys.Env } {
+    let known: Vec<str> = [(api_key ?? "").trim()]
+    for entry in std.sys.Env.vars() {
+        if names_credential(entry.0) || sympp.domain.sensitive_key(entry.0) { known.push(entry.1.trim()) }
+    }
+    known.sort_by { a, b => b.len().cmp(a.len()) }
+    let out = output.clone()
+    for value in known { out = without_value(out, value) }
+    without_named(scrub(without_logins(without_key_blocks(out))))
+}
+
+/// A short value such as "true" also occurs inside ordinary words, so it must stand alone.
+priv fn without_value(s: str, value: str) -> str {
+    if value.is_empty() { return s.clone() }
+    let out = ""
+    let at: u64 = 0
+    let from: u64 = 0
+    loop {
+        let start = s.find_from(value, from) catch { std.NotFound {} => break }
+        let end = start + value.len()
+        if value.len() < 8 && ((start > 0 && in_word(s.byte(start - 1))) || (end < s.len() && in_word(s.byte(end)))) {
+            from = s.floor_char_boundary(start) + 1
+            while from < s.len() && !s.is_char_boundary(from) { from += 1 }
+            continue
+        }
+        out.push(cut(s, at, start))
+        out.push("[REDACTED]")
+        at = end
+        from = end
+    }
+    out.push(cut(s, at, s.len()))
+    out
+}
+
+/// A private key block goes up to its END line, or takes all that follows when it has none.
+priv fn without_key_blocks(s: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    let from: u64 = 0
+    loop {
+        let start = s.find_from("-----BEGIN ", from) catch { std.NotFound {} => break }
+        let line = s.find_from("\n", start) ?? s.len()
+        if !cut(s, start, line).contains("PRIVATE KEY") {
+            from = start + 11
+            continue
+        }
+        out.push(cut(s, at, start))
+        out.push("[REDACTED]")
+        let end = s.find_from("-----END ", start) ?? s.len()
+        let over = s.find_from("\n", end) ?? s.len()
+        // Text behind the closing dashes, such as a quote, is not part of the key.
+        at = std.num.min(over, (s.find_from("-----", std.num.min(end + 9, s.len())) ?? s.len()) + 5)
+        from = at
+    }
+    out.push(cut(s, at, s.len()))
+    out
+}
+
+/// "scheme://login@host" without the login.
+priv fn without_logins(s: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    loop {
+        let start = (s.find_from("://", at) catch { std.NotFound {} => break }) + 3
+        let end = start
+        let login = start
+        while end < s.len() && s.byte(end) > 32 && s.byte(end) != 47 {
+            if s.byte(end) == 64 { login = end }
+            end += 1
+        }
+        out.push(cut(s, at, start))
+        if login > start { out.push("[REDACTED]") }
+        at = login
+    }
+    out.push(cut(s, at, s.len()))
+    out
+}
+
+/// Takes the value of every uppercase NAME= and of every field or flag named like a credential. `env` quotes
+/// nothing, so a value has its whole line, and further ones while a quoted part is open.
+priv fn without_named(s: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        if !in_name(s.byte(i)) {
+            i += 1
+            continue
+        }
+        let from = i
+        while i < s.len() && in_name(s.byte(i)) { i += 1 }
+        let start = named_value(s, from, i)
+        if start == 0 { continue }
+        let end = named_end(s, start)
+        if cut(s, start, end).trim().is_empty() { continue }
+        out.push(cut(s, at, start))
+        out.push("[REDACTED]")
+        at = end
+        i = end
+    }
+    out.push(cut(s, at, s.len()))
+    out
+}
+
+/// Where the value of the name at `from..end` starts, or 0 if it has none that must go.
+priv fn named_value(s: str, from: u64, end: u64) -> u64 {
+    if end < s.len() && s.byte(end) == 61 && is_env_name(s, from, end) { return end + 1 }
+    let name = cut(s, from, end)
+    if !names_credential(name) { return 0 }
+    // --password x
+    if name.starts_with("--") && !name.contains(".") && end < s.len() && is_gap(s.byte(end)) { return gap_end(s, end, false) }
+    let mark = end
+    while mark < s.len() && (is_quote(s.byte(mark)) || s.byte(mark) == 92) { mark += 1 }
+    mark = gap_end(s, mark, false)
+    if mark >= s.len() || (s.byte(mark) != 58 && s.byte(mark) != 61) { return 0 }
+    let arrow = s.byte(mark) == 61 && mark + 1 < s.len() && s.byte(mark + 1) == 62
+    let start = gap_end(s, if arrow { mark + 2 } else { mark + 1 }, false)
+    if mark == end && s.byte(mark) == 58 && is_complaint(s, from, name, start) { return 0 }
+    start
+}
+
+/// Whether "name: text" is a program's message about a file or a word, not a field.
+priv fn is_complaint(s: str, from: u64, name: str, start: u64) -> bool {
+    let line = cut(s, start, s.find_from("\n", start) ?? s.len()).trim()
+    if ["No such file or directory", "Permission denied", "Is a directory"].any({ x => line == x }) { return true }
+    if name.lower() == "token" { return std.text.ascii_lower_str(cut(s, s.floor_char_boundary(from - std.num.min(from, 11)), from)) == "unexpected " }
+    // src/token.ts:12:5
+    let digits: u64 = 0
+    while digits < line.len() && std.text.is_ascii_digit(line.byte(digits)) { digits += 1 }
+    let file = try { name.rsplit_once(".")? } catch { std.NotFound {} => return false }
+    !names_credential(file.after) && 0 < digits && digits < 7 && (digits == line.len() || line.byte(digits) == 58)
+}
+
+/// Where the line of a value ends, with the further lines of quoted parts that start it or follow a = or a space.
+priv fn named_end(s: str, start: u64) -> u64 {
+    let i = shell_quoted_end(s, start)
+    while i < s.len() && s.byte(i) != 10 { i = if s.byte(i) == 61 || is_gap(s.byte(i)) { shell_quoted_end(s, i + 1) } else { i + 1 } }
+    i
+}
+
+/// The end of the quoted parts at `start`, as in 'it'\''s', or of those that are closed.
+priv fn shell_quoted_end(s: str, start: u64) -> u64 {
+    let i = start
+    loop {
+        let open = i
+        if open + 1 < s.len() && ((s.byte(open) == 36 && is_quote(s.byte(open + 1))) || (i > start && s.byte(open) == 92 && s.byte(open + 1) == 39)) {
+            open += 1
+            if s.byte(i) == 92 {
+                i = open + 1
+                continue
+            }
+        }
+        if open >= s.len() || !is_quote(s.byte(open)) { return i }
+        let escapes = s.byte(open) == 34 || open > i
+        let end = open + 1
+        while end < s.len() && s.byte(end) != s.byte(open) { end += if escapes && s.byte(end) == 92 { 2 } else { 1 } }
+        if end >= s.len() { return i }
+        i = end + 1
+    }
+}
+
+/// Whether the word that ends at `end` is written like an environment variable.
+priv fn is_env_name(s: str, from: u64, end: u64) -> bool {
+    let i = end
+    while i > from && in_word(s.byte(i - 1)) {
+        if std.text.is_ascii_lower(s.byte(i - 1)) { return false }
+        i -= 1
+    }
+    i < end && !std.text.is_ascii_digit(s.byte(i))
+}
+
+priv fn names_credential(name: str) -> bool {
+    let lower = std.text.ascii_lower_str(name)
+    let k = lower.replace("-", "_")
+    let words = ["token", "secret", "passw", "passphrase", "api_key", "apikey", "access_key", "accesskey", "private_key", "privatekey", "credential", "authorization", "cookie"]
+    words.any({ w => k.contains(w) }) || lower.ends_with("_pass") || lower.contains("_pass.") || lower.contains("_pass-")
+}
+
+priv fn in_word(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == 95 }
