@@ -155,7 +155,7 @@ defmodule SymphonyElixir.TestSupport do
 
   defp workflow_content(overrides) do
     config = %{
-      tracker: %{kind: "memory"},
+      tracker: %{kind: "memory", api_key: Keyword.get(overrides, :tracker_api_key)},
       workspace: %{root: Keyword.get(overrides, :workspace_root, Path.join(System.tmp_dir!(), "symphony_workspaces"))},
       hooks: %{
         after_create: Keyword.get(overrides, :hook_after_create),

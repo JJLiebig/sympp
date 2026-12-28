@@ -11,8 +11,7 @@ defmodule SymphonyElixir.Workspace do
   @after_create_marker_prefix ".symphony-after-create"
 
   @max_hook_output_bytes 2_048
-  @min_known_secret_bytes 8
-  @credential_words "token|secret|passw|passphrase|api[_-]?key|access[_-]?key|private[_-]?key|credential|authorization"
+  @credential_words "token|secret|passw|passphrase|_pass\\b|api[_-]?key|access[_-]?key|private[_-]?key|credential|authorization"
 
   @type worker_host :: String.t() | nil
 
@@ -430,36 +429,42 @@ defmodule SymphonyElixir.Workspace do
     Shell.find_posix_shell(["sh", "bash"])
   end
 
-  # Failed hook output reaches logs, exceptions and retry errors. Redact before truncating so a cut
-  # cannot leave part of a credential that no longer matches.
+  # Failed hook output reaches logs, exceptions and retry errors. Named values go last because they
+  # consume whole lines, and truncation follows so a cut cannot leave part of a credential.
   defp sanitize_hook_output(output) do
     output
     |> IO.iodata_to_binary()
-    |> String.replace(inherited_secrets(), "[REDACTED]")
+    |> redact_known_secrets()
     |> String.replace(~r/-----BEGIN [^\n]*PRIVATE KEY.*?(?:-----END [^\n]*|\z)/s, "[REDACTED]")
-    |> String.replace(named_value_pattern(), "\\1[REDACTED]")
     |> String.replace(~r{(://)[^\s/]*@}, "\\1[REDACTED]@")
     |> Redactor.redact_text()
+    |> String.replace(named_value_pattern(), "\\1[REDACTED]")
     |> truncate_hook_output()
     |> String.replace_invalid()
   end
 
-  defp inherited_secrets do
-    for {name, value} <- System.get_env(),
-        byte_size(value) >= @min_known_secret_bytes,
-        name =~ ~r/#{@credential_words}/i,
-        do: value
+  defp redact_known_secrets(output) do
+    inherited = for {name, value} <- System.get_env(), name =~ ~r/#{@credential_words}/i, do: value
+
+    [Config.settings!().tracker.api_key | inherited]
+    |> Enum.reject(&(&1 in [nil, ""]))
+    |> Enum.sort_by(&byte_size/1, :desc)
+    |> Enum.reduce(output, &String.replace(&2, known_secret_pattern(&1), "[REDACTED]"))
   end
 
+  # A short value such as `true` also occurs inside ordinary words.
+  defp known_secret_pattern(secret) when byte_size(secret) < 8, do: ~r/(?<!\w)#{Regex.escape(secret)}(?!\w)/
+  defp known_secret_pattern(secret), do: secret
+
   # Matches an uppercase shell assignment, or a credential name before `=`, `:` or `=>`. The value
-  # runs to the end of its line, because `env` prints values unquoted, or of the line that closes its
-  # opening quote.
+  # runs to the end of its line, because `env` prints values unquoted, and past line breaks inside
+  # quoted values.
   defp named_value_pattern do
     name = ~S/(?<!\w)[A-Z_][A-Z0-9_]*+=/
     credential = "(?i:#{@credential_words})" <> ~S/[\w.-]*+["'\\]*+[ \t]*+(?:=>|[:=])[ \t]*+/
-    quoted = ~S/\$?"(?:[^"\\]++|\\.)*+"|\$?'[^']*+'/
+    quoted = ~S/(?:\$?"(?:[^"\\]++|\\.)*+"|\$?'[^']*+')?/
 
-    ~r/(#{name}|#{credential})(?:#{quoted})?[^\n]*/s
+    ~r/(#{name}|#{credential})#{quoted}(?:=#{quoted}|[^\n=]++)*+/s
   end
 
   defp truncate_hook_output(output) when byte_size(output) <= @max_hook_output_bytes, do: output

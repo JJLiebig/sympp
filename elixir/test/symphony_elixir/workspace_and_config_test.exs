@@ -158,33 +158,35 @@ defmodule SymphonyElixir.WorkspaceAndConfigTest do
 
   test "failed hook output keeps diagnostics without repeating credentials" do
     workspace_root = unique_tmp_path("symphony-elixir-hook-output")
-    env_name = "SYMPHONY_HOOK_TEST_TOKEN"
-    System.put_env(env_name, "sentinel-inherited")
+    env = %{"HOOK_TEST_TOKEN" => "sentinel-inherited", "HOOK_TEST_DB_PASS" => "s3nt1", "HOOK_TEST_TRACKER" => "sentinel-tracker"}
+    System.put_env(env)
 
     on_exit(fn ->
-      System.delete_env(env_name)
+      Enum.each(env, fn {name, _value} -> System.delete_env(name) end)
       File.rm_rf(workspace_root)
     end)
 
-    # Leaked values all contain "sentinel"; none has a recognizable token prefix.
+    # Every credential contains "sentinel" or "s3nt1"; none has a recognizable token prefix.
     write_workflow_file!(Workflow.workflow_file_path(),
       workspace_root: workspace_root,
+      tracker_api_key: "$HOOK_TEST_TRACKER",
       hook_after_create: """
       cat <<'EOF'
       fetching dependencies
       DATABASE_DSN=sentinel one two
       declare -x SETTINGS="first
       sentinel second"
-      + DEPLOY_KEY='sentinel' ./deploy
+      + MODE=ci DEPLOY_KEY='first
+      sentinel' ./deploy
       {"apiKey": "sentinel", "n": 1}
       db_password: sentinel
       > Authorization: Basic sentinel
-      fatal: unable to access 'https://user:sentinel@example.test/repo.git/'
+      fatal: unable to access 'https://user:sentinel+A=@example.test/repo.git/'
       -----BEGIN PRIVATE KEY-----
       sentinel
       -----END PRIVATE KEY-----
       EOF
-      echo "received $#{env_name}"
+      echo "received $HOOK_TEST_TOKEN $HOOK_TEST_TRACKER user:$HOOK_TEST_DB_PASS"
       echo "error: lockfile is out of date (é)"
       head -c 9000 /dev/zero | tr '\\0' .
       exit 17
@@ -202,7 +204,7 @@ defmodule SymphonyElixir.WorkspaceAndConfigTest do
     assert_received {:message, message}
 
     for text <- [log, message] do
-      refute text =~ "sentinel"
+      refute text =~ ~r/sentinel|s3nt1/
       assert text =~ "after_create"
       assert text =~ "17"
       assert text =~ "fetching dependencies"
