@@ -59,7 +59,7 @@ priv fn publish(ctx: sympp.Context, pkg: std.json.Value, original: std.json.Valu
     let dir = result.stdout.trim()
     if result.status != 0 || dir.is_empty() { fail write_error("git_dir_unavailable") }
     let file = "$dir/sympp-assignment.md"
-    ctx.db.script("BEGIN IMMEDIATE")?
+    begin_write(ctx.db)?
     errdefer { sympp.rollback(ctx.db) }
     let current = find(ctx, sympp.text(pkg, "work_request_id"), sympp.text(pkg, "id"))?
     if sympp.get(current, "contract_revision") != sympp.get(pkg, "contract_revision") || sympp.text(current, "worktree_path") != path {

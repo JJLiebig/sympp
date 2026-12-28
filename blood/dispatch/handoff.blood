@@ -11,7 +11,7 @@ priv fn audit(ctx: sympp.Context, pid: str, worktree: std.json.Value) needs { sy
         ("branch", sympp.s(branch)), ("base_branch", sympp.get(worktree, "base_branch")), ("status", sympp.s(status))])
     let event = sympp.obj([("summary", sympp.s(summary)), ("status", sympp.s(status)), ("payload", move payload),
         ("idempotency_key", sympp.s("worktree_lifecycle:dispatch_work_package:$pid:$hash"))])
-    ctx.db.script("BEGIN IMMEDIATE")?
+    begin_write(ctx.db)?
     errdefer { sympp.rollback(ctx.db) }
     sympp.planning.append_event(ctx, pid, event)?
     ctx.db.script("COMMIT")?
