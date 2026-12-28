@@ -2,6 +2,7 @@ namespace sympp
 
 priv const INIT: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{},\"clientInfo\":{\"name\":\"t\",\"version\":\"1\"}}}"
 priv const CALL: str = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"list_work_requests\",\"arguments\":{}}}"
+priv const DETACH: str = "{\"client_id\":\"bridge\",\"action\":\"detach\",\"terminal\":{\"core_id\":\"c\",\"terminal_id\":\"t\"}}"
 priv const DETAIL: str = "/api/v1/sympp/herdr/work-requests/wr_none"
 
 priv const HERDR_EVENTS: str = "/api/v1/sympp/herdr/events"
@@ -55,7 +56,12 @@ test "only a request with the authority to do so creates or migrates the ledger,
                 assert sent(base, "POST", "/mcp", session, CALL.replace("\"jsonrpc\":\"2.0\",", "")).status == 200
                 assert sent(base, "POST", "/mcp", session, CALL.replace("\"arguments\":{}", "\"arguments\":[]")).body.to_str()?.contains("invalid_tool_arguments")
                 assert sent(base, "POST", "/api/v1/sympp/herdr/work-requests", "", "{").status == 400
+                assert sent(base, "POST", "/mcp/client-lease", "", DETACH).status == 200
                 assert !std.sys.Fs.exists(tmp.join(".agents")?)?
+                std.sys.Fs.write(tmp.join(".agents")?, [0])?
+                assert sent(base, "POST", "/mcp", "unknown", CALL).status == 404
+                assert sent(base, "POST", "/mcp", session, CALL).status == 503
+                std.sys.Fs.remove(tmp.join(".agents")?)?
 
                 // An older ledger, in the journal mode that opening it for writing would change.
                 std.sys.Fs.make_dir_all(dir)?
@@ -76,6 +82,16 @@ test "only a request with the authority to do so creates or migrates the ledger,
                 assert sent(base, "POST", "/mcp", session, CALL).status == 200
                 assert versions(path)? == all
             } }
+            // After a restart, a terminal's last bridge still ends its ownership.
+            let db = sympp.db.open(path)?
+            defer db.close()
+            db.script("INSERT INTO sympp_worked_on(id,subject_kind,subject_id,terminal_key,display_address,role,state,started_at,inserted_at,updated_at) VALUES('w','card','x','c/t','chief','chief','live','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')")?
+            let restarted = new_ledger()
+            defer release_ledger(move restarted)
+            provide { sympp.transport.Live(core), sympp.web.NoOrchestrator } { provide { Mounted(web, restarted, [path.clone()], base) } {
+                assert sent(base, "POST", "/mcp/client-lease", "", DETACH).status == 200
+            } }
+            assert text(db.one("SELECT state FROM sympp_worked_on", [])?, "state") == "finished"
         }
     }
 }
