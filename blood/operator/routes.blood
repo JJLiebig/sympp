@@ -1,0 +1,125 @@
+namespace sympp.operator
+
+// Web handles authorization, event streams, OPTIONS and conditional snapshots.
+// Validate the path independently of request fields before selecting a write.
+pub fn route_method(path: Vec<str>) -> str {
+    if path.len() < 2 { return "" }
+    let web = path[0] == "operator"
+    if !web && path[0] != "herdr" { return "" }
+    let resource = path[1].clone()
+    if path.len() == 2 {
+        if resource == "dashboard" || (web && resource == "config") { return "GET" }
+        if resource == "work-requests" || (web && resource == "settings") { return "POST" }
+        return ""
+    }
+    if path[2].is_empty() { return "" }
+    if path.len() == 3 {
+        if resource == "work-requests" || (web && resource == "work-packages") { return "GET" }
+        if web && resource == "dashboard" && (path[2] == "deferred" || path[2] == "hydrated") { return "GET" }
+        return ""
+    }
+    let action = path[3].clone()
+    if path.len() == 6 && web && resource == "work-packages" && action == "blockers" && !path[4].is_empty() && path[5] == "clear" {
+        return "POST"
+    }
+    if path.len() != 4 { return "" }
+    if resource == "asks" && action == "delivery" { return "GET" }
+    let allowed = match resource {
+        "asks" => action == "answer"
+        "decisions" => action == "ack" || action == "feedback" || action == "dismiss"
+        "cards" => action == "dismiss"
+        "work-packages" => action == "finish" || (web && action == "archive")
+        "work-requests" => action == "complete" || action == "archive" || action == "restore" || action == "delete" || action == "release"
+        _ => false
+    }
+    if allowed { "POST" } else { "" }
+}
+
+priv fn read(ctx: sympp.Context, path: Vec<str>, params: std.json.Value) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    let native = path[0] == "herdr"
+    match path[1] {
+        "config" => {
+            let config = sympp.obj([
+                ("apiBase", sympp.s("/api/v1/sympp/operator")),
+                ("basePath", sympp.s("")),
+                ("logoUrl", sympp.s("/splusplus-logo.png"))
+            ])
+            let initial = sympp.board.dashboard(ctx, "priority") ?? .Null
+            if !(initial is .Null) { sympp.put(mut config, "dashboard", move initial) }
+            config
+        }
+        "dashboard" => {
+            let surface = if native { "herdr" }
+                else if path.len() == 3 { path[2].clone() }
+                else if sympp.text(params, "surface") == "archived" { "archived" }
+                else { "priority" }
+            sympp.board.dashboard(ctx, surface)?
+        }
+        "work-requests" => {
+            let pid = if native { "" } else { sympp.text(params, "work_package_id") }
+            sympp.board.detail(ctx, path[2], pid, native)?
+        }
+        "work-packages" => sympp.board.package_detail(ctx, path[2])?
+        "asks" => sympp.asks.operator(ctx, "delivery", sympp.obj([("ask_id", sympp.s(path[2]))]))?
+        _ => fail sympp.err("route_not_found")
+    }
+}
+
+priv fn create_request(ctx: sympp.Context, params: std.json.Value) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    ctx.db.script("BEGIN")?
+    errdefer sympp.rollback(ctx.db)
+    let row = sympp.requests.create(ctx, create_attrs(params))?
+    ctx.db.script("COMMIT")?
+    let id = sympp.text(row, "id")
+    let detail = sympp.board.detail(ctx, id, "", false)?
+    success(sympp.obj([("work_request", move detail)]), "work_request_id", id, true)
+}
+
+priv fn dismiss_card(ctx: sympp.Context, id: str) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    ctx.db.script("BEGIN IMMEDIATE")?
+    errdefer sympp.rollback(ctx.db)
+    let card = sympp.cards.dismiss(ctx, id) catch {
+        err => {
+            if err.code == "not_found" { fail sympp.err("card_not_found") }
+            fail err
+        }
+    }
+    ctx.db.script("COMMIT")?
+    success(sympp.obj([("card_id", sympp.get(card, "id")), ("state", sympp.get(card, "state"))]), "", "", true)
+}
+
+priv fn attention(ctx: sympp.Context, path: Vec<str>, params: std.json.Value, metadata: std.json.Value) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    let args = params.clone()
+    let ask = path[1] == "asks"
+    sympp.put(mut args, if ask { "ask_id" } else { "decision_id" }, sympp.s(path[2]))
+    let reply = sympp.asks.operator(ctx, path[3], args)?
+    if ask {
+        let original = sympp.text(metadata, "path")
+        let prefix = if original.ends_with("/answer") { original[0..original.len() - 7].clone() } else { "/api/v1/sympp/${path[0]}/asks/${path[2]}" }
+        sympp.put(mut reply, "delivery_route", sympp.s("$prefix/delivery"))
+    }
+    let key = if !sympp.text(reply, "card_id").is_empty() { "card_id" } else { "work_request_id" }
+    success(reply, key, sympp.text(reply, key), true)
+}
+
+priv fn handle(ctx: sympp.Context, method: str, path: Vec<str>, params: std.json.Value, metadata: std.json.Value) -> (u64, std.json.Value) needs { sympp.Runtime } fails { sympp.Error } {
+    let expected = route_method(path)
+    if expected.is_empty() { fail sympp.err("route_not_found") }
+    if expected != method { fail sympp.err("method_not_allowed") }
+    if method == "GET" { return (200, read(ctx, path, params)?) }
+    if path.len() == 2 && path[1] == "work-requests" { return (201, create_request(ctx, params)?) }
+    let value = match path[1] {
+        "settings" => audited(ctx, Target { kind: "ledger", action: "settings" }, params, metadata)?
+        "work-requests" => audited(ctx, Target { kind: "work_request", id: path[2].clone(), action: path[3].clone() }, params, metadata)?
+        "work-packages" if path.len() == 6 => audited(ctx, Target { kind: "work_package", id: path[2].clone(), action: "clear", blocker: path[4].clone() }, params, metadata)?
+        "work-packages" => audited(ctx, Target { kind: "work_package", id: path[2].clone(), action: path[3].clone() }, params, metadata)?
+        "cards" => dismiss_card(ctx, path[2])?
+        "asks" | "decisions" => attention(ctx, path, params, metadata)?
+        _ => fail sympp.err("route_not_found")
+    }
+    (200, move value)
+}
+
+pub fn route(ctx: sympp.Context, method: str, path: Vec<str>, params: std.json.Value, metadata: std.json.Value) -> (u64, std.json.Value) needs { sympp.Runtime } fails { sympp.Error } {
+    handle(ctx, method, path, params, metadata) catch { err => error_response(err) }
+}
