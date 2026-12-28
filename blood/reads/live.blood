@@ -94,7 +94,7 @@ priv fn blocker_rows(blockers: Vec<std.json.Value>, rows: Vec<std.json.Value>, p
 
 priv fn live(ctx: sympp.Context, request: std.json.Value, view_name: str, cursor: str) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
     let id = sympp.text(request, "id")
-    let phase = sympp.requests.phase(ctx, id)?
+    let phase = sympp.text(sympp.requests.summary_for(ctx, request)?, "phase")
     let ended = sympp.obj([])
     let counts = ctx.db.rows("SELECT coalesce(d.outcome,'unknown') AS outcome,COUNT(*) AS total FROM sympp_work_packages p LEFT JOIN sympp_work_package_deliveries d ON p.id=d.work_package_id WHERE p.work_request_id=? AND p.status='ended' GROUP BY coalesce(d.outcome,'unknown')", [sympp.s(id)])?
     for row in counts { sympp.put(mut ended, sympp.text(row, "outcome"), sympp.get(row, "total")) }
