@@ -183,40 +183,46 @@ priv fn badge_signal(badge: std.json.Value) -> std.json.Value {
 
 priv fn now_us() -> i64 needs { std.sys.Clock } { std.time.wall_ns() / 1000 }
 
+/// The stored view as pending() gives it, but without its body when the client already holds it.
+priv fn offer(slot: Slot, held: Vec<str>) -> Answer {
+    if slot.entry is .Some(entry) && held.contains(entry.etag) { return .Stale { body: "", etag: entry.etag.clone() } }
+    slot.pending()
+}
+
 /// Reads a view, waiting up to two seconds for a build before offering the last one.
-priv fn read_view(state: State, ctx: sympp.Context, index: u64) -> Answer needs { sympp.Runtime, sympp.transport.Hub } {
+/// `held` lists the client's ETags.
+priv fn read_view(state: State, ctx: sympp.Context, index: u64, held: Vec<str>) -> Answer needs { sympp.Runtime, sympp.transport.Hub } {
     let known = revisions(ctx) catch { e => {
         // Without revisions no build starts, so only a busy ledger is worth asking again.
-        let held = std.sync.Mutex.with(state.cells) { mut c => c.slots[index].pending() }
-        return if held is .Building && e.code != "database_busy" { Answer.Failed { code: "storage_failed" } } else { held }
+        let last = std.sync.Mutex.with(state.cells) { mut c => offer(c.slots[index], held) }
+        return if last is .Building && e.code != "database_busy" { Answer.Failed { code: "storage_failed" } } else { last }
     } }
     let generation = known[index].clone()
     if view_current(state, ctx, index, generation) {
         return std.sync.Mutex.with(state.cells) { mut c =>
-            match c.slots[index].pending() { .Stale { body, etag } => Answer.Fresh { body, etag }, other => other }
+            match offer(c.slots[index], held) { .Stale { body, etag } => Answer.Fresh { body, etag }, other => other }
         }
     }
     let now = std.sys.Clock.now()
     // Claiming the build and reading the serial together means a quick build cannot be missed.
     let (started, before, refused): (bool, u64, Option<Answer>) = std.sync.Mutex.with(state.cells) { mut c =>
         let claimed = c.slots[index].start(generation, now)
-        let answer = c.slots[index].pending()
-        let failed = match answer { .Failed(_) => true, _ => false }
+        let failed = c.slots[index].entry is .None && !c.slots[index].error.is_empty()
         let wait = !failed && c.slots[index].joinable(generation, now)
-        (claimed, c.slots[index].serial, if wait { Option.None } else { Option.Some(answer) })
+        (claimed, c.slots[index].serial, if wait { Option.None } else { Option.Some(offer(c.slots[index], held)) })
     }
     if started { let _ = state.builds.send(index) }
-    if refused is .Some(answer) { return answer.clone() }
+    match move refused { .Some(answer) => return answer, .None => () }
     loop {
         let done: Option<Answer> = std.sync.Mutex.with(state.cells) { mut c =>
             let slot = c.slots[index]
             if slot.serial == before && slot.joinable(generation, std.sys.Clock.now()) { return Option.None }
-            match slot.pending() {
+            match offer(slot, held) {
                 .Stale { body, etag } => Option.Some(if slot.serial != before && slot.error.is_empty() { Answer.Fresh { body, etag } } else { Answer.Stale { body, etag } }),
                 other => Option.Some(other),
             }
         }
-        if done is .Some(answer) { return answer.clone() }
+        match move done { .Some(answer) => return answer, .None => () }
         if sympp.transport.Hub.wait(10) { return .Building }
     }
 }

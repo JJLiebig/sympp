@@ -67,14 +67,14 @@ priv fn value(reply: sympp.transport.Reply, name: str) -> str {
 test "board replies validate by etag and say when a refresh is pending" {
     let fresh: Answer = .Fresh { body: "{\"a\":1}", etag: "\"e\"" }
     let stale: Answer = .Stale { body: "{\"a\":1}", etag: "\"e\"" }
-    let full = view_reply(fresh, "hydrated", reading(""))
+    let full = view_reply(fresh.clone(), "hydrated", reading(""))
     assert full.status == 200 && full.body.to_str()? == "{\"a\":1}" && value(full, "etag") == "\"e\""
     assert value(full, "cache-control") == "private, no-cache" && value(full, "retry-after") == ""
-    assert view_reply(fresh, "hydrated", reading("\"e\"")).status == 304
-    let old = view_reply(stale, "hydrated", reading("\"e\""))
+    assert view_reply(fresh.clone(), "hydrated", reading("\"e\"")).status == 304
+    let old = view_reply(stale.clone(), "hydrated", reading("\"e\""))
     assert old.status == 304 && value(old, "x-sympp-board-refresh") == "pending" && value(old, "retry-after") == "1"
-    assert view_reply(stale, "herdr", reading("")).body.to_str()? == "{\"refresh_pending\":true,\"a\":1}"
-    assert view_reply(stale, "herdr", reading("\"e\"")).status == 202
+    assert view_reply(stale.clone(), "herdr", reading("")).body.to_str()? == "{\"refresh_pending\":true,\"a\":1}"
+    assert view_reply(stale.clone(), "herdr", reading("\"e\"")).status == 202
     assert view_reply(.Building, "priority", reading("")).status == 202
     assert view_reply(.Failed { code: "database_busy" }, "priority", reading("")).status == 503
 }
