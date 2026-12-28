@@ -1,0 +1,68 @@
+namespace sympp
+
+priv const INIT: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{},\"clientInfo\":{\"name\":\"t\",\"version\":\"1\"}}}"
+priv const CALL: str = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"list_work_requests\",\"arguments\":{}}}"
+priv const DETAIL: str = "/api/v1/sympp/herdr/work-requests/wr_none"
+
+priv fn sent(ctx: Context, method: str, path: str, session: str, body: str) -> sympp.transport.Reply needs { sympp.transport.App } {
+    let headers: Vec<(str, str)> = [("content-type", "application/json")]
+    if !session.is_empty() { headers.push(("mcp-session-id", session.clone())) }
+    sympp.transport.App.handle(ctx, sympp.transport.Request {
+        method: method.clone(), path: path.clone(), headers, body: body.clone(), peer: "127.0.0.1", host: "127.0.0.1", port: 4000,
+    })
+}
+
+priv fn session_of(reply: sympp.transport.Reply) -> str {
+    for h in reply.headers { if h.0 == "mcp-session-id" { return h.1.clone() } }
+    ""
+}
+
+priv fn versions(path: str) -> i64 needs { sympp.db.Sqlite } fails { Error } {
+    let db = sympp.db.open_readonly(path)?
+    defer db.close()
+    get(db.one("SELECT count(*) AS n FROM schema_migrations", [])?, "n").as_i64() ?? 0
+}
+
+test "only a request with the authority to do so creates or migrates the ledger, and Herdr reads leave its file alone" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, sympp.db.Sqlite, sympp.domain.Pcre } {
+        let tmp = std.test.TempDir.new()?
+        defer tmp.close_quiet()
+        let env = std.sys.EnvMap.from([("HOME", tmp.path())])?
+        provide { std.sys.Env.Fixed(move env) } {
+            let core = sympp.transport.core()?
+            defer sympp.transport.release(move core)
+            let web = sympp.web.state(sympp.web.Options {})
+            defer sympp.web.release(move web)
+            let sessions = sympp.mcp.start()?
+            defer sessions.close()
+            let base = Context { db: sympp.db.open(":memory:")?, database: ":memory:", home: tmp.path(), http: true, mode: "http" }
+            defer base.db.close()
+            let ledger = new_ledger()
+            defer release_ledger(move ledger)
+            let dir = tmp.join(".agents/splusplus")?
+            let path = std.path.join(dir, "symphony_plus_plus.sqlite3")
+            provide { sympp.transport.Live(core), sympp.web.NoOrchestrator } { provide { Mounted(web, ledger, [path.clone()], base) } {
+                let session = session_of(sent(base, "POST", "/mcp", "", INIT))
+                assert !session.is_empty()
+                assert sent(base, "GET", DETAIL, "", "").status == 503
+                assert sent(base, "POST", "/mcp", "unknown", CALL).status == 404
+                assert !std.sys.Fs.exists(tmp.join(".agents")?)?
+
+                // An older ledger, in the journal mode that opening it for writing would change.
+                std.sys.Fs.make_dir_all(dir)?
+                let old = sympp.db.open(path)?
+                sympp.schema.migrate(old)?
+                let all = versions(path)?
+                old.script("ALTER TABLE sympp_asks DROP COLUMN scope_base; ALTER TABLE sympp_asks DROP COLUMN assignment_refresh_failed; DELETE FROM schema_migrations WHERE version = (SELECT max(version) FROM schema_migrations); PRAGMA journal_mode=DELETE")?
+                old.close()
+                let before = std.sys.Fs.read(path)?
+                assert sent(base, "GET", DETAIL, "", "").status == 404
+                assert sent(base, "POST", "/mcp", "unknown", CALL).status == 404
+                assert std.sys.Fs.read(path)? == before && std.sys.Fs.list(dir)?.len() == 1
+
+                assert sent(base, "POST", "/mcp", session, CALL).status == 200
+                assert versions(path)? == all
+            } }
+        }
+    }
+}

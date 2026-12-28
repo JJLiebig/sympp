@@ -94,12 +94,18 @@ priv fn seed(ctx: Context, demo: sympp.tasks.Demo) -> str needs { Runtime } fail
     report
 }
 
-priv fn migrated(database: str, shared: bool) -> sympp.db.Db needs { Runtime } fails { Error, sympp.tasks.Raise } {
-    let path = if shared { sympp.transport.connection(database) } else { database.clone() }
+/// Checks the offline marker on the very connection it returns, before that can change the file.
+priv fn verified(path: str) -> sympp.db.Db needs { Runtime } fails { Error, sympp.tasks.Raise } {
     let db = sympp.db.open_unconfigured(path)?
     errdefer db.close()
     sympp.tasks.verify_connection(db)?
     db.configure()?
+    db
+}
+
+priv fn migrated(database: str, shared: bool) -> sympp.db.Db needs { Runtime } fails { Error, sympp.tasks.Raise } {
+    let db = verified(if shared { sympp.transport.connection(database) } else { database.clone() })?
+    errdefer db.close()
     if shared {
         sympp.schema.migrate_at(db, database)?
     } else {
@@ -178,7 +184,7 @@ priv fn serve(ctx: Context, opts: Launch, root: str, core: std.sync.Shared<sympp
     defer sympp.web.release(move state)
     let deferred = env("SYMPP_DEFER_DASHBOARD_OPEN") == "1"
     let cfg = sympp.transport.Config { context: ctx.clone(), binds }
-    provide { sympp.transport.Live(core), sympp.web.Live(state) } {
+    provide { sympp.transport.Live(core), sympp.web.NoOrchestrator, sympp.web.Live(state) } {
         let result = try sympp.transport.serve(core, cfg) { ports =>
             sympp.web.listening(state, ports[0])
             if opts.cockpit is .Some(options) {

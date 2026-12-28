@@ -3,8 +3,31 @@ namespace sympp.web
 const RETENTION_MS: u64 = 1_800_000
 const OPEN_DELAY_NS: u64 = 5_000_000_000
 
+/// What the state, refresh and issue routes answer: a status and a body. `sympp upstream` supplies the
+/// running orchestrator; every other command runs none.
+pub service Orchestrator {
+    fn state() -> (u64, std.json.Value);
+    fn refresh() -> (u64, std.json.Value);
+    fn issue(identifier: str) -> (u64, std.json.Value);
+    /// The server is stopping: nothing may wait for the orchestrator any more.
+    fn ended();
+}
+
+pub layer NoOrchestrator: Orchestrator needs { std.sys.Clock } {
+    fn state() -> (u64, std.json.Value) {
+        (200, sympp.obj([("generated_at", sympp.s("${sympp.now()[0..19]}Z")), ("error", problem("snapshot_unavailable", "Snapshot unavailable"))]))
+    }
+    fn refresh() -> (u64, std.json.Value) { (503, sympp.obj([("error", problem("orchestrator_unavailable", "Orchestrator is unavailable"))])) }
+    fn issue(identifier: str) -> (u64, std.json.Value) { (404, sympp.obj([("error", problem("issue_not_found", "Issue not found"))])) }
+    fn ended() {}
+}
+
+priv fn problem(code: str, message: str) -> std.json.Value { sympp.obj([("code", sympp.s(code)), ("message", sympp.s(message))]) }
+
+priv fn answered(answer: (u64, std.json.Value)) -> sympp.transport.Reply { sympp.transport.json(answer.0, answer.1) }
+
 /// The board, sign-in and API routes behind the transport server.
-pub layer Live(state: std.sync.Shared<State>): sympp.transport.App needs { sympp.Runtime, sympp.transport.Hub } {
+pub layer Live(state: std.sync.Shared<State>): sympp.transport.App needs { sympp.Runtime, sympp.transport.Hub, Orchestrator } {
     fn body_limit(req: sympp.transport.Request) -> u64 {
         std.sync.Shared.with(state) { s => limit(s, req) }
     }
@@ -65,7 +88,7 @@ priv fn mcp_path(path: str) -> bool {
     parts == ["mcp"] || parts == ["mcp", "readiness"] || parts == ["mcp", "client-lease"]
 }
 
-priv fn respond(state: State, ctx: sympp.Context, req: sympp.transport.Request) -> sympp.transport.Reply needs { sympp.Runtime, sympp.transport.Hub } {
+priv fn respond(state: State, ctx: sympp.Context, req: sympp.transport.Request) -> sympp.transport.Reply needs { sympp.Runtime, sympp.transport.Hub, Orchestrator } {
     let now = unix_millis()
     let verdict = gate(state.factory, req, false, now)
     let code = offered_code(req)
@@ -89,7 +112,7 @@ priv fn respond(state: State, ctx: sympp.Context, req: sympp.transport.Request) 
     }
 }
 
-priv fn routed(state: State, ctx: sympp.Context, req: sympp.transport.Request, remote: bool) -> sympp.transport.Reply needs { sympp.Runtime, sympp.transport.Hub } {
+priv fn routed(state: State, ctx: sympp.Context, req: sympp.transport.Request, remote: bool) -> sympp.transport.Reply needs { sympp.Runtime, sympp.transport.Hub, Orchestrator } {
     if mcp_path(req.path) { return sympp.transport.mcp(ctx, req, remote, dashboard_ready(state.options)) }
     if static_file(state.options.static_dir, req) is .Some(reply) { return reply }
     let .Ok(input) = try params(req) else { return plain_error(if req.body_state == 1 { 413 } else { 400 }) }
@@ -139,7 +162,7 @@ priv fn storage_failure(code: str) -> sympp.transport.Reply {
     else { failure(503, "storage_failed", "Dashboard ledger storage failed") }
 }
 
-priv fn dispatch(state: State, ctx: sympp.Context, req: sympp.transport.Request, route: Route, parts: Vec<str>, input: std.json.Value, remote: bool) -> sympp.transport.Reply needs { sympp.Runtime, sympp.transport.Hub } {
+priv fn dispatch(state: State, ctx: sympp.Context, req: sympp.transport.Request, route: Route, parts: Vec<str>, input: std.json.Value, remote: bool) -> sympp.transport.Reply needs { sympp.Runtime, sympp.transport.Hub, Orchestrator } {
     match route {
         .Shell => shell(state.options, req),
         .Preflight => sympp.transport.Reply { status: 204, body: std.bytes.Bytes.new() },
@@ -166,10 +189,9 @@ priv fn dispatch(state: State, ctx: sympp.Context, req: sympp.transport.Request,
             }
         },
         .Operator => operate(state, ctx, req, parts, input, remote),
-        .State => sympp.transport.json(200, sympp.obj([("generated_at", sympp.s("${sympp.now()[0..19]}Z")),
-            ("error", sympp.obj([("code", sympp.s("snapshot_unavailable")), ("message", sympp.s("Snapshot unavailable"))]))])),
-        .Refresh => failure(503, "orchestrator_unavailable", "Orchestrator is unavailable"),
-        .Issue => failure(404, "issue_not_found", "Issue not found"),
+        .State => answered(Orchestrator.state()),
+        .Refresh => answered(Orchestrator.refresh()),
+        .Issue => answered(Orchestrator.issue(parts[2])),
         .NotAllowed => failure(405, "method_not_allowed", "Method not allowed"),
         .Missing => failure(404, "not_found", "Route not found"),
     }
@@ -246,7 +268,7 @@ priv fn operate(state: State, ctx: sympp.Context, req: sympp.transport.Request, 
     let metadata = sympp.obj([("method", sympp.s(req.method)), ("path", sympp.s(req.path)), ("host", sympp.s(req.host)), ("remote_ip", sympp.s(req.peer))])
     let method = if write { "POST" } else { "GET" }
     let (status, payload) = sympp.operator.route(ctx, method, parts[3..].to_vec(), input, metadata) catch {
-        e => return if e.code == "database_busy" { storage_failure(e.code) } else { failure(500, "dashboard_unavailable", "Dashboard API unavailable") }
+        e => return if e.code == "database_busy" || (!write && parts[3] == "herdr" && e.code == "database_error") { storage_failure(e.code) } else { failure(500, "dashboard_unavailable", "Dashboard API unavailable") }
     }
     let work: Vec<std.json.Value> = []
     if write && status < 300 {

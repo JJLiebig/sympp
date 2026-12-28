@@ -68,6 +68,8 @@ env -i HOME="$tmp/home" PATH="" SYMPP_DATABASE="$tmp/test.sqlite3" \
 
 Keep `start` and `upstream` away from live provider access. Both can launch background work.
 
+`upstream --port` also serves the board, its API and MCP. It needs no ledger to start. The first board request or MCP tool call that needs one opens or creates `.agents/splusplus/symphony_plus_plus.sqlite3` in the home directory, or else in `TMPDIR`, so set `HOME` and `TMPDIR` to disposable directories here too.
+
 ## Shared tests
 
 From the checkout, run the shared tests against the Blood binary.

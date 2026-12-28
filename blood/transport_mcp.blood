@@ -94,7 +94,7 @@ priv fn rpc_error(status: u64, reason: str) -> Reply {
 
 /// Empty when the request comes from this machine. A proxy on this machine also has a loopback
 /// address, so forwarding headers disqualify a request, and Origin keeps web pages out.
-priv fn local_error(req: Request, authenticated: bool) -> str {
+pub fn local_error(req: Request, authenticated: bool) -> str {
     if authenticated { return "" }
     if !loopback(req.peer) || !loopback_host(req.host) { return "local_only" }
     for i in 0..req.headers.len() {

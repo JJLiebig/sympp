@@ -100,7 +100,7 @@ priv fn revisions(ctx: sympp.Context) -> Vec<str> needs { sympp.Runtime } fails 
     let out: Vec<str> = []
     for name in ["priority", "archived", "live", "native", "deferred", "detail"] {
         let .Some(value) = row.get_view(name) else { fail sympp.err("storage_failed") }
-        out.push(value.encode())
+        out.push("${value.encode()} ${ctx.database}")
     }
     out
 }
@@ -248,6 +248,8 @@ priv fn request_build(state: State, index: u64, generation: str) needs { std.sys
 priv fn builder(state: State, ctx: sympp.Context) needs { sympp.Runtime, sympp.transport.Hub } {
     while !sympp.transport.Hub.wait(0) {
         if state.builds.recv_timeout(500_000_000) is .Ok(index) {
+            // Another builder takes over when this one's ledger is no longer the current one.
+            if sympp.transport.Hub.wait(0) { let _ = state.builds.send(index); return }
             build(state, ctx, index)
             // A build frees far more than it keeps, and the allocator would hold on to it.
             let _ = std.mem.trim_heap()

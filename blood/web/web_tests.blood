@@ -103,7 +103,7 @@ test "a remote browser signs in with a one-time code and then reads the board" {
         let shared = state(Options { service: true, token_hash: std.crypto.sha256(std.bytes.of_str("synthetic-token")).to_vec() })
         defer release(move shared)
         let ctx = sympp.Context { db: sympp.db.open(":memory:")?, http: true, offline: true }
-        provide { sympp.transport.Live(core), Live(shared) } {
+        provide { sympp.transport.Live(core), NoOrchestrator, Live(shared) } {
             let send = "/api/v1/sympp/board-sign-in-code"
             let enter = "/api/v1/sympp/board-session"
             let feed = "/api/v1/sympp/operator/events"
@@ -145,7 +145,7 @@ test "a board on an unreadable ledger reports the failure instead of building fo
         let shared = state(Options {})
         defer release(move shared)
         let ctx = sympp.Context { db: sympp.db.open(":memory:")?, http: true, offline: true }
-        provide { sympp.transport.Live(core), Live(shared) } {
+        provide { sympp.transport.Live(core), NoOrchestrator, Live(shared) } {
             let reply = sympp.transport.App.handle(ctx, operator_request("GET", "dashboard/hydrated", ""))
             assert reply.status == 503 && reply.body.to_str()?.contains("storage_failed")
         }
@@ -162,7 +162,7 @@ test "only a local write wakes the watcher, once however many there are" {
         let ctx = sympp.Context { db: sympp.db.open(":memory:")?, http: true, offline: true }
         sympp.schema.migrate(ctx.db)?
         let body = "{\"title\":\"New\",\"repo\":\"example/repo\",\"base_branch\":\"main\",\"human_description\":\"Show it\"}"
-        provide { sympp.transport.Live(core), Live(shared) } {
+        provide { sympp.transport.Live(core), NoOrchestrator, Live(shared) } {
             let _ = sympp.transport.App.handle(ctx, operator_request("GET", "config", ""))
             assert sympp.transport.App.handle(ctx, operator_request("POST", "work-requests", "{")).status == 400
             assert !woken(shared)
@@ -221,7 +221,7 @@ test "an open board hears of a committed change and then reads it" {
         }
         let shared = state(Options {})
         defer release(move shared)
-        provide { Listening(heard), Live(shared) } {
+        provide { Listening(heard), NoOrchestrator, Live(shared) } {
             let result = scope {
                 let jobs = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
                 for name in ["web:build", "web:watch"] { jobs.push_linear(fork { background(path, name) }) }
