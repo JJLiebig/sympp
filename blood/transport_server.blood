@@ -699,7 +699,7 @@ priv fn run(core: Core, cfg: Config, listeners: Vec<std.os.Fd>, ports: Vec<u64>,
     match result { .Ok(_) => (), .Err(err) => fail err }
 }
 
-priv fn with_reactor(core: Core, cfg: Config, listeners: Vec<std.os.Fd>, ports: Vec<u64>, jobs: Vec<str>, signals: std.sys.SignalWatcher, ready: Vec<u64> -> ()) needs { App, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Signals, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.os.Libc, sympp.db.Sqlite, std.tasks.Tasks } fails { sympp.Error } {
+priv fn with_reactor(core: Core, cfg: Config, listeners: Vec<std.os.Fd>, ports: Vec<u64>, jobs: Vec<str>, signals: std.sys.SignalWatcher, ready: Vec<u64> -> ()) needs { App, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.os.Libc, sympp.db.Sqlite, std.tasks.Tasks } fails { sympp.Error } {
     let poll = std.sys.Poll.open() catch { _ => fail sympp.err("poll_unavailable") }
     let r = Reactor { poll, conns: [], date: http.DateCache.new(), now: std.sys.Clock.now() / 1000000 }
     let waker = r.poll.waker(std.sys.Token { raw: WAKE }) catch { _ => fail sympp.err("poll_unavailable") }
