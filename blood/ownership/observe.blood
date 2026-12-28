@@ -20,13 +20,15 @@ pub fn observe_core(ctx: sympp.Context, core: std.json.Value, ids: Vec<str>, rea
                 continue
             }
             let live = sympp.text(values[i],"state") == "live"
-            start_worker(ctx,pid,id,sympp.text(core,"core_name"),keys[i],live)?
+            start_worker(ctx,pid,core,keys[i],live)?
         }
     }
 }
 
-priv fn start_worker(ctx: sympp.Context, pid: str, core: str, name: str, address: str, live: bool) needs { sympp.Runtime } fails { sympp.Error } {
+priv fn start_worker(ctx: sympp.Context, pid: str, core: std.json.Value, address: str, live: bool) needs { sympp.Runtime } fails { sympp.Error } {
     let now = sympp.now()
+    let id = sympp.text(core,"core_id")
+    let name = sympp.text(core,"core_name")
     // Record a worker first seen already finished once, but never let it
     // displace a previously observed worker or the currently live row.
     let _ = ctx.db.exec("""
@@ -37,7 +39,7 @@ priv fn start_worker(ctx: sympp.Context, pid: str, core: str, name: str, address
             AND subject_id=? AND (state='live' OR NOT ?))
         ON CONFLICT(subject_kind,subject_id) WHERE state='live' DO NOTHING
         """,[
-            .Str(sympp.id("wo")?),sympp.s(pid),.Str("$core/$address"),.Str(display(name,address)),
+            .Str(sympp.id("wo")?),sympp.s(pid),.Str("$id/$address"),.Str(display(name,address)),
             .Str(if live { "live" } else { "finished" }),sympp.s(now),sympp.s(now),sympp.s(now),
             if live { .Null } else { sympp.s(now) },if live { .Null } else { .Str("terminal_finished") },
             sympp.s(pid),.Bool(live)

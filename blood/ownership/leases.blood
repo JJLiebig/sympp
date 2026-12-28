@@ -12,13 +12,15 @@ priv fn lease_live(target: str) -> bool needs { sympp.Runtime } fails { sympp.Er
     if target == "" { return false }
     let db = start()?
     defer db.close()
-    !db.one("SELECT 1 FROM leases WHERE terminal=? AND expires>=? LIMIT 1",[sympp.s(target),sympp.n(now_ms())])?.is_null()
+    let row = cache_attempt() { try db.one("SELECT 1 FROM leases WHERE terminal=? AND expires>=? LIMIT 1",[sympp.s(target),sympp.n(now_ms())]) }?
+    !row.is_null()
 }
 
 pub fn active_count(ctx: sympp.Context) -> u64 needs { sympp.Runtime } fails { sympp.Error } {
     let db = start()?
     defer db.close()
-    stamp(db.one("SELECT count(*) AS total FROM leases WHERE expires>=?",[sympp.n(now_ms())])?,"total")
+    let row = cache_attempt() { try db.one("SELECT count(*) AS total FROM leases WHERE expires>=?",[sympp.n(now_ms())]) }?
+    stamp(row,"total")
 }
 
 priv fn update_leases(ctx: sympp.Context, client: str, target: str, action: str) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
@@ -48,7 +50,7 @@ pub fn lease(ctx: sympp.Context, payload: std.json.Value) -> std.json.Value need
     if !valid_client(client) { fail sympp.err("invalid_client_id") }
     let action = sympp.text(payload,"action")
     if action != "attach" && action != "detach" && action != "heartbeat" { fail sympp.err("invalid_action") }
-    update_leases(ctx,client,key(sympp.get(payload,"terminal")),action) catch {
+    cache_attempt() { try update_leases(ctx,client,key(sympp.get(payload,"terminal")),action) } catch {
         _ => fail sympp.err("client_lease_unavailable")
     }
 }

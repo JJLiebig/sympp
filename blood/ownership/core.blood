@@ -38,15 +38,15 @@ priv fn snapshot(fresh: bool) -> std.json.Value needs { std.sys.Process, std.sys
     let db = start()?
     defer db.close()
     let now = now_ms()
-    let row = db.one("SELECT * FROM roster WHERE id=1",[])?
+    let row = cache_attempt() { try db.one("SELECT * FROM roster WHERE id=1",[]) }?
     let fallback = !fresh && !row.is_null() && now < stamp(row,"good") + 120000
     if !fresh && !row.is_null() && now < stamp(row,"sampled") + 15000 {
         return if fallback { sympp.parse(sympp.text(row,"snapshot")) } else { .Null }
     }
     let result = load(2000)?
     // A slow lookup must not replace a more recent observation.
-    let _ = db.exec("INSERT INTO roster(id,sampled,good,snapshot) VALUES(1,?,?,?) ON CONFLICT(id) DO UPDATE SET sampled=excluded.sampled,good=coalesce(excluded.good,good),snapshot=coalesce(excluded.snapshot,snapshot) WHERE sampled<=excluded.sampled",
-        [sympp.n(now),if result.is_null() { .Null } else { sympp.n(now) },if result.is_null() { .Null } else { .Str(result.encode()) }])?
+    let _ = cache_attempt() { try db.exec("INSERT INTO roster(id,sampled,good,snapshot) VALUES(1,?,?,?) ON CONFLICT(id) DO UPDATE SET sampled=excluded.sampled,good=coalesce(excluded.good,good),snapshot=coalesce(excluded.snapshot,snapshot) WHERE sampled<=excluded.sampled",
+        [sympp.n(now),if result.is_null() { .Null } else { sympp.n(now) },if result.is_null() { .Null } else { .Str(result.encode()) }]) }?
     if result.is_null() && fallback { return sympp.parse(sympp.text(row,"snapshot")) }
     result
 }
@@ -93,4 +93,20 @@ pub fn board_worker(target: str) -> std.json.Value needs { sympp.Runtime } fails
         else if state == "unseen" { sympp.s("unknown") }
         else { sympp.s(state) }
     sympp.obj([("status_state",shown),("preview_url",if state=="live" { preview(record) } else { .Null })])
+}
+
+// SQLite shared-cache locks return SQLITE_LOCKED without consulting the
+// driver's busy timeout. Give short cache operations the same retry budget.
+priv fn cache_attempt<T>(operation: () -> Result<T,sympp.Error>) -> T needs { std.sys.Clock } fails { sympp.Error } {
+    let deadline = now_ms() + 2000
+    loop {
+        let result = operation()
+        match result {
+            .Ok(v) => return v,
+            .Err(e) => {
+                if e.code != "database_busy" || now_ms() >= deadline { fail e }
+                std.sys.Clock.sleep(std.time.millis(1))
+            }
+        }
+    }
 }

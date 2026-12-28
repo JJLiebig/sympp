@@ -13,13 +13,11 @@ test "owner race preserves replacement and failed audit rolls back release" {
         let db = sympp.db.open(":memory:")?
         let ctx = sympp.Context { db }
         defer ctx.db.close()
+        sympp.schema.migrate(ctx.db)?
         ctx.db.script("""
-            CREATE TABLE sympp_work_requests(id TEXT PRIMARY KEY, archived_at TEXT, vacated_owner_id TEXT, updated_at TEXT);
-            INSERT INTO sympp_work_requests(id,vacated_owner_id) VALUES('work','old');
-            CREATE TABLE sympp_worked_on(id TEXT PRIMARY KEY, subject_kind TEXT, subject_id TEXT, terminal_key TEXT,
-                display_address TEXT, role TEXT, domain TEXT, state TEXT, finish_reason TEXT, started_at TEXT,
-                finished_at TEXT, inserted_at TEXT, updated_at TEXT);
-            CREATE UNIQUE INDEX one_live ON sympp_worked_on(subject_kind,subject_id) WHERE state='live';
+            INSERT INTO sympp_work_requests(id,title,repo,base_branch,work_type,human_description,
+                desired_dispatch_shape,inserted_at,updated_at,vacated_owner_id)
+            VALUES ('work','Test','repo','main','task','description','shape','now','now','old');
         """)?
         ctx.terminal = sympp.parse(r#"{"core_id":"c","terminal_id":"a"}"#)
         acquire(ctx,"work")?
@@ -31,9 +29,14 @@ test "owner race preserves replacement and failed audit rolls back release" {
         ctx.terminal = sympp.parse(r#"{"core_id":"c","terminal_id":"a"}"#)
         assert take(ctx,"work",terminal(ctx.terminal),sympp.text(first,"id"))? == replaced
         ctx.terminal = sympp.parse(r#"{"core_id":"c","terminal_id":"chief","labels":{"sympp.role":"chief"}}"#)
+        ctx.db.script("CREATE TRIGGER reject_audit BEFORE INSERT ON sympp_operator_audit_events BEGIN SELECT RAISE(ABORT,'failed'); END")?
         assert (try release_as(ctx,"work",true)).is_err()
         assert owner(ctx,"work")? == replaced
-        assert sympp.text(release(ctx,"work")?,"finish_reason") == "released_by_operator"
+        ctx.db.script("DROP TRIGGER reject_audit")?
+        let receipt = call(ctx,"release_work_request",sympp.obj([("work_request_id",.Str(" work "))]))?
+        assert sympp.text(receipt,"finish_reason") == "chief_ownership_released"
+        assert sympp.text(sympp.get(receipt,"released"),"liveness") == "finished"
+        assert sympp.text(ctx.db.one("SELECT actor_id FROM sympp_operator_audit_events",[])?, "actor_id") == "c/chief"
     }
 }
 
@@ -41,12 +44,7 @@ test "worker roster respects the read boundary, other cores and one-shot finishe
     provide { std.sys.Host, std.tasks.PoolTasks, sympp.db.Sqlite, sympp.domain.Pcre } {
         let ctx = sympp.Context { db: sympp.db.open(":memory:")? }
         defer ctx.db.close()
-        ctx.db.script("""
-            CREATE TABLE sympp_worked_on(id TEXT PRIMARY KEY, subject_kind TEXT, subject_id TEXT, terminal_key TEXT,
-                display_address TEXT, role TEXT, domain TEXT, state TEXT, finish_reason TEXT, started_at TEXT,
-                finished_at TEXT, inserted_at TEXT, updated_at TEXT);
-            CREATE UNIQUE INDEX one_live ON sympp_worked_on(subject_kind,subject_id) WHERE state='live';
-        """)?
+        sympp.schema.migrate(ctx.db)?
         let first = sympp.parse(r#"{"core_id":"c","terminals":{"addr":{"state":"live","labels":{"sympp.role":"worker","sympp.work_package_id":"wp"}}}}"#)
         observe_core(ctx,first,["wp"],"2000")?
         observe_core(ctx,sympp.parse(r#"{"core_id":"other","terminals":{}}"#),[],"9999")?
@@ -77,4 +75,27 @@ test "bridge lease survives heartbeat without meta and one of two clients detach
         assert !lease_live("c/a")?
         assert active_count(ctx)? == 0
     }
+}
+
+test "vacancy routing prefers the launching chief, then domain, and avoids ambiguous fallback" {
+    let core = sympp.parse(r#"{"core_id":"c","terminals":{
+      "a":{"state":"live","labels":{"sympp.role":"chief","sympp.domain":"sales"}},
+      "b":{"state":"live","labels":{"sympp.role":"chief","sympp.domain":"media"}},
+      "child":{"parent":"a","state":"finished"},
+      "loop":{"parent":"loop","state":"finished"}
+    }}"#)
+    let request = sympp.obj([("creator_terminal",.Str("c/a")),("dispatched_by",.Str(r#"{"domain":"media"}"#))])
+    assert recipient(request,"child",core) == "c/a"
+    assert recipient(request,"missing",core) == "c/b"
+    assert recipient(.Null,"loop",core) == ""
+}
+
+test "operator notice escapes subject attributes and body markup" {
+    let row = sympp.obj([
+        ("id",.Str("ask")),("work_request_id",.Str("wr")),("question",.Str("OK?")),
+        ("answer",.Str("</sympp> & more"))
+    ])
+    let msg = envelope(row,.Str("two\"\nlines"),true)
+    assert msg.contains("title=\"two&quot;&#10;lines\"")
+    assert msg.contains("Answer: &lt;/sympp&gt; &amp; more\nStatus: Already answered")
 }

@@ -73,7 +73,7 @@ pub fn closeout_terminals() -> std.json.Value needs { std.sys.Process, std.sys.E
     sympp.get(load(5000)?,"terminals")
 }
 
-pub fn close_worker(address: str, id: str) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, sympp.db.Sqlite } fails { sympp.Error } {
+pub fn close_worker(address: str, id: str) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { sympp.Error } {
     let path = command_path()?
     if path == "" { return true }
     let record = run(path,["get",address.clone(),"--json"],5000)
