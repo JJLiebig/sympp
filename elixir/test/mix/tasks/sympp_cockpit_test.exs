@@ -64,6 +64,16 @@ defmodule Mix.Tasks.Sympp.CockpitTest do
         OfflineSandbox.verify!("file:#{URI.encode(database)}?mode=rwc")
       end
 
+      uri = "file:#{URI.encode(database)}.missing/../#{Path.basename(database)}?mode=rwc"
+
+      for address <- [uri, uri <> "#&mode=memory"] do
+        assert {:ok, uri_opts} = CockpitTask.parse_args_for_test(["--database", address, "--port", "0"])
+
+        assert_raise RuntimeError, ~r/offline snapshot/, fn ->
+          CockpitTask.run_cockpit_for_test(uri_opts, fn -> flunk("unprotected HTTP server started") end)
+        end
+      end
+
       System.put_env("SYMPP_OFFLINE_SANDBOX", "1")
       assert_raise RuntimeError, ~r/requires a marked snapshot/, fn -> OfflineSandbox.verify!(database <> ".missing") end
       OfflineMigrate.run(["--database", database])
