@@ -21,6 +21,8 @@ pub struct Options {
     pub edges: std.json.Value = .Null
     /// Arrays of successor ids keyed by package id.
     pub lineage: std.json.Value = .Null
+    /// `sympp.worktree.repo_signals` results keyed by repository.
+    pub repos: std.json.Value = .Null
 }
 
 /// Everything a row reads, loaded once for all rows.
@@ -216,7 +218,9 @@ priv fn load_view(ctx: sympp.Context, packages: Vec<std.json.Value>, deliveries:
         view.observations.insert(sympp.text(row, "work_package_id"), row.clone())
     }
     if opts.live_signals { load_workers(ctx, mut view, ids)? }
-    if opts.live_signals && !opts.operational { view.repos = sympp.worktree.repo_signals(repos_of(view, packages, opts.row_ids))? }
+    if opts.live_signals && !opts.operational {
+        view.repos = if opts.repos.is_object() { opts.repos.clone() } else { sympp.worktree.repo_signals(repos_of(view, packages, opts.row_ids))? }
+    }
     view
 }
 
