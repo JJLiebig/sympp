@@ -95,7 +95,7 @@ priv fn without_logins(s: str) -> str {
 /// Takes the value of every uppercase NAME= and of every field or flag named like a credential. `env` quotes
 /// nothing, so a value has its whole line, and further ones while a quoted part is open. A record such as
 /// {"name": "DB_PASS", "value": "x"} names its value by another field shortly before. Where such a record
-/// ends is not always clear, so a name holds until a line starts left of it, or its value is surely gone.
+/// ends is not always clear, so a name holds until the next list entry beside it, or its value is surely gone.
 priv fn without_named(s: str) -> str {
     let out = ""
     let at: u64 = 0
@@ -104,7 +104,7 @@ priv fn without_named(s: str) -> str {
     let margin: u64 = 0
     while i < s.len() {
         if !in_name(s.byte(i)) {
-            if label > 0 && s.byte(i) == 10 && starts_left(s, i + 1, margin) { label = 0 }
+            if label > 0 && s.byte(i) == 10 && is_next_entry(s, i + 1, margin) { label = 0 }
             i += 1
             continue
         }
@@ -144,8 +144,8 @@ priv fn mark_after(s: str, end: u64) -> u64 {
 
 priv fn is_mark(s: str, at: u64) -> bool { at < s.len() && (s.byte(at) == 58 || s.byte(at) == 61) }
 
-/// If the word at `from` is what a field holds, as in name: DB_PASS, the column that all of its record
-/// starts at or behind.
+/// If the word at `from` is what a field holds, as in name: DB_PASS, the column behind the dash that starts
+/// its record, or 0 if there is none to tell the next record by.
 priv fn record_margin(s: str, from: u64) -> Option<u64> {
     let i = from
     while i > 0 && (is_quote(s.byte(i - 1)) || s.byte(i - 1) <= 32 || s.byte(i - 1) == 92) { i -= 1 }
@@ -156,19 +156,21 @@ priv fn record_margin(s: str, from: u64) -> Option<u64> {
         line -= 1
     }
     let column = gap_end(s, line, false)
-    let left = column - line
+    let left = if column - line < 2 { 0 } else { column - line - 1 }
     while is_item(s, column) {
-        left = column - line + 1
+        left = if is_entry(s, column) { column - line + 1 } else { 0 }
         column = gap_end(s, column + 1, false)
     }
     .Some(left)
 }
 
-/// Whether the line at `row` has text left of `margin`. Blank and comment lines have none.
-priv fn starts_left(s: str, row: u64, margin: u64) -> bool {
-    let text = gap_end(s, row, false)
-    text < s.len() && s.byte(text) > 32 && s.byte(text) != 35 && text - row < margin
+/// Whether the line at `row` starts a list entry whose dash is right before `margin`.
+priv fn is_next_entry(s: str, row: u64, margin: u64) -> bool {
+    margin > 0 && gap_end(s, row, false) == row + margin - 1 && is_entry(s, row + margin - 1)
 }
+
+/// Whether "- key" starts at `at`. A line that a diff removes has more space behind its dash.
+priv fn is_entry(s: str, at: u64) -> bool { is_item(s, at) && at + 2 < s.len() && s.byte(at + 2) > 32 }
 
 /// Whether the value at `from..end` surely is the one that the name before `label` stands for: on the same
 /// line, in no nested object or comment, and either a quoted field or gone with its line.
