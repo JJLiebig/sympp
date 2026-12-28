@@ -76,7 +76,7 @@ priv fn create_request(ctx: sympp.Context, params: std.json.Value) -> std.json.V
 }
 
 priv fn dismiss_card(ctx: sympp.Context, id: str) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
-    ctx.db.script("BEGIN")?
+    ctx.db.script("BEGIN IMMEDIATE")?
     errdefer sympp.rollback(ctx.db)
     let card = sympp.cards.dismiss(ctx, id) catch {
         err => {
