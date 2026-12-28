@@ -18,6 +18,8 @@ priv fn remove_ledger(database: str) needs { std.sys.Fs } fails { Raise } {
         // The filesystem would also remove an empty directory.
         if kind == .Dir { fail refuse("Failed to seed sympp demo ledger: :eperm") }
         std.sys.Fs.remove(path) catch {
+            // SQLite removes these itself when its last connection closes.
+            std.sys.IoError { kind: .NotFound, .. } => (),
             std.sys.IoError { kind: reason, .. } => {
                 let name = match reason { .NotPermitted => ":eperm", .Denied => ":eacces", _ => "$reason" }
                 fail refuse("Failed to seed sympp demo ledger: $name")

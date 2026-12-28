@@ -41,11 +41,18 @@ pub fn kind_at(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } {
     .Some(st.kind)
 }
 
-// The file behind a `file:` URI, or "" for an in-memory database.
+priv fn uri_end(database: str) -> u64 { database.find("#") ?? database.len() }
+
+// The file SQLite opens for a `file:` URI, or "" for an in-memory database.
 priv fn file_of(database: str) -> str {
     if database == ":memory:" { return "" }
     if !database.starts_with("file:") { return database.clone() }
-    let uri = database[5..].clone()
+    let uri = database[5..uri_end(database)].clone()
+    // SQLite drops an empty or localhost authority and refuses any other.
+    if uri.starts_with("//") {
+        let rest = uri[2..].clone()
+        uri = rest[rest.find("/") ?? rest.len()..].clone()
+    }
     let at = uri.find("?") ?? uri.len()
     let query = if at < uri.len() { uri[at + 1..].clone() } else { "" }
     let mode = ""
