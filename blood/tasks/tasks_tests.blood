@@ -22,6 +22,14 @@ test "a service token is private, kept across starts and never empty" {
         let off = env_of(home, "0")?
         provide { std.sys.Env.Fixed(move off) } { assert service()?.is_none() }
         assert !std.sys.Fs.exists(path)?
+        let homeless = std.sys.EnvMap.from([
+            ("SYMPP_SERVICE_MODE", "1"), ("SYMPP_RUNTIME_ARTIFACT", "1"), ("SYMPP_SERVICE_HOST", "192.0.2.10"),
+        ])?
+        provide { std.sys.Env.Fixed(move homeless) } {
+            let refused = try service()
+            assert refused.is_err()
+            assert (refused.err() ?? refuse("")).message.contains("HOME")
+        }
         let on = env_of(home, "1")?
         provide { std.sys.Env.Fixed(move on) } {
             let .Some(first) = service()? else { assert false; return }
@@ -83,7 +91,7 @@ test "only loopback http origins reach the cockpit" {
     for origin in ["http://localhost:5174", " HTTP://127.0.0.1/ ", "http://[::1]:80", "http://app.localhost", "http://user@localhost:1"] {
         assert is_local_origin(origin)
     }
-    for origin in ["https://localhost", "localhost:5174", "http://localhost.example.com", "http://localhost@example.com", "http://127.0.0.1.example.com", "http://[::1", "http://"] {
+    for origin in ["https://localhost", "localhost:5174", "http://localhost.example.com", "http://localhost@example.com", "http://127.0.0.1.example.com", "http://[::1", "http://", "http://example.com\\@localhost"] {
         assert !is_local_origin(origin)
     }
 }

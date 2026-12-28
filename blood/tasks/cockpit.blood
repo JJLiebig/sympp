@@ -20,27 +20,10 @@ priv fn is_loopback(host: str) -> bool {
     name == "127.0.0.1" || name == "localhost" || name == "::1" || name == "[::1]"
 }
 
-// The host of an http URL, without port, credentials or IPv6 brackets.
-priv fn http_host(url: str) -> str {
-    let text = url.trim()
-    if !std.text.lower(text).starts_with("http://") { return "" }
-    let rest = text[7..].clone()
-    let end: u64 = 0
-    while end < rest.len() && rest.byte(end) != '/' && rest.byte(end) != '?' && rest.byte(end) != '#' { end += 1 }
-    let authority = rest[0..end].clone()
-    let parts = authority.split("@")
-    let host = parts[parts.len() - 1].clone()
-    if host.starts_with("[") {
-        let close = host.find("]") ?? 0
-        return if close > 1 { host[1..close].clone() } else { "" }
-    }
-    let colon = host.find(":") ?? host.len()
-    host[0..colon].clone()
-}
-
+// Read as a browser reads it, since the browser opens this address.
 priv fn is_local_origin(origin: str) -> bool {
-    let host = std.text.lower(http_host(origin))
-    is_loopback(host) || host.ends_with(".localhost")
+    let .Ok(url) = try std.url.parse(origin.trim()) else { return false }
+    url.scheme == "http" && (is_loopback(url.host) || url.host.ends_with(".localhost"))
 }
 
 /// .None after printing the usage for --help.

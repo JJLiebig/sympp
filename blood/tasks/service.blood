@@ -59,7 +59,7 @@ pub fn service() -> Option<Service> needs { std.sys.Fs, std.sys.Env, std.sys.Ran
         fail refuse("could not fetch environment variable \"SYMPP_SERVICE_HOST\" because it is not set")
     }
     if !is_private_host(host) { fail refuse("SYMPP_SERVICE_HOST must be a non-loopback IPv4 address") }
-    let home = std.sys.Env.var_non_empty("SYMPP_HOME") ?? "${std.sys.Env.var("HOME") ?? ""}/.agents/splusplus"
+    let home = std.sys.Env.var_non_empty("SYMPP_HOME") ?? expanded("~/.agents/splusplus")?
     let path = std.path.join(home, "remote-token")
     let token = try {
         std.sys.Fs.make_dir_all(home)?
