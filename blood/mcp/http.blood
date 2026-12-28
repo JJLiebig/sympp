@@ -9,11 +9,11 @@ pub struct Reply {
 
 // A daemon holds the anchor connection. Session keys expire after 24 hours
 // of inactivity or when the process exits. No session is written to a ledger.
-priv fn session_store() -> sympp.db.Db needs { sympp.Runtime } fails { sympp.Error } {
+priv fn session_store() -> sympp.db.Db needs { sympp.db.Sqlite } fails { sympp.Error } {
     sympp.db.open("file:sympp-mcp-sessions?mode=memory&cache=shared")?
 }
 
-pub fn start() -> sympp.db.Db needs { sympp.Runtime } fails { sympp.Error } {
+pub fn start() -> sympp.db.Db needs { sympp.db.Sqlite } fails { sympp.Error } {
     let db = session_store()?
     errdefer db.close()
     db.script("CREATE TABLE IF NOT EXISTS sessions (key TEXT PRIMARY KEY, ledger TEXT NOT NULL, expires INTEGER NOT NULL); CREATE INDEX IF NOT EXISTS expiry ON sessions(expires)")?

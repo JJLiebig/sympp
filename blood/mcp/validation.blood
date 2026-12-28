@@ -28,7 +28,7 @@ pub fn validate(name: str, args: std.json.Value) -> std.json.Value fails { sympp
         if value.is_null() { fail sympp.err("missing_$key") }
         let valid = match sympp.text(rule, "type") {
             "string" => {
-                if value.is_str() && (value.as_str() ?? "").trim().is_empty() { fail sympp.err("missing_$key") }
+                if value.is_str() && sympp.domain.trim(value.as_str() ?? "").is_empty() { fail sympp.err("missing_$key") }
                 value.is_str()
             }
             "integer" => {
@@ -45,7 +45,7 @@ pub fn validate(name: str, args: std.json.Value) -> std.json.Value fails { sympp
                 let strings = sympp.text(sympp.get(rule, "items"), "type") == "string"
                 for item in sympp.items(value) {
                     if strings {
-                        if (item.as_str() ?? "").trim().is_empty() { fail sympp.err("invalid_$key") }
+                        if sympp.domain.trim(item.as_str() ?? "").is_empty() { fail sympp.err("invalid_$key") }
                     } else if !item.is_object() { fail sympp.err("invalid_$key") }
                 }
                 true

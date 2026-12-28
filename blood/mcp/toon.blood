@@ -63,8 +63,9 @@ priv fn key_token(s: str) -> str {
 }
 
 priv fn scalar(value: std.json.Value) -> str {
+    if value.is_number() { return decimal(value) }
     let .Str(s) = value else { return value.encode() }
-    if s.is_empty() || s != s.trim() || s.starts_with("-") || number_like(s) ||
+    if s.is_empty() || s != sympp.domain.trim(s) || s.starts_with("-") || number_like(s) ||
         s == "true" || s == "false" || s == "null" { return quote(s) }
     for c in s.chars() {
         if c < 32 || c == 8232 || c == 8233 || c == 44 || c == 58 || c == 91 ||
@@ -166,4 +167,31 @@ pub fn toon(value: std.json.Value) -> str {
 test "TOON sorts and quotes table fields and nests mixed arrays" {
     let v = std.json.Value.parse("{\"z\":[{},[1,2],{\"k\":[3,null],\"a\":1}],\"a\":[{\"b\":false,\"a\":\".2\"},{\"a\":\"x,y\",\"b\":\"abc\"}]}") ?? .Null
     assert toon(v) == "a[2]{a,b}:\n  \".2\",false\n  \"x,y\",abc\nz[3]:\n  -\n  - [2]: 1,2\n  - a: 1\n    k[2]: 3,null"
+}
+
+// TOON uses decimal notation from 1e-6 up to (but excluding) 1e21.
+// Keep integer JSON tokens exact, including values beyond binary64.
+priv fn decimal(v: std.json.Value) -> str {
+    let raw = v.encode()
+    if !raw.contains(".") && !raw.contains("e") && !raw.contains("E") { return raw }
+    let .Some(n) = v.as_f64() else { return raw }
+    if n == 0.0 { return "0" }
+    let canonical = std.json.encode(n).replace("e+", "e")
+    let pieces = canonical.split("e")
+    let base = pieces[0].clone()
+    if base.ends_with(".0") { base = base[0..base.len() - 2].clone() }
+    if pieces.len() == 1 { return base }
+    let exponent = std.num.parse_i64(pieces[1]) ?? 0
+    if exponent < -6 || exponent >= 21 { return "${base}e$exponent" }
+    let sign = if base.starts_with("-") { "-" } else { "" }
+    let digits = base.replace("-", "").replace(".", "")
+    if exponent < 0 { return "${sign}0.${std.text.repeat("0", (-exponent - 1).to_u64())}$digits" }
+    let point = exponent.to_u64() + 1
+    if point >= digits.len() { return "$sign$digits${std.text.repeat("0", point - digits.len())}" }
+    "$sign${digits[0..point]}.${digits[point..digits.len()]}"
+}
+
+test "TOON keeps integer precision and normalizes floating point text" {
+    let values = sympp.parse("[0.0,-0.0,1.20,1.2e-6,-1.2e-9,3e30,2e19,9007199254740993]")
+    assert toon(values) == "[8]: 0,0,1.2,0.0000012,-1.2e-9,3e30,20000000000000000000,9007199254740993"
 }

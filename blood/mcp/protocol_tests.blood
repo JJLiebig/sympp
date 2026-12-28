@@ -75,3 +75,26 @@ test "HTTP refuses batches and lost sessions and persists each failed tool once 
         assert !failures.encode().contains("private-marker")
     }
 }
+
+test "TOON redacts nested credentials and summarizes progress payloads" {
+    let payload = sympp.parse("{\"child\":[{\"grant_verifier\":\"private-marker\"}],\"progress_event\":{\"payload\":{\"hidden\":\"private-marker\"}}}")
+    let text = encode(payload)
+    assert !text.contains("private-marker")
+    assert text.contains("[REDACTED]")
+    assert text.contains("key_count: 1")
+}
+
+test "unknown tools and missing authorization cannot reveal an existing target" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sympp.db.Sqlite } {
+        let ctx = sympp.Context { db: sympp.db.open(":memory:")? }
+        defer ctx.db.close()
+        ctx.db.script("CREATE TABLE sympp_work_packages(id, status); INSERT INTO sympp_work_packages VALUES ('wp','planned');")?
+        let args = sympp.obj([("work_package_id", sympp.s("wp"))])
+        let denied = tool_error(ctx, .Null, "set_blocker", args, sympp.err("read_only_outside_herdr"))
+        let unknown = tool_error(ctx, .Null, "unknown", args, sympp.err("method_not_found"))
+        let authorized = tool_error(ctx, .Null, "set_blocker", args, sympp.err("missing_active"))
+        assert data_of(denied.encode()).get("state")? == .Null
+        assert data_of(unknown.encode()).get("state")? == .Null
+        assert data_of(authorized.encode()).get("state")? == .Str("planned")
+    }
+}
