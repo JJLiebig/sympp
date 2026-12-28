@@ -7,8 +7,14 @@ priv fn env_of(home: str, service: str) -> std.sys.EnvMap fails { std.Malformed 
     ])?
 }
 
+priv fn set_mode(path: str, mode: u32) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.os.fchmod(fd.borrow().raw_fd(), mode)?
+}
+
 test "a service token is private, kept across starts and never empty" {
-    provide { std.sys.Host, std.os.Libc } {
+    provide { std.sys.Host, std.os.Libc, TokenMode } {
         let tmp = std.r#test.TempDir.with_prefix("sympp-token")?
         defer tmp.close_quiet()
         let home = tmp.path()
@@ -24,13 +30,18 @@ test "a service token is private, kept across starts and never empty" {
             assert first.token_hash == std.crypto.sha256(token.trim()).to_vec()
             assert std.sys.Fs.list(home)?.len() == 1
 
+            // Too open, and closed even to its owner.
+            for mode in [420u32, 0u32] {
+                set_mode(path, mode)?
+                let .Some(again) = service()? else { assert false; return }
+                assert again.token_hash == first.token_hash
+                assert std.sys.Fs.stat(path)?.mode & 511 == 384
+                assert std.sys.Fs.read_text(path)? == token
+            }
+
             std.sys.write_text(path, "chosen-by-operator\n")?
-            let fd = std.sys.Fs.open(path, .Read)?
-            defer std.sys.Fs.close_quiet(move fd)
-            std.os.fchmod(fd.borrow().raw_fd(), 420)?
             let .Some(second) = service()? else { assert false; return }
             assert second.token_hash == std.crypto.sha256("chosen-by-operator").to_vec()
-            assert std.sys.Fs.stat(path)?.mode & 511 == 384
 
             std.sys.write_text(path, "\n")?
             assert (try service()).is_err()
