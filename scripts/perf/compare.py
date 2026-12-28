@@ -148,7 +148,7 @@ def run(command, seed, dest, worktrees):
                 server.stdin.close()
         overhead = dict(watcher_ready_ms=ready, workload_cpu_seconds=after - before, peak_rss_kib=peak)
         (dest / "service.json").write_text(json.dumps(overhead, indent=2))
-        return verify(dest, home, db, worktrees)
+        return verify(dest, home, db, worktrees, env)
 
 
 def clock_value(value):
@@ -157,13 +157,29 @@ def clock_value(value):
     return "@time"
 
 
-def verify(dest, home, db, worktrees):
+def effects(conn, paths, worktrees):
+    nodes = conn.execute("""SELECT work_package_id, status, position, title, body FROM sympp_plan_nodes
+        WHERE work_package_id LIKE 'WP-PERF-%' ORDER BY work_package_id""").fetchall()
+    events = conn.execute("""SELECT work_package_id, status, sequence, summary, actor_type, actor_id,
+        idempotency_scope, payload FROM sympp_progress_events
+        WHERE work_package_id LIKE 'WP-PERF-%' ORDER BY work_package_id""")
+    history = [(*row[:-1], json.loads(row[-1])) for row in events]
+    if [(row[0], row[1]) for row in nodes] != [(key, "pending") for key in sorted(paths)]:
+        raise ValueError("Expected a pending scope node for each dispatch")
+    if [(row[0], row[1]) for row in history] != [(key, "prepared") for key in sorted(paths) if worktrees]:
+        raise ValueError("Unexpected checkout history")
+    return {"nodes": nodes, "events": history}
+
+
+def verify(dest, home, db, worktrees, env):
     """Validate effects and compare every reply, including text and structured tool output."""
     with closing(sqlite3.connect(db)) as conn:
         if conn.execute("PRAGMA integrity_check").fetchall() != [("ok",)] or conn.execute("PRAGMA foreign_key_check").fetchall():
             raise ValueError(f"{dest}: inconsistent ledger")
         paths = dict(conn.execute("""SELECT id, worktree_path FROM sympp_work_packages
             WHERE id LIKE 'WP-PERF-%' AND status='dispatched' AND review_mode='none'"""))
+        ledger = effects(conn, paths, worktrees)
+        (dest / "effects.json").write_text(json.dumps(ledger, indent=2))
     if set(paths) != {f"WP-PERF-{n}" for n in range(1, 61)}:
         raise ValueError(f"{dest}: missing durable dispatches")
     replies = []
@@ -200,9 +216,15 @@ def verify(dest, home, db, worktrees):
                     tree = Path(data["worktree"]["path"])
                     assignment = Path(data["assignment_file"])
                     if (str(tree) != paths[wp] or not tree.resolve().is_relative_to(home)
-                            or not assignment.resolve().is_relative_to(home / "checkout/.git/worktrees")
-                            or not (tree / "README").is_file() or wp not in assignment.read_text()):
+                            or not (tree / "README").is_file()):
                         raise ValueError(f"{dest}: incomplete checkout for {wp}")
+                    gitdir, ref = subprocess.check_output(
+                        ["git", "rev-parse", "--absolute-git-dir", "--symbolic-full-name", "HEAD"],
+                        env=env, cwd=tree, text=True).splitlines()
+                    if (not Path(gitdir).resolve().is_relative_to(home / "checkout/.git/worktrees")
+                            or assignment != Path(gitdir) / "sympp-assignment.md"
+                            or ref != "refs/heads/" + data["worktree"]["branch"] or wp not in assignment.read_text()):
+                        raise ValueError(f"{dest}: wrong assignment or branch for {wp}")
                     response["assignment"] = assignment.read_text()
                     response = json.loads(json.dumps(response).replace(str(tree), "@tree").replace(str(assignment), "@file"))
                 elif data["error"]["reason"] != "target_repo_root_required":
@@ -210,7 +232,7 @@ def verify(dest, home, db, worktrees):
         replies.append(json.dumps([record["concurrency"], response], sort_keys=True))
     if dispatched != set(paths) or len(replies) != 311:
         raise ValueError(f"{dest}: expected 300 measurements, 11 handshakes and 60 unique dispatches")
-    return sorted(replies)
+    return sorted(replies), ledger
 
 
 def summarize(dirs):
@@ -264,7 +286,7 @@ def main():
                 paired[name] = run(commands[name], seed, folder, args.worktrees)
                 dirs[name].append(folder)
             if paired["elixir"] != paired["blood"]:
-                raise ValueError(f"Pair {i + 1} returned different results. Inspect responses.json before comparing.")
+                raise ValueError(f"Pair {i + 1} differs. Inspect responses.json and effects.json before comparing.")
     summary = {name: summarize(runs) for name, runs in dirs.items()}
     (dest / "comparison.json").write_text(json.dumps(summary, indent=2))
     print(json.dumps(summary, indent=2))
