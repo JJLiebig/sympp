@@ -8,12 +8,32 @@ priv fn version(ctx: sympp.Context) -> std.json.Value {
     ])
 }
 
-priv fn identity(ctx: sympp.Context) -> std.json.Value {
+priv fn sqlite_path(database: str) -> str {
+    if !database.starts_with("file:") { return database.clone() }
+    let parts = database[5..database.len()].clone().split("?")
+    let path = ""
+    std.enc.push_percent_decode_lossy(mut path, parts[0])
+    if parts.len() > 1 {
+        for field in parts[1].split("&") {
+            let pair = ""
+            std.enc.push_percent_decode_form_lossy(mut pair, field)
+            if std.text.ascii_lower_str(pair) == "mode=memory" { return ":memory:" }
+        }
+    }
+    if path.starts_with("//localhost/") { path = path[11..path.len()].clone() }
+    if path.starts_with("///") { path = path[2..path.len()].clone() }
+    path
+}
+
+priv fn identity(ctx: sympp.Context) -> std.json.Value needs { std.sys.Fs } {
     let source = if ctx.http || ctx.explicit_database { "explicit" } else { "default" }
-    if nonlocal(ctx.database) {
+    let path = sqlite_path(ctx.database)
+    if nonlocal(path) {
         return sympp.obj([("kind", sympp.s("server")), ("source", sympp.s(source)), ("endpoint", sympp.s("[redacted]"))])
     }
-    let path = ctx.database.replace("\\", "/")
+    path = path.replace("\\", "/")
+    if path.is_empty() { path = "file:[redacted]" }
+    else if path != ":memory:" && !path.starts_with("/") { path = std.sys.Fs.resolve(path) ?? path.clone() }
     let home = ctx.home.replace("\\", "/")
     let display = if home.is_empty() { path.clone() } else if path == home { "$$HOME" }
         else if path.starts_with("$home/") { "$$HOME${path[home.len()..path.len()]}" } else { path.clone() }
@@ -24,15 +44,16 @@ priv fn identity(ctx: sympp.Context) -> std.json.Value {
 }
 
 priv fn reachable(ctx: sympp.Context) -> bool needs { sympp.Runtime } {
-    if nonlocal(ctx.database) { return false }
+    let configured = sqlite_path(ctx.database)
+    if nonlocal(configured) || configured.is_empty() { return false }
     if ctx.http {
-        return ctx.database == ":memory:" || (std.sys.Fs.exists(ctx.database) ?? false)
+        return configured == ":memory:" || (std.sys.Fs.exists(configured) ?? false)
     }
     let row = ctx.db.one("SELECT file FROM pragma_database_list WHERE name='main'", []) ?? .Null
     if row.is_null() { return false }
     let path = sympp.text(row, "file")
-    if ctx.database == ":memory:" { return path.is_empty() }
-    path == ctx.database
+    if configured == ":memory:" { return path.is_empty() }
+    !path.is_empty() && path == (std.sys.Fs.resolve(configured) ?? configured.clone())
 }
 
 priv fn owned(ctx: sympp.Context, key: str) -> Vec<std.json.Value> needs { sympp.Runtime } fails { sympp.Error } {
@@ -116,7 +137,7 @@ priv fn trust_error(ctx: sympp.Context) -> str {
     if !ctx.http { return "" }
     if ctx.session.is_empty() { return "local_mcp_session_required" }
     if ctx.database.trim().is_empty() { return "database_required" }
-    if ctx.database == ":memory:" || ctx.database.starts_with("file::memory:") || ctx.database.contains("mode=memory") {
+    if sqlite_path(ctx.database) == ":memory:" {
         return "file_backed_database_required"
     }
     if nonlocal(ctx.database) { return "local_database_required" }

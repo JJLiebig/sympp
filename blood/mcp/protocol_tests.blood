@@ -98,3 +98,27 @@ test "unknown tools and missing authorization cannot reveal an existing target" 
         assert data_of(authorized.encode()).get("state")? == .Str("planned")
     }
 }
+
+test "SQLite health strips URI options and checks the opened ledger through symlinks" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sympp.db.Sqlite } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("ledger file.sqlite3")?
+        let uri = "file:${path.replace(" ", "%20")}?mode=rwc"
+        let ctx = sympp.Context { db: sympp.db.open(uri)?, database: uri, explicit_database: true }
+        defer ctx.db.close()
+        let ledger = sympp.get(health(ctx), "ledger")
+        assert sympp.get(ledger, "reachable") == .Bool(true)
+        assert sympp.text(sympp.get(ledger, "identity"), "display_path") == path
+        ctx.http = true
+        let result = readiness(ctx, true)?
+        assert sympp.text(result, "status") == "ok"
+        assert !result.encode().contains("mode=rwc")
+        ctx.http = false
+        ctx.database = dir.join("alias")?
+        std.sys.Fs.symlink(path, ctx.database)?
+        assert reachable(ctx)
+        ctx.database = dir.join("another-ledger")?
+        assert !reachable(ctx)
+    }
+}
