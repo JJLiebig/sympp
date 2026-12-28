@@ -150,6 +150,8 @@ test "a Herdr board never shows one ledger's requests as another's when the defa
                     db.close()
                 }
                 sympp.transport.App.after(base, obj([("ledger", s(places[1])), ("work", obj([("kind", s("ask")), ("id", s("ask_1"))]))]))
+                // Nor does an answer reach another file that has come to its path.
+                sympp.transport.App.after(base, obj([("ledger", s(places[0])), ("file", s("moved away")), ("work", obj([("kind", s("ask")), ("id", s("ask_1"))]))]))
                 assert !delivering(places[1])? && delivering(places[0])?
                 assert after.starts_with("200") && after.contains("Board 0") && !after.contains("Board 1")
             } }

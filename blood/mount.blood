@@ -100,7 +100,7 @@ layer Mounted(web: std.sync.Shared<sympp.web.State>, ledger: std.sync.Shared<Led
                 defer own.db.close()
                 let reply = provide { sympp.web.Live(web) } { sympp.transport.App.handle(own, req) }
                 // Later work belongs to this ledger, whichever is in use by then.
-                for i in 0..reply.after.len() { reply.after[i] = sympp.obj([("ledger", sympp.s(path)), ("work", reply.after[i].clone())]) }
+                for i in 0..reply.after.len() { reply.after[i] = sympp.obj([("ledger", sympp.s(path)), ("file", sympp.s(own.file)), ("work", reply.after[i].clone())]) }
                 reply
             },
             .Err(e) => {
@@ -112,7 +112,7 @@ layer Mounted(web: std.sync.Shared<sympp.web.State>, ledger: std.sync.Shared<Led
         }
     }
     fn after(ctx: Context, work: std.json.Value) {
-        let own = existing(base, text(work, "ledger"), "") catch { e => { background_error("ledger", e); return } }
+        let own = existing(base, text(work, "ledger"), text(work, "file")) catch { e => { background_error("ledger", e); return } }
         defer own.db.close()
         provide { sympp.web.Live(web) } { sympp.transport.App.after(own, get(work, "work")) }
     }
@@ -245,19 +245,19 @@ priv fn opened(ledger: std.sync.Shared<Ledger>, base: Context, path: str, use: U
         return own
     }
     if use == .Write { return existing(base, path, in_use(ledger).file)? }
-    let made: Result<Option<sympp.db.Db>, Error> = std.sync.Shared.with(ledger) { l => std.sync.Mutex.with(l.making) { mut _busy =>
+    let made: Result<Option<Context>, Error> = std.sync.Shared.with(ledger) { l => std.sync.Mutex.with(l.making) { mut _busy =>
         let now = in_use(ledger)
         if now.owned && now.path == path && !now.file.is_empty() && now.file == file_id(path) { return .Ok(.None) }
-        match try created(path) {
-            .Ok(db) => {
-                std.sync.Mutex.with(l.active) { mut now => now = Active { path: path.clone(), owned: true, file: file_id(path) } }
+        match try created(base, path) {
+            .Ok(own) => {
+                std.sync.Mutex.with(l.active) { mut now => now = Active { path: path.clone(), owned: true, file: own.file.clone() } }
                 l.opened.notify_all()
-                .Ok(.Some(db))
+                .Ok(.Some(own))
             },
             .Err(e) => .Err(e),
         }
     } }
-    match made { .Ok(.Some(db)) => bound(base, path, db), .Ok(.None) => existing(base, path, "")?, .Err(e) => fail e }
+    match made { .Ok(.Some(own)) => own, .Ok(.None) => existing(base, path, "")?, .Err(e) => fail e }
 }
 
 /// Tells the file at `path` from any other, or "" without one.
@@ -275,18 +275,23 @@ priv fn bound(base: Context, path: str, db: sympp.db.Db) -> Context needs { std.
 }
 
 /// A ledger that this server initialized. Does not bring back one that is gone, nor take another file for
-/// `file` unless that is empty.
+/// `file`. An empty `file` stands for any.
 priv fn existing(base: Context, path: str, file: str) -> Context needs { Runtime } fails { Error } {
     let now = file_id(path)
     if now.is_empty() || (!file.is_empty() && file != now) { fail err("storage_failed") }
     bound(base, path, verified(path) catch { sympp.tasks.Raise { .. } => fail err("storage_failed"), Error { code, internal } => fail Error { code, internal } })
 }
 
-priv fn created(path: str) -> sympp.db.Db needs { Runtime } fails { Error } {
+priv fn created(base: Context, path: str) -> Context needs { Runtime } fails { Error } {
     try {
         let _ = sympp.tasks.prepared(path)?
         sympp.tasks.verify_snapshot(path)?
-        migrated(path, true)?
+        let own = bound(base, path, verified(path)?)
+        errdefer own.db.close()
+        sympp.schema.migrate_at(own.db, path)?
+        // Another file may have come to this path during a long wait for the migration.
+        if own.file.is_empty() || file_id(path) != own.file { fail err("storage_failed") }
+        own
     } catch { sympp.tasks.Raise { .. } => fail err("storage_failed"), Error { code, internal } => fail Error { code, internal } }
 }
 
