@@ -104,7 +104,9 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.AskTools do
 
   defp error(tool, %Ecto.Changeset{} = changeset), do: ErrorDetails.changeset_invalid_params_error(tool, "invalid_decision", changeset)
 
-  defp error(tool, reason) when reason in [:database_busy] or (is_tuple(reason) and elem(reason, 0) in [:storage_failed, :migration_failed]),
+  defp error(tool, :database_busy), do: ErrorDetails.ledger_busy(tool)
+
+  defp error(tool, {reason, _detail}) when reason in [:storage_failed, :migration_failed],
     do: {:error, -32_000, "Server error", %{"resource" => tool, "reason" => "ledger_unavailable"}}
 
   defp error(tool, reason), do: ErrorDetails.invalid_params_error(tool, reason)
