@@ -5,6 +5,8 @@ namespace sympp.board
 // outside the ledger transaction.
 
 const FRESH_MS: i64 = 60000
+/// Older evidence is not shown while its replacement is fetched.
+const KEEP_MS: i64 = 600000
 const SIGNAL_TIMEOUT_MS: i64 = 5000
 const REQUEST_LIMIT: u64 = 30
 
@@ -34,7 +36,8 @@ priv fn signal_key(kind: str, repo: str, workflow: str, revisions: Vec<str>) -> 
     sympp.arr([sympp.s(kind), sympp.s(repo), sympp.s(workflow), strs(revisions)]).encode()
 }
 
-/// The stored signals among keys. Old or missing ones are queued for refresh.
+/// The stored signals among keys, at most ten minutes old. Those older than a
+/// minute or missing are queued for refresh.
 priv fn stored_signals(keys: Vec<str>) -> Map<str, std.json.Value> needs { std.sys.Clock, sympp.db.Sqlite } fails { sympp.Error } {
     let out: Map<str, std.json.Value> = Map.new()
     if keys.is_empty() { return out }
@@ -45,8 +48,9 @@ priv fn stored_signals(keys: Vec<str>) -> Map<str, std.json.Value> needs { std.s
     let fresh: Set<str> = Set.new()
     for row in db.rows("SELECT key, read_at, value FROM signals WHERE key IN (SELECT value FROM json_each(?))", [id_param(keys)])? {
         let key = sympp.text(row, "key")
-        if now - (sympp.get(row, "read_at").as_i64() ?? 0) < FRESH_MS { let _ = fresh.insert(key.clone()) }
-        out.insert(key, sympp.parse(sympp.text(row, "value")))
+        let age = now - (sympp.get(row, "read_at").as_i64() ?? 0)
+        if age < FRESH_MS { let _ = fresh.insert(key.clone()) }
+        if age <= KEEP_MS { out.insert(key, sympp.parse(sympp.text(row, "value"))) }
     }
     for key in keys { if !fresh.contains(key) { due.push(key.clone()) } }
     if !due.is_empty() { let _ = db.exec("INSERT OR IGNORE INTO wanted(key) SELECT value FROM json_each(?)", [id_param(due)])? }
@@ -235,6 +239,8 @@ priv fn fetch(ctx: sympp.Context, mut state: Refresh, path: str) -> (std.json.Va
     }
     state.budget -= 1
     let reply = sympp.gh.get_json(ctx, path) ?? .Null
+    // One call can outlast the time left for this signal. Then it counts as unavailable.
+    if mono_ms() >= state.deadline { reply = .Null }
     let at = sympp.now()
     let _ = state.db.exec("INSERT OR REPLACE INTO replies(path, read_at, value, observed_at) VALUES(?, ?, ?, ?)", [sympp.s(path), int(mono_ms()), .Str(reply.encode()), sympp.s(at)])?
     (reply, .Str(at))
@@ -398,7 +404,7 @@ pub fn refresh_deployments(ctx: sympp.Context) -> bool needs { sympp.Runtime } f
     if claimed == 0 { return false }
     defer { let _ = db.exec("DELETE FROM claims", []) ?? 0 }
     let keys = [sympp.text(row, "key") for row in db.rows("SELECT key FROM wanted ORDER BY key", [])?]
-    for table in ["signals", "replies"] { let _ = db.exec("DELETE FROM $table WHERE read_at < ?", [int(now - FRESH_MS * 10)])? }
+    for table in ["signals", "replies"] { let _ = db.exec("DELETE FROM $table WHERE read_at < ?", [int(now - KEEP_MS)])? }
     let state = Refresh { db: db.clone(), budget: REQUEST_LIMIT }
     let changed: bool = false
     for key in keys {

@@ -28,6 +28,9 @@ test "a deployment badge needs a run that contains every merged revision" {
         assert sympp.text(badge, "reason") == "not_deployed"
         // Nothing is due any more, so the next call has no work and no news.
         assert !refresh_deployments(sympp.Context { db: db.clone() })?
+        // Evidence older than ten minutes is not shown again, even before a refresh.
+        let _ = db.exec("UPDATE signals SET read_at = read_at - 600001", [])?
+        assert put_deployments(mut details, config)? == before
     }
 }
 
