@@ -111,6 +111,7 @@ pub layer Live(core: std.sync.Shared<Core>): Hub {
     }
 }
 
+@derive(Copy)
 priv enum Phase { Head, Body, Busy, Send, Stream, Linger }
 @derive(Copy)
 priv enum Io { Moved(u64), Blocked, Ended, Failed }
@@ -181,16 +182,14 @@ priv fn transmit(fd: i32, tx: std.bytes.Bytes, from: u64) -> Io needs { std.sys.
     try { Io.Moved(std.sys.Net.send_from(f, tx, from)?) } catch { err => io_of(err) }
 }
 
-priv fn peer_of(fd: i32) -> str needs { std.os.Libc } {
+priv fn peer_of(fd: i32) -> str needs { std.os.Libc } fails { std.os.Errno } {
     let addr = std.os.sockaddr_in(0, 0)
     let len = std.os.SockLen { len: 128 }
-    try {
-        let _ = std.os.Libc.getpeername(fd, mut addr, mut len)?
-        match std.os.sockaddr_decode(addr, len.len)? {
-            .V4 { ip, .. } => ip.text(),
-            .V6 { ip, .. } => ip.text(),
-        }
-    } catch { _ => "" }
+    let _ = std.os.Libc.getpeername(fd, mut addr, mut len)?
+    match std.os.sockaddr_decode(addr, len.len)? {
+        .V4 { ip, .. } => ip.text(),
+        .V6 { ip, .. } => ip.text(),
+    }
 }
 
 priv fn watch(mut r: Reactor, mut c: Conn, readable: bool, writable: bool) needs { std.sys.Poll } {
@@ -438,26 +437,39 @@ priv fn settle(mut r: Reactor, core: Core, move c: Conn, alive: bool) needs { st
 
 priv fn accept_all(mut r: Reactor, listener: std.os.Fd) needs { std.sys.Poll, std.sys.Net, std.os.Libc } {
     for _ in 0..1024 {
-        let client = std.sys.Net.accept_nonblocking(listener) catch { err => {
-            // Out of descriptors: the queued connection would report ready without end.
-            if err.kind is .Other(code) && (code == std.os.EMFILE || code == std.os.ENFILE) { r.paused = true }
-            return
-        } }
+        let client = std.sys.Net.accept_nonblocking(listener) catch {
+            std.sys.IoError { kind, .. } => match kind {
+                .WouldBlock => return,
+                _ => {
+                    // The client left before it was accepted.
+                    if kind is .Other { code } && code == std.os.ECONNABORTED { continue }
+                    // Out of descriptors or memory: the queued connection would report ready without end.
+                    r.paused = true
+                    return
+                },
+            },
+        }
         let fd = std.os.into_raw(move client)
+        let peer = peer_of(fd) catch {
+            // The client left already. Never serve a caller whose address is unknown.
+            std.os.Errno { .. } => {
+                std.sys.Net.close_quiet(move std.os.from_raw(fd))
+                continue
+            },
+        }
         r.gen = (r.gen + 1) & 0x3fffffff
         let id = (r.gen << 32) | fd.to_u64()
-        let ok = try {
-            std.sys.Poll.register(mut r.poll, fd, std.sys.Token { raw: id }, std.sys.Interest.of(.Readable))?
-            true
-        } catch { _ => false }
-        if !ok {
-            std.sys.Net.close_quiet(move std.os.from_raw(fd))
-            continue
+        std.sys.Poll.register(mut r.poll, fd, std.sys.Token { raw: id }, std.sys.Interest.of(.Readable)) catch {
+            // The poller is out of room. Refuse this connection and keep the others.
+            std.sys.IoError { .. } => {
+                std.sys.Net.close_quiet(move std.os.from_raw(fd))
+                continue
+            },
         }
         while r.conns.len() <= fd.to_u64() { r.conns.push(.None) }
         r.open += 1
         r.conns[fd.to_u64()] = .Some(Conn {
-            id, fd, peer: peer_of(fd), rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(),
+            id, fd, peer, rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(),
             body: std.bytes.Bytes.new(), deadline: r.now + IDLE_MS,
         })
     }
@@ -597,7 +609,7 @@ priv fn worker(core: Core, cfg: Config) needs { App, sympp.db.Sqlite, std.sys.St
     defer end(core)
     let .Some(ctx) = thread_context(core, cfg) else { return }
     loop {
-        let Work { id, req } = core.work.recv() catch { _ => break }
+        let Work { id, req } = core.work.recv() catch { std.sync.ChannelClosed { .. } => break }
         let reply = App.handle(ctx, req)
         let after = std.mem.replace(mut reply.after, [])
         std.sync.Mutex.with(core.state) { mut st =>
@@ -621,7 +633,7 @@ priv fn after_worker(core: Core, cfg: Config) needs { App, sympp.db.Sqlite, std.
     defer end(core)
     let .Some(ctx) = thread_context(core, cfg) else { return }
     loop {
-        match core.later.recv() catch { _ => break } {
+        match core.later.recv() catch { std.sync.ChannelClosed { .. } => break } {
             .After(item) => App.after(ctx, item),
             .Refresh(key) => App.refresh(ctx, key),
         }

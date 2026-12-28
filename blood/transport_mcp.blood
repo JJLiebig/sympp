@@ -51,7 +51,7 @@ priv fn call(ctx: sympp.Context, req: Request) -> Reply needs { sympp.Runtime } 
 }
 
 priv fn client_lease(ctx: sympp.Context, req: Request) -> Reply needs { sympp.Runtime } {
-    let payload = std.json.Value.parse(req.body) catch { _ => return rpc_error(400, "invalid_json") }
+    let payload = std.json.Value.parse(req.body) catch { std.json.Bad { .. } => return rpc_error(400, "invalid_json") }
     match try sympp.ownership.lease(ctx, payload) {
         .Ok(result) => json(200, sympp.obj([
             ("active_client_count", sympp.get(result, "active_client_count")),
