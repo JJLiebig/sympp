@@ -1,0 +1,67 @@
+namespace sympp.schema
+
+priv fn apply_pending(db: sympp.db.Db) needs { sympp.db.Sqlite, std.sys.Clock, std.sys.Random } fails { sympp.Error } {
+    db.script("CREATE TABLE IF NOT EXISTS \"schema_migrations\" (\"version\" INTEGER PRIMARY KEY, \"inserted_at\" TEXT)")?
+    let applied: Set<str> = Set.new()
+    for row in db.rows("SELECT CAST(version AS TEXT) AS version FROM schema_migrations", [])? {
+        applied.insert(sympp.text(row, "version"))
+    }
+    for (version, sql) in migrations() {
+        if !applied.contains(version) {
+            apply_version(db, version, sql)?
+        }
+    }
+}
+
+priv fn apply_version(db: sympp.db.Db, version: str, sql: str) needs { sympp.db.Sqlite, std.sys.Clock, std.sys.Random } fails { sympp.Error } {
+    let rebuild = version == "20260519120000" || version == "20260716190000" || version == "20261109120000"
+    if rebuild { db.script("PRAGMA foreign_keys = OFF")? }
+    defer {
+        if rebuild { db.script("PRAGMA foreign_keys = ON") ?? () }
+    }
+    db.script("BEGIN IMMEDIATE")?
+    errdefer { db.script("ROLLBACK") ?? () }
+    if db.one("SELECT version FROM schema_migrations WHERE version = ?", [.Str(version.clone())])? is .Null {
+        run_steps(db, sql)?
+        if version == "20260716190000" {
+            let remaining = db.one("""
+                SELECT 1 WHERE EXISTS (SELECT 1 FROM sqlite_master WHERE name LIKE '%planned_slice%')
+                    OR EXISTS (SELECT 1 FROM sympp_access_grant_scopes WHERE scope_type = 'planned_slice')
+                    OR EXISTS (SELECT 1 FROM sympp_comments WHERE target_kind = 'planned_slice')
+                    OR EXISTS (SELECT 1 FROM sympp_product_tree_dependency_edges
+                               WHERE source_kind = 'planned_slice' OR target_kind = 'planned_slice')
+                """, [])?
+            if !remaining.is_null() { fail sympp.err("migration_failed") }
+        }
+        if rebuild && db.rows("PRAGMA foreign_key_check", [])?.len() > 0 {
+            fail sympp.err("migration_failed")
+        }
+        db.script("INSERT INTO schema_migrations VALUES ($version, strftime('%Y-%m-%dT%H:%M:%S','now'))")?
+    }
+    db.script("COMMIT")?
+}
+
+// Commands between batches correspond to row transformations performed by
+// migration callbacks. Never split on semicolons inside SQLite triggers.
+priv fn run_steps(db: sympp.db.Db, sql: str) needs { sympp.db.Sqlite, std.sys.Clock, std.sys.Random } fails { sympp.Error } {
+    let batch = ""
+    for line in sql.lines() {
+        if line.starts_with("-- @") {
+            if !batch.is_empty() { db.script(batch)? }
+            batch = ""
+            match line {
+                "-- @references" => rewrite_references(db)?,
+                "-- @reports" => fold_reports(db)?,
+                "-- @groups" => expand_groups(db)?,
+                "-- @asks" => move_asks(db)?,
+                "-- @blockers" => move_blockers(db)?,
+                "-- @expiry" => allow_null_expiry(db)?,
+                _ => fail sympp.err("migration_failed"),
+            }
+        } else {
+            batch.push(line)
+            batch.push("\n")
+        }
+    }
+    if !batch.is_empty() { db.script(batch)? }
+}
