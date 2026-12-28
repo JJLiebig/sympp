@@ -34,6 +34,7 @@ pub struct Core {
     priv state: std.sync.Mutex<State>
     priv stop: std.sync.WaitFlag
     priv running: std.sync.Atomic<u64>
+    priv failed: std.sync.WaitFlag
     priv waker: std.sync.Mutex<Option<std.sys.Waker>>
     priv signals: std.sync.Mutex<Option<std.sys.SignalWatcher>>
 }
@@ -59,6 +60,7 @@ pub fn core() -> std.sync.Shared<Core> needs { std.sys.Signals } fails { sympp.E
         state: std.sync.Mutex.new(State { done: [], frames: [], topics: Map.new() }),
         stop: std.sync.WaitFlag.new(),
         running: std.sync.Atomic.new(0),
+        failed: std.sync.WaitFlag.new(),
         waker: std.sync.Mutex.new<Option<std.sys.Waker>>(.None),
     })
 }
@@ -347,10 +349,10 @@ priv fn advance(mut r: Reactor, core: Core, mut c: Conn) -> bool needs { App, st
             .Send => {
                 if !flush(mut r, mut c) { return false }
                 if c.sent < c.tx.len() { return true }
-                if c.keep && !c.eof {
+                if c.keep && (!c.eof || c.rx.len() > 0) {
                     c.phase = .Head
                     c.deadline = r.now + IDLE_MS
-                    if !c.readable { watch(mut r, mut c, true, false) }
+                    if !c.readable && !c.eof { watch(mut r, mut c, true, false) }
                 } else {
                     if c.eof || !c.unread { return false }
                     let f = std.os.from_raw(c.fd)
@@ -470,7 +472,7 @@ priv fn deliver(mut r: Reactor, core: Core, move done: Done) needs { App, std.sy
     }
     let date = r.date.header(std.sys.Clock.wall())
     let streaming = stream is .Some(_) && !c.head_only
-    if r.draining || c.eof { c.keep = false }
+    if r.draining || (c.eof && c.rx.len() == 0) { c.keep = false }
     write_head(mut c.tx, status, headers, body.len(), !c.keep, c.minor, stream is .Some(_), date)
     c.deadline = r.now + WRITE_MS
     c.last = r.now
@@ -498,6 +500,11 @@ priv fn deliver(mut r: Reactor, core: Core, move done: Done) needs { App, std.sy
 
 priv fn push_frame(mut c: Conn, frame: str) {
     if frame.len() == 0 { return }
+    // A slow reader may never empty the queue. Drop what it already received.
+    if c.sent > READ_SIZE {
+        c.tx.consume(c.sent)
+        c.sent = 0
+    }
     if c.minor == 0 { c.tx.push_str(frame) } else { http.encode_chunk(mut c.tx, frame) }
 }
 
@@ -571,15 +578,24 @@ priv fn context(cfg: Config) -> sympp.Context needs { sympp.db.Sqlite } fails { 
 priv fn begin(core: Core) { let _ = core.running.fetch_add(1, .AcqRel) }
 priv fn end(core: Core) { let _ = core.running.fetch_sub(1, .AcqRel) }
 
+/// Without its ledger connection a thread would leave requests, deliveries or a job unserved.
+priv fn thread_context(core: Core, cfg: Config) -> Option<sympp.Context> needs { sympp.db.Sqlite, std.sys.Stdio } {
+    match try context(cfg) {
+        .Ok(ctx) => .Some(ctx),
+        .Err(err) => {
+            std.sys.Stdio.eprintln("cannot open the ledger: ${err.code}")
+            core.failed.notify_all()
+            core.stop.notify_all()
+            wake(core)
+            .None
+        },
+    }
+}
+
 priv fn worker(core: Core, cfg: Config) needs { App, sympp.db.Sqlite, std.sys.Stdio } {
     begin(core)
     defer end(core)
-    let ctx = context(cfg) catch { err => {
-        std.sys.Stdio.eprintln("worker cannot open the ledger: ${err.code}")
-        core.stop.notify_all()
-        wake(core)
-        return
-    } }
+    let .Some(ctx) = thread_context(core, cfg) else { return }
     loop {
         let Work { id, req } = core.work.recv() catch { _ => break }
         let reply = App.handle(ctx, req)
@@ -600,10 +616,10 @@ priv fn worker(core: Core, cfg: Config) needs { App, sympp.db.Sqlite, std.sys.St
     ctx.db.close()
 }
 
-priv fn after_worker(core: Core, cfg: Config) needs { App, sympp.db.Sqlite } {
+priv fn after_worker(core: Core, cfg: Config) needs { App, sympp.db.Sqlite, std.sys.Stdio } {
     begin(core)
     defer end(core)
-    let ctx = context(cfg) catch { _ => return }
+    let .Some(ctx) = thread_context(core, cfg) else { return }
     loop {
         match core.later.recv() catch { _ => break } {
             .After(item) => App.after(ctx, item),
@@ -613,10 +629,10 @@ priv fn after_worker(core: Core, cfg: Config) needs { App, sympp.db.Sqlite } {
     ctx.db.close()
 }
 
-priv fn job_worker(core: Core, cfg: Config, name: str) needs { App, sympp.db.Sqlite } {
+priv fn job_worker(core: Core, cfg: Config, name: str) needs { App, sympp.db.Sqlite, std.sys.Stdio } {
     begin(core)
     defer end(core)
-    let ctx = context(cfg) catch { _ => return }
+    let .Some(ctx) = thread_context(core, cfg) else { return }
     App.job(ctx, name)
     ctx.db.close()
 }
@@ -687,7 +703,7 @@ priv fn listen_all(cfg: Config, mut listeners: Vec<std.os.Fd>, mut ports: Vec<u6
     }
 }
 
-priv fn run(core: Core, cfg: Config, listeners: Vec<std.os.Fd>, ports: Vec<u64>, ready: Vec<u64> -> ()) needs { App, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Signals, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.os.Libc, sympp.db.Sqlite, std.tasks.Tasks } fails { sympp.Error } {
+priv fn run(core: Core, cfg: Config, listeners: Vec<std.os.Fd>, ports: Vec<u64>, ready: Vec<u64> -> ()) needs { App, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.os.Libc, sympp.db.Sqlite, std.tasks.Tasks } fails { sympp.Error } {
     let ctx = context(cfg)?
     let jobs = App.jobs(ctx)
     ctx.db.close()
@@ -710,6 +726,11 @@ priv fn with_reactor(core: Core, cfg: Config, listeners: Vec<std.os.Fd>, ports: 
     let limit = std.tasks.Tasks.carrier_limit()
     let spare = if limit > jobs.len() + AFTER_WORKERS + 2 { limit - jobs.len() - AFTER_WORKERS - 1 } else { 2 }
     let workers = std.num.min(spare, if cfg.workers == 0 { 16 } else { cfg.workers })
+    let watched = try watch_sources(mut r, listeners, signals)
+    if watched is .Err(_) {
+        std.sys.Poll.close(mut r.poll) ?? ()
+        fail sympp.err("poll_unavailable")
+    }
     // Bound sockets already queue connections, so callers can be told the ports now.
     ready(ports)
     scope {
@@ -717,17 +738,19 @@ priv fn with_reactor(core: Core, cfg: Config, listeners: Vec<std.os.Fd>, ports: 
         for _ in 0..workers { tasks.push_linear(fork { worker(core, cfg) }) }
         for _ in 0..AFTER_WORKERS { tasks.push_linear(fork { after_worker(core, cfg) }) }
         for i in 0..jobs.len() { tasks.push_linear(fork { job_worker(core, cfg, jobs[i]) }) }
-        let ok = react(core, mut r, listeners, signals)
+        let ended = try turns(core, mut r, listeners, signals)
+        if ended is .Err(_) { core.failed.notify_all() }
         core.stop.notify_all()
         core.work.close()
         core.later.close()
         let until = std.sys.Clock.now() + DRAIN_MS * 1000000
         while core.running.load(.Acquire) > 0 && std.sys.Clock.now() < until { std.sys.Clock.sleep(std.time.Duration { ns: 5000000 }) }
         // A provider call can outlast the shutdown budget. SQLite recovers from an abrupt exit.
-        if core.running.load(.Acquire) > 0 { std.sys.Process.exit(if ok { 0 } else { 1 }) }
+        if core.running.load(.Acquire) > 0 { std.sys.Process.exit(if core.failed.is_set() { 1 } else { 0 }) }
         tasks.drain_with { move t => std.tasks.Task.join_ok(move t) }
     }
     std.sys.Poll.close(mut r.poll) ?? ()
+    if core.failed.is_set() { fail sympp.err("server_failed") }
 }
 
 priv fn listen_on(mut r: Reactor, listeners: Vec<std.os.Fd>) needs { std.sys.Poll } fails { std.sys.IoError } {
@@ -736,17 +759,15 @@ priv fn listen_on(mut r: Reactor, listeners: Vec<std.os.Fd>) needs { std.sys.Pol
     }
 }
 
-/// The socket loop. False when polling itself fails.
-priv fn react(core: Core, mut r: Reactor, listeners: Vec<std.os.Fd>, signals: std.sys.SignalWatcher) -> bool needs { App, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Clock, std.os.Libc } {
-    let turned = try turns(core, mut r, listeners, signals)
-    turned is .Ok(_)
-}
-
-priv fn turns(core: Core, mut r: Reactor, listeners: Vec<std.os.Fd>, signals: std.sys.SignalWatcher) needs { App, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Clock, std.os.Libc } fails { std.sys.IoError } {
+priv fn watch_sources(mut r: Reactor, listeners: Vec<std.os.Fd>, signals: std.sys.SignalWatcher) needs { std.sys.Poll, std.sys.Signals } fails { std.sys.IoError } {
     listen_on(mut r, listeners)?
     if std.sys.Signals.poll_fd(signals) is .Some(fd) {
         std.sys.Poll.register_fd(mut r.poll, fd, std.sys.Token { raw: SIGNAL }, std.sys.Interest.of(.Readable))?
     }
+}
+
+/// The socket loop. Fails when polling itself fails.
+priv fn turns(core: Core, mut r: Reactor, listeners: Vec<std.os.Fd>, signals: std.sys.SignalWatcher) needs { App, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Clock, std.os.Libc } fails { std.sys.IoError } {
     let events: Vec<std.sys.PollEvent> = Vec.with_capacity(256)
     let swept = r.now
     let muted = false
