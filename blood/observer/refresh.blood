@@ -81,55 +81,78 @@ pub fn refresh(ctx: sympp.Context, request_id: str, pid: str, wait: bool) needs 
     if !ctx.offline { request(ctx, request_id, pid, wait) ?? () }
 }
 
-// The pump runs on its own connection. Scope selection and publication both
-// recheck the display window, as sync_pr may run on another connection.
+priv fn complete(db: sympp.db.Db, ledger: str, id: str) needs { sympp.db.Sqlite } fails { sympp.Error } {
+    let _ = db.exec("UPDATE demand SET complete=1 WHERE ledger=? AND pid=? AND complete=0", [sympp.s(ledger),sympp.s(id)])?
+}
+
+priv fn display_jobs(ctx: sympp.Context, db: sympp.db.Db, active: Map<(str,str),Vec<std.json.Value>>) -> Map<(str,str),Vec<std.json.Value>> needs { sympp.Runtime } fails { sympp.Error } {
+    let groups = Map.new<(str,str),Vec<std.json.Value>>()
+    let jobs = db.rows("SELECT pid FROM demand WHERE ledger=? AND complete=0 ORDER BY requested,rowid", [sympp.s(ctx.database)])?
+    if jobs.is_empty() { return groups }
+    let busy = Set.new<str>()
+    active.for_each { _, rows =>
+        for row in rows { let _ = busy.insert(sympp.text(row,"work_package_id")) }
+    }
+    let core = sympp.ownership.current() ?? .Null
+    for job in jobs {
+        let id = sympp.text(job,"pid")
+        if busy.contains(id) { continue }
+        let row = observation(ctx, id)?
+        let pkg = ctx.db.one("SELECT p.* FROM sympp_work_packages p JOIN sympp_work_requests r ON r.id=p.work_request_id WHERE p.id=? AND p.status IN ('dispatched','ready') AND r.archived_at IS NULL", [sympp.s(id)])?
+        if !reviewed(pkg) || sympp.get(row, "pr_absent") != sympp.n(1) || !attachment(ctx, id)?.is_null() {
+            complete(db, ctx.database, id)?
+            continue
+        }
+        let cycle = review_cycle(ctx, pkg, core)?
+        if active.contains(cycle) { continue }
+        let records = groups.remove(cycle) ?? []
+        records.push(row)
+        groups.insert(cycle.clone(), move records)
+    }
+    groups
+}
+
+// Keep admitting new scopes while other hosts are busy. Each completed
+// cycle releases only its own waiters, even across a sweep boundary.
 pub fn pump(ctx: sympp.Context) needs { sympp.Runtime } fails { sympp.Error } {
     if ctx.offline { return }
     let db = start()?
     defer db.close()
-    let jobs = db.rows("SELECT pid FROM demand WHERE ledger=? AND complete=0 ORDER BY requested,rowid", [sympp.s(ctx.database)])?
+    let active = Map.new<(str,str),Vec<std.json.Value>>()
+    let jobs = display_jobs(ctx, db, active)?
     if jobs.is_empty() { return }
-    let core = sympp.ownership.current() ?? .Null
-    let cycles: Vec<(str,str)> = []
-    let records: Vec<(std.json.Value,u64)> = []
-    for job in jobs {
-        let id = sympp.text(job, "pid")
-        let row = observation(ctx, id)?
-        let pkg = ctx.db.one("SELECT p.* FROM sympp_work_packages p JOIN sympp_work_requests r ON r.id=p.work_request_id WHERE p.id=? AND p.status IN ('dispatched','ready') AND r.archived_at IS NULL", [sympp.s(id)])?
-        if !reviewed(pkg) || sympp.get(row, "pr_absent") != sympp.n(1) || !attachment(ctx, id)?.is_null() { continue }
-        let cycle = review_cycle(ctx, pkg, core)?
-        let pos = cycles.len()
-        for i in 0..cycles.len() {
-            if cycle == cycles[i] { pos = i; break }
-        }
-        if pos == cycles.len() { cycles.push(cycle.clone()) }
-        records.push((row,pos))
-    }
     let host = runner()
-    let ready = std.sync.Channel.new<(u64,std.json.Value)>(0)
+    let queue = std.sync.Channel.new<(str,str)>(0)
+    let ready = std.sync.Channel.new<((str,str),std.json.Value)>(0)
     scope {
-        let task = fork {
-            let _ = std.tasks.for_n_bounded(cycles.len(), 4) { index =>
-                let result = run_cycle(host, cycles[index], false)
-                let _ = ready.send((index, result))
-                true
-            }
-            ready.close()
-        }
+        let tasks = Vec.new_linear<std.tasks.Task<(),std.tasks.NoError>>()
         loop {
-            let (index,result) = ready.recv() ?? break
-            for record in records {
-                let (row,pos) = record
-                if index == pos {
-                    publish_display(ctx, row, result) ?? ()
-                    let _ = db.exec("UPDATE demand SET complete=1 WHERE ledger=? AND pid=?", [sympp.s(ctx.database),sympp.get(row,"work_package_id")]) ?? 0
+            for cycle in jobs.keys_view() {
+                if active.len() >= 4 { break }
+                active.insert(cycle.clone(), jobs.lookup(cycle) ?? [])
+                let _ = queue.send(cycle.clone())
+                let task = fork {
+                    if (try queue.recv()) is .Ok(key) {
+                        let result = run_cycle(host, key, false)
+                        let _ = ready.send((key,result))
+                    }
+                }
+                tasks.push_linear(move task)
+            }
+            if active.is_empty() { break }
+            let result = ready.recv_timeout(50000000)
+            if result is .Ok(message) {
+                let (cycle,review) = message
+                let records = active.remove(cycle) ?? []
+                for row in records {
+                    publish_display(ctx,row,review) ?? ()
+                    complete(db, ctx.database, sympp.text(row,"work_package_id")) ?? ()
                 }
             }
+            jobs = if active.len() < 4 { display_jobs(ctx, db, active) ?? Map.new() } else { Map.new() }
         }
-        std.tasks.Task.join_ok(move task)
+        tasks.drain_with { move task => std.tasks.Task.join_ok(move task) }
     }
+    std.sync.Channel.release(move queue)
     std.sync.Channel.release(move ready)
-    for job in jobs {
-        let _ = db.exec("UPDATE demand SET complete=1 WHERE ledger=? AND pid=?", [sympp.s(ctx.database),sympp.get(job,"pid")])?
-    }
 }

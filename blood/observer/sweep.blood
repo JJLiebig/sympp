@@ -188,11 +188,39 @@ pub fn closeouts(ctx: sympp.Context) needs { sympp.Runtime } fails { sympp.Error
     defer db.close()
     let jobs = db.rows("SELECT * FROM closeouts WHERE ledger=? ORDER BY rowid", [sympp.s(ctx.database)])?
     if jobs.is_empty() { return }
-    let routes = Set.new<str>()
-    for job in jobs { let _ = routes.insert(route(sympp.text(job,"address"))) }
+    let active = Set.new<str>()
     let env = std.sys.Env.snapshot()
-    std.tasks.par_for(routes.items_view()) { name => close_route(name, jobs, env) }
-    for job in jobs {
-        let _ = db.exec("DELETE FROM closeouts WHERE ledger=? AND address=? AND pid=?", [sympp.s(ctx.database),sympp.get(job,"address"),sympp.get(job,"pid")])?
+    let queue = std.sync.Channel.new<(str,Vec<std.json.Value>)>(0)
+    let done = std.sync.Channel.new<(str,Vec<std.json.Value>)>(0)
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(),std.tasks.NoError>>()
+        loop {
+            for job in jobs {
+                let name = route(sympp.text(job,"address"))
+                if !active.insert(name.clone()) { continue }
+                let group = jobs.filter { row => route(sympp.text(row,"address")) == name }
+                let _ = queue.send((name,group))
+                let task = fork {
+                    if (try queue.recv()) is .Ok(batch) {
+                        let (key, rows) = batch
+                        close_route(key, rows, env)
+                        let _ = done.send((key,rows))
+                    }
+                }
+                tasks.push_linear(move task)
+            }
+            if active.is_empty() { break }
+            if done.recv_timeout(100000000) is .Ok(message) {
+                let (name,rows) = message
+                let _ = active.remove(name)
+                for row in rows {
+                    let _ = db.exec("DELETE FROM closeouts WHERE ledger=? AND address=? AND pid=?", [sympp.s(ctx.database),sympp.get(row,"address"),sympp.get(row,"pid")]) ?? 0
+                }
+            }
+            jobs = db.rows("SELECT * FROM closeouts WHERE ledger=? ORDER BY rowid", [sympp.s(ctx.database)]) ?? []
+        }
+        tasks.drain_with { move task => std.tasks.Task.join_ok(move task) }
     }
+    std.sync.Channel.release(move queue)
+    std.sync.Channel.release(move done)
 }
