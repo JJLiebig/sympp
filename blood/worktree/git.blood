@@ -1,0 +1,110 @@
+namespace sympp.worktree;
+
+priv struct Output {
+    code: u64,
+    out: str,
+    error: str,
+}
+
+priv fn run_git(repo: str, args: Vec<str>) -> Output needs { std.sys.Process } {
+    // Only checkout materialization should relax the factory's private umask.
+    let materialize = args[0] == "clone" || (args[0] == "worktree" && args.len() > 1 && args[1] == "add")
+    let cmd = std.sys.command(if materialize { "sh" } else { "git" })
+    if materialize {
+        cmd.args = ["-c", r#"umask 022; exec "$@""#, "sympp-git", "git"]
+    }
+    if !repo.is_empty() {
+        cmd.args.push("-C")
+        cmd.args.push(repo.clone())
+    }
+    for arg in args { cmd.args.push(arg.clone()) }
+    let result = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { output } => output
+        std.sys.IoError { .. } => return Output { code: 127, out: "", error: "" }
+    }
+    let code = match result.status {
+        .Code { code } => code.to_u64()
+        .Signal { number } => 128 + number.to_u64()
+        .Unknown => 127
+    }
+    Output { code, out: result.stdout.trim(), error: result.stderr.trim() }
+}
+
+priv fn read_git(repo: str, args: Vec<str>) -> str needs { std.sys.Process } {
+    if repo.is_empty() { return "" }
+    let result = run_git(repo, args)
+    if result.code == 0 { result.out } else { "" }
+}
+
+priv fn safe_path(path: str) -> str needs { sympp.domain.Pcre } {
+    let text = sympp.domain.redact_text(path)
+    if sympp.domain.regex_match(r"(?i)(secret|token|password|credential|bearer|api[-_]?key)", text) { "[REDACTED]" } else { text }
+}
+
+priv struct Checkout {
+    repo: str,
+    path: str,
+    branch: str,
+    base: str,
+}
+
+priv fn cleaned(c: Checkout, text: str) -> str needs { sympp.domain.Pcre } {
+    let value = sympp.domain.redact_text(text.replace(c.repo, safe_path(c.repo)).replace(c.path, safe_path(c.path)))
+    if value.len() <= 4000 { return value }
+    value[0..value.floor_char_boundary(4000)].clone()
+}
+
+priv fn git_failure(c: Checkout, args: Vec<str>, result: Output) -> sympp.Error needs { sympp.domain.Pcre } {
+    if result.code == 127 { return sympp.err("git_not_found") }
+    let values: Vec<std.json.Value> = []
+    for arg in args { values.push(sympp.s(cleaned(c, arg))) }
+    let git = sympp.obj([
+        ("status", sympp.n(result.code)),
+        ("stderr", sympp.s(cleaned(c,"${result.error}\n${result.out}".trim()))),
+        ("target_repo_root", sympp.s(safe_path(c.repo))),
+        ("worktree_path", sympp.s(safe_path(c.path))),
+        ("recorded_worktree_path", .Null), ("resolved_worktree_path", .Null), ("stage", .Null), ("rule", .Null),
+        ("branch", sympp.s(cleaned(c, c.branch))), ("base_branch", sympp.s(cleaned(c, c.base))),
+        ("git_args", sympp.arr(values))
+    ])
+    sympp.detail("git_failed", sympp.obj([("git", sympp.domain.redact_output(git))]))
+}
+
+priv fn checked(c: Checkout, args: Vec<str>) -> str needs { sympp.Runtime } fails { sympp.Error } {
+    let result = run_git(c.repo, args)
+    if result.code != 0 { fail git_failure(c, args, result) }
+    result.out
+}
+
+priv fn metadata(path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() { return false }
+    let dot = std.path.join(path,".git")
+    if directory(dot) { return exists("${dot}/HEAD") }
+    let file = (std.sys.Fs.read_text(dot) ?? "").trim()
+    if !file.starts_with("gitdir:") { return false }
+    let target = file[7..].trim()
+    let dir = if target.starts_with("/") { target } else { std.path.join(path, target) }
+    exists("${dir}/HEAD")
+}
+
+priv fn common(path: str) -> str needs { sympp.Runtime } {
+    canonical(read_git(path, ["rev-parse","--path-format=absolute","--git-common-dir"]))
+}
+
+priv fn verify_worktree(path: str, repo: str) needs { sympp.Runtime } fails { sympp.Error } {
+    let actual = common(path)
+    if actual.is_empty() || actual != common(repo) || read_git(path, ["rev-parse","--is-inside-work-tree"]) != "true" {
+        fail sympp.err("invalid_worktree_path")
+    }
+}
+
+priv fn listed(list: str, path: str) -> bool needs { sympp.Runtime } {
+    for line in list.lines() {
+        if line.starts_with("worktree ") && canonical(line[9..].clone()) == path { return true }
+    }
+    false
+}
+
+priv fn worktrees(repo: str) -> str needs { std.sys.Process } {
+    read_git(repo, ["worktree","list","--porcelain"])
+}
