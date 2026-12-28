@@ -71,7 +71,15 @@ test "bridge lease survives heartbeat without meta and one of two clients detach
         let _ = lease(ctx,sympp.parse(attach.replace("attach","detach")))?
         assert active_count(ctx)? == 1
         assert lease_live("c/a")?
+        let live = revision()?
+        // A warm board must remain readable while another connection holds
+        // the shared store's writer slot for an unrelated operation.
+        anchor.script("BEGIN IMMEDIATE")?
+        assert read_revision()? == live
+        anchor.script("COMMIT")?
         let _ = anchor.exec("UPDATE leases SET expires=0",[])?
+        assert revision()? == live+1
+        assert revision()? == live+1
         assert !lease_live("c/a")?
         assert active_count(ctx)? == 0
     }
