@@ -190,7 +190,9 @@ pub fn scrub(s: str) -> str {
         last_end = i
         let .Some(found) = secret_after(raw, from, i, true) else { continue }
         let (start, stop) = found
-        if !sympp.domain.sensitive_key(cut(raw, from, i)) && !sympp.domain.sensitive_key(cut(raw, two, i)) { continue }
+        let part = i
+        while part > from && raw.byte(part - 1) != 46 { part -= 1 }
+        if ![from, two, part].any({ at => sympp.domain.sensitive_key(cut(raw, at, i)) }) { continue }
         if stop <= start || cut(raw, start, raw.len()).starts_with("[REDACTED]") { continue }
         // A parser's complaint is not a credential.
         if raw.byte(i) == 58 && std.text.ascii_lower_str(cut(raw, at, from)).ends_with("unexpected ") { continue }
@@ -235,15 +237,15 @@ priv fn secret_after(raw: str, from: u64, end: u64, name: bool) -> Option<(u64, 
     if mark == 61 { return value_from(raw, from, gap_end(raw, p + 1, false)) }
     if mark == 58 { return value_from(raw, from, gap_end(raw, if next == 61 { p + 2 } else { p + 1 }, quoted)) }
     if mark == 62 && p == end && from > 0 && raw.byte(from - 1) == 60 {
-        let stop = p + 1
-        while stop < raw.len() && raw.byte(stop) != 60 { stop += 1 }
-        return .Some((p + 1, stop))
+        return .Some((p + 1, raw.find_from("</${cut(raw, from, end)}", p + 1) ?? raw.len()))
     }
     if !name { return .None }
     // {"name": "TOKEN", "value": "x"} and its like, before pairs such as {"token", "x"}.
     let v = end
     while v < raw.len() && v < end + 40 && (!in_name(raw.byte(v)) || (raw.byte(v - 1) == 92 && is_break(raw.byte(v)))) { v += 1 }
-    if v + 5 < raw.len() && std.text.ascii_lower_str(cut(raw, v, v + 5)) == "value" && !in_name(raw.byte(v + 5)) { return secret_after(raw, v, v + 5, false) }
+    if v + 5 < raw.len() && std.text.ascii_lower_str(cut(raw, v, v + 5)) == "value" && !in_name(raw.byte(v + 5)) {
+        if secret_after(raw, v, v + 5, false) is .Some(found) { return .Some(found) }
+    }
     if mark == 44 && quoted { return value_from(raw, from, gap_end(raw, p + 1, true)) }
     .None
 }
@@ -304,8 +306,7 @@ priv fn value_end(raw: str, from: u64, start: u64) -> u64 {
     if after > start { return after }
     let i = start
     while i < raw.len() && in_name(raw.byte(i)) { i += 1 }
-    let closed = i == raw.len() || raw.byte(i) == 10 || raw.byte(i) == 44 || raw.byte(i) == 125 || raw.byte(i) == 93 || raw.byte(i) == 41
-    if closed && is_scalar(cut(raw, start, i)) { return i }
+    if is_scalar(cut(raw, start, i)) && scalar_ends(raw, i) { return i }
     if raw.byte(start) == 124 || raw.byte(start) == 62 { return raw.len() }
     while i < raw.len() && raw.byte(i) > 32 {
         if raw.byte(i) == 91 || raw.byte(i) == 123 || raw.byte(i) == 40 || raw.byte(i) == 60 { return raw.len() }
@@ -319,11 +320,19 @@ priv fn value_end(raw: str, from: u64, start: u64) -> u64 {
         while i < raw.len() && raw.byte(i) != 10 { i += 1 }
         if i == raw.len() { return i }
         let below = gap_end(raw, i + 1, false)
-        let item = empty && below < raw.len() && raw.byte(below) == 45
-        if below - i - 1 <= depth && !(item && below - i - 1 == depth) { return if empty { start } else { i } }
+        if empty && below < raw.len() && raw.byte(below) == 45 { return raw.len() }
+        if below - i - 1 <= depth { return if empty { start } else { i } }
         empty = false
         i = below
     }
+}
+
+/// Whether a structure goes on at `at`, so that a plain scalar cannot. A comma alone may be part of the value.
+priv fn scalar_ends(raw: str, at: u64) -> bool {
+    if at == raw.len() { return true }
+    let next = gap_end(raw, at + 1, true)
+    if raw.byte(at) == 44 { return next < raw.len() && (is_quote(raw.byte(next)) || raw.byte(next) == 92) }
+    (raw.byte(at) == 125 || raw.byte(at) == 93 || raw.byte(at) == 41) && (next == raw.len() || !in_name(raw.byte(next)))
 }
 
 priv fn is_scalar(s: str) -> bool {

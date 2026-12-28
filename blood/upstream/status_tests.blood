@@ -21,6 +21,11 @@ test "credentials in Codex or hook output are not repeated" {
     assert(!scrub("+ DB_PASSWORD= MCP_AUTH_TOKEN='first second' run").contains("second"))
     assert(!scrub(inspect(jobj([("private_payload", jobj([("value", js("opaque"))]))]))).contains("opaque"))
     assert(scrub("[{\"authorization\", \"Basic opaque\"}, {\"n\", 1}]") == "[{\"authorization\", [REDACTED]}, {\"n\", 1}]")
+    assert(scrub("auth.secret_key=opaque n=1") == "auth.secret_key=[REDACTED] n=1")
+    assert(scrub("<password><![CDATA[opaque]]></password><n>1</n>") == "<password>[REDACTED]</password><n>1</n>")
+    assert(scrub("{\"password\", \"value opaque\"}") == "{\"password\", [REDACTED]}")
+    assert(scrub("password: 123,opaque\nn: 1") == "password: [REDACTED]\nn: 1")
+    assert(!scrub("token:\n- first\n- second\nport: 1").contains("second"))
     assert(scrub("unexpected token: ident") == "unexpected token: ident")
 }
 
