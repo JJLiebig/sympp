@@ -1,0 +1,45 @@
+namespace sympp.board
+
+priv fn reply(db: sympp.db.Db, path: str, body: str) needs { sympp.Runtime } fails { sympp.Error } {
+    let _ = db.exec("INSERT OR REPLACE INTO replies VALUES(?, ?, ?, ?)", [sympp.s(path), int(mono_ms()), sympp.s(body), .Str("2026-12-28T10:00:00.000000Z")])?
+}
+
+test "a deployment badge needs a run that contains every merged revision" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sympp.db.Sqlite, sympp.domain.Pcre } {
+        let db = start()?
+        defer db.close()
+        let merged = "a".repeat(40)
+        let head = "b".repeat(40)
+        let config = sympp.parse("{\"repos\":{\"acme/app\":{\"deploy_workflows\":{\"prod\":\"prod.yml\"}}}}")
+        let details: Vec<std.json.Value> = [sympp.parse("{\"work_request\":{\"id\":\"wr\",\"repo\":\"acme/app\",\"completed_at\":\"2026-12-28T09:00:00Z\"},\"work_packages\":[{\"repo\":\"acme/app\",\"delivery\":{\"outcome\":\"pr_merged\",\"merge_commit_sha\":\"$merged\"}}]}")]
+        let run = "\"event\":\"push\",\"status\":\"completed\",\"updated_at\":\"2026-12-28T09:30:00Z\",\"repository\":{\"full_name\":\"acme/app\"},\"head_repository\":{\"full_name\":\"acme/app\"}"
+        reply(db, "repos/acme/app", "{\"default_branch\":\"trunk\"}")?
+        reply(db, "repos/acme/app/actions/workflows/prod.yml/runs?per_page=100&page=1", "{\"total_count\":1,\"workflow_runs\":[{\"id\":7,\"conclusion\":\"success\",\"head_sha\":\"$head\",$run}]}")?
+        reply(db, "repos/acme/app/compare/$merged...$head?per_page=1", "{\"status\":\"behind\"}")?
+
+        let before = put_deployments(mut details, config)?
+        assert refresh_deployments(sympp.Context { db: db.clone() })?
+        let after = put_deployments(mut details, config)?
+        assert before != after
+        let request = sympp.get(details[0], "work_request")
+        assert sympp.text(request, "default_branch") == "trunk"
+        let badge = sympp.get(sympp.get(sympp.get(request, "deployments"), "acme/app"), "prod")
+        assert sympp.text(badge, "status") == "pending"
+        assert sympp.text(badge, "reason") == "not_deployed"
+        // Nothing is due any more, so the next call has no work and no news.
+        assert !refresh_deployments(sympp.Context { db: db.clone() })?
+        // Evidence older than ten minutes is not shown again, even before a refresh.
+        let _ = db.exec("UPDATE signals SET read_at = read_at - 600001", [])?
+        assert put_deployments(mut details, config)? == before
+    }
+}
+
+test "a package that still needs closeout keeps a finished request open" {
+    let request = sympp.obj([("id", .Str("wr"))])
+    let merged = sympp.obj([("key", .Str("delivered")), ("label", .Str("Delivered")), ("delivery_outcome", .Str("pr_merged"))])
+    let closeout = sympp.obj([("key", .Str("needs_closeout")), ("label", .Str("Needs closeout"))])
+    assert sympp.text(request_state(request, [merged.clone(), closeout], "done"), "key") == "needs_closeout"
+    assert sympp.text(request_state(request, [merged.clone()], "unresolved"), "key") == "unresolved"
+    assert sympp.text(request_state(request, [merged], "done"), "key") == "delivered"
+    assert sympp.text(request_state(request, [], "done"), "key") == "completed"
+}

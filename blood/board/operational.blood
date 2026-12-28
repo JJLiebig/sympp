@@ -1,0 +1,348 @@
+namespace sympp.board
+
+priv fn run_state(run: std.json.Value) -> str {
+    match sympp.text(run, "status") {
+        "starting" => "queued",
+        "running" | "retrying" => "active",
+        "stopped" => "stopped",
+        "completed" | "failed" => "terminal",
+        _ => "unknown"
+    }
+}
+
+pub fn agent_run(run: std.json.Value, now: i64) -> std.json.Value {
+    let out = std.json.object()
+    for key in ["id", "work_package_id", "actor_id", "status"] { out.push(key, sympp.get(run, key)) }
+    out.push("runtime_state", .Str(run_state(run)))
+    out.push("stale", .Bool(stale_run(run, now)))
+    out.push("stale_after_seconds", std.json.Value.from_u64(300))
+    out.push("attempt", sympp.get(run, "attempt"))
+    for key in ["worker_host", "worker_task_handle", "workspace_path", "session_id"] { out.push(key, redacted_text(sympp.get(run, key))) }
+    for key in ["codex_input_tokens", "codex_output_tokens", "codex_total_tokens", "turn_count"] { out.push(key, sympp.get(run, key)) }
+    for key in ["started_at", "last_seen_at", "finished_at"] { out.push(key, timestamp(sympp.get(run, key))) }
+    out.push("reason", redacted_text(sympp.get(run, "reason")))
+    out.finish()
+}
+
+pub fn latest_active_run(runs: Vec<std.json.Value>, now: i64) -> std.json.Value {
+    let i: u64 = runs.len()
+    while i > 0 {
+        i -= 1
+        if active_run(runs[i], now) { return agent_run(runs[i], now) }
+    }
+    .Null
+}
+
+pub fn runtime_summary(runs: Vec<std.json.Value>, now: i64) -> std.json.Value {
+    let active: u64 = 0
+    let queued: u64 = 0
+    let stopped: u64 = 0
+    let failed: u64 = 0
+    let completed: u64 = 0
+    let terminal: u64 = 0
+    let stale: u64 = 0
+    for run in runs {
+        match run_state(run) {
+            "active" => { active += 1 },
+            "queued" => { queued += 1 },
+            "stopped" => {
+                stopped += 1
+                terminal += 1
+            },
+            "terminal" => { terminal += 1 },
+            _ => {}
+        }
+        if str_is(run, "status", "failed") { failed += 1 }
+        if str_is(run, "status", "completed") { completed += 1 }
+        if stale_run(run, now) { stale += 1 }
+    }
+    sympp.obj([
+        ("stale_heartbeat_after_seconds", sympp.n(300)),
+        ("active_count", sympp.n(active)),
+        ("queued_count", sympp.n(queued)),
+        ("stopped_count", sympp.n(stopped)),
+        ("failed_count", sympp.n(failed)),
+        ("completed_count", sympp.n(completed)),
+        ("terminal_count", sympp.n(terminal)),
+        ("stale_count", sympp.n(stale)),
+    ])
+}
+
+pub fn plan_summary(nodes: Vec<std.json.Value>) -> std.json.Value {
+    let done: u64 = 0
+    for node in nodes {
+        match sympp.text(node, "status") {
+            "done" | "completed" | "skipped" => { done += 1 },
+            _ => {}
+        }
+    }
+    sympp.obj([("total_count", sympp.n(nodes.len())), ("completed_count", sympp.n(done)), ("open_count", sympp.n(nodes.len() - done))])
+}
+
+priv fn state(key: str, label: str, tone: str, reason: str, raw_status: std.json.Value, attention: std.json.Value) -> std.json.Value {
+    sympp.obj([
+        ("key", .Str(key.clone())),
+        ("label", .Str(label.clone())),
+        ("tone", .Str(tone.clone())),
+        ("reason", .Str(reason.clone())),
+        ("raw_status", raw_status.clone()),
+        ("attention_items", attention.clone()),
+    ])
+}
+
+priv fn status_label(status: str) -> str {
+    let words = std.text.lower(status.replace("_", " "))
+    if words.len() == 0 { return "" }
+    let end: u64 = words.floor_char_boundary(1)
+    if end == 0 { return words }
+    let out: str = std.text.upper(words[..end])
+    out.push(words[end..])
+    out
+}
+
+priv fn blocker_detail(count: u64) -> str { if count == 1 { "1 active blocker" } else { "$count active blockers" } }
+
+priv fn missing_detail(missing: Vec<str>) -> str {
+    if missing.len() == 0 { "No missing evidence detected" } else { std.text.join(missing, ", ") }
+}
+
+priv fn gates_of(failures: Vec<std.json.Value>) -> Vec<str> { [sympp.text(f, "gate") for f in failures] }
+
+priv fn active_of(blockers: Vec<std.json.Value>) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for b in blockers { if is_true(b, "active") { out.push(b.clone()) } }
+    out
+}
+
+priv fn merged_text(v: std.json.Value) -> bool {
+    if v is .Bool(on) { return on }
+    let text = normalized_status(v)
+    text == "merged" || text == "true"
+}
+
+priv fn pr_merged(pr: std.json.Value) -> bool {
+    if !pr.is_object() || is_true(pr, "stale") { return false }
+    for key in ["merged", "state", "status", "conclusion"] { if merged_text(sympp.get(pr, key)) { return true } }
+    let merge = sympp.get(pr, "merge_state")
+    for key in ["merged", "state", "status", "mergeable_state"] { if merged_text(sympp.get(merge, key)) { return true } }
+    false
+}
+
+priv fn prepared_status(v: std.json.Value) -> bool {
+    if v is .Str(text) { text == "prepared" || text == "already_prepared" } else { false }
+}
+
+/// Whether the event only records that a worktree was prepared.
+priv fn prepared_event(event: std.json.Value) -> bool {
+    let payload = payload_of(event)
+    let status = sympp.get(payload, "status")
+    str_is(payload, "type", "worktree_lifecycle") && prepared_status(sympp.get(event, "status")) && (!present(status) || prepared_status(status))
+}
+
+priv fn package_activity(package: std.json.Value, events: Vec<std.json.Value>, runs: Vec<std.json.Value>, metadata: std.json.Value, worker: std.json.Value) -> std.json.Value {
+    let working = str_is(worker, "status", "active")
+    let prepared: bool = false
+    let progressed: bool = false
+    for event in events { if prepared_event(event) { prepared = true } else { progressed = true } }
+    let started = working || runs.len() > 0 || progressed || sympp.get(metadata, "branch").len() > 0 || sympp.get(metadata, "pr").len() > 0
+    let last: i64 = -1
+    if started || prepared {
+        last = field_us(package, "updated_at")
+        for event in events { last = std.num.max(last, field_us(event, "created_at")) }
+        last = std.num.max(last, latest_us(runs, RUN_TIMES))
+    }
+    sympp.obj([
+        ("has_started", .Bool(started)),
+        ("has_active_worker", .Bool(working)),
+        ("has_prepared_worktree", .Bool(prepared)),
+        ("last_activity_at", us_value(last)),
+        ("is_stale", .Bool(started && !working)),
+    ])
+}
+
+priv fn copy_present(mut out: std.json.Value, from: std.json.Value, keys: [str]) {
+    for key in keys { if from.get_view(key).is_some() { sympp.put(mut out, key, sympp.get(from, key)) } }
+}
+
+const ACTIVITY_FIELDS: [str; 6] = ["has_started", "has_active_worker", "has_prepared_worktree", "last_activity_at", "is_stale", "activity_signal"]
+
+priv fn stage(package: std.json.Value, active: u64, metadata: std.json.Value, missing: Vec<str>, activity: std.json.Value, attention: std.json.Value) -> std.json.Value {
+    let raw = sympp.get(package, "status")
+    let status = sympp.text(package, "status")
+    if status == "ended" { return state("ended", "Ended", "neutral", "The WorkPackage ended; its ending row records how.", raw, attention) }
+    if active > 0 { return state("blocked", "Blocked", "critical", blocker_detail(active), raw, attention) }
+    if pr_merged(sympp.get(metadata, "pr")) {
+        return state("merged", "Merged", "success", "PR metadata reports a merged pull request while raw status is $status.", raw, attention)
+    }
+    if status == "ready" {
+        let complete = missing.len() == 0
+        let tone: str = if complete { "success" } else { "warning" }
+        if merge_required(package) {
+            let reason: str = if complete { "Package is marked ready with required evidence present." } else { "Package is marked ready but evidence is incomplete." }
+            return state("merge_ready", "Ready For Merge", tone, reason, raw, attention)
+        }
+        let reason: str = if complete { "Package is ready to finish with closeout evidence." } else { "Package is ready to finish but evidence is incomplete." }
+        return state("ready_to_finish", "Ready To Finish", tone, reason, raw, attention)
+    }
+    if status != "planned" && is_true(activity, "has_active_worker") {
+        return state("active", "Active", "info", "Runtime evidence indicates work is active now.", raw, attention)
+    }
+    if status != "planned" && is_true(activity, "has_started") {
+        return state("started_paused", "Started / Paused", "warning", "Runtime, progress, PR, or review evidence exists, but no active worker or runtime is visible now.", raw, attention)
+    }
+    if status == "dispatched" {
+        if is_true(activity, "has_prepared_worktree") {
+            return state("prepared", "Prepared", "neutral", "Worktree preparation is recorded and the package is awaiting its worker.", raw, attention)
+        }
+        return state("dispatched", "Dispatched", "neutral", "The package was dispatched; no worker, PR or review activity is recorded yet.", raw, attention)
+    }
+    let key: str = if status.len() == 0 { "unknown" } else { status }
+    state(key, status_label(key), "neutral", "WorkPackage status is $key.", raw, attention)
+}
+
+/// A package's state from its own evidence, before delivery has a say.
+pub fn package_state(
+    package: std.json.Value, events: Vec<std.json.Value>, runs: Vec<std.json.Value>, blockers: Vec<std.json.Value>,
+    metadata: std.json.Value, failures: Vec<std.json.Value>, lineage: std.json.Value, worker: std.json.Value,
+) -> std.json.Value {
+    let ready = str_is(package, "status", "ready")
+    let missing: Vec<str> = if ready { gates_of(failures) } else { [] }
+    let active = active_of(blockers)
+    let attention: Vec<std.json.Value> = []
+    if !str_is(package, "status", "ended") {
+        if active.len() > 0 {
+            attention.push(sympp.obj([
+                ("key", .Str("active_blocker")), ("label", .Str("Active Blocker")), ("tone", .Str("critical")),
+                ("reason", .Str(blocker_detail(active.len()))), ("blocker_ids", sympp.arr([sympp.get(b, "id") for b in active])),
+            ]))
+        }
+        if missing.len() > 0 {
+            attention.push(sympp.obj([
+                ("key", .Str("missing_readiness_evidence")), ("label", .Str("Missing Readiness Evidence")), ("tone", .Str("warning")),
+                ("reason", .Str(missing_detail(missing))), ("missing", strs(missing)),
+            ]))
+        }
+        for item in sympp.items(sympp.get(lineage, "cleanup_attention")) { attention.push(item.clone()) }
+    }
+    let seen = package_activity(package, events, runs, metadata, worker)
+    let out = stage(package, active.len(), metadata, missing, seen, sympp.arr(move attention))
+    sympp.put(mut out, "merge_required", .Bool(merge_required(package)))
+    sympp.put(mut out, "pr_required", .Bool(pr_required(package)))
+    copy_present(mut out, seen, ACTIVITY_FIELDS)
+    out
+}
+
+priv fn list_has(list: std.json.Value, want: str) -> bool {
+    for item in sympp.items(list) { if item is .Str(text) { if text == want { return true } } }
+    false
+}
+
+priv fn or_empty(v: std.json.Value) -> std.json.Value { if present(v) { v.clone() } else { sympp.arr([]) } }
+
+/// Whether delivery, not package evidence, decides what the board shows.
+priv fn delivery_decides(row: std.json.Value, shown: std.json.Value) -> bool {
+    if !shown.is_object() { return false }
+    let outcome = sympp.get(row, "delivery_outcome")
+    if !present(outcome) { outcome = sympp.get(shown, "delivery_outcome") }
+    let key = sympp.text(shown, "key")
+    let codes = sympp.get(shown, "attention_reason_codes")
+    outcome.is_str() || key == "pr_closed" ||
+        (key == "needs_closeout" && list_has(codes, "pr_merged_without_delivery_outcome")) ||
+        ((key == "needs_closeout" || key == "merged" || key == "ended") && list_has(codes, "terminal_package_without_delivery_outcome"))
+}
+
+const DELIVERY_ACTIVITY: [str; 8] = ["has_started", "has_active_worker", "last_activity_at", "is_stale", "latest_progress_at", "latest_review_at", "latest_pr_at", "latest_merge_at"]
+
+/// The state recorded by delivery, or Null when package evidence decides.
+priv fn delivery_state(row: std.json.Value) -> std.json.Value {
+    let shown = sympp.get(row, "operational_state")
+    if !delivery_decides(row, shown) { return .Null }
+    let items: Vec<std.json.Value> = []
+    for item in sympp.items(sympp.get(shown, "attention_items")) {
+        if item.is_object() { items.push(sympp.obj([(key.clone(), sympp.get(item, key)) for key in ["key", "label", "tone", "reason"]])) }
+    }
+    let out = sympp.obj([(key.clone(), sympp.get(shown, key)) for key in ["key", "label", "tone", "reason", "raw_status", "delivery_outcome", "work_package_status"]])
+    sympp.put(mut out, "attention_reason_codes", or_empty(sympp.get(shown, "attention_reason_codes")))
+    sympp.put(mut out, "attention_items", sympp.arr(move items))
+    for key in DELIVERY_ACTIVITY {
+        let v = sympp.get(shown, key)
+        if !v.is_null() { sympp.put(mut out, key, v) }
+    }
+    out
+}
+
+priv fn unique_by_key(lists: Vec<std.json.Value>) -> std.json.Value {
+    let seen: Set<str> = Set.new()
+    let out: Vec<std.json.Value> = []
+    for list in lists {
+        for item in sympp.items(list) { if seen.insert(sympp.get(item, "key").encode()) { out.push(item.clone()) } }
+    }
+    sympp.arr(move out)
+}
+
+priv fn is_promoted(key: str) -> bool {
+    match key {
+        "blocked" | "active" | "prepared" | "started_paused" | "merge_ready" | "ready_to_finish" | "merging" | "merged" | "ended" => true,
+        _ => false
+    }
+}
+
+/// The state a request shows for one of its packages.
+/// seen comes from package_state and row from the delivery board; either may be Null.
+pub fn shown_state(package: std.json.Value, seen: std.json.Value, row: std.json.Value) -> std.json.Value {
+    let raw = sympp.get(package, "status")
+    let status = sympp.text(package, "status")
+    let id = sympp.text(package, "id")
+    let attention = or_empty(sympp.get(seen, "attention_items"))
+    let out = if is_promoted(sympp.text(seen, "key")) {
+        let label = sympp.text(seen, "label")
+        let shown = state(sympp.text(seen, "key"), label, sympp.text(seen, "tone"), "WorkPackage $id is $label.", raw, attention)
+        copy_present(mut shown, seen, ACTIVITY_FIELDS)
+        shown
+    } else if status == "planned" {
+        state("planned", "Planned", "neutral", "WorkPackage is planned and has not been dispatched.", raw, attention)
+    } else if seen.is_null() {
+        let key: str = if raw.is_null() { "unknown" } else { status }
+        state(key, status_label(key), "neutral", "WorkPackage status is $key.", .Str(key.clone()), attention)
+    } else {
+        state(status, status_label(status), "neutral", "WorkPackage $id has not started.", raw, attention)
+    }
+    let delivered = delivery_state(row)
+    if delivered is .Object { keys, values } {
+        for i in 0..keys.len() { if keys.get(i) != "attention_items" { sympp.put(mut out, keys.get(i), values.get(i).clone()) } }
+        let own = sympp.get(delivered, "attention_items")
+        if !present(sympp.get(delivered, "delivery_outcome")) { own = unique_by_key([attention.clone(), own]) }
+        sympp.put(mut out, "attention_items", own)
+    }
+    let signal = sympp.get(sympp.get(row, "operational_state"), "activity_signal")
+    if !signal.is_null() { sympp.put(mut out, "activity_signal", signal) }
+    out
+}
+
+priv fn alert(kind: str, label: str, severity: str, active: bool, detail: str) -> std.json.Value {
+    sympp.obj([
+        ("type", .Str(kind.clone())), ("label", .Str(label.clone())), ("severity", .Str(severity.clone())),
+        ("active", .Bool(active)), ("detail", .Str(detail.clone())),
+    ])
+}
+
+pub fn alerts(package: std.json.Value, failures: Vec<std.json.Value>, blockers: Vec<std.json.Value>, runtime: std.json.Value) -> Vec<std.json.Value> {
+    let active = active_of(blockers).len()
+    let stale = sympp.get(runtime, "stale_count").as_u64() ?? 0
+    let failed = sympp.get(runtime, "failed_count").as_u64() ?? 0
+    let ready = str_is(package, "status", "ready")
+    let missing = gates_of(failures)
+    let evidence = if ready {
+        alert("missing_readiness_evidence", "Missing readiness evidence", "warning", missing.len() > 0, missing_detail(missing))
+    } else {
+        alert("missing_readiness_evidence", "Missing readiness evidence", "info", false, "Package is not in a ready state")
+    }
+    sympp.put(mut evidence, "missing", if ready { strs(missing) } else { sympp.arr([]) })
+    sympp.put(mut evidence, "reasons", if ready { sympp.arr(failures.clone()) } else { sympp.arr([]) })
+    [
+        alert("blocker", "Blockers", "critical", active > 0, blocker_detail(active)),
+        alert("stale_heartbeat", "Stale heartbeat", "warning", stale > 0, "$stale run(s) past 300s"),
+        alert("failed_run", "Failed runs", "warning", failed > 0, "$failed failed run(s)"),
+        evidence,
+    ]
+}
