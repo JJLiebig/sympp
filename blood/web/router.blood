@@ -1,0 +1,111 @@
+namespace sympp.web
+
+@derive(Eq, Show)
+pub enum Route {
+    Shell
+    Preflight
+    Config
+    Board { surface: str }
+    BoardEvents
+    OperatorEvents
+    HerdrEvents
+    Operator
+    State
+    Refresh
+    Issue
+    NotAllowed
+    Missing
+}
+
+/// `known` is the method operator.route_method gives this path, or an empty string.
+pub fn match_route(method: str, parts: Vec<str>, archived: bool, known: str) -> Route {
+    let get = method == "GET" || method == "HEAD"
+    if parts.is_empty() { return only_get(get, .Shell) }
+    if parts[0] == "sympp" { return if get { .Shell } else { .Missing } }
+    if parts.len() < 3 || parts[0] != "api" || parts[1] != "v1" { return .Missing }
+    if parts.len() == 3 {
+        if parts[2] == "refresh" { return if method == "POST" { .Refresh } else { .NotAllowed } }
+        return only_get(get, if parts[2] == "state" { .State } else { .Issue })
+    }
+    if parts[2] != "sympp" { return .Missing }
+    let operator = parts[3] == "operator"
+    if !operator && parts[3] != "herdr" { return .Missing }
+    if operator && method == "OPTIONS" { return .Preflight }
+    let fixed = if operator { operator_page(parts, archived) } else { herdr_page(parts) }
+    if fixed != .Missing { return only_get(get, fixed) }
+    if known.is_empty() { return .Missing }
+    if known == method || (known == "GET" && get) { .Operator } else { .NotAllowed }
+}
+
+priv fn only_get(get: bool, move route: Route) -> Route {
+    if get { route } else { .NotAllowed }
+}
+
+priv fn operator_page(parts: Vec<str>, archived: bool) -> Route {
+    if parts.len() == 5 {
+        if parts[4] == "config" { return .Config }
+        if parts[4] == "events" { return .OperatorEvents }
+        if parts[4] == "dashboard" { return .Board { surface: if archived { "archived" } else { "priority" } } }
+    }
+    if parts.len() == 6 && parts[4] == "dashboard" {
+        if parts[5] == "events" { return .BoardEvents }
+        if parts[5] == "deferred" || parts[5] == "hydrated" { return .Board { surface: parts[5].clone() } }
+    }
+    .Missing
+}
+
+priv fn herdr_page(parts: Vec<str>) -> Route {
+    if parts.len() != 5 { return .Missing }
+    if parts[4] == "dashboard" { return .Board { surface: "herdr" } }
+    if parts[4] == "events" { .HerdrEvents } else { .Missing }
+}
+
+/// Decoded path segments. Fails on a malformed percent escape.
+pub fn decode_path(path: str) -> Vec<str> fails { std.Malformed } {
+    let out: Vec<str> = []
+    for part in segments(path) {
+        let text = ""
+        std.enc.push_percent_decode(mut text, part)?
+        out.push(text)
+    }
+    out
+}
+
+/// Query or form fields as an object. A repeated field keeps its last value.
+priv fn fields(query: str, mut out: std.json.Value) fails { std.Malformed } {
+    for pair in query.split("&") {
+        if pair.is_empty() { continue }
+        let at = pair.find("=") ?? pair.len()
+        let key = ""
+        let value = ""
+        std.enc.push_percent_decode_form(mut key, pair[0..at])?
+        if at < pair.len() { std.enc.push_percent_decode_form(mut value, pair[at + 1..])? }
+        sympp.put(mut out, key, .Str(value))
+    }
+}
+
+@derive(Copy)
+pub struct BadBody { status: u64 }
+
+/// Query and body fields together; the body wins. JSON that is not an object arrives as `_json`.
+pub fn params(req: sympp.transport.Request) -> std.json.Value fails { BadBody } {
+    let out = sympp.obj([])
+    fields(req.query, mut out) catch { _ => fail BadBody { status: 400 } }
+    if req.method != "POST" { return out }
+    if req.body_state == 1 { fail BadBody { status: 413 } }
+    if req.body_state == 2 { fail BadBody { status: 400 } }
+    let kind = std.text.ascii_lower_str(sympp.transport.header(req, "content-type").split(";")[0].trim())
+    if kind == "application/x-www-form-urlencoded" {
+        fields(req.body, mut out) catch { _ => fail BadBody { status: 400 } }
+        return out
+    }
+    if (kind != "application/json" && !kind.ends_with("+json")) || req.body.is_empty() { return out }
+    let body = std.json.Value.parse(req.body) catch { _ => fail BadBody { status: 400 } }
+    match body {
+        .Object { keys, .. } => {
+            for i in 0..keys.len() { sympp.put(mut out, keys.get(i), sympp.get(body, keys.get(i))) }
+        },
+        _ => sympp.put(mut out, "_json", body),
+    }
+    out
+}
