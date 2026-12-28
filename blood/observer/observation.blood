@@ -13,7 +13,7 @@ priv fn attachment(ctx: sympp.Context, id: str) -> std.json.Value needs { sympp.
     sympp.gh.current_attachment(events) ?? .Null
 }
 
-priv fn observation(ctx: sympp.Context, id: str) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+priv fn observation(ctx: sympp.Context, id: str) -> std.json.Value needs { sympp.db.Sqlite, std.sys.Clock } fails { sympp.Error } {
     ctx.db.one("SELECT * FROM sympp_work_package_observations WHERE work_package_id=?", [sympp.s(id)])?
 }
 
@@ -27,11 +27,11 @@ priv fn column(value: std.json.Value) -> std.json.Value {
     if value.is_null() { .Null } else { .Str(value.encode()) }
 }
 
-pub fn github_hold(row: std.json.Value) -> std.json.Value {
+pub fn github_hold(row: std.json.Value) -> std.json.Value needs { sympp.db.Sqlite } {
     if !sympp.items(field(row, "stale")).contains(.Str("github")) { return .Null }
     let hold = field(row, "github_failure")
     if !hold.is_object() { hold = sympp.obj([("category", .Str("unknown")), ("failed_at", .Null)]) }
-    sympp.put(mut hold, "next_sweep_at", .Null)
+    sympp.put(mut hold, "next_sweep_at", scheduled() ?? .Null)
     hold
 }
 
@@ -53,7 +53,7 @@ priv fn review_stale(row: std.json.Value, result: std.json.Value) -> std.json.Va
 
 // Manual sync owns the authoritative timestamp. A sweep closes the display
 // window first and publishes all current evidence once qualification commits.
-pub fn record_observation(ctx: sympp.Context, pid: str, review: std.json.Value) needs { sympp.Runtime } fails { sympp.Error } {
+pub fn record_observation(ctx: sympp.Context, pid: str, review: std.json.Value) needs { sympp.db.Sqlite, std.sys.Clock } fails { sympp.Error } {
     if review == .Str("sweep") {
         let _ = ctx.db.exec("UPDATE sympp_work_package_observations SET pr_absent=0 WHERE work_package_id=? AND pr_absent=1", [sympp.s(pid)])?
         return
@@ -84,24 +84,6 @@ priv fn publish_display(ctx: sympp.Context, row: std.json.Value, review: std.jso
         [column(payload),column(stale),sympp.s(sympp.now()),sympp.s(id),sympp.get(row, "updated_at")])?
 }
 
-pub fn refresh(ctx: sympp.Context, request_id: str, pid: str, wait: bool) needs { sympp.Runtime } fails { sympp.Error } {
-    if ctx.offline { return }
-    let core: std.json.Value = .Null
-    let cycles = Map.new<(str,str),std.json.Value>()
-    for pkg in packages(ctx)? {
-        let id = sympp.text(pkg, "id")
-        if !reviewed(pkg) || (!pid.is_empty() && id != pid) || (!request_id.is_empty() && sympp.text(pkg, "work_request_id") != request_id) { continue }
-        let row = observation(ctx, id)?
-        if sympp.get(row, "pr_absent") != sympp.n(1) || !attachment(ctx, id)?.is_null() { continue }
-        if cycles.is_empty() { core = sympp.ownership.current() ?? .Null }
-        let cycle = review_cycle(ctx, pkg, core)?
-        if !cycles.contains(cycle) {
-            let (key, route) = cycle
-            cycles.insert(cycle.clone(), read_review(key, route)?)
-        }
-        publish_display(ctx, row, cycles.get(cycle) ?? .Str("unknown"))?
-    }
-}
 
 priv struct Evidence {
     pr: std.json.Value,
@@ -112,7 +94,7 @@ priv struct Evidence {
     failure: std.json.Value,
 }
 
-priv fn store(ctx: sympp.Context, pid: str, previous: std.json.Value, e: Evidence, unknown: bool) needs { sympp.Runtime } fails { sympp.Error } {
+priv fn store(ctx: sympp.Context, pid: str, previous: std.json.Value, e: Evidence, unknown: bool) needs { sympp.db.Sqlite, std.sys.Clock } fails { sympp.Error } {
     let absent = sympp.n(if e.absent { 1 } else { 0 })
     let closing = !e.absent && sympp.get(previous, "pr_absent") == sympp.n(1)
     let write_review = (closing && !unknown) || field(previous, "review") != e.review

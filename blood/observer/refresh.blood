@@ -1,0 +1,113 @@
+namespace sympp.observer
+
+// The service owns one anchor. Dropping it discards the timer and all demand,
+// so a restart cannot leave a stale deadline or suppress the first refresh.
+pub fn start() -> sympp.db.Db needs { sympp.db.Sqlite } fails { sympp.Error } {
+    let db = sympp.db.open("file:sympp-observer?mode=memory&cache=shared")?
+    errdefer db.close()
+    if db.one("SELECT 1 FROM sqlite_master WHERE name='demand'", [])?.is_null() {
+        db.script("""
+            BEGIN IMMEDIATE;
+            CREATE TABLE IF NOT EXISTS timer(id INTEGER PRIMARY KEY, due TEXT);
+            CREATE TABLE IF NOT EXISTS demand(ledger TEXT, pid TEXT, requested INTEGER, complete INTEGER DEFAULT 0, PRIMARY KEY(ledger,pid));
+            COMMIT;
+        """)?
+    }
+    db
+}
+
+pub fn schedule(delay_ms: u64) needs { sympp.db.Sqlite, std.sys.Clock } fails { sympp.Error } {
+    let db = start()?
+    defer db.close()
+    let due: std.json.Value = .Null
+    if delay_ms > 0 {
+        let time = sympp.datetime(std.time.wall_ns() / 1000 + delay_ms.to_i64() * 1000)
+        due = .Str("${time[0..23]}Z")
+    }
+    let _ = db.exec("INSERT OR REPLACE INTO timer VALUES(1,?)", [due])?
+}
+
+priv fn scheduled() -> std.json.Value needs { sympp.db.Sqlite } fails { sympp.Error } {
+    let db = start()?
+    defer db.close()
+    sympp.get(db.one("SELECT due FROM timer", [])?, "due")
+}
+
+priv fn advance() needs { sympp.db.Sqlite } fails { sympp.Error } {
+    let db = start()?
+    defer db.close()
+    db.script("DELETE FROM demand WHERE complete=1")?
+}
+
+priv fn done(db: sympp.db.Db, ledger: str, ids: Vec<str>) -> bool needs { sympp.db.Sqlite } fails { sympp.Error } {
+    for row in db.rows("SELECT pid FROM demand WHERE ledger=? AND complete=0", [sympp.s(ledger)])? {
+        if ids.contains(sympp.text(row, "pid")) { return false }
+    }
+    true
+}
+
+priv fn request(ctx: sympp.Context, request_id: str, pid: str, wait: bool) needs { sympp.Runtime } fails { sympp.Error } {
+    let started = std.sys.Clock.now() / 1000000
+    let candidates = ctx.db.rows("""
+        SELECT p.* FROM sympp_work_packages p
+        JOIN sympp_work_requests r ON r.id=p.work_request_id
+        JOIN sympp_work_package_observations o ON o.work_package_id=p.id
+        WHERE p.status IN ('dispatched','ready') AND r.archived_at IS NULL AND o.pr_absent
+          AND (?1='' OR p.work_request_id=?1) AND (?2='' OR p.id=?2)
+    """, [sympp.s(request_id),sympp.s(pid)])?
+    if candidates.is_empty() { return }
+    let db = start()?
+    defer db.close()
+    let ids: Vec<str> = []
+    for pkg in candidates {
+        let id = sympp.text(pkg, "id")
+        if !reviewed(pkg) || !attachment(ctx, id)?.is_null() { continue }
+        let _ = db.exec("""
+            INSERT INTO demand(ledger,pid,requested) VALUES(?,?,?)
+            ON CONFLICT(ledger,pid) DO UPDATE SET requested=excluded.requested,complete=0
+            WHERE complete=1 AND requested+60000<=excluded.requested AND NOT EXISTS (SELECT 1 FROM timer)
+        """, [sympp.s(ctx.database),sympp.s(id),sympp.n(started)])?
+        ids.push(id.clone())
+    }
+    while wait && std.sys.Clock.now() / 1000000 < started + 2000 && !done(db, ctx.database, ids)? {
+        std.tasks.sleep(std.time.millis(20)) ?? return
+    }
+}
+
+pub fn refresh(ctx: sympp.Context, request_id: str, pid: str, wait: bool) needs { sympp.Runtime } fails { sympp.Error } {
+    if !ctx.offline { request(ctx, request_id, pid, wait) ?? () }
+}
+
+// The pump runs on its own connection. Scope selection and publication both
+// recheck the display window, as sync_pr may run on another connection.
+pub fn pump(ctx: sympp.Context) needs { sympp.Runtime } fails { sympp.Error } {
+    if ctx.offline { return }
+    let db = start()?
+    defer db.close()
+    let jobs = db.rows("SELECT pid FROM demand WHERE ledger=? AND complete=0 ORDER BY requested,rowid", [sympp.s(ctx.database)])?
+    if jobs.is_empty() { return }
+    let core = sympp.ownership.current() ?? .Null
+    let cycles: Vec<(str,str)> = []
+    let records: Vec<(std.json.Value,u64)> = []
+    for job in jobs {
+        let id = sympp.text(job, "pid")
+        let row = observation(ctx, id)?
+        let pkg = ctx.db.one("SELECT p.* FROM sympp_work_packages p JOIN sympp_work_requests r ON r.id=p.work_request_id WHERE p.id=? AND p.status IN ('dispatched','ready') AND r.archived_at IS NULL", [sympp.s(id)])?
+        if !reviewed(pkg) || sympp.get(row, "pr_absent") != sympp.n(1) || !attachment(ctx, id)?.is_null() { continue }
+        let cycle = review_cycle(ctx, pkg, core)?
+        let pos = cycles.len()
+        for i in 0..cycles.len() {
+            if cycle == cycles[i] { pos = i; break }
+        }
+        if pos == cycles.len() { cycles.push(cycle.clone()) }
+        records.push((row,pos))
+    }
+    let results = read_reviews(cycles)?
+    for record in records {
+        let (row,pos) = record
+        publish_display(ctx, row, results[pos])?
+    }
+    for job in jobs {
+        let _ = db.exec("UPDATE demand SET complete=1 WHERE ledger=? AND pid=?", [sympp.s(ctx.database),sympp.get(job,"pid")])?
+    }
+}

@@ -5,7 +5,7 @@ priv fn has(v: std.json.Value, key: str) -> bool {
 }
 
 priv fn trimmed(v: std.json.Value) -> std.json.Value {
-    let t = (v.as_str() ?? "").trim()
+    let t = sympp.domain.trim(v.as_str() ?? "")
     if t.is_empty() { return .Null }
     let i: u64 = 0
     let chars: u64 = 0
@@ -134,12 +134,14 @@ priv fn local_script() -> str needs { std.sys.Env, std.sys.Fs } {
 
 priv struct Runner {
     local: str,
+    python: str,
     script: str,
     hc: str,
 }
 
 priv fn runner() -> Runner needs { sympp.Runtime } {
-    Runner { local: sympp.ownership.machine_name() ?? "", script: local_script(), hc: sympp.ownership.command_path() ?? "" }
+    let python = std.sys.which("python3", .BinaryOnly) ?? (std.sys.which("python", .BinaryOnly) ?? "")
+    Runner { python, local: sympp.ownership.machine_name() ?? "", script: local_script(), hc: sympp.ownership.command_path() ?? "" }
 }
 
 priv fn read_status(host: Runner, id: str, machine: str, timeout: u64) -> std.json.Value needs { std.sys.Process } fails { sympp.Error } {
@@ -150,7 +152,7 @@ priv fn read_status(host: Runner, id: str, machine: str, timeout: u64) -> std.js
         sympp.process.run_limited(host.hc, ["exec","--json","--on",machine.clone(),"--timeout","$seconds","--","sh","-c",script,"sh",id.clone()], "", timeout, 256000)?
     } else {
         let args: Vec<str> = [host.script.clone(), "--id", id.clone(), "--show-status", "--json"]
-        sympp.process.run_limited("python3", args, "", timeout, 256000)?
+        sympp.process.run_limited(host.python, args, "", timeout, 256000)?
     }
     if result.stdout.len() > 256000 { return .Null }
     let code = result.status
