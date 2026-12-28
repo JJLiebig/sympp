@@ -43,11 +43,18 @@ defmodule SymphonyElixirWeb.SymppDashboardApi.Runtime do
 
   @spec with_dashboard_repo((module() -> term()), keyword()) :: term()
   def with_dashboard_repo(fun, opts \\ []) when is_function(fun, 1) and is_list(opts) do
+    with_dashboard_repo_and_path(fn repo, _database -> fun.(repo) end, opts)
+  end
+
+  # A migration can outlast a change in the default directory. Keep the
+  # session bound to the path selected when this request opened the repo.
+  @spec with_dashboard_repo_and_path((module(), term() -> term()), keyword()) :: term()
+  def with_dashboard_repo_and_path(fun, opts \\ []) when is_function(fun, 2) and is_list(opts) do
     migrate? = Keyword.get(opts, :migrate?, true)
 
     case configured_repo() do
       Repo -> with_configured_sympp_repo(fun, migrate?)
-      repo when is_atom(repo) and not is_nil(repo) -> with_custom_repo(repo, fun, migrate?)
+      repo when is_atom(repo) and not is_nil(repo) -> with_custom_repo(repo, &fun.(&1, nil), migrate?)
       nil -> with_dynamic_dashboard_repo(fun, migrate?)
     end
   end
@@ -59,17 +66,22 @@ defmodule SymphonyElixirWeb.SymppDashboardApi.Runtime do
     |> Kernel.||(Endpoint.config(:sympp_repo))
   end
 
-  defp with_configured_sympp_repo(fun, migrate?) do
-    database_path = Repo.database_path()
+  defp prepare_database_path do
+    {:ok, Repo.database_path()}
+  rescue
+    error in File.Error -> {:error, {:storage_failed, error.reason}}
+  end
 
-    with {:ok, pid, owner} <- configured_sympp_repo(database_path) do
+  defp with_configured_sympp_repo(fun, migrate?) do
+    with {:ok, database_path} <- prepare_database_path(),
+         {:ok, pid, owner} <- configured_sympp_repo(database_path) do
       with_optional_migrated_repo(
         migrate?,
         pid,
         owner,
         database_path,
         fn -> ensure_configured_repo_migrated(pid, owner, database_path) end,
-        fn -> call_configured_repo(pid, owner, fun) end
+        fn -> call_configured_repo(pid, owner, &fun.(&1, database_path)) end
       )
     end
   end
@@ -155,16 +167,15 @@ defmodule SymphonyElixirWeb.SymppDashboardApi.Runtime do
   end
 
   defp with_started_dynamic_dashboard_repo(fun, migrate?) do
-    database_path = Repo.database_path()
-
-    with {:ok, pid, owner} <- ensure_repo_started(database_path) do
+    with {:ok, database_path} <- prepare_database_path(),
+         {:ok, pid, owner} <- ensure_repo_started(database_path) do
       with_optional_migrated_repo(
         migrate?,
         pid,
         owner,
         database_path,
         fn -> ensure_repo_migrated(Repo, pid, database_path) end,
-        fn -> call_dynamic_repo(pid, fun) end
+        fn -> call_dynamic_repo(pid, &fun.(&1, database_path)) end
       )
     end
   end
@@ -178,7 +189,7 @@ defmodule SymphonyElixirWeb.SymppDashboardApi.Runtime do
       :local,
       database_path,
       fn -> ensure_repo_migrated(Repo, pid, database_path) end,
-      fn -> call_dynamic_repo(pid, fun) end
+      fn -> call_dynamic_repo(pid, &fun.(&1, database_path)) end
     )
   end
 

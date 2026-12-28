@@ -897,6 +897,9 @@ Invariant 2: Workspace path MUST stay inside workspace root.
 - Normalize both paths to absolute.
 - Require `workspace_path` to have `workspace_root` as a prefix directory.
 - Reject any path outside the workspace root.
+- Resolve symbolic links first, and check again before each hook, agent launch and continuation
+  turn, because an earlier hook or the agent can replace the directory. On an SSH worker, check on
+  the remote host.
 
 Invariant 3: Workspace key is sanitized.
 

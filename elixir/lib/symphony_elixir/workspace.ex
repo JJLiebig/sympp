@@ -5,9 +5,13 @@ defmodule SymphonyElixir.Workspace do
 
   require Logger
   alias SymphonyElixir.{Config, PathSafety, Shell, SSH}
+  alias SymphonyElixir.SymphonyPlusPlus.Planning.Redactor
 
   @remote_workspace_marker "__SYMPHONY_WORKSPACE__"
   @after_create_marker_prefix ".symphony-after-create"
+
+  @max_hook_output_bytes 2_048
+  @credential_words "token|secret|passw|passphrase|_pass\\b|api[_-]?key|access[_-]?key|private[_-]?key|credential|authorization|cookie"
 
   @type worker_host :: String.t() | nil
 
@@ -64,7 +68,7 @@ defmodule SymphonyElixir.Workspace do
         "  mkdir -p \"$workspace\"",
         "  created=1",
         "fi",
-        "cd \"$workspace\"",
+        remote_enter_script(workspace),
         "printf '%s\\t%s\\t%s\\n' '#{@remote_workspace_marker}' \"$created\" \"$(pwd -P)\""
       ]
       |> Enum.reject(&(&1 == ""))
@@ -177,7 +181,7 @@ defmodule SymphonyElixir.Workspace do
         :ok
 
       command ->
-        run_hook(command, workspace, issue_context, "before_run", worker_host)
+        run_contained_hook(command, workspace, issue_context, "before_run", worker_host)
     end
   end
 
@@ -191,8 +195,20 @@ defmodule SymphonyElixir.Workspace do
         :ok
 
       command ->
-        run_hook(command, workspace, issue_context, "after_run", worker_host)
+        run_contained_hook(command, workspace, issue_context, "after_run", worker_host)
         |> ignore_hook_failure()
+    end
+  end
+
+  @doc "Checks, on the worker host, that a workspace still resolves to a directory below the configured root."
+  @spec check_containment(Path.t(), worker_host()) :: :ok | {:error, term()}
+  def check_containment(workspace, nil), do: validate_workspace_path(workspace, nil)
+
+  def check_containment(workspace, worker_host) when is_binary(worker_host) do
+    case run_remote_command(worker_host, remote_enter_script(workspace), Config.settings!().hooks.timeout_ms) do
+      {:ok, {_output, 0}} -> :ok
+      {:ok, {output, status}} -> {:error, {:workspace_check_failed, worker_host, status, output}}
+      {:error, reason} -> {:error, reason}
     end
   end
 
@@ -331,7 +347,7 @@ defmodule SymphonyElixir.Workspace do
           [
             remote_shell_assign("workspace", workspace),
             "if [ -d \"$workspace\" ]; then",
-            "  cd \"$workspace\"",
+            remote_enter_script(workspace),
             "  #{command}",
             "fi"
           ]
@@ -355,6 +371,24 @@ defmodule SymphonyElixir.Workspace do
         end
         |> ignore_hook_failure()
     end
+  end
+
+  # An earlier hook or the agent may have replaced the workspace directory since it was created.
+  # SSH hooks make this check on the remote host.
+  defp run_contained_hook(command, workspace, issue_context, hook_name, nil) do
+    case validate_workspace_path(workspace, nil) do
+      :ok ->
+        run_hook(command, workspace, issue_context, hook_name, nil)
+
+      {:error, reason} ->
+        Logger.warning("Workspace hook refused hook=#{hook_name} #{issue_log_context(issue_context)} workspace=#{workspace} worker_host=local error=#{inspect(reason)}")
+
+        {:error, reason}
+    end
+  end
+
+  defp run_contained_hook(command, workspace, issue_context, hook_name, worker_host) do
+    run_hook(command, workspace, issue_context, hook_name, worker_host)
   end
 
   defp ignore_hook_failure(:ok), do: :ok
@@ -383,7 +417,7 @@ defmodule SymphonyElixir.Workspace do
 
     Logger.info("Running workspace hook hook=#{hook_name} #{issue_log_context(issue_context)} workspace=#{workspace} worker_host=#{worker_host}")
 
-    case run_remote_command(worker_host, "cd #{shell_escape(workspace)} && #{command}", timeout_ms) do
+    case run_remote_command(worker_host, remote_enter_script(workspace) <> "\n" <> command, timeout_ms) do
       {:ok, cmd_result} ->
         handle_hook_command_result(cmd_result, workspace, issue_context, hook_name)
 
@@ -406,9 +440,9 @@ defmodule SymphonyElixir.Workspace do
   end
 
   defp handle_hook_command_result({output, status}, workspace, issue_context, hook_name) do
-    sanitized_output = sanitize_hook_output_for_log(output)
+    output = sanitize_hook_output(output)
 
-    Logger.warning("Workspace hook failed hook=#{hook_name} #{issue_log_context(issue_context)} workspace=#{workspace} status=#{status} output=#{inspect(sanitized_output)}")
+    Logger.warning("Workspace hook failed hook=#{hook_name} #{issue_log_context(issue_context)} workspace=#{workspace} status=#{status} output=#{inspect(output)}")
 
     {:error, {:workspace_hook_failed, hook_name, status, output}}
   end
@@ -478,17 +512,47 @@ defmodule SymphonyElixir.Workspace do
     Shell.find_posix_shell(["sh", "bash"])
   end
 
-  defp sanitize_hook_output_for_log(output, max_bytes \\ 2_048) do
-    binary_output = IO.iodata_to_binary(output)
-
-    case byte_size(binary_output) <= max_bytes do
-      true ->
-        binary_output
-
-      false ->
-        binary_part(binary_output, 0, max_bytes) <> "... (truncated)"
-    end
+  # Failed hook output reaches logs, exceptions and retry errors. Named values go last because they
+  # consume whole lines, and truncation follows so a cut cannot leave part of a credential.
+  defp sanitize_hook_output(output) do
+    output
+    |> IO.iodata_to_binary()
+    |> redact_known_secrets()
+    |> String.replace(~r/-----BEGIN [^\n]*PRIVATE KEY.*?(?:-----END [^\n]*|\z)/s, "[REDACTED]")
+    |> String.replace(~r{(://)[^\s/]*@}, "\\1[REDACTED]@")
+    |> Redactor.redact_text()
+    |> String.replace(named_value_pattern(), "\\1[REDACTED]")
+    |> truncate_hook_output()
+    |> String.replace_invalid()
   end
+
+  defp redact_known_secrets(output) do
+    inherited = for {name, value} <- System.get_env(), name =~ ~r/#{@credential_words}/i, do: value
+
+    [Config.settings!().tracker.api_key | inherited]
+    |> Enum.reject(&(&1 in [nil, ""]))
+    |> Enum.sort_by(&byte_size/1, :desc)
+    |> Enum.reduce(output, &String.replace(&2, known_secret_pattern(&1), "[REDACTED]"))
+  end
+
+  # A short value such as `true` also occurs inside ordinary words.
+  defp known_secret_pattern(secret) when byte_size(secret) < 8, do: ~r/(?<!\w)#{Regex.escape(secret)}(?!\w)/
+  defp known_secret_pattern(secret), do: secret
+
+  # Matches an uppercase shell assignment, a credential name before `=`, `:` or `=>`, or a credential
+  # flag before a space. The value runs to the end of its line, because `env` prints values unquoted,
+  # and past line breaks inside quoted values.
+  defp named_value_pattern do
+    name = ~S/(?<!\w)[A-Z_][A-Z0-9_]*+=/
+    credential = "(?i:#{@credential_words})" <> ~S/[\w.-]*+["'\\]*+[ \t]*+(?:=>|[:=])[ \t]*+/
+    flag = ~S/(?<![\w-])--[\w-]*?/ <> "(?i:#{@credential_words})" <> ~S/[\w-]*+[ \t]++/
+    quoted = ~S/(?:\$?"(?:[^"\\]++|\\.)*+"|\$?'[^']*+')?/
+
+    ~r/(#{name}|#{credential}|#{flag})#{quoted}(?:[= \t]#{quoted}|[^\n= \t]++)*+/s
+  end
+
+  defp truncate_hook_output(output) when byte_size(output) <= @max_hook_output_bytes, do: output
+  defp truncate_hook_output(output), do: binary_part(output, 0, @max_hook_output_bytes) <> "... (truncated)"
 
   defp validate_workspace_path(workspace, nil) when is_binary(workspace) do
     expanded_workspace = Path.expand(workspace)
@@ -532,13 +596,32 @@ defmodule SymphonyElixir.Workspace do
     end
   end
 
+  @doc """
+  Shell lines that enter `workspace` on an SSH host, or exit with status 1 unless it resolves to a
+  directory below the configured workspace root.
+  """
+  @spec remote_enter_script(Path.t()) :: String.t()
+  def remote_enter_script(workspace) when is_binary(workspace) do
+    [
+      remote_shell_assign("symphony_root", Config.settings!().workspace.root),
+      remote_shell_assign("symphony_workspace", workspace),
+      "symphony_root=$(cd \"$symphony_root\" && pwd -P) || exit 1",
+      "cd \"$symphony_workspace\" || exit 1",
+      "case \"$(pwd -P)\" in",
+      "  \"${symphony_root%/}\"/?*) ;;",
+      "  *) echo 'workspace is outside its root' >&2; exit 1 ;;",
+      "esac"
+    ]
+    |> Enum.join("\n")
+  end
+
   defp remote_shell_assign(variable_name, raw_path)
        when is_binary(variable_name) and is_binary(raw_path) do
     [
       "#{variable_name}=#{shell_escape(raw_path)}",
       "case \"$#{variable_name}\" in",
       "  '~') #{variable_name}=\"$HOME\" ;;",
-      "  '~/'*) " <> variable_name <> "=\"$HOME/${" <> variable_name <> "#~/}\" ;;",
+      "  '~/'*) " <> variable_name <> "=\"$HOME/${" <> variable_name <> "#??}\" ;;",
       "esac"
     ]
     |> Enum.join("\n")
