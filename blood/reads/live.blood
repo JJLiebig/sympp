@@ -20,6 +20,13 @@ priv fn plan(ctx: sympp.Context, request: std.json.Value, move payload: std.json
     let deliveries = ctx.db.rows("SELECT work_package_id,outcome FROM sympp_work_package_deliveries WHERE work_request_id=?", [sympp.s(id)])?
     let outcomes: Map<str,std.json.Value> = Map.new()
     for row in deliveries { outcomes.insert(sympp.text(row, "work_package_id"), sympp.get(row, "outcome")) }
+    // Migrated group edges can overlap direct dependencies. In the plan
+    // the first non-null explanation follows dependency ID order, while
+    // the execution graph's own reason follows creation order.
+    let reasons: Map<str,std.json.Value> = Map.new()
+    for row in ctx.db.rows("SELECT id,reason FROM sympp_product_tree_dependency_edges WHERE work_request_id=? AND reason IS NOT NULL", [sympp.s(id)])? {
+        reasons.insert(sympp.text(row, "id"), sympp.get(row, "reason"))
+    }
     let dependencies: Vec<std.json.Value> = []
     for edge in sympp.signals.effective_edges(ctx, id)? {
         let dependent = sympp.text(edge, "dependent_work_package_id")
@@ -27,7 +34,12 @@ priv fn plan(ctx: sympp.Context, request: std.json.Value, move payload: std.json
         let input = sympp.text(edge, "prerequisite_work_package_id")
         let dep = sympp.obj([("from", sympp.s(dependent)), ("to", sympp.s(input)), ("delivered", sympp.get(edge, "delivered"))])
         present(mut dep, "outcome", outcomes.lookup(input) ?? .Null)
-        present(mut dep, "reason", preview(sympp.get(edge, "reason"), 120))
+        for key_name in sympp.items(sympp.get(edge, "dependency_ids")) {
+            if reasons.lookup(key_name.as_str() ?? "") is .Some(reason) {
+                present(mut dep, "reason", preview(reason, 120))
+                break
+            }
+        }
         let ids: Vec<std.json.Value> = []
         for wait in sympp.items(sympp.get(edge, "waiting_for")) { ids.push(sympp.get(wait, "work_package_id")) }
         waiting(mut dep, ids)
