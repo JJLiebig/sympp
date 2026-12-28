@@ -11,8 +11,20 @@ pub fn scrub_hook(output: str, api_key: Option<str>) -> str needs { std.sys.Env 
     }
     known.sort_by { a, b => b.len().cmp(a.len()) }
     let out = output.clone()
-    for value in known { out = without_value(out, value) }
-    without_named(scrub(without_logins(without_key_blocks(out))))
+    for value in known { if !is_marker(value) { out = without_value(out, value) } }
+    out = without_named(scrub(without_logins(without_key_blocks(out))))
+    for value in known { if is_marker(value) { out = without_value(out, value) } }
+    out
+}
+
+/// Whether a held value may be the name or scheme that gives another credential away, as in
+/// TOKEN_TYPE=Bearer. Those go after the credentials they mark. The others go first, because naming
+/// rules could take a part of them and leave the rest.
+priv fn is_marker(value: str) -> bool {
+    let lower = std.text.ascii_lower_str(value)
+    if [":", " bearer", " basic"].any({ x => lower.ends_with(x) }) { return true }
+    for i in 0..value.len() { if !in_name(value.byte(i)) { return false } }
+    scrub(value) == value
 }
 
 /// A short value such as "true" also occurs inside ordinary words, so it must stand alone.
@@ -97,7 +109,7 @@ priv fn without_named(s: str) -> str {
         while i < s.len() && in_name(s.byte(i)) { i += 1 }
         let start = named_value(s, from, i)
         if start == 0 { continue }
-        let end = named_end(s, start)
+        let end = block_end(s, from, start, named_end(s, start))
         if cut(s, start, end).trim().is_empty() { continue }
         out.push(cut(s, at, start))
         out.push("[REDACTED]")
@@ -142,6 +154,32 @@ priv fn named_end(s: str, start: u64) -> u64 {
     let i = shell_quoted_end(s, start)
     while i < s.len() && s.byte(i) != 10 { i = if s.byte(i) == 61 || is_gap(s.byte(i)) { shell_quoted_end(s, i + 1) } else { i + 1 } }
     i
+}
+
+/// Where a value ends that is empty behind its : or only opens a block: with the deeper lines and the list
+/// items below. Any other value ends at `end`.
+priv fn block_end(s: str, from: u64, start: u64, end: u64) -> u64 {
+    let head = cut(s, start, end).trim()
+    let mark = start - 1
+    while mark > from && is_gap(s.byte(mark)) { mark -= 1 }
+    let field = s.byte(mark) == 58 || s.byte(mark) == 62
+    let opens = ["{", "[", "("].any({ x => head.ends_with(x) })
+    if !opens && !(field && (head.is_empty() || head.starts_with("|") || head.starts_with(">"))) { return end }
+    let line = from
+    while line > 0 && s.byte(line - 1) != 10 { line -= 1 }
+    let depth = gap_end(s, line, false) - line
+    let over = end
+    let i = end
+    while i < s.len() {
+        let row = i + 1
+        i = s.find_from("\n", row) ?? s.len()
+        let text = gap_end(s, row, false)
+        if text >= i || s.byte(text) == 13 { continue }
+        let item = text - row == depth && is_item(s, text) && !is_item(s, line + depth)
+        if text - row <= depth && !item { break }
+        over = i
+    }
+    over
 }
 
 /// The end of the quoted parts at `start`, as in 'it'\''s', or of those that are closed.
