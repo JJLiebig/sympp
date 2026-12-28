@@ -3,7 +3,7 @@ import { appendFile, chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promis
 import { tmpdir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import { test as base } from 'e2e';
-import { backend, childPath } from './backend.js';
+import { backend, backendEnv } from './backend.js';
 import { Factory } from './factory.js';
 
 export class OfflineCopy {
@@ -48,7 +48,7 @@ export class OfflineCopy {
     const result = await new Promise<{ code: number | null; stdout: string; stderr: string }>((resolveResult, reject) => {
       const child = spawn('python3', [resolve('scripts/sympp_offline_snapshot.py'), ...args], {
         cwd: resolve('elixir'),
-        env: { PATH: childPath(this.root, this.bin), HOME: this.home, USERPROFILE: this.home, TMPDIR: this.root,
+        env: { ...backendEnv(this.root, this.bin), HOME: this.home, USERPROFILE: this.home, TMPDIR: this.root,
           SYMPP_OFFLINE_SANDBOX: '1', MIX_ENV: 'dev', MIX_HOME: process.env.MIX_HOME,
           MIX_ARCHIVES: process.env.MIX_ARCHIVES, LANG: 'C.UTF-8', ELIXIR_ERL_OPTIONS: '+S 2:2 +fnu' },
         timeout: 60_000, stdio: ['ignore', 'pipe', 'pipe'],

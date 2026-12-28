@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { test as base } from 'e2e';
-import { backend, blood, childPath } from './backend.js';
+import { backend, backendEnv, blood } from './backend.js';
 
 // `watcher` runs the factory runtime with its Observer (tests/support/watcher.exs)
 // against the given loopback GitHub endpoint, instead of the cockpit. `env` adds
@@ -39,7 +39,7 @@ export class Candidate {
       cwd: resolve('elixir'),
       // Deliberate allowlist: no live provider, host authentication, or plugin settings.
       env: {
-        PATH: childPath(root, provider?.bin),
+        ...backendEnv(root, provider?.bin),
         ...(provider ? { ACCEPTANCE_PROVIDER: provider.endpoint } : {}),
         ...(options.offline ? { SYMPP_OFFLINE_SANDBOX: '1' } : {}),
         // A synthetic credential: GitHub here is the loopback provider.

@@ -4,7 +4,7 @@ import { appendFile, mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import { test as base } from 'e2e';
-import { backend, childPath } from './backend.js';
+import { backend, backendEnv } from './backend.js';
 
 // Only candidate CLI entrypoints run here. Controlled PATH programs stand in for
 // external commands, never for the task or its persistence/HTTP implementation.
@@ -17,7 +17,7 @@ class TaskProcess {
     this.process = spawn(backend, args, {
       cwd: resolve('elixir'),
       env: {
-        PATH: childPath(root, bin),
+        ...backendEnv(root, bin),
         HOME: join(root, 'home'), USERPROFILE: join(root, 'home'), TMPDIR: root,
         MIX_ENV: 'dev', MIX_HOME: process.env.MIX_HOME, MIX_ARCHIVES: process.env.MIX_ARCHIVES,
         LANG: 'C.UTF-8', ELIXIR_ERL_OPTIONS: '+S 2:2 +fnu', ...env,

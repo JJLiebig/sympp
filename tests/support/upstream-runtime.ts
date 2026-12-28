@@ -5,7 +5,7 @@ import { cp, mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from 'no
 import { tmpdir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import { expect, test as base } from 'e2e';
-import { backend, blood, childPath } from './backend.js';
+import { backend, backendEnv, blood } from './backend.js';
 import { UpstreamProvider } from './upstream-provider.js';
 
 const acknowledgement = '--i-understand-that-this-will-be-running-without-the-usual-guardrails';
@@ -65,7 +65,7 @@ export class UpstreamRuntime {
       ...(args ? [...args, '--logs-root', this.logsRoot]
         : [acknowledgement, '--port', '0', '--logs-root', this.logsRoot, this.workflow])], {
       cwd: blood ? this.root : resolve('elixir'), detached: true, stdio: 'pipe',
-      env: { PATH: childPath(this.root), HOME: join(this.root, 'home'), USERPROFILE: join(this.root, 'home'),
+      env: { ...backendEnv(this.root), HOME: join(this.root, 'home'), USERPROFILE: join(this.root, 'home'),
         MIX_ENV: 'dev', MIX_HOME: process.env.MIX_HOME, MIX_ARCHIVES: process.env.MIX_ARCHIVES,
         LANG: 'C.UTF-8', ELIXIR_ERL_OPTIONS: '+S 2:2 +fnu', SYMPP_OPEN_DASHBOARD: 'false',
         ACCEPTANCE_UPSTREAM: this.provider.endpoint, ACCEPTANCE_WORKSPACES: this.workspaces, ACCEPTANCE_CWD: this.root,
@@ -108,7 +108,7 @@ export class UpstreamRuntime {
     const cli = blood ? ['provider-api'] : ['run', '--no-start', '--no-compile', resolve('tests/support/provider-api.exs')];
     const child = spawn(backend, [...cli, this.workflow, operation, JSON.stringify(args)], {
       cwd: resolve('elixir'), stdio: 'pipe',
-      env: { PATH: childPath(this.root), HOME: join(this.root, 'home'), USERPROFILE: join(this.root, 'home'),
+      env: { ...backendEnv(this.root), HOME: join(this.root, 'home'), USERPROFILE: join(this.root, 'home'),
         MIX_ENV: 'dev', MIX_HOME: process.env.MIX_HOME, MIX_ARCHIVES: process.env.MIX_ARCHIVES,
         LANG: 'C.UTF-8', ELIXIR_ERL_OPTIONS: '+S 2:2 +fnu', ACCEPTANCE_WORKSPACES: this.workspaces,
         ACCEPTANCE_LINEAR_KEY: 'controlled-endpoint-only', TMPDIR: this.root },

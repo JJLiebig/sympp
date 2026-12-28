@@ -4,7 +4,7 @@ import { promisify } from 'node:util';
 import { tmpdir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import { expect, test as base } from 'e2e';
-import { backend, childPath } from './backend.js';
+import { backend, backendEnv } from './backend.js';
 import { Candidate, type CandidateOptions } from './candidate.js';
 import { Client, Factory, contract } from './factory.js';
 
@@ -31,7 +31,7 @@ export async function snapshot(factory: Factory) {
   try {
     receipt = { command: 'python3', args, ...await promisify(execFile)('python3', args, {
       cwd: resolve('elixir'), timeout: 60_000,
-      env: { PATH: childPath(factory.root), HOME: factory.home, USERPROFILE: factory.home, TMPDIR: factory.root,
+      env: { ...backendEnv(factory.root), HOME: factory.home, USERPROFILE: factory.home, TMPDIR: factory.root,
         SYMPP_OFFLINE_SANDBOX: '1', MIX_ENV: 'dev', MIX_HOME: process.env.MIX_HOME, MIX_ARCHIVES: process.env.MIX_ARCHIVES, LANG: 'C.UTF-8', ELIXIR_ERL_OPTIONS: '+S 2:2 +fnu' },
     }), exitCode: 0 };
   } catch (error: any) {
