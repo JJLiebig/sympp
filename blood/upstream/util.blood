@@ -275,7 +275,8 @@ priv fn tagged(raw: str, from: u64, end: u64) -> Option<(u64, u64)> {
         // </tokenType> does not close <token>.
         if after == raw.len() || raw.byte(after) == 62 || raw.byte(after) <= 32 {
             // An element inside one of its own name may close first.
-            if cut(raw, start, stop).contains("<${cut(raw, tag, end)}>") { stop = raw.len() }
+            let inside = cut(raw, start, stop)
+            if [">", " ", "\t", "\n", "\r"].any({ x => inside.contains("<${cut(raw, tag, end)}$x") }) { stop = raw.len() }
             return .Some((start, stop))
         }
         stop = after

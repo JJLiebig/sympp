@@ -12,6 +12,8 @@ pub struct Ran { status: i64, output: str }
 pub enum Halt { Timeout, Stopped, Failed { reason: str } }
 
 pub const WINDOW_NS: u64 = 50000000
+/// How long output is still read once its command has ended.
+pub const DRAINED_NS: u64 = 200000000
 
 pub fn exit_status(e: std.sys.Exit) -> i64 {
     match e { .Code(code) => code.to_i64(), .Signal(number) => 128 + number.to_i64(), .Unknown => 255 }
@@ -38,12 +40,14 @@ pub fn exec(argv: Vec<str>, cwd: str, timeout_ms: i64, run: u64) -> Ran needs { 
     let child = try { std.sys.spawn_io(cmd, opts)? } catch { std.sys.IoError { kind, .. } => fail .Failed(":${posix(kind)}") }
     let deadline = std.sys.Clock.now() + timeout_ms.to_u64() * 1000000
     let buf = std.bytes.Bytes.new()
+    let ended: Option<std.sys.Exit> = .None
+    let last: u64 = 0
     loop {
         if Daemon.stopped(run) {
             child.abort()
             fail .Stopped
         }
-        if std.sys.Clock.now() >= deadline {
+        if ended is .None && std.sys.Clock.now() >= deadline {
             child.abort()
             fail .Timeout
         }
@@ -54,14 +58,18 @@ pub fn exec(argv: Vec<str>, cwd: str, timeout_ms: i64, run: u64) -> Ran needs { 
                 0
             }
         }
-        if got > 0 { continue }
-        // A command that left something running, such as a dev server, has ended all the same. What it left stays.
-        let ended = child.try_wait() ?? .None
+        // A command that left something running, such as a dev server, has ended all the same. What it left
+        // stays, and may go on writing, so only what is there at the end is read.
         if ended is .Some(e) {
-            leave(move child)
-            return Ran { status: exit_status(e), output: buf.into_str_lossy() }
+            if got == 0 || std.sys.Clock.now() >= last {
+                leave(move child)
+                return Ran { status: exit_status(e), output: buf.into_str_lossy() }
+            }
+            continue
         }
-        if !quiet { std.sys.Clock.sleep(std.time.Duration { ns: 5000000 }) }
+        ended = child.try_wait() ?? .None
+        if ended is .Some(_) { last = std.sys.Clock.now() + DRAINED_NS }
+        if got == 0 && !quiet && ended is .None { std.sys.Clock.sleep(std.time.Duration { ns: 5000000 }) }
     }
 }
 

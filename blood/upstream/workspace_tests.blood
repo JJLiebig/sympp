@@ -82,6 +82,10 @@ test "children can be ended although this program holds back its own signals" {
 test "what a hook leaves running outlives it" {
     provide { std.sys.Host, Daemon.Live("none.md", "", Workflow { config: .Null, prompt: "" }, std.sys.EnvMap.empty()) } {
         let ran = exec(["/bin/sh", "-c", "sleep 60 >/dev/null 2>&1 & echo $$!"], "/", 5000, NEVER) catch { Halt.Timeout | Halt.Stopped | Halt.Failed { .. } => Ran { status: 1, output: "" } }
+        let busy = exec(["/bin/sh", "-c", "(trap '' PIPE; while :; do echo x; done) & echo $$! >&2; exit 3"], "/", 5000, NEVER) catch { Halt.Timeout | Halt.Stopped | Halt.Failed { .. } => Ran { status: 1, output: "" } }
+        let pid = busy.output.split("\n").find({ l => l.len() > 1 }) ?? ""
+        let _ = exec(["/bin/sh", "-c", "kill -9 $pid"], "/", 5000, NEVER) catch { Halt.Timeout | Halt.Stopped | Halt.Failed { .. } => Ran { status: 1, output: "" } }
+        assert(busy.status == 3)
         let ended = exec(["/bin/sh", "-c", "kill ${ran.output.trim()}"], "/", 5000, NEVER) catch { Halt.Timeout | Halt.Stopped | Halt.Failed { .. } => Ran { status: 1, output: "" } }
         assert(ran.status == 0 && ended.status == 0)
     }

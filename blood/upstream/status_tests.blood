@@ -38,7 +38,7 @@ test "credentials in Codex or hook output are not repeated" {
     assert(!scrub("\"token\":\n- first\n- opaque\nn: 1").contains("opaque") && !scrub("token: # note\n- first\n- opaque\nn: 1").contains("opaque"))
     assert(scrub("<token><tokenType>a</tokenType><v>opaque</v></token><n>1</n>") == "<token>[REDACTED]</token><n>1</n>")
     assert(!scrub("{\"name\":\"TOKEN\",\"auth.secret_key\":\"opaque\",\"value\":\"opaque\"}").contains("opaque"))
-    assert(!scrub("<token><token>a</token><v>opaque</v></token>").contains("opaque"))
+    assert(!scrub("<token><token n=\"1\">a</token><v>opaque</v></token>").contains("opaque"))
     assert(scrub("unexpected token: ident") == "unexpected token: ident")
 }
 
