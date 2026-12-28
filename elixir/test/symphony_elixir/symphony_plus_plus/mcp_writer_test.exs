@@ -4,7 +4,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCPWriterTest do
   use SymphonyElixir.SymphonyPlusPlus.MCPCase
 
   alias SymphonyElixir.{FakeGitHubClient, GitHubPullRequestFixtures}
-  alias SymphonyElixir.SymphonyPlusPlus.{Dashboard, ProductTree}
+  alias SymphonyElixir.SymphonyPlusPlus.{Dashboard, OperatorAudit, ProductTree}
   alias SymphonyElixir.SymphonyPlusPlus.GitHub.{DryClient, MergeReconciler, PullRequest}
   alias SymphonyElixir.SymphonyPlusPlus.MCP.{Repository, WorkPackageLaunch}
   alias SymphonyElixir.SymphonyPlusPlus.Planning.Actor
@@ -92,10 +92,15 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCPWriterTest do
     assert_busy(chief("ask", Map.put(ask, "question", "Another?")))
     assert_busy(chief("resolve_ask", %{"ask_id" => ask_id, "to" => "withdrawn"}))
     assert_busy(chief("release_work_request", %{"work_request_id" => id}))
+    assert_busy(chief("complete_work_request", %{"work_request_id" => id}))
+    assert_busy(chief("complete_work_request", %{"work_request_id" => id, "then" => "archive"}))
+    assert_busy(chief("complete_work_request", %{"work_request_id" => id, "then" => "delete"}))
     send(writer.pid, :release)
     Task.await(writer)
     assert Repo.reload!(request).human_description == request.human_description
     assert Repo.reload!(request).report == request.report
+    assert is_nil(Repo.reload!(request).operator_completed_at)
+    refute Repo.get_by(OperatorAudit, target_id: id)
     assert {:ok, _, :held} = Ownership.acquire(Repo, id, test_terminal("owner"))
     assert %{"result" => %{"isError" => false}} = call("set_report", id, %{"brief" => "Retried"})
   end
@@ -138,6 +143,47 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCPWriterTest do
     for job <- jobs, do: assert(%{"result" => %{"isError" => false}} = Task.await(job))
     assert %{repo: "nextide/destination"} = Repo.reload!(moving)
     assert is_nil(Ownership.owner(Repo, releasing.id))
+  end
+
+  test "completion sees the package committed by a preceding writer", %{request: request} do
+    claim(request)
+    MCPHarness.observe_lock_requests()
+
+    assert {:ok, {job, package}} =
+             Repository.write(Repo, fn ->
+               job = Task.async(fn -> call("complete_work_request", request.id, %{}) end)
+               MCPHarness.assert_lock_requested(job)
+               {:ok, package} = Requests.add_work_package(Repo, request.id, %{title: "Last edit", goal: "Publish"})
+               {:ok, {job, package}}
+             end)
+
+    assert %{"result" => %{"isError" => false}} = Task.await(job)
+    assert %DateTime{} = Repo.reload!(request).operator_completed_at
+    assert %{outcome: "skipped"} = Repo.get_by!(WorkPackageDelivery, work_package_id: package.id)
+  end
+
+  test "a chief completes and follows up in the same queued transaction", %{request: request} do
+    MCPHarness.observe_lock_requests()
+
+    for action <- ["archive", "delete"] do
+      args = %{"work_request_id" => request.id, "then" => action}
+
+      job =
+        Repository.with_writer(Repo, fn ->
+          job = Task.async(fn -> chief("complete_work_request", args) end)
+          MCPHarness.assert_lock_requested(job)
+          job
+        end)
+
+      assert %{"result" => %{"isError" => false}} = Task.await(job)
+    end
+
+    assert is_nil(Repo.reload(request))
+
+    actions =
+      for %OperatorAudit{target_id: id, tool_metadata: %{"then" => action}} <- Repo.all(OperatorAudit), id == request.id, do: action
+
+    assert Enum.sort(actions) == ["archive", "delete"]
   end
 
   test "recording a revision with a live worker does not call Herdr inside a transaction", %{request: request} do

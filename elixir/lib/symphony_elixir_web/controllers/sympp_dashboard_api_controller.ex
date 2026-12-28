@@ -31,7 +31,7 @@ defmodule SymphonyElixirWeb.SymppDashboardApiController do
   alias SymphonyElixirWeb.SymppDashboardAPI.LocalOperatorDashboard
 
   @dangerous_local_operator_actions [:dangerous_override, :dangerous_delete]
-  @immediate_operator_tools [:operator_release_work_request, :operator_clear_work_package_blocker]
+  @cleanup_tools [:operator_complete_work_request, :operator_archive_work_request, :operator_delete_work_request]
 
   @spec local_operator_browser?(Conn.t()) :: boolean()
   def local_operator_browser?(%Conn{} = conn) do
@@ -782,7 +782,7 @@ defmodule SymphonyElixirWeb.SymppDashboardApiController do
   defp local_operator_response(repo, conn, action, %Target{} = target, tool_name, fun)
        when action in @dangerous_local_operator_actions do
     audit = fn -> OperatorAudit.append(repo, action, target, operator_request_metadata(conn), operator_tool_metadata(tool_name)) end
-    commit = fn -> commit_operator_action(repo, fun, audit, tool_name) end
+    commit = fn -> commit_operator_action(repo, fun, audit, tool_name, target) end
     {result, invalidated?} = DashboardPubSub.coalesce_changed(commit)
 
     with {:ok, result} <- result do
@@ -797,7 +797,7 @@ defmodule SymphonyElixirWeb.SymppDashboardApiController do
     finalize_local_operator_result(result, action, invalidated?)
   end
 
-  defp commit_operator_action(repo, fun, audit, tool_name) do
+  defp commit_operator_action(repo, fun, audit, tool_name, target) do
     commit = fn ->
       with {:ok, result} <- fun.(repo),
            {:ok, %OperatorAudit{}} <- audit.() do
@@ -805,9 +805,16 @@ defmodule SymphonyElixirWeb.SymppDashboardApiController do
       end
     end
 
-    if tool_name in @immediate_operator_tools,
-      do: Repository.write(repo, commit),
-      else: repo.transact(commit, mode: :deferred)
+    case tool_name do
+      name when name in @cleanup_tools ->
+        WorktreeCleanupQueue.write_with_cleanup(repo, {:work_request_id, target.id}, commit)
+
+      :operator_finish_work_package ->
+        WorktreeCleanupQueue.write_with_cleanup(repo, {:id, target.id}, commit)
+
+      _other ->
+        Repository.write(repo, commit)
+    end
   end
 
   defp audited_operator_response(repo, conn, :operator_update_settings, settings) do

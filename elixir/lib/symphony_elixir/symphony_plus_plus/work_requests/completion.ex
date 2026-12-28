@@ -61,17 +61,14 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.Completion do
   @spec complete(Repository.repo(), String.t(), Terminal.t() | nil) ::
           {:ok, WorkRequest.t()} | {:error, Repository.error() | :work_request_archived | :work_request_owner_required}
   def complete(repo, work_request_id, terminal \\ nil) when is_atom(repo) and is_binary(work_request_id) do
-    repo.transaction(fn ->
+    WorktreeCleanupQueue.write_with_cleanup(repo, {:work_request_id, work_request_id}, fn ->
       with {:ok, %WorkRequest{} = work_request} <- Repository.get(repo, work_request_id),
            :ok <- Phase.require_writable(work_request),
            :ok <- authorize_completion(repo, work_request_id, terminal),
            {:ok, work_packages} <- Repository.list_work_packages(repo, work_request_id),
            :ok <- end_open_packages(repo, work_request.id, work_packages, terminal),
-           :ok <- clear_completed_attention(repo, work_request.id, Enum.filter(work_packages, &Lifecycle.ended?/1)),
-           {:ok, updated} <- mark_operator_completed(repo, work_request) do
-        updated
-      else
-        {:error, reason} -> repo.rollback(reason)
+           :ok <- clear_completed_attention(repo, work_request.id, Enum.filter(work_packages, &Lifecycle.ended?/1)) do
+        mark_operator_completed(repo, work_request)
       end
     end)
   rescue

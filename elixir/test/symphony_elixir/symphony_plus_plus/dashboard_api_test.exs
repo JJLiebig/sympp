@@ -174,6 +174,27 @@ defmodule SymphonyElixir.SymphonyPlusPlus.DashboardApiTest do
     assert [%OperatorAudit{target_id: ^request_id, tool_metadata: %{"name" => "operator_release_work_request"}}] = repo.all(OperatorAudit)
   end
 
+  test "audited lifecycle changes wait before opening a ledger snapshot", %{repo: repo} do
+    id = operator_request_id()
+    MCPHarness.observe_lock_requests()
+
+    for action <- ~w(complete archive restore delete) do
+      path = "/api/v1/sympp/operator/work-requests/#{id}/#{action}"
+
+      change =
+        Repository.with_writer(repo, fn ->
+          task = Task.async(fn -> post(local_operator_conn(), path, %{}) end)
+          MCPHarness.assert_lock_requested(task)
+          task
+        end)
+
+      assert %{"ok" => true} = json_response(Task.await(change), 200)
+    end
+
+    assert is_nil(repo.get(WorkRequest, id))
+    assert length(repo.all(OperatorAudit)) == 4
+  end
+
   test "SQLite contention in post-save retention does not refuse a committed settings update", %{repo: repo} do
     ended_at = ~U[2020-01-01 00:00:00.000000Z]
     card = repo.insert!(%Card{id: "expired-card", terminal_key: "other-core/t1", state: "dismissed", ended_at: ended_at, observed_at: ended_at})

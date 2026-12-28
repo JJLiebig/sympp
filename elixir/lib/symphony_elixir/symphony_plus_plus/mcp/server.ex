@@ -468,6 +468,9 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.Server do
       {:error, :work_request_owner_required} ->
         completion_owner_error(tool)
 
+      {:error, :database_busy} ->
+        ErrorDetails.ledger_busy(tool)
+
       {:error, _reason} ->
         service_error(tool)
     end
@@ -628,7 +631,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.Server do
 
   defp complete_work_request(repo, id, %Terminal{role: "chief"} = terminal, {:ok, action}) when action in ["archive", "delete"] do
     result =
-      repo.transact(fn ->
+      WorktreeCleanupQueue.write_with_cleanup(repo, {:work_request_id, id}, fn ->
         with :ok <- complete_before_followup(repo, id, terminal),
              {:ok, phase} <- complete_then(repo, id, action),
              {:ok, _audit} <- OperatorAudit.append_completion(repo, id, terminal, action) do
