@@ -1,0 +1,143 @@
+namespace sympp.delivery
+
+priv fn package_row(ctx: sympp.Context, pid: str) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    let row = ctx.db.one("SELECT * FROM sympp_work_packages WHERE id=?",[sympp.s(pid)])?
+    if row.is_null() { fail sympp.err("not_found") }
+    row
+}
+
+priv fn events(ctx: sympp.Context, pid: str) -> Vec<std.json.Value> needs { sympp.Runtime } fails { sympp.Error } {
+    sympp.board.events(ctx.db.rows("SELECT * FROM sympp_progress_events WHERE work_package_id=? ORDER BY sequence",[sympp.s(pid)])?)
+}
+
+priv fn in_flight(pkg: std.json.Value) -> bool {
+    let status = sympp.text(pkg,"status")
+    status == "ready" || status == "dispatched"
+}
+
+pub fn repository_has_ci(ctx: sympp.Context, repository: str) -> bool needs { sympp.Runtime } fails { sympp.Error } {
+    !ctx.db.one("SELECT repository FROM sympp_repositories_with_ci WHERE repository=?",[sympp.s(std.text.lower(repository))])?.is_null()
+}
+
+pub fn mark_repository_has_ci(ctx: sympp.Context, repository: str) needs { sympp.Runtime } fails { sympp.Error } {
+    let _ = ctx.db.exec("INSERT OR IGNORE INTO sympp_repositories_with_ci(repository) VALUES(?)",[sympp.s(std.text.lower(repository))])?
+}
+
+pub fn note_repository_ci(ctx: sympp.Context, payload: std.json.Value) needs { sympp.Runtime } fails { sympp.Error } {
+    let status = sympp.text(sympp.get(payload,"check_summary"),"status")
+    let repo = sympp.text(payload,"repository")
+    if !repo.is_empty() && (status == "passing" || status == "failing" || status == "pending") {
+        mark_repository_has_ci(ctx,repo)?
+    }
+}
+
+pub fn candidate_head(ctx: sympp.Context, pkg: std.json.Value) -> str needs { sympp.Runtime } fails { sympp.Error } {
+    if sympp.text(pkg,"status") != "ready" { return "" }
+    let result = try sympp.gh.current_attachment(events(ctx,sympp.text(pkg,"id"))?)
+    match result {
+        .Ok(attachment) => sympp.text(attachment,"head_sha"),
+        .Err(error) => {
+            if error.code != "missing_attached_pr" { fail error }
+            ""
+        },
+    }
+}
+
+priv fn append_event(ctx: sympp.Context, pid: str, payload: std.json.Value, status: str, watcher: bool) needs { sympp.Runtime } fails { sympp.Error } {
+    let fingerprint = sympp.domain.sha256(payload.encode())
+    let summary = if watcher { "Observer recorded provider PR evidence" } else { "Orchestrator accepted provider PR evidence" }
+    let key = "orchestrator_pr_sync:$status:$fingerprint"
+    let _ = audit(ctx,pid,summary,status,key,payload,watcher)?
+}
+
+pub fn record_pr(ctx: sympp.Context, pkg: std.json.Value, payload: std.json.Value, review: std.json.Value) needs { sympp.Runtime } fails { sympp.Error } {
+    let pid = sympp.text(pkg,"id")
+    let watcher = review == .Str("sweep")
+    let branch = pick(payload,["branch","head_sha","observed_at"])
+    sympp.put(mut branch,"type",.Str("branch"))
+    sympp.put(mut branch,"source_tool",.Str("attach_branch"))
+    append_event(ctx,pid,branch,"branch_attached",watcher)?
+    let snapshot = payload.clone()
+    sympp.put(mut snapshot,"source_tool",.Str("attach_pr"))
+    append_event(ctx,pid,snapshot,"pr_attached",watcher)?
+    sympp.put(mut snapshot,"source_tool",.Str("sync_pr"))
+    append_event(ctx,pid,snapshot,"pr_synced",watcher)?
+    let _ = sympp.gh.upsert_artifact(ctx,pid,payload)?
+    let previous = sympp.parse(sympp.text(pkg,"ci_override"))
+    if previous.is_object() && sympp.text(previous,"head") != sympp.text(payload,"head_sha") {
+        let _ = ctx.db.exec("UPDATE sympp_work_packages SET ci_override=NULL,updated_at=? WHERE id=?",[sympp.s(sympp.now()),sympp.s(pid)])?
+    }
+    sympp.observer.record_observation(ctx,pid,review)?
+    note_repository_ci(ctx,payload)?
+}
+
+priv fn outcome(kind: str, reasons: Vec<std.json.Value>) -> std.json.Value {
+    sympp.obj([("decision",sympp.s(kind)),("reasons",sympp.arr(reasons.clone()))])
+}
+
+priv fn reasons(facts: std.json.Value, dependencies: bool, override_ci: bool, assume_known: bool) -> Vec<std.json.Value> {
+    let ci = sympp.text(facts,"ci_status")
+    let review = sympp.text(facts,"review")
+    let no_ci = sympp.get(facts,"no_ci") == .Bool(true)
+    let accepted = ci == "passing" || (ci == "pending" && override_ci) || (ci == "unknown" && (no_ci || override_ci || assume_known))
+    let result = Vec.new<std.json.Value>()
+    if sympp.text(facts,"pr_state") != "open" { result.push(.Str("pr_not_open")) }
+    if sympp.get(facts,"pr_draft") == .Bool(true) { result.push(.Str("pr_draft")) }
+    if !accepted { result.push(.Str("ci_not_green")) }
+    if review != "done" && review != "none" && !(assume_known && review=="unknown") { result.push(.Str("review_not_done")) }
+    if !dependencies { result.push(.Str("dependency_not_delivered")) }
+    if !sympp.items(sympp.get(facts,"stacked_on")).is_empty() { result.push(.Str("stacked_on_unmerged_work")) }
+    if sympp.get(facts,"base_matches") == .Bool(false) { result.push(.Str("pr_base_mismatch")) }
+    result
+}
+
+// Unknown facts can preserve existing readiness only on the qualified head.
+// A changed head must prove CI even on a manual read of a no-CI repository.
+priv fn decision(pkg: std.json.Value, facts: std.json.Value, previous: str, dependencies: bool, gates: Vec<std.json.Value>) -> std.json.Value {
+    let head = sympp.text(facts,"head_sha")
+    let moved = !previous.is_empty() && previous != head
+    let override_ci = !head.is_empty() && sympp.text(sympp.parse(sympp.text(pkg,"ci_override")),"head") == head
+    let status = sympp.text(pkg,"status")
+    let failures = reasons(facts,dependencies,override_ci,false)
+    if sympp.text(facts,"ci_status") == "unknown" && !override_ci && (sympp.get(facts,"no_ci") != .Bool(true) || (moved && status=="ready")) {
+        failures.push(.Str("ci_unknown"))
+    }
+    if sympp.text(facts,"review") == "unknown" { failures.push(.Str("review_unknown")) }
+    if sympp.text(facts,"stacked_on") == "unknown" { failures.push(.Str("stacking_unknown")) }
+    if status == "ready" {
+        let definite = if moved { failures.clone() } else { reasons(facts,dependencies,override_ci,true) }
+        if !definite.is_empty() { return outcome("unqualify",definite) }
+    }
+    for gate in gates {
+        let name = sympp.get(gate,"gate")
+        if !failures.contains(name) { failures.push(move name) }
+    }
+    outcome(if status=="dispatched" && failures.is_empty() { "qualify" } else { "hold" },failures)
+}
+
+pub fn decide(ctx: sympp.Context, pkg: std.json.Value, facts: std.json.Value, previous: str) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    let pid = sympp.text(pkg,"id")
+    let graph = sympp.signals.graph(ctx,sympp.text(pkg,"work_request_id"))?
+    let ready = try sympp.planning.require_ready(graph,pid)
+    let gates = sympp.board.readiness_failures(pkg,events(ctx,pid)?)
+    decision(pkg,facts,previous,ready.is_ok(),gates)
+}
+
+priv fn transition(ctx: sympp.Context, pkg: std.json.Value, next: str) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    let _ = sympp.requests.writable(ctx,sympp.text(pkg,"work_request_id"))?
+    let now = sympp.s(sympp.now())
+    let changes = ctx.db.exec("UPDATE sympp_work_packages SET status=?, updated_at=?, dispatched_at=CASE WHEN ?='dispatched' THEN COALESCE(dispatched_at,?) ELSE dispatched_at END WHERE id=? AND status=?",[sympp.s(next),now.clone(),sympp.s(next),move now,sympp.get(pkg,"id"),sympp.get(pkg,"status")])?
+    if changes != 1 { fail sympp.err("stale_status") }
+    package_row(ctx,sympp.text(pkg,"id"))?
+}
+
+pub fn apply_decision(ctx: sympp.Context, pkg: std.json.Value, result: std.json.Value, head: str) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    let kind = sympp.text(result,"decision")
+    if kind == "hold" { return pkg.clone() }
+    if kind == "qualify" && sympp.text(pkg,"status") == "dispatched" { return transition(ctx,pkg,"ready")? }
+    if kind != "unqualify" || sympp.text(pkg,"status") != "ready" { fail sympp.err("invalid_status") }
+    let updated = transition(ctx,pkg,"dispatched")?
+    let event = sympp.obj([("type",.Str("lifecycle")),("event",.Str("unqualify")),("reasons",sympp.get(result,"reasons")),("head_sha",sympp.s(head))])
+    append_event(ctx,sympp.text(pkg,"id"),event,"unqualified",ctx.terminal.is_null())?
+    updated
+}
