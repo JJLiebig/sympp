@@ -58,3 +58,39 @@ for (const response of [
     }
   });
 }
+
+test("a single missing query count fails the budget and stays distinct from a measured zero", async () => {
+  const output = await fs.mkdtemp(path.join(os.tmpdir(), "factory-perf-queries-"));
+  let omitted = false;
+  const server = http.createServer((request, reply) => {
+    let body = "";
+    request.on("data", chunk => { body += chunk; });
+    request.on("end", () => {
+      const operation = request.url === "/mcp" ? JSON.parse(body).params?.name : "board";
+      if (operation === "list_work_requests" && !omitted) omitted = true;
+      else reply.setHeader("x-perf-queries", operation === "board" ? "invalid" : "0");
+      reply.end(operation === "board" ? '{"work_request_details":[]}' : '{"jsonrpc":"2.0","result":{}}');
+    });
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  try {
+    const child = spawn(process.execPath, [fileURLToPath(new URL("./factory.mjs", import.meta.url))], {
+      env: { ...process.env, PERF_PORT: String(server.address().port), PERF_OUTPUT: output,
+        PERF_BUDGETS: fileURLToPath(new URL("./budgets.json", import.meta.url)) },
+      stdio: ["ignore", "ignore", "pipe"],
+    });
+    let error = "";
+    child.stderr.on("data", chunk => { error += chunk; });
+    const [code] = await once(child, "close");
+    assert.equal(code, 1);
+    assert.match(error, /Missing query count for list_work_requests\/1/);
+    const rows = JSON.parse(await fs.readFile(path.join(output, "summary.json"), "utf8"));
+    assert.equal(rows.find(row => row.operation === "list_work_requests" && row.concurrency === 1).queries, null);
+    assert.equal(rows.find(row => row.operation === "list_work_requests" && row.concurrency === 10).queries, 0);
+    assert.equal(rows.find(row => row.operation === "board").queries, null);
+  } finally {
+    await new Promise(resolve => server.close(resolve));
+    await fs.rm(output, { recursive: true, force: true });
+  }
+});

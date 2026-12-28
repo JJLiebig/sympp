@@ -9,8 +9,9 @@ let dispatch = 0;
 // the fixture WorkRequest. The fake core is one the factory cannot see.
 const herdr = { core_id: "factory-perf-core", core_name: "factory-perf", terminal_id: "t-perf", labels: {} };
 function measurement(response, text, start) {
-  const queries = response.headers.get("x-perf-queries");
-  return { ms: performance.now() - start, bytes: Buffer.byteLength(text), queries: queries === null ? null : Number(queries) };
+  const count = response.headers.get("x-perf-queries");
+  const queries = /^\d+$/.test(count ?? "") && Number.isSafeInteger(Number(count)) ? Number(count) : null;
+  return { ms: performance.now() - start, bytes: Buffer.byteLength(text), queries };
 }
 function client(concurrency) {
   let session;
@@ -75,7 +76,8 @@ const summary = [];
 for (const concurrency of [1, 10]) for (const operation of [...new Set(raw.map(x => x.operation))]) {
   const rows = raw.filter(x => x.concurrency === concurrency && x.operation === operation);
   const sorted = rows.map(x => x.ms).sort((a, b) => a - b);
-  summary.push({ operation, concurrency, samples: rows.length, p50: sorted[Math.ceil(sorted.length * .5) - 1], p95: sorted[Math.ceil(sorted.length * .95) - 1], queries: Math.max(...rows.map(x => x.queries)), bytes: Math.max(...rows.map(x => x.bytes)) });
+  const queries = rows.every(x => x.queries !== null) ? Math.max(...rows.map(x => x.queries)) : null;
+  summary.push({ operation, concurrency, samples: rows.length, p50: sorted[Math.ceil(sorted.length * .5) - 1], p95: sorted[Math.ceil(sorted.length * .95) - 1], queries, bytes: Math.max(...rows.map(x => x.bytes)) });
 }
 fs.writeFileSync(`${process.env.PERF_OUTPUT}/summary.json`, JSON.stringify(summary, null, 2));
 // Budgets come from repeated Linux measurements; raw receipts always survive failures.
@@ -84,6 +86,7 @@ if (process.env.PERF_BUDGETS) {
   for (const row of summary) {
     const limit = budgets.find(x => x.operation === row.operation && x.concurrency === row.concurrency);
     if (!limit) throw Error(`Missing budget for ${row.operation}/${row.concurrency}`);
+    if (row.queries === null) throw Error(`Missing query count for ${row.operation}/${row.concurrency}`);
     for (const field of ["p95", "queries", "bytes"]) if (row[field] > limit[field]) throw Error(`${row.operation}/${row.concurrency} exceeds ${field} budget: ${row[field]} > ${limit[field]}`);
   }
 }
