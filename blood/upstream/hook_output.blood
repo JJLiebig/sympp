@@ -11,20 +11,22 @@ pub fn scrub_hook(output: str, api_key: Option<str>) -> str needs { std.sys.Env 
     }
     known.sort_by { a, b => b.len().cmp(a.len()) }
     let out = output.clone()
-    for value in known { if !is_marker(value) { out = without_value(out, value) } }
-    out = without_named(scrub(without_logins(without_key_blocks(out))))
-    for value in known { if is_marker(value) { out = without_value(out, value) } }
+    for value in known { if goes_first(value) { out = without_value(out, value) } }
+    out = without_marked(out)
+    for value in known { out = without_value(out, value) }
     out
 }
 
-/// Whether a held value may be the name or scheme that gives another credential away, as in
-/// TOKEN_TYPE=Bearer. Those go after the credentials they mark. The others go first, because naming
-/// rules could take a part of them and leave the rest.
-priv fn is_marker(value: str) -> bool {
-    let lower = std.text.ascii_lower_str(value)
-    if [":", " bearer", " basic"].any({ x => lower.ends_with(x) }) { return true }
-    for i in 0..value.len() { if !in_name(value.byte(i)) { return false } }
-    scrub(value) == value
+/// `s` without the credentials that their surroundings or their shape give away.
+priv fn without_marked(s: str) -> str { without_named(scrub(without_logins(without_key_blocks(s)))) }
+
+/// Held values go last, because one may hold the scheme, header or address that gives another credential
+/// away, as in TOKEN_TYPE=Bearer. Only one that would lose a part before, and leave the rest, goes first.
+priv fn goes_first(value: str) -> bool {
+    if value.contains("\n") || value.starts_with("{") || value.starts_with("[") { return true }
+    if value.contains("://") || without_marked(value) == value { return false }
+    // A header such as "Authorization: token" would take what follows it.
+    without_marked("$value next-word").contains("next-word")
 }
 
 /// A short value such as "true" also occurs inside ordinary words, so it must stand alone.
@@ -164,7 +166,7 @@ priv fn block_end(s: str, from: u64, start: u64, end: u64) -> u64 {
     while mark > from && is_gap(s.byte(mark)) { mark -= 1 }
     let field = s.byte(mark) == 58 || s.byte(mark) == 62
     let opens = ["{", "[", "("].any({ x => head.ends_with(x) })
-    if !opens && !(field && (head.is_empty() || head.starts_with("|") || head.starts_with(">"))) { return end }
+    if !opens && !(field && (head.is_empty() || head.starts_with("#") || head.starts_with("|") || head.starts_with(">"))) { return end }
     let line = from
     while line > 0 && s.byte(line - 1) != 10 { line -= 1 }
     let depth = gap_end(s, line, false) - line
@@ -176,7 +178,10 @@ priv fn block_end(s: str, from: u64, start: u64, end: u64) -> u64 {
         let text = gap_end(s, row, false)
         if text >= i || s.byte(text) == 13 { continue }
         let item = text - row == depth && is_item(s, text) && !is_item(s, line + depth)
-        if text - row <= depth && !item { break }
+        if text - row <= depth && !item {
+            if s.byte(text) == 35 { continue }
+            break
+        }
         over = i
     }
     over
@@ -217,7 +222,7 @@ priv fn names_credential(name: str) -> bool {
     let lower = std.text.ascii_lower_str(name)
     let k = lower.replace("-", "_")
     let words = ["token", "secret", "passw", "passphrase", "api_key", "apikey", "access_key", "accesskey", "private_key", "privatekey", "credential", "authorization", "cookie"]
-    words.any({ w => k.contains(w) }) || lower.ends_with("_pass") || lower.contains("_pass.") || lower.contains("_pass-")
+    words.any({ w => k.contains(w) }) || k.ends_with("_pass") || lower.contains("_pass.") || lower.contains("_pass-")
 }
 
 priv fn in_word(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == 95 }
