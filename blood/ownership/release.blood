@@ -11,6 +11,16 @@ priv fn audit_release(ctx: sympp.Context, id: str) needs { sympp.Runtime } fails
 priv fn release_as(ctx: sympp.Context, id: str, chief: bool) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
     ctx.db.script("BEGIN IMMEDIATE")?
     errdefer sympp.rollback(ctx.db)
+    let released = release_locked(ctx,id,chief)?
+    ctx.db.script("COMMIT")?
+    released
+}
+
+pub fn release_in_transaction(ctx: sympp.Context, id: str) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    release_locked(ctx,id,false)?
+}
+
+priv fn release_locked(ctx: sympp.Context, id: str, chief: bool) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
     if ctx.db.one("SELECT id FROM sympp_work_requests WHERE id=?", [sympp.s(id)])?.is_null() {
         fail sympp.err("not_found")
     }
@@ -22,9 +32,7 @@ priv fn release_as(ctx: sympp.Context, id: str, chief: bool) -> std.json.Value n
     }
     if chief { audit_release(ctx,id)? }
     finish(ctx,row,if chief { "chief_ownership_released" } else { "released_by_operator" })?
-    let released = ctx.db.one("SELECT * FROM sympp_worked_on WHERE id=?", [sympp.get(row,"id")])?
-    ctx.db.script("COMMIT")?
-    released
+    ctx.db.one("SELECT * FROM sympp_worked_on WHERE id=?", [sympp.get(row,"id")])?
 }
 
 pub fn release(ctx: sympp.Context, id: str) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
