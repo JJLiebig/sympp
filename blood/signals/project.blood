@@ -32,6 +32,8 @@ priv struct View {
     metadata: Map<str, std.json.Value>
     observations: Map<str, std.json.Value>
     workers: Map<str, std.json.Value>
+    /// What each repository's factory checkout shows, keyed by repository.
+    repos: std.json.Value
     hidden: Set<str>
     graphs: Map<str, std.json.Value>
     incoming: Map<str, Vec<std.json.Value>>
@@ -168,7 +170,7 @@ priv fn given_metadata(context: std.json.Value) -> std.json.Value {
 priv fn load_view(ctx: sympp.Context, packages: Vec<std.json.Value>, deliveries: Map<str, std.json.Value>, graphs: Map<str, std.json.Value>, opts: Options) -> View needs { sympp.Runtime } fails { sympp.Error } {
     let view = View {
         packages: Map.new(), deliveries: deliveries.clone(), events: Map.new(), activity: Map.new(), metadata: Map.new(),
-        observations: Map.new(), workers: Map.new(), hidden: Set.new(), graphs: graphs.clone(), incoming: Map.new(), unmet: Map.new(),
+        observations: Map.new(), workers: Map.new(), repos: .Null, hidden: Set.new(), graphs: graphs.clone(), incoming: Map.new(), unmet: Map.new(),
         now_ns: std.time.wall_ns()
     }
     for request in graphs.keys() {
@@ -214,6 +216,7 @@ priv fn load_view(ctx: sympp.Context, packages: Vec<std.json.Value>, deliveries:
         view.observations.insert(sympp.text(row, "work_package_id"), row.clone())
     }
     if opts.live_signals { load_workers(ctx, mut view, ids)? }
+    if opts.live_signals && !opts.operational { view.repos = sympp.worktree.repo_signals(repos_of(view, packages, opts.row_ids))? }
     view
 }
 
@@ -230,6 +233,18 @@ priv fn load_activity(ctx: sympp.Context, mut view: View, ids: Vec<str>) needs {
         let context = sympp.get(loaded, id)
         if context.is_object() { view.activity.insert(id.clone(), context) }
     }
+}
+
+/// The repositories of the packages that get rows, each once.
+priv fn repos_of(view: View, packages: Vec<std.json.Value>, rows: Option<Vec<str>>) -> Vec<str> {
+    let out: Vec<str> = []
+    for package in packages {
+        let id = sympp.text(package, "id")
+        let wanted = if rows is .Some(ids) { ids.contains(id) } else { true }
+        let repo = sympp.text(package, "repo")
+        if wanted && view.packages.contains(id) && !out.contains(repo) { out.push(repo) }
+    }
+    out
 }
 
 /// The live worker of each package, or else the one that started last.
@@ -390,7 +405,8 @@ priv fn summarize(view: View, id: str, delivery: std.json.Value, opts: Options) 
     if full {
         for key in ["title", "kind", "repo", "base_branch", "branch_pattern", "status"] { sympp.put(mut out, key, sympp.get(package, key)) }
         sympp.put(mut out, "branch", branch_summary(sympp.get(metadata, "branch")))
-        sympp.put(mut out, "repo_signal", if opts.live_signals { sympp.worktree.repo_signal(sympp.text(package, "repo"))? } else { sympp.obj([]) })
+        let repo = sympp.get(view.repos, sympp.text(package, "repo"))
+        sympp.put(mut out, "repo_signal", if repo.is_object() { repo } else { sympp.obj([]) })
         sympp.put(mut out, "ci_override", ci_override(package))
     }
     out
