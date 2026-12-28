@@ -1,0 +1,208 @@
+namespace sympp.observer
+
+priv fn has(v: std.json.Value, key: str) -> bool {
+    v.get_view(key).is_some()
+}
+
+priv fn trimmed(v: std.json.Value) -> std.json.Value {
+    let t = sympp.domain.trim(v.as_str() ?? "")
+    if t.is_empty() { return .Null }
+    let i: u64 = 0
+    let chars: u64 = 0
+    while i < t.len() && chars < 240 {
+        i += 1
+        if t.is_char_boundary(i) { chars += 1 }
+    }
+    .Str(t[0..i].clone())
+}
+
+priv fn review_fields(source: std.json.Value, keys: Vec<str>, only_text: bool) -> std.json.Value {
+    let out = sympp.obj([])
+    for k in keys {
+        if has(source, k) {
+            let v = sympp.get(source, k)
+            sympp.put(mut out, k, if v.is_str() || only_text { trimmed(v) } else { v.clone() })
+        }
+    }
+    out
+}
+
+priv fn history(source: std.json.Value, keys: Vec<str>) -> std.json.Value {
+    let rows = sympp.items(source).filter { v => v.is_object() }
+    let start = if rows.len() > 20 { rows.len() - 20 } else { 0 }
+    let out: Vec<std.json.Value> = []
+    for i in start..rows.len() { out.push(review_fields(rows[i], keys, false)) }
+    sympp.arr(out)
+}
+
+priv fn counts(source: std.json.Value) -> std.json.Value {
+    let out = sympp.obj([])
+    for k in ["open", "replied", "not_addressed", "deadlock", "addressed", "withdrawn", "decided_reject"] {
+        let v = sympp.get(source, k)
+        if v.as_u64().is_some() { sympp.put(mut out, k, move v) }
+    }
+    out
+}
+
+priv fn observed_status(payload: std.json.Value) -> str {
+    let done = sympp.get(payload, "done") == .Bool(true)
+    let status = sympp.text(payload, "status")
+    let base = sympp.get(payload, "base_interaction")
+    if status == "head_changed_after_review" || (done && has(base, "check") && sympp.get(base, "check") != .Bool(false)) {
+        return "inspection_needed"
+    }
+    match status {
+        "stale" | "fix-pending" | "failed" | "invalidated" => "failed",
+        "awaiting_reply" | "deadlock" | "convergence_pause" | "fast_cap" => status,
+        _ => if done || status == "done" { "passed" } else { "in_progress" },
+    }
+}
+
+priv fn progress(mut out: std.json.Value, input: str) {
+    for i in 0..input.len() {
+        if input.byte(i) != '/' { continue }
+        let a = i
+        let b = i + 1
+        while a > 0 && input.byte(a - 1) >= '0' && input.byte(a - 1) <= '9' { a -= 1 }
+        while b < input.len() && input.byte(b) >= '0' && input.byte(b) <= '9' { b += 1 }
+        if a < i && b > i + 1 {
+            let x = std.num.parse_u64(input[a..i]) ?? return
+            let y = std.num.parse_u64(input[i + 1..b]) ?? return
+            sympp.put(mut out, "current", sympp.n(x))
+            sympp.put(mut out, "total", sympp.n(y))
+            return
+        }
+    }
+}
+
+priv fn normalized(payload: std.json.Value, chain: Vec<str>, at: str) -> std.json.Value {
+    let out = sympp.obj([("status", .Str(observed_status(payload))), ("done", .Bool(sympp.get(payload, "done") == .Bool(true))), ("observed_at", .Str(at.clone()))])
+    for k in ["review", "mode", "status", "accepted_head", "reviewed_head", "next_action", "current", "conformance", "started_at", "round_started_at"] {
+        let name = match k { "review" => "evidence_id", "status" => "provider_status", "current" => "step", _ => k.clone() }
+        let v = trimmed(sympp.get(payload, k))
+        if !v.is_null() { sympp.put(mut out, name, move v) }
+    }
+    let convergence = sympp.delivery.convergence(sympp.get(payload, "convergence"), chain)
+    if !convergence.is_null() { sympp.put(mut out, "convergence", move convergence) }
+    if sympp.get(payload, "rounds").as_u64() is .Some(n) { sympp.put(mut out, "round", sympp.n(n)) }
+    let steps = sympp.get(payload, "steps")
+    if steps.is_array() { sympp.put(mut out, "steps", history(steps, ["index", "name", "state"])) }
+    let rounds = sympp.get(payload, "round_history")
+    if rounds.is_array() { sympp.put(mut out, "round_history", history(rounds, ["number", "lane", "step", "status", "outcome", "findings", "started_at", "finished_at"])) }
+    for k in ["comments", "deslop_comments"] {
+        let v = sympp.get(payload, k)
+        if v.is_object() { sympp.put(mut out, k, counts(v)) }
+    }
+    let validation = sympp.get(payload, "validation")
+    if validation.is_object() { sympp.put(mut out, "validation", review_fields(validation, ["focused", "full_suite", "ci", "review_green", "note"], true)) }
+    progress(mut out, sympp.text(payload, "progress"))
+    out
+}
+
+pub fn review_state(review: std.json.Value, head: str) -> str {
+    if review == .Str("not_started") { return "pending" }
+    if !review.is_object() { return "unknown" }
+    if !head.is_empty() && sympp.get(review, "done") == .Bool(true) && sympp.text(review, "status") == "passed" && sympp.text(review, "accepted_head") == head { return "done" }
+    "pending"
+}
+
+pub fn snapshot(review: std.json.Value, previous: std.json.Value) -> std.json.Value {
+    if !previous.is_object() { return review.clone() }
+    let old = previous.clone()
+    let new = review.clone()
+    sympp.put(mut old, "observed_at", .Null)
+    sympp.put(mut new, "observed_at", .Null)
+    if old == new { previous.clone() } else { review.clone() }
+}
+
+priv fn local_script() -> str needs { std.sys.Env, std.sys.Fs } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let skill = "$home/.agents/skills/review-suite/plugins/review-suite/scripts/review.py"
+    if std.sys.Fs.exists(skill) ?? false { return skill }
+    let setting = std.sys.Env.var("CODEX_HOME") ?? ""
+    let codex = if setting.trim().is_empty() { "$home/.codex" } else { setting }
+    let root = "$codex/plugins/cache/review-suite/review-suite"
+    let entries = std.sys.Fs.list(root) ?? []
+    let scripts: Vec<str> = []
+    for entry in entries {
+        let path = "$root/${entry.name}/scripts/review.py"
+        if !entry.name.starts_with(".") && (std.sys.Fs.exists(path) ?? false) { scripts.push(move path) }
+    }
+    scripts.sort()
+    scripts.pop() ?? skill
+}
+
+priv struct Runner {
+    local: str,
+    python: str,
+    script: str,
+    hc: str,
+}
+
+priv fn runner() -> Runner needs { sympp.Runtime } {
+    let python = std.sys.which("python3", .BinaryOnly) ?? (std.sys.which("python", .BinaryOnly) ?? "")
+    Runner { python, local: sympp.ownership.machine_name() ?? "", script: local_script(), hc: sympp.ownership.command_path() ?? "" }
+}
+
+priv fn read_status(host: Runner, id: str, machine: str, timeout: u64) -> std.json.Value needs { std.sys.Process } fails { sympp.Error } {
+    let remote = !machine.is_empty() && machine != host.local
+    let result = if remote {
+        let script = "for s in \"$$HOME/.agents/skills/review-suite/plugins/review-suite/scripts/review.py\" \"$${CODEX_HOME:-$$HOME/.codex}\"/plugins/cache/review-suite/review-suite/*/scripts/review.py; do [ -f \"$$s\" ] && exec python3 \"$$s\" --id \"$$1\" --show-status --json; done; exit 127"
+        let seconds = timeout.to_f64() / 1000.0
+        sympp.process.run_limited(host.hc, ["exec","--json","--on",machine.clone(),"--timeout","$seconds","--","sh","-c",script,"sh",id.clone()], "", timeout, 256000)?
+    } else {
+        let args: Vec<str> = [host.script.clone(), "--id", id.clone(), "--show-status", "--json"]
+        sympp.process.run_limited(host.python, args, "", timeout, 256000)?
+    }
+    if result.stdout.len() > 256000 { return .Null }
+    let code = result.status
+    let payload = sympp.parse(result.stdout)
+    if remote {
+        if code != 0 || sympp.get(payload, "timed_out") != .Bool(false) { return .Null }
+        code = sympp.get(payload, "code").as_i64() ?? -1
+        let bytes = std.enc.base64_decode_vec(sympp.text(payload, "stdout"), .Standard) ?? []
+        payload = std.json.Value.parse_bytes(bytes) ?? .Null
+    }
+    if code == 2 && sympp.text(payload, "error").starts_with("unknown review cycle id") { return .Str("not_started") }
+    if code == 0 && sympp.get(payload, "review") == .Str(id.clone()) { return payload }
+    .Null
+}
+
+// A missing successor never revives its predecessor's acceptance.
+pub fn read_review(review_id: str, machine: str) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    resolve(runner(), review_id, machine)
+}
+
+pub fn read_reviews(cycles: Vec<(str,str)>) -> Vec<std.json.Value> needs { sympp.Runtime } fails { sympp.Error } {
+    if cycles.is_empty() { return [] }
+    let host = runner()
+    std.tasks.for_n_bounded(cycles.len(), 4) { index =>
+        let (id, machine) = cycles[index]
+        resolve(host, id, machine)
+    }
+}
+
+priv fn resolve(host: Runner, review_id: str, machine: str) -> std.json.Value needs { std.sys.Process, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() / 1000000 + 30000
+    let chain: Vec<str> = []
+    let id = review_id.clone()
+    let branch = ""
+    loop {
+        let now = std.sys.Clock.now() / 1000000
+        if now >= deadline || chain.contains(id) { return .Str("unknown") }
+        let payload = read_status(host, id, machine, deadline - now) ?? .Null
+        if std.sys.Clock.now() / 1000000 >= deadline { return .Str("unknown") }
+        if payload == .Str("not_started") && chain.is_empty() { return payload }
+        if !payload.is_object() || (!branch.is_empty() && sympp.text(payload, "branch") != branch) { return .Str("unknown") }
+        chain.push(id.clone())
+        if !has(payload, "superseded_by") {
+            let visited: Vec<str> = []
+            for i in 0..chain.len() { visited.push(chain[chain.len() - i - 1].clone()) }
+            let now_iso = sympp.iso()
+            return normalized(payload, visited, "${now_iso[0..19]}Z")
+        }
+        id = sympp.text(sympp.get(payload, "superseded_by"), "review")
+        branch = sympp.text(payload, "branch")
+        if id.is_empty() || branch.is_empty() { return .Str("unknown") }
+    }
+}
