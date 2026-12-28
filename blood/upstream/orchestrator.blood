@@ -380,5 +380,5 @@ pub fn snapshot(c: Core) -> Snap needs { std.sys.Clock } {
     }
     retrying.sort_by_key({ r => r.id.clone() })
     let next: Option<u64> = match c.due { .Some(at) => Option.Some(if at > now { at - now } else { 0 }), .None => Option.None }
-    Snap { running, retrying, totals: c.totals.clone(), limits: c.limits.clone(), next_ms: next, interval: c.interval }
+    Snap { running, retrying, totals: c.totals, limits: c.limits.clone(), next_ms: next, interval: c.interval }
 }
