@@ -26,3 +26,39 @@ test "parking rejects indirect cycles atomically and preserves prior fields" {
         assert blockers(resumed).is_empty()
     }
 }
+
+test "failed chief audit rolls back completion and deletion together" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sympp.db.Sqlite } {
+        let ctx = sympp.Context { db: sympp.db.open(":memory:")?, offline: true,
+            terminal: sympp.parse(r#"{"core_id":"test","terminal_id":"desk","labels":{"sympp.role":"chief"}}"#) }
+        defer ctx.db.close()
+        sympp.schema.migrate(ctx.db)?
+        let attrs = sympp.parse(r#"{"id":"wr1","repo":"a/b","base_branch":"main","title":"Audit","work_type":"docs","human_description":"Audit test","desired_dispatch_shape":"single_package"}"#)
+        let _ = create(ctx,attrs)?
+        let args = sympp.parse(r#"{"work_request_id":"wr1","then":"delete"}"#)
+        ctx.db.script("CREATE TRIGGER fail_audit BEFORE INSERT ON sympp_operator_audit_events BEGIN SELECT RAISE(ABORT,'test'); END;")?
+        assert (try call(ctx,"complete_work_request",args)).is_err()
+        assert phase(ctx,"wr1")? == "intake"
+        ctx.db.script("DROP TRIGGER fail_audit")?
+        let deleted = call(ctx,"complete_work_request",args)?
+        assert sympp.text(deleted,"phase") == "deleted"
+        assert ctx.db.one("SELECT id FROM sympp_work_requests WHERE id='wr1'",[])?.is_null()
+        let log = ctx.db.one("SELECT * FROM sympp_operator_audit_events WHERE target_work_request_id='wr1'",[])?
+        assert sympp.text(log,"actor_id") == "test/desk"
+        assert sympp.text(log,"reason") == "chief_work_request_completed"
+    }
+}
+
+test "an unavailable observation cannot repeat an impossible blocker notification" {
+    let prior = sympp.parse(r#"{"resumed_at":null,"targets":[{"kind":"pr","id":"a/b#1","state":"impossible"}]}"#)
+    let unknown = sympp.parse(r#"{"kind":"pr","id":"a/b#1","state":"unknown"}"#)
+    let next = remember([unknown],prior)
+    assert !wake(known_state(next[0]),"impossible")
+    assert wake(known_state(next[0]),"cleared")
+    let report = sympp.obj([("parking",sympp.obj([("targets",sympp.arr(next)),("resumed_at",.Null)]))])
+    let exposed = public_report(report)
+    assert !exposed.encode().contains("last_known_state")
+    let visible = blockers(exposed)
+    assert sympp.text(visible[0],"state") == "waiting"
+    assert sympp.get(visible[0],"unknown") == .Bool(true)
+}

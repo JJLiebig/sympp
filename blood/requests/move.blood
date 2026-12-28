@@ -165,7 +165,7 @@ priv fn persist_move(ctx: sympp.Context, current: std.json.Value, scope: Scope, 
         let inherits = base != old_base && sympp.get(p,"worktree_path").is_null() && !scope.links.contains(pid) &&
             sympp.domain.base_branch(own) == sympp.domain.base_branch(old_base)
         let _ = ctx.db.exec("UPDATE sympp_work_packages SET repo=?,base_branch=?,contract_revision=contract_revision+1,updated_at=? WHERE id=?",
-            [sympp.s(repo),sympp.s(if inherits { base.clone() } else { own }),sympp.s(now),sympp.s(pid)])?
+            [sympp.s(repo),if inherits { sympp.s(base) } else { sympp.s(own) },sympp.s(now),sympp.s(pid)])?
     }
     if !canonical.is_empty() { carry_links(ctx,scope,canonical,sympp.text(decision,"id"))? }
     result("moved",id,repo,base,scope.rows.len())
