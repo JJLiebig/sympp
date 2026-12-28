@@ -65,10 +65,13 @@ defmodule Mix.Tasks.Sympp.CockpitTest do
       end
 
       uri = "file:#{URI.encode(database)}.missing/../#{Path.basename(database)}?mode=rwc"
-      assert {:ok, uri_opts} = CockpitTask.parse_args_for_test(["--database", uri, "--port", "0"])
 
-      assert_raise RuntimeError, ~r/offline snapshot/, fn ->
-        CockpitTask.run_cockpit_for_test(uri_opts, fn -> flunk("unprotected HTTP server started") end)
+      for address <- [uri, uri <> "#&mode=memory"] do
+        assert {:ok, uri_opts} = CockpitTask.parse_args_for_test(["--database", address, "--port", "0"])
+
+        assert_raise RuntimeError, ~r/offline snapshot/, fn ->
+          CockpitTask.run_cockpit_for_test(uri_opts, fn -> flunk("unprotected HTTP server started") end)
+        end
       end
 
       System.put_env("SYMPP_OFFLINE_SANDBOX", "1")
