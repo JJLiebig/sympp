@@ -1,0 +1,22 @@
+namespace sympp.asks
+
+test "a structured choice determines the answer even if free text is supplied" {
+    let prompt = sympp.parse("""
+        {"tl_dr":"Scope","details":"Choose","options":[{"id":"keep","label":"Keep","answer":" Keep scope. "},{"id":"redirect","label":"Change","answer":"Change scope."}]}
+    """)
+    let params = sympp.obj([("answer", .Str("Overwrite")), ("answer_choice", .Str(" keep ")), ("answer_note", .Str(" Confirmed. "))])
+    assert (answer_text(prompt, params) ?? "") == "Keep scope. Confirmed."
+    assert (answer_text(prompt, sympp.obj([("answer", .Str("Overwrite"))])) ?? "") == ""
+    assert (answer_text(prompt, sympp.obj([("answer_choice", .Str("redirect"))])) ?? "") == "Change scope."
+    assert (answer_text(prompt, sympp.obj([("answer_choice", .Str("__custom_redirect__")), ("answer_note", .Str("Wait"))])) ?? "") == "Wait"
+}
+
+test "reject ambiguous choices before opening an ask" {
+    let entry = sympp.obj([("id", .Str("a")), ("label", .Str("A")), ("answer", .Str("Approve")), ("recommended", .Bool(true))])
+    let other = entry.clone()
+    let prompt = sympp.obj([("tl_dr", .Str("Scope")), ("details", .Str("Details")), ("options", sympp.arr([entry.clone(), other.clone()]))])
+    assert (normalize_prompt(prompt) ?? std.json.Value.Null) == std.json.Value.Null
+    sympp.put(mut other, "id", .Str("b"))
+    sympp.put(mut prompt, "options", sympp.arr([entry, other]))
+    assert (normalize_prompt(prompt) ?? std.json.Value.Null) == std.json.Value.Null
+}

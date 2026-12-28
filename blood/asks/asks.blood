@@ -1,0 +1,228 @@
+namespace sympp.asks
+
+priv fn put_present(mut result: std.json.Value, key: str, value: std.json.Value) {
+    if value is .Null { return }
+    sympp.put(mut result, key, value.clone())
+}
+
+priv fn select_fields(row: std.json.Value, keys: Vec<str>, omit_null: bool) -> std.json.Value {
+    let out = sympp.obj([])
+    for key in keys {
+        let value = sympp.get(row, key)
+        if omit_null && value is .Null { continue }
+        sympp.put(mut out, key, move value)
+    }
+    out
+}
+
+priv fn json_column(row: std.json.Value, key: str) -> std.json.Value {
+    let value = sympp.get(row, key)
+    if value is .Str(encoded) { return sympp.parse(encoded) }
+    value
+}
+
+priv fn stored_json(value: std.json.Value) -> std.json.Value {
+    if value is .Null { return .Null }
+    .Str(std.json.encode(value))
+}
+
+priv fn required(input: std.json.Value, key: str, reason: str) -> str fails { sympp.Error } {
+    let value = sympp.domain.redact_text(sympp.domain.trim(sympp.text(input, key)))
+    if value.is_empty() { fail sympp.err(reason) }
+    value
+}
+
+priv fn precondition(reason: str, state: str, action: str) -> sympp.Error {
+    sympp.detail(reason, sympp.obj([("state", sympp.s(state)), ("next_action", sympp.s(action))]))
+}
+
+priv fn ask_row(ctx: sympp.Context, id: str) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    let row = ctx.db.one("SELECT * FROM sympp_asks WHERE id=?", [sympp.s(id)])?
+    if row is .Null { fail sympp.err("not_found") }
+    row
+}
+
+pub fn public_ask(row: std.json.Value) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    let result = select_fields(row, ["id", "work_request_id", "work_package_id", "card_id", "state", "answered_by"], true)
+    put_present(mut result, "asked_by", sympp.get(row, "asked_by_address"))
+    put_present(mut result, "asked_at", sympp.board.timestamp(sympp.get(row, "inserted_at")))
+    for key in ["question", "answer"] {
+        put_present(mut result, key, redacted(row, key))
+    }
+    for key in ["resolved_at", "delivered_at"] {
+        put_present(mut result, key, sympp.board.timestamp(sympp.get(row, key)))
+    }
+    put_present(mut result, "assignment_refresh_failed", json_column(row, "assignment_refresh_failed"))
+    put_present(mut result, "decision_prompt", sympp.domain.redact_output(json_column(row, "decision_prompt")))
+    put_present(mut result, "delivery", delivery_status(row))
+    result
+}
+
+priv fn invalid_scope() -> sympp.Error {
+    sympp.detail("invalid_scope_change", sympp.obj([("next_action", .Str("Omit decision_prompt and fill every scope_change field with non-sensitive text."))]))
+}
+
+priv fn scope_prompt(question: str, proposal: std.json.Value) -> std.json.Value fails { sympp.Error } {
+    let lines: Vec<str> = []
+    for key in ["example", "evidence", "consequence", "unaffected", "recommendation"] {
+        let line = sympp.domain.trim(sympp.text(proposal, key))
+        if line.is_empty() { fail invalid_scope() }
+        lines.push(move line)
+    }
+    let change = ""
+    let gap = false
+    for c in sympp.text(proposal, "change").chars() {
+        if std.text.is_whitespace(c) {
+            gap = !change.is_empty()
+        } else {
+            if gap { change.push(" ") }
+            std.text.push_char(mut change, c)
+            gap = false
+        }
+    }
+    if change.is_empty() { fail invalid_scope() }
+    let keep = sympp.obj([("id", .Str("keep")), ("label", .Str("Keep the agreed plan")), ("answer", .Str("Keep the agreed plan"))])
+    let approve = sympp.obj([("id", .Str("approve_change")), ("label", .Str("Approve only this change")),
+        ("description", sympp.s(change)), ("answer", sympp.s(change))])
+    let prompt = sympp.obj([("tl_dr", sympp.s(question)), ("details", .Str(std.text.join(lines, "\n"))),
+        ("options", sympp.arr([keep, approve])), ("custom_redirect_label", .Str("Give a different direction"))])
+    // Neither operator client may approve material hidden by its sanitizer.
+    if sympp.board.redacted_json(prompt) != prompt || sympp.domain.redact_output(prompt) != prompt {
+        fail invalid_scope()
+    }
+    prompt
+}
+
+priv fn open_request(ctx: sympp.Context, request_id: str, package_id: std.json.Value) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    let request = sympp.requests.writable(ctx, request_id)?
+    if sympp.get(request, "operator_completed_at") is .Str(_) {
+        fail precondition("work_request_completed", "done", "The operator completed this WorkRequest; it takes no new asks.")
+    }
+    if package_id is .Null { return request }
+    let pkg = ctx.db.one("SELECT status FROM sympp_work_packages WHERE id=? AND work_request_id=?", [package_id.clone(), sympp.s(request_id)])?
+    if pkg is .Null { fail sympp.err("not_found") }
+    if sympp.text(pkg, "status") == "ended" {
+        fail precondition("work_package_ended", "ended", "The package has ended; ask on the WorkRequest without work_package_id.")
+    }
+    request
+}
+
+priv fn open_ask(ctx: sympp.Context, args: std.json.Value) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    let terminal = sympp.ownership.terminal(ctx.terminal)
+    if sympp.text(terminal, "role") != "chief" {
+        fail sympp.detail("chief_only", sympp.obj([("next_action", .Str("Only the chief asks the human owner. Send your chief one line instead."))]))
+    }
+    let question = required(args, "question", "invalid_question")?
+    let prompt = normalize_prompt(sympp.get(args, "decision_prompt"))?
+    let proposal = sympp.get(args, "scope_change")
+    let request_id = sympp.get(args, "work_request_id")
+    let package_id = sympp.get(args, "work_package_id")
+    let card_id: std.json.Value = .Null
+    let base = "NULL"
+    let action = "The operator answers on the board. The answer is typed into this terminal when it runs on the factory's machine; otherwise use read_work_request with view: ask and the ask_id. Withdraw it with resolve_ask if it stops mattering."
+    if request_id is .Null {
+        if package_id != std.json.Value.Null || proposal != std.json.Value.Null {
+            fail sympp.detail("missing_work_request_id", sympp.obj([("next_action", .Str("Supply work_request_id for a package or scope change."))]))
+        }
+        let card = sympp.cards.open_card(ctx, sympp.text(terminal, "key"))?
+        if card is .Null {
+            fail precondition("no_open_card", "no_card", "This terminal has no open card: it gets one once it works on a branch or PR as the child of a chief or orchestrator, or with the label sympp.card=1. Otherwise ask on a WorkRequest with work_request_id.")
+        }
+        card_id = sympp.get(card, "id")
+        action = "The operator answers on the board; the answer is typed into this terminal. If it doesn't arrive, read it under caller.card in sympp.health. Withdraw it with resolve_ask if it stops mattering."
+    } else {
+        let request = open_request(ctx, sympp.text(args, "work_request_id"), package_id)?
+        if proposal != std.json.Value.Null {
+            if prompt != std.json.Value.Null { fail invalid_scope() }
+            prompt = scope_prompt(question, proposal)?
+            let digest = sympp.domain.sha256(sympp.text(request, "approved_scope"))
+            base = "X'$digest'"
+        }
+    }
+    let id = sympp.id("ask")?
+    let now = sympp.s(sympp.now())
+    let _ = ctx.db.exec("""
+        INSERT INTO sympp_asks(id,work_request_id,work_package_id,card_id,question,decision_prompt,state,
+        asked_by_terminal,asked_by_address,inserted_at,updated_at,scope_base)
+        VALUES(?,?,?,?,?,?,'open',?,?,?,?,$base)
+    """, [sympp.s(id), request_id, package_id, card_id, sympp.s(question), stored_json(prompt),
+        sympp.get(terminal, "key"), sympp.get(terminal, "display_address"), now.clone(), now])?
+    sympp.obj([("ask", public_ask(ask_row(ctx, id)?)?), ("next_action", sympp.s(action))])
+}
+
+priv fn require_open(ctx: sympp.Context, row: std.json.Value) needs { sympp.Runtime } fails { sympp.Error } {
+    if sympp.get(row, "work_request_id") is .Str(id) { sympp.requests.writable(ctx, id)? }
+    let state = sympp.text(row, "state")
+    if state != "open" { fail precondition("ask_not_open", state, "Nothing to do: the ask is already $state.") }
+}
+
+priv fn authorize(ctx: sympp.Context, row: std.json.Value, terminal: std.json.Value) needs { sympp.Runtime } fails { sympp.Error } {
+    let key = sympp.text(terminal, "key")
+    if !key.is_empty() && sympp.text(row, "asked_by_terminal") == key { return }
+    let allowed = sympp.text(row, "asked_by_address")
+    if allowed.is_empty() { allowed = "the asker" }
+    if sympp.get(row, "work_request_id") is .Str(id) {
+        if sympp.text(terminal, "role") == "chief" { return }
+        let owner = sympp.ownership.owner(ctx, id)?
+        if !key.is_empty() && sympp.text(owner, "terminal_key") == key { return }
+        allowed.push(", a chief or the WorkRequest owner")
+    }
+    fail precondition("not_asker_or_owner", "open", "Ask $allowed to resolve this ask, or have the operator answer it on the board.")
+}
+
+priv fn close_ask(ctx: sympp.Context, id: str, state: str, answer: std.json.Value, by: std.json.Value, reason: std.json.Value) needs { sympp.Runtime } fails { sympp.Error } {
+    let now = sympp.s(sympp.now())
+    let _ = ctx.db.exec("""
+        UPDATE sympp_asks SET state=?,answer=?,answered_by=?,resolved_at=?,updated_at=?,undelivered_reason=?
+        WHERE id=? AND state='open'
+    """, [sympp.s(state), answer.clone(), by.clone(), now.clone(), now, reason.clone(), sympp.s(id)])?
+}
+
+priv fn resolve(ctx: sympp.Context, args: std.json.Value) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    let state = sympp.text(args, "to")
+    if state != "answered" && state != "withdrawn" { fail sympp.err("invalid_to") }
+    let terminal = sympp.ownership.terminal(ctx.terminal)
+    let id = sympp.text(args, "ask_id")
+    let row = ask_row(ctx, id)?
+    authorize(ctx, row, terminal)?
+    // A retry cannot change the committed answer or create another decision.
+    if state == "answered" && sympp.text(row, "state") == state {
+        return sympp.obj([("ask", public_ask(row)?)])
+    }
+    require_open(ctx, row)?
+    let answer: std.json.Value = .Null
+    if state == "answered" {
+        answer = .Str(required(args, "answer", "missing_answer")?)
+    } else if sympp.get(args, "answer") != std.json.Value.Null {
+        answer = .Str(required(args, "answer", "invalid_answer")?)
+    }
+    let by = sympp.get(terminal, "display_address")
+    close_ask(ctx, id, state, answer, by, .Null)?
+    let result = sympp.obj([("ask", public_ask(ask_row(ctx, id)?)?)])
+    let decision = sympp.get(args, "decision")
+    if decision is .Null { return result }
+    let .Str(request_id) = sympp.get(row, "work_request_id") else {
+        fail sympp.detail("decision_needs_work_request", sympp.obj([("next_action", .Str("Resolve a card's ask without a decision."))]))
+    }
+    let .Object { .. } = decision else { fail sympp.err("invalid_decision") }
+    let attrs = select_fields(decision, ["decision", "rationale", "scope_impact"], false)
+    sympp.put(mut attrs, "source_id", sympp.s(id))
+    sympp.put(mut attrs, "source_type", sympp.get(terminal, "role"))
+    sympp.put(mut attrs, "created_by", move by)
+    sympp.put(mut result, "decision_log_entry", public_decision(record(ctx, request_id, attrs)?)?)
+    result
+}
+
+pub fn call(ctx: sympp.Context, name: str, args: std.json.Value) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    if name == "set_blocker" { return set_blocker(ctx, args)? }
+    ctx.db.script("BEGIN IMMEDIATE")?
+    errdefer { sympp.rollback(ctx.db) }
+    let result = match name {
+        "ask" => open_ask(ctx, args)?
+        "resolve_ask" => resolve(ctx, args)?
+        "record_decision" => record_tool(ctx, args)?
+        _ => fail sympp.err("not_found")
+    }
+    ctx.db.script("COMMIT")?
+    result
+}

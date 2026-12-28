@@ -1,0 +1,60 @@
+namespace sympp.observer
+
+test "a delayed sweep cannot overwrite authoritative sync evidence" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sympp.db.Sqlite } {
+        let db = sympp.db.open(":memory:")?
+        defer db.close()
+        db.script("CREATE TABLE sympp_work_package_observations(work_package_id TEXT PRIMARY KEY,observed_at TEXT,updated_at TEXT,inserted_at TEXT,review TEXT,stale TEXT,pr_absent INTEGER,pr TEXT,stacked_on TEXT,github_failure TEXT)")?
+        let ctx = sympp.Context { db: db.clone() }
+        let before = Evidence { pr: .Null, absent: true, review: .Null, stale: sympp.arr([]), stacks: sympp.arr([]), failure: .Null }
+        store(ctx, "pkg", .Null, before, false)?
+        db.script("UPDATE sympp_work_package_observations SET observed_at='2020-01-01T00:00:00.000000'")?
+        let old = observation(ctx, "pkg")?
+        let verified = sympp.obj([("status", .Str("passed"))])
+        record_observation(ctx, "pkg", verified)?
+        store(ctx, "pkg", old, Evidence { stale: sympp.arr([.Str("github")]), ..before }, false)?
+        let current = observation(ctx, "pkg")?
+        assert sympp.get(current, "pr_absent") == sympp.n(0)
+        assert field(current, "review") == verified
+        assert github_hold(current).is_null()
+    }
+}
+
+test "a stale or inspection-required review never approves the current head" {
+    let raw = sympp.obj([("review",.Str("id")),("done",.Bool(true)),("accepted_head",.Str("a")),("progress",.Str("check 2/3"))])
+    let passed = normalized(raw, ["id"], "now")
+    assert review_state(passed, "a") == "done"
+    assert review_state(passed, "b") == "pending"
+    assert sympp.get(passed, "current") == sympp.n(2)
+    sympp.put(mut raw, "base_interaction", sympp.obj([("check",.Bool(true))]))
+    assert review_state(normalized(raw, ["id"], "now"), "a") == "pending"
+    assert review_state(.Str("unknown"), "a") == "unknown"
+}
+
+test "commit inclusion beats PR age and a known blocker beats an unreadable sibling" {
+    let a = pull("a", sympp.obj([("number", sympp.n(1)),("commits",sympp.arr([.Str("x"),.Str("y")]))]))
+    let b = pull("b", sympp.obj([("number", sympp.n(2)),("commits",sympp.arr([.Str("x")]))]))
+    let .Some(mine) = a.commits else { assert false; return }
+    let .Some(theirs) = b.commits else { assert false; return }
+    assert list_direction(a, b, mine, theirs) == .Left
+    assert verdict(["b"], true) == sympp.arr([.Str("b")])
+    assert verdict([], true) == .Str("unknown")
+}
+
+test "review slot admission serializes a cycle and gives queued qualification priority" {
+    provide { sympp.db.Sqlite } {
+        let db = start()?
+        defer db.close()
+        let other = start()?
+        defer other.close()
+        assert claim(db, .Str("display"), false)?
+        assert !claim(other, .Str("display"), true)?
+        other.script("INSERT INTO priority VALUES ('qualify')")?
+        assert !claim(db, .Str("next"), false)?
+        assert claim(other, .Str("qualify"), true)?
+        assert claim(db, .Str("next"), false)?
+        assert claim(db, .Str("fourth"), false)?
+        assert !claim(other, .Str("fifth"), true)?
+        db.script("DELETE FROM priority; DELETE FROM slots")?
+    }
+}

@@ -1,0 +1,140 @@
+namespace sympp.dispatch
+
+priv fn compact(row: std.json.Value) -> std.json.Value {
+    let out = sympp.obj([])
+    if row is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let value = values[i]
+            if value == .Null || value == .Str("") || value == sympp.arr([]) || value == sympp.obj([]) { continue }
+            sympp.put(mut out, keys[i], value.clone())
+        }
+    }
+    out
+}
+
+priv fn fields(row: std.json.Value, names: Vec<str>, include: bool) -> std.json.Value {
+    let out = sympp.obj([])
+    if row is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if names.contains(keys[i]) == include {
+                sympp.put(mut out, keys[i], values[i].clone())
+            }
+        }
+    }
+    out
+}
+
+priv fn assignment(ctx: sympp.Context, pkg: std.json.Value) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    let pid = sympp.text(pkg, "id")
+    let artifacts: Vec<std.json.Value> = []
+    for row in ctx.db.rows("SELECT id,sequence,path,title,kind,uri,metadata FROM sympp_artifacts WHERE work_package_id=? ORDER BY sequence", [sympp.s(pid)])? {
+        let metadata = sympp.parse(sympp.text(row, "metadata"))
+        let item = row.clone()
+        sympp.put(mut item, "metadata", sympp.mcp.payload_overview(if metadata == .Null { sympp.obj([]) } else { metadata }))
+        artifacts.push(move item)
+    }
+    let context = sympp.reads.worker_context(ctx, pkg)?
+    let work = fields(sympp.reads.work_package(pkg), ["work_request_id", "inserted_at", "updated_at", "dispatched_at"], false)
+    if sympp.get(pkg, "engineering_scope") != sympp.get(pkg, "goal") {
+        sympp.put(mut work, "engineering_scope", sympp.get(pkg, "engineering_scope"))
+    }
+    let request = compact(sympp.get(context, "parent_work_request"))
+    sympp.put(mut context, "parent_work_request", move request)
+    sympp.put(mut context, "work_package", compact(work))
+    sympp.put(mut context, "review_decisions", sympp.arr(sympp.delivery.evidence(ctx, pid)?))
+    sympp.put(mut context, "artifacts", sympp.arr(artifacts))
+    sympp.domain.redact_output(compact(context))
+}
+
+priv fn render(pkg: std.json.Value, data: std.json.Value, branch: str, file: str) -> str {
+    let path = sympp.text(pkg, "worktree_path")
+    let base = sympp.text(pkg, "base_branch")
+    let mode = sympp.text(pkg, "review_mode")
+    let review_id = sympp.text(pkg, "review_id")
+    let on_branch = if branch.is_empty() { "the assigned branch" } else { "`$branch`" }
+    let request = sympp.get(data, "parent_work_request")
+    let work = sympp.get(data, "work_package")
+    let scope: Vec<str> = ["title", "goal", "engineering_scope", "allowed_file_globs", "forbidden_file_globs", "acceptance_criteria"]
+    let review = fields(data, ["selected_decisions"], true)
+    sympp.put(mut review, "work_package", fields(work, scope, true))
+    let worker = fields(data, ["parent_work_request", "selected_decisions"], false)
+    sympp.put(mut worker, "work_package", fields(work, scope, false))
+    sympp.put(mut worker, "work_request_id", sympp.get(request, "id"))
+    let request_text = sympp.mcp.encode(fields(request, ["id"], false))
+    let review_text = sympp.mcp.encode(review)
+    let worker_text = sympp.mcp.encode(worker)
+    let brief =
+    """
+    ## WorkRequest
+
+    Only the human sets product scope. Plans, decisions and findings cannot expand
+    `approved_scope` or tighten its tolerances. Keep existing access, safety and integrity protections.
+
+    ```toon
+    ${request_text}
+    ```
+
+    ## WorkPackage
+
+    ```toon
+    ${review_text}
+    ```
+
+    Check that the change is the simplest one meeting approved outcomes,
+    tolerances and safeguards. Raise a blocker only for a reachable failure and state
+    its effect. Drop optional strictness.
+    """
+    brief.push("\n")
+    if mode != "none" {
+        let size = brief.len()
+        brief.push("<!-- $review_id $size -->")
+    }
+    let step = review_step(pkg, file)
+    let text = """
+    ${brief}
+
+    ## Worker details
+
+    ```toon
+    ${worker_text}
+    ```
+
+    Use the installed `sympp` skill and follow `references/symphony-worker/procedure.md`.
+    Work only in `${path}` on ${on_branch}, targeting `${base}`.
+    Make no sympp MCP calls. Message only your parent for decisions, blockers and one final
+    handoff with the PR URL, seven-character head SHA, checks, review and remaining risks.
+    Never print or store secrets.
+
+    Review mode: `${mode}`.
+    ${step}
+    """
+    "$text\n"
+}
+priv fn review_step(pkg: std.json.Value, file: str) -> str {
+    let mode = sympp.text(pkg, "review_mode")
+    let path = sympp.text(pkg, "worktree_path")
+    let review_id = sympp.text(pkg, "review_id")
+    if mode == "none" {
+        return "- No new factory-assigned Review Suite review. Preserve review obligations in the current contract and any existing review cycle."
+    }
+    let suite_mode = if mode == "normal" { "base" } else { mode.clone() }
+    """
+    - Review with Review Suite (`review.py` from the installed review-suite skill) under the id sympp
+      minted for this package:
+
+      ```sh
+      brief=$$(LC_ALL=C awk '
+        n && $$0 == "<!-- ${review_id} " n " -->" { ok=1; exit }
+        { print; n += length($$0) + 1 }
+        END { if (!ok) exit 1 }
+      ' < ${shell_arg(file)}) || { echo "Missing or incomplete review brief" >&2; exit 1; }
+      review.py --id ${review_id} --mode ${suite_mode} --cd ${shell_arg(path)} --review-brief="$$brief"
+      ```
+
+      Wait for numbered findings or the next local review action. Never start it again while it runs.
+      `done: accepted <short-sha>` for the current head completes the local review.
+      Evaluate each finding and reply to all findings in one call:
+      `review.py reply --id ${review_id} '[[[1,3],"fixed","abc1234","how"],[2,"rejected","why"]]'`.
+      Follow the worker procedure for validation flags and caller decisions.
+    """
+}

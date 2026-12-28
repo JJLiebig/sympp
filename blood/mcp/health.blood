@@ -1,0 +1,145 @@
+namespace sympp.mcp
+
+priv fn version(ctx: sympp.Context) -> std.json.Value {
+    let revision: std.json.Value = if ctx.revision.is_empty() { .Null } else { sympp.s(std.text.ascii_lower_str(ctx.revision)) }
+    sympp.obj([
+        ("version", sympp.s(ctx.version)), ("mode", sympp.s(ctx.mode)),
+        ("source", sympp.obj([("revision", move revision), ("mcp_contract", contract())]))
+    ])
+}
+
+priv fn sqlite_path(database: str) -> str {
+    if !database.starts_with("file:") { return database.clone() }
+    let parts = database[5..database.len()].clone().split("?")
+    let path = ""
+    std.enc.push_percent_decode_lossy(mut path, parts[0])
+    if parts.len() > 1 {
+        for field in parts[1].split("&") {
+            let pair = ""
+            std.enc.push_percent_decode_form_lossy(mut pair, field)
+            if std.text.ascii_lower_str(pair) == "mode=memory" { return ":memory:" }
+        }
+    }
+    if path.starts_with("//localhost/") { path = path[11..path.len()].clone() }
+    if path.starts_with("///") { path = path[2..path.len()].clone() }
+    path
+}
+
+priv fn identity(ctx: sympp.Context) -> std.json.Value needs { std.sys.Fs } {
+    let source = if ctx.http || ctx.explicit_database { "explicit" } else { "default" }
+    let path = sqlite_path(ctx.database)
+    if nonlocal(path) {
+        return sympp.obj([("kind", sympp.s("server")), ("source", sympp.s(source)), ("endpoint", sympp.s("[redacted]"))])
+    }
+    path = path.replace("\\", "/")
+    if path.is_empty() { path = "file:[redacted]" }
+    else if path != ":memory:" && !path.starts_with("/") { path = std.sys.Fs.resolve(path) ?? path.clone() }
+    let home = ctx.home.replace("\\", "/")
+    let display = if home.is_empty() { path.clone() } else if path == home { "$$HOME" }
+        else if path.starts_with("$home/") { "$$HOME${path[home.len()..path.len()]}" } else { path.clone() }
+    sympp.obj([
+        ("kind", sympp.s("sqlite")), ("source", sympp.s(source)), ("display_path", sympp.s(display)),
+        ("default_home", .Bool(display == "$$HOME/.agents/splusplus/symphony_plus_plus.sqlite3"))
+    ])
+}
+
+priv fn reachable(ctx: sympp.Context) -> bool needs { sympp.Runtime } {
+    let configured = sqlite_path(ctx.database)
+    if nonlocal(configured) || configured.is_empty() { return false }
+    if ctx.http {
+        return configured == ":memory:" || (std.sys.Fs.exists(configured) ?? false)
+    }
+    let row = ctx.db.one("SELECT file FROM pragma_database_list WHERE name='main'", []) ?? .Null
+    if row.is_null() { return false }
+    let path = sympp.text(row, "file")
+    if configured == ":memory:" { return path.is_empty() }
+    !path.is_empty() && path == (std.sys.Fs.resolve(configured) ?? configured.clone())
+}
+
+priv fn owned(ctx: sympp.Context, key: str) -> Vec<std.json.Value> needs { sympp.Runtime } fails { sympp.Error } {
+    let entries: Vec<std.json.Value> = []
+    for row in sympp.ownership.owned_by(ctx, key)? {
+        let id = sympp.get(row, "subject_id")
+        let request = ctx.db.one("SELECT title FROM sympp_work_requests WHERE id=?", [id.clone()])?
+        let stamp = sympp.text(row, "started_at").replace(" ", "T")
+        let since = if stamp.ends_with("Z") { stamp.clone() } else { "${stamp}Z" }
+        entries.push(sympp.obj([
+            ("work_request_id", move id), ("title", sympp.get(request, "title")), ("since", sympp.s(since))
+        ]))
+    }
+    entries
+}
+
+priv fn caller(ctx: sympp.Context, live: bool) -> std.json.Value needs { sympp.Runtime } {
+    let terminal = sympp.ownership.terminal(ctx.terminal)
+    if terminal.is_null() {
+        return sympp.obj([("access", sympp.s("read_only")), ("reason", sympp.s("outside_herdr"))])
+    }
+    let result = take(terminal, ["role", "domain"])
+    let key = sympp.text(terminal, "key")
+    let assignments: Vec<std.json.Value> = if live { owned(ctx, key) ?? [] } else { [] }
+    sympp.put(mut result, "access", sympp.s("write"))
+    sympp.put(mut result, "terminal", sympp.get(terminal, "display_address"))
+    sympp.put(mut result, "owns", sympp.arr(move assignments))
+    if live {
+        let card = sympp.cards.for_terminal(ctx, key) ?? .Null
+        if card.is_object() { sympp.put(mut result, "card", move card) }
+    }
+    result
+}
+
+priv fn health(ctx: sympp.Context) -> std.json.Value needs { sympp.Runtime } {
+    let live = reachable(ctx)
+    let result = version(ctx)
+    let ledger = sympp.obj([("identity", identity(ctx)), ("reachable", .Bool(live))])
+    if !live { sympp.put(mut ledger, "error", sympp.s("ledger_unavailable")) }
+    sympp.put(mut result, "status", sympp.s(if live { "ok" } else { "degraded" }))
+    sympp.put(mut result, "ledger", move ledger)
+    sympp.put(mut result, "factory_owned_worktrees", .Bool(std.sys.Env.var("SYMPP_REPOS_ROOT").is_some()))
+    sympp.put(mut result, "caller", caller(ctx, live))
+    result
+}
+
+pub fn readiness(ctx: sympp.Context, dashboard_ready: bool) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    let live = reachable(ctx)
+    let source = sympp.get(version(ctx), "source")
+    sympp.put(mut source, "mcp_contract", take(contract(), ["fingerprint"]))
+    sympp.obj([
+        ("status", sympp.s(if live { "ok" } else { "degraded" })),
+        ("factory_owned_worktrees", .Bool(std.sys.Env.var("SYMPP_REPOS_ROOT").is_some())),
+        ("source", move source), ("mode", sympp.s(ctx.mode)),
+        ("ledger", sympp.obj([
+            ("identity", identity(ctx)), ("reachable", .Bool(live)),
+            ("mode", sympp.s(if ctx.http { "configured_identity" } else { "live" }))
+        ])),
+        ("dashboard", sympp.obj([("ready", .Bool(dashboard_ready))]))
+    ])
+}
+
+// LocalTrustedTools rejects credential-bearing or remote database names.
+// Never copy them into the readiness payload, including the display path.
+priv fn nonlocal(path: str) -> bool {
+    let lower = std.text.ascii_lower_str(path)
+    if lower.contains("://") && !lower.starts_with("file:") { return true }
+    let keys: Vec<str> = [
+        "password", "passwd", "pwd", "secret", "token", "api_key", "api-key", "apikey",
+        "host", "hostname", "server", "addr", "address", "datasource", "dbname"
+    ]
+    for part in lower.replace(";", " ").replace("?", " ").replace("\t", " ").replace("\n", " ").split(" ") {
+        for key in keys {
+            if part.starts_with("$key=") { return true }
+        }
+    }
+    false
+}
+
+priv fn trust_error(ctx: sympp.Context) -> str {
+    if !ctx.http { return "" }
+    if ctx.session.is_empty() { return "local_mcp_session_required" }
+    if ctx.database.trim().is_empty() { return "database_required" }
+    if sqlite_path(ctx.database) == ":memory:" {
+        return "file_backed_database_required"
+    }
+    if nonlocal(ctx.database) { return "local_database_required" }
+    ""
+}

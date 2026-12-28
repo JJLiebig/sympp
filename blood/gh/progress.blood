@@ -1,0 +1,118 @@
+namespace sympp.gh;
+
+pub fn merged(payload: std.json.Value) -> bool {
+    if truthy(field(payload, "stale")) { return false }
+    for key in ["merged", "state", "status", "conclusion"] {
+        if truthy(field(payload, key)) { return true }
+    }
+    let state = field(payload, "merge_state")
+    for key in ["merged", "state", "status", "mergeable_state"] {
+        if truthy(field(state, key)) { return true }
+    }
+    false
+}
+
+pub fn same_pr(payload: std.json.Value, pr_ref: std.json.Value) -> bool {
+    let observed = parse(payload, "") ?? .Null
+    !observed.is_null() && field(observed, "repository") == field(pr_ref, "repository") && field(observed, "number") == field(pr_ref, "number")
+}
+
+priv fn same_observation(previous: std.json.Value, payload: std.json.Value) -> bool {
+    let before = parse(previous, "") ?? .Null
+    let after = parse(payload, "") ?? .Null
+    !before.is_null() && lower(text(before, "repository")) == lower(text(after, "repository")) && field(before, "number") == field(after, "number")
+}
+
+pub fn check_status(value: str) -> str {
+    match lower(value.trim()) {
+        "success" | "succeeded" | "passed" | "passing" | "complete" | "completed" => "passing",
+        "failure" | "failed" | "failing" | "error" | "cancelled" | "timed_out" => "failing",
+        "pending" | "queued" | "running" | "in_progress" | "in progress" | "waiting" => "pending",
+        _ => "unavailable",
+    }
+}
+
+priv fn check_summary(payload: std.json.Value) -> str {
+    check_status(string(first(field(payload, "check_summary"), ["conclusion", "state", "status"])))
+}
+
+pub fn stamp_observation(payload: std.json.Value, previous: std.json.Value, recorded_at: str) -> std.json.Value {
+    let same_head = same_observation(previous, payload) && head_sha_matches(text(previous, "head_sha"), text(payload, "head_sha"))
+    let same_checks = same_head && check_summary(previous) == check_summary(payload)
+    let stamped = payload.clone()
+    for key in ["head_changed_at", "checks_changed_at"] {
+        let keep = if key == "head_changed_at" { same_head } else { same_checks }
+        let old = field(previous, key)
+        sympp.put(mut stamped, key, if keep && !old.is_null() { old } else { sympp.s(recorded_at) })
+    }
+    stamped
+}
+
+priv fn event_payload(event: std.json.Value) -> std.json.Value {
+    let value = field(event, "payload")
+    if value.is_str() { sympp.parse(string(value)) } else { value }
+}
+
+priv fn sequence(event: std.json.Value) -> u64 { field(event, "sequence").as_u64() ?? 0 }
+
+priv fn event_time(event: std.json.Value) -> i64 {
+    sympp.timestamp(text(event, "created_at"))
+}
+
+priv fn latest_first(a: std.json.Value, b: std.json.Value) -> Ordering {
+    let left = event_time(a)
+    let right = event_time(b)
+    if left != right { return if left > right { .Less } else { .Greater } }
+    if sequence(a) != sequence(b) { return if sequence(a) > sequence(b) { .Less } else { .Greater } }
+    std.text.cmp(text(b, "id"), text(a, "id"))
+}
+
+priv fn pr_state(events: Vec<std.json.Value>, include_sync: bool, skip_invalid: bool, manual: bool) -> std.json.Value fails { sympp.Error } {
+    let rows = events.clone()
+    rows.sort_by(latest_first)
+    let reason = "missing_attached_pr"
+    for event in rows {
+        let actor = text(event, "actor_type")
+        if manual && actor != "orchestrator" && actor != "chief" { continue }
+        let payload = event_payload(event)
+        if text(payload, "type") != "pr" { continue }
+        let source = text(payload, "source_tool")
+        if source != "attach_pr" && !(source == "sync_pr" && (include_sync || field(payload, "attachment_repair").as_bool() == .Some(true))) { continue }
+        let pr = parse(payload, "") catch {
+            sympp.Error { code, .. } => {
+                if !skip_invalid { fail sympp.err(code) }
+                if reason == "missing_attached_pr" { reason = code.clone() }
+                continue
+            },
+        }
+        let result = sympp.obj([("ref", pr), ("sequence", sympp.n(sequence(event)))])
+        if skip_invalid {
+            sympp.put(mut result, "head_sha", field(payload, "head_sha"))
+            sympp.put(mut result, "actor_id", field(event, "actor_id"))
+            sympp.put(mut result, "conflicting", .Bool(conflicting(field(payload, "merge_state"))))
+        } else {
+            sympp.put(mut result, "payload", move payload)
+        }
+        return result
+    }
+    fail sympp.err(reason)
+}
+
+pub fn current_pr_state(events: Vec<std.json.Value>, include_sync: bool) -> std.json.Value fails { sympp.Error } {
+    pr_state(events, include_sync, false, false)?
+}
+
+pub fn current_attachment(events: Vec<std.json.Value>) -> std.json.Value fails { sympp.Error } {
+    pr_state(events, false, true, false)?
+}
+
+pub fn newer_manual_snapshot(events: Vec<std.json.Value>, payload: std.json.Value) -> bool {
+    let previous = field(pr_state(events, false, false, true) ?? .Null, "payload")
+    if !same_observation(previous, payload) { return false }
+    let before = std.time.parse_rfc3339(text(previous, "observed_at")) catch { std.Malformed { .. } => return false }
+    let after = std.time.parse_rfc3339(text(payload, "observed_at")) catch { std.Malformed { .. } => return false }
+    if before != after { return before > after }
+    let old = field(previous, "observation_order").as_u64()
+    let next = field(payload, "observation_order").as_u64()
+    old.is_some() && next.is_some() && (old ?? 0) > (next ?? 0)
+}

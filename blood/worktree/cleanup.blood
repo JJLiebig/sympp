@@ -1,0 +1,136 @@
+namespace sympp.worktree;
+
+priv fn proof(recorded: str, path: str, repo: str) -> str {
+    let parts: Vec<str> = ["v1", std.path.normalize(recorded), path.clone(), repo.clone()]
+    sympp.domain.sha256(std.text.join(parts,"\0"))
+}
+
+priv fn cleanup_repo(pkg: std.json.Value, path: str) -> str needs { sympp.Runtime } fails { sympp.Error } {
+    let recorded = sympp.text(pkg,"worktree_target_repo_root")
+    if !recorded.is_empty() {
+        let repo = canonical(recorded)
+        if repo.is_empty() { fail sympp.err("path_canonicalize_failed") }
+        return repo
+    }
+    for candidate in candidates(sympp.text(pkg,"repo"),"") {
+        let repo = canonical(candidate)
+        if directory(repo) && owner_candidate(repo, pkg, path) { return repo }
+    }
+    fail sympp.err("invalid_target_repo_root")
+}
+
+pub fn enqueue_for_deletion(ctx: sympp.Context, pkg: std.json.Value) needs { sympp.Runtime } fails { sympp.Error } {
+    let recorded = sympp.text(pkg,"worktree_path")
+    if ctx.offline || recorded.is_empty() { return }
+    let root = worktree_root()?
+    let path = canonical(recorded)
+    if root.is_empty() || path.is_empty() { fail sympp.err("path_canonicalize_failed") }
+    if !inside(path, root) { return }
+    let repo = cleanup_repo(pkg, path)?
+    let now = sympp.now()
+    let _ = ctx.db.exec("INSERT INTO sympp_worktree_cleanup_queue (worktree_path,work_package_id,target_repo_root,cleanup_proof,attempts,inserted_at,updated_at) VALUES (?,?,?,?,0,?,?) ON CONFLICT(worktree_path) DO NOTHING", [
+        sympp.s(path), sympp.get(pkg,"id"), sympp.s(repo), sympp.s(proof(recorded, path, repo)), sympp.s(now), sympp.s(now)
+    ])?
+}
+
+pub fn enqueue_terminal(ctx: sympp.Context, pkg: std.json.Value) needs { sympp.Runtime } fails { sympp.Error } {
+    if sympp.text(pkg,"status") == "ended" { enqueue_for_deletion(ctx, pkg)? }
+}
+
+priv fn clear_empty(path: str) needs { std.sys.Fs } fails { sympp.Error } {
+    let entries = std.sys.Fs.list(path) catch { std.sys.IoError { .. } => fail sympp.err("invalid_worktree_path") }
+    if !entries.is_empty() {
+        if entries.len() != 1 || entries[0].name != ".git" || entries[0].kind != .File || metadata(path) {
+            fail sympp.err("invalid_worktree_path")
+        }
+        std.sys.Fs.remove("${path}/.git") catch { std.sys.IoError { .. } => fail sympp.err("invalid_worktree_path") }
+    }
+    std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => fail sympp.err("invalid_worktree_path") }
+}
+
+priv fn remove_residue(path: str) needs { sympp.Runtime } fails { sympp.Error } {
+    if canonical(path) != path { fail sympp.err("unsafe_worktree_path") }
+    std.sys.Fs.remove_tree(path) catch {
+        std.sys.IoError { path: failed, .. } => {
+            if (failed == path || inside(failed, path)) && canonical(failed) == failed {
+                let cmd = std.sys.command("chmod")
+                cmd.args = ["700","--", failed.clone()]
+                let changed: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+                if changed.is_none() { fail sympp.err("worktree_cleanup_failed") }
+            }
+            std.sys.Fs.remove_tree(path) catch { std.sys.IoError { .. } => fail sympp.err("worktree_cleanup_failed") }
+        }
+    }
+    if exists(path) { fail sympp.err("worktree_cleanup_failed") }
+}
+
+priv fn require_git(repo: str, args: Vec<str>) -> str needs { std.sys.Process } fails { sympp.Error } {
+    let result = run_git(repo, args)
+    if result.code != 0 { fail sympp.err("git_failed") }
+    result.out
+}
+
+priv fn cleanup(ctx: sympp.Context, entry: std.json.Value) needs { sympp.Runtime } fails { sympp.Error } {
+    let id = sympp.get(entry,"work_package_id")
+    let recorded = sympp.text(entry,"worktree_path")
+    let path = canonical(recorded)
+    if !inside(path, worktree_root()?) || path != recorded { fail sympp.err("unsafe_worktree_path") }
+    let pkg = ctx.db.one("SELECT * FROM sympp_work_packages WHERE id=?", [id.clone()])?
+    let attached = sympp.text(pkg,"worktree_path") == path
+    if attached {
+        let active = ctx.db.one("SELECT 1 AS active FROM sympp_agent_runs WHERE work_package_id=? AND status IN ('starting','running','retrying') AND julianday(last_seen_at)>julianday(?)-300.0/86400 LIMIT 1", [id.clone(), sympp.s(sympp.now())])?
+        if !(active is .Null) { fail sympp.err("active_runtime") }
+    }
+    let repo = if attached { cleanup_repo(pkg, path)? } else { canonical(sympp.text(entry,"target_repo_root")) }
+    let expected = proof(recorded, path, repo)
+    let prior = if attached { sympp.text(pkg,"worktree_cleanup_proof") } else { sympp.text(entry,"cleanup_proof") }
+    if exists(path) && !directory(path) { fail sympp.err("invalid_worktree_path") }
+    if directory(repo) {
+        let listed_path = listed(require_git(repo, ["worktree","list","--porcelain"])?, path)
+        if metadata(path) {
+            let _ = require_git(path, ["status","--porcelain"])?
+            if !listed_path { fail sympp.err("invalid_worktree_path") }
+            verify_worktree(path, repo)?
+            // Persist proof before the hook and removal. A retry after a partial
+            // Git removal may no longer have a .git file to establish ownership.
+            if attached && prior != expected {
+                let changed = ctx.db.exec("UPDATE sympp_work_packages SET worktree_cleanup_proof=?,worktree_target_repo_root=?,updated_at=? WHERE id=? AND worktree_path=? AND worktree_target_repo_root IS ?", [
+                    sympp.s(expected), sympp.s(repo), sympp.s(sympp.now()), id.clone(), sympp.s(path), sympp.get(pkg,"worktree_target_repo_root")
+                ])?
+                if changed != 1 { fail sympp.err("stale_dispatch") }
+            }
+            clean_cargo(path)
+            sympp.upstream.before_remove(path)
+            if canonical(path) != path { fail sympp.err("unsafe_worktree_path") }
+            let _ = require_git(repo, ["worktree","remove","--force", path.clone()])?
+            remove_residue(path)?
+        } else if directory(path) {
+            if prior == expected { remove_residue(path)? } else { clear_empty(path)? }
+        }
+        let _ = require_git(repo, ["worktree","prune"])?
+    } else if exists(path) { fail sympp.err("invalid_target_repo_root") }
+    if attached {
+        let _ = ctx.db.exec("UPDATE sympp_work_packages SET worktree_path=NULL,worktree_target_repo_root=NULL,worktree_cleanup_proof=NULL,updated_at=? WHERE id=? AND worktree_path=?", [sympp.s(sympp.now()), id, sympp.s(path)])?
+    }
+}
+
+pub fn reconcile(ctx: sympp.Context) needs { sympp.Runtime } fails { sympp.Error } {
+    if ctx.offline { return }
+    let now = sympp.now()
+    let due = ctx.db.rows("SELECT * FROM sympp_worktree_cleanup_queue WHERE next_attempt_at IS NULL OR next_attempt_at<=? ORDER BY inserted_at,worktree_path", [sympp.s(now)])?
+    for entry in due {
+        let path = sympp.get(entry,"worktree_path")
+        cleanup(ctx, entry) catch {
+            sympp.Error { code, .. } => {
+                let attempts = sympp.get(entry,"attempts").as_i64() ?? 0
+                let delay = (std.num.clamp(attempts, 0, 59) + 1) * 1000000
+                let next = sympp.datetime(sympp.timestamp(now) + delay)
+                let _ = ctx.db.exec("UPDATE sympp_worktree_cleanup_queue SET attempts=attempts+1,next_attempt_at=?,last_error=?,updated_at=? WHERE worktree_path=?", [
+                    sympp.s(next), sympp.s(":${code}"), sympp.s(now), path.clone()
+                ])?
+                continue
+            }
+        }
+        let _ = ctx.db.exec("DELETE FROM sympp_worktree_cleanup_queue WHERE worktree_path=?", [path])?
+    }
+}

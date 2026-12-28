@@ -424,7 +424,8 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorktreeLifecycle do
   end
 
   defp add_worktree(repo_root, worktree_path, base_branch, branch, false, opts) do
-    git(repo_root, ["worktree", "add", "-b", branch, worktree_path, "origin/#{base_branch}"], opts)
+    # Tracking the base would make parallel launches compete to write the shared .git/config.
+    git(repo_root, ["worktree", "add", "--no-track", "-b", branch, worktree_path, "origin/#{base_branch}"], opts)
   end
 
   defp add_worktree_or_existing_path_error(repo_root, args, opts) do

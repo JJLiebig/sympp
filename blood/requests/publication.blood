@@ -1,0 +1,95 @@
+namespace sympp.requests
+
+priv fn transition(id: str, t: std.json.Value, state: str) -> std.json.Value {
+    sympp.obj([("work_request_id",sympp.s(id)),("target",target_ref(sympp.text(t,"kind"),sympp.text(t,"id"))),("state",sympp.s(state))])
+}
+
+priv fn wake(previous: std.json.Value, current: str) -> bool {
+    (current == "cleared" || current == "impossible") && previous != sympp.s(current)
+}
+
+// A fresh provider result can reveal a new attachment cycle. Compare all
+// declarations against the same provider results before persisting any.
+pub fn publish(ctx: sympp.Context, watching: Vec<std.json.Value>, snapshots: std.json.Value) -> Vec<std.json.Value> needs { sympp.Runtime } fails { sympp.Error } {
+    let fresh = Vec.new<std.json.Value>()
+    for entry in watching {
+        let next = entry.clone()
+        let targets = evaluate(ctx,sympp.items(sympp.get(entry,"targets")),snapshots)?
+        sympp.put(mut next,"targets",sympp.arr(targets))
+        fresh.push(next)
+    }
+    let changes = Vec.new<std.json.Value>()
+    for entry in fresh {
+        let id = sympp.text(entry,"work_request_id")
+        let pid = sympp.text(entry,"work_package_id")
+        let updated = Vec.new<std.json.Value>()
+        for target in sympp.items(sympp.get(entry,"targets")) {
+            let t = target.clone()
+            if sympp.text(t,"kind") == "pr" && sympp.text(t,"state") == "waiting" &&
+                (cyclic(ctx,fresh,subject(entry),[t.clone()],false) ?? false) {
+                sympp.put(mut t,"state",sympp.s("impossible"))
+            }
+            updated.push(t)
+        }
+        if !pid.is_empty() {
+            let blocker = sympp.get(entry,"blocker")
+            let old = if sympp.get(blocker,"unknown") == .Bool(true) { "unknown" } else { sympp.text(blocker,"state") }
+            let .Some(t) = updated.get_view(0) else { continue }
+            let current = sympp.text(t,"state")
+            if old != current && (sympp.asks.observe(ctx,pid,blocker,current) ?? false) && wake(sympp.get(entry,"last_known_state"),current) {
+                changes.push(transition(id,t,current))
+            }
+        } else {
+            let parking = sympp.get(entry,"parking")
+            let previous = sympp.items(sympp.get(parking,"targets"))
+            let next = remember(updated,parking)
+            if next == previous || !(publish_report(ctx,id,parking,next) ?? false) { continue }
+            for i in 0..std.num.min(next.len(),previous.len()) {
+                let current = sympp.text(next[i],"state")
+                if wake(known_state(previous[i]),current) { changes.push(transition(id,next[i],current)) }
+            }
+        }
+    }
+    changes
+}
+
+priv fn publish_report(ctx: sympp.Context, id: str, parking: std.json.Value, targets: Vec<std.json.Value>) -> bool needs { sympp.Runtime } fails { sympp.Error } {
+    ctx.db.script("BEGIN IMMEDIATE")?
+    errdefer sympp.rollback(ctx.db)
+    let row = writable(ctx,id)?
+    let report = sympp.parse(sympp.text(row,"report"))
+    let current = sympp.get(report,"parking")
+    let unchanged = current == parking
+    if unchanged {
+        sympp.put(mut current,"targets",sympp.arr(targets.clone()))
+        sympp.put(mut report,"parking",current)
+        let _ = ctx.db.exec("UPDATE sympp_work_requests SET report=?,updated_at=? WHERE id=?",[sympp.s(report.encode()),sympp.s(sympp.now()),sympp.s(id)])?
+    }
+    ctx.db.script("COMMIT")?
+    unchanged
+}
+
+pub fn publish_dependencies(ctx: sympp.Context, baseline: bool) -> Vec<std.json.Value> needs { sympp.Runtime } fails { sympp.Error } {
+    let edges = ctx.db.rows("""
+        SELECT e.id,e.work_request_id,e.blocker_state,CASE e.kind WHEN 'blocks' THEN e.source_id ELSE e.target_id END AS prerequisite
+        FROM sympp_product_tree_dependency_edges e
+        JOIN sympp_work_packages p ON (e.kind='depends_on' AND e.source_id=p.id) OR (e.kind='blocks' AND e.target_id=p.id)
+        JOIN sympp_work_requests r ON r.id=e.work_request_id
+        WHERE p.status!='ended' AND r.archived_at IS NULL AND r.operator_completed_at IS NULL
+          AND (e.blocker_state IS NULL OR (NOT ? AND e.blocker_state!='cleared'))
+        """,[.Bool(baseline)])?
+    let states = Map.new<str,str>()
+    let changes = Vec.new<std.json.Value>()
+    for edge in edges {
+        let pid = sympp.text(edge,"prerequisite")
+        let target = target_ref("work_package",pid)
+        if !states.contains(pid) { states.insert(pid.clone(),state(ctx,target,.Null)?) }
+        let current = states.get(pid) ?? "unknown"
+        let old = sympp.get(edge,"blocker_state")
+        if current == "unknown" || old == sympp.s(current) { continue }
+        let count = ctx.db.exec("UPDATE sympp_product_tree_dependency_edges SET blocker_state=? WHERE id=? AND blocker_state IS ?",
+            [sympp.s(current),sympp.get(edge,"id"),old.clone()])?
+        if count == 1 && !old.is_null() && wake(old,current) { changes.push(transition(sympp.text(edge,"work_request_id"),target,current)) }
+    }
+    changes
+}

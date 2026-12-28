@@ -1,0 +1,197 @@
+namespace sympp.mcp
+
+priv fn fields(v: std.json.Value) -> Vec<str> {
+    let names: Vec<str> = []
+    if v is .Object { keys, .. } {
+        for i in 0..keys.len() { names.push(keys[i].clone()) }
+    }
+    names.sort()
+    names
+}
+
+priv fn number_like(s: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() && std.text.is_ascii_digit(s.byte(i)) { i += 1 }
+    if i < s.len() && s.byte(i) == 46 {
+        i += 1
+        while i < s.len() && std.text.is_ascii_digit(s.byte(i)) { i += 1 }
+    }
+    if i == 0 || (i == 1 && s.byte(0) == 46) { return false }
+    if i == s.len() { return true }
+    if std.text.ascii_lower(s.byte(i)) != 101 { return false }
+    i += 1
+    if i < s.len() && (s.byte(i) == 43 || s.byte(i) == 45) { i += 1 }
+    if i == s.len() { return false }
+    while i < s.len() {
+        if !std.text.is_ascii_digit(s.byte(i)) { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn quote(s: str) -> str {
+    let out = "\""
+    let hex = "0123456789ABCDEF"
+    for c in s.chars() {
+        match c {
+            34 => out.push("\\\"")
+            92 => out.push("\\\\")
+            10 => out.push("\\n")
+            13 => out.push("\\r")
+            9 => out.push("\\t")
+            8232 => out.push("\\u2028")
+            8233 => out.push("\\u2029")
+            _ if c < 32 => {
+                out.push("\\u00")
+                std.text.push_scalar(mut out, hex.byte(c.to_u64() / 16).to_u32())
+                std.text.push_scalar(mut out, hex.byte(c.to_u64() % 16).to_u32())
+            }
+            _ => std.text.push_scalar(mut out, c)
+        }
+    }
+    out.push("\"")
+    out
+}
+
+priv fn key_token(s: str) -> str {
+    if s.is_empty() || (!std.text.is_ascii_alpha(s.byte(0)) && s.byte(0) != 95) { return quote(s) }
+    for i in 1..s.len() {
+        let b = s.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != 46 && b != 95 { return quote(s) }
+    }
+    s.clone()
+}
+
+priv fn scalar(value: std.json.Value) -> str {
+    if value.is_number() { return decimal(value) }
+    let .Str(s) = value else { return value.encode() }
+    if s.is_empty() || s != sympp.domain.trim(s) || s.starts_with("-") || number_like(s) ||
+        s == "true" || s == "false" || s == "null" { return quote(s) }
+    for c in s.chars() {
+        if c < 32 || c == 8232 || c == 8233 || c == 44 || c == 58 || c == 91 ||
+           c == 93 || c == 123 || c == 125 || c == 34 || c == 92 { return quote(s) }
+    }
+    s.clone()
+}
+
+priv fn primitive(v: std.json.Value) -> bool {
+    !v.is_array() && !v.is_object()
+}
+
+priv fn columns(rows: Vec<std.json.Value>) -> Vec<str> {
+    if rows.is_empty() { return [] }
+    let names = fields(rows[0])
+    if names.is_empty() { return [] }
+    for row in rows {
+        if names != fields(row) { return [] }
+        for name in names {
+            if !primitive(row.get(name) ?? std.json.Value.Null) { return [] }
+        }
+    }
+    names
+}
+
+priv fn emit_list(mut lines: Vec<str>, value: std.json.Value, prefix: str, pad: str, nested: bool) {
+    let rows: Vec<std.json.Value> = []
+    let plain = true
+    if value is .List(items) {
+        for i in 0..items.len() {
+            if !primitive(items[i]) { plain = false }
+            rows.push(items[i].clone())
+        }
+    }
+    let header = "$prefix[${rows.len()}]"
+    if rows.is_empty() {
+        lines.push("$header:")
+    } else if plain {
+        let tokens: Vec<str> = []
+        for v in rows { tokens.push(scalar(v)) }
+        lines.push("$header: ${std.text.join(tokens, ",")}")
+    } else {
+        let names: Vec<str> = if nested { [] } else { columns(rows) }
+        if names.is_empty() {
+            lines.push("$header:")
+            for row in rows {
+                if row.is_object() {
+                    if row.len() == 0 { lines.push("$pad-") }
+                    emit_fields(mut lines, row, "$pad  ", true)
+                } else if row.is_array() {
+                    emit_list(mut lines, row, "$pad- ", "$pad  ", true)
+                } else {
+                    lines.push("$pad- ${scalar(row)}")
+                }
+            }
+        } else {
+            let keys: Vec<str> = []
+            for name in names { keys.push(key_token(name)) }
+            lines.push("$header{${std.text.join(keys, ",")}}:")
+            for row in rows {
+                let tokens: Vec<str> = []
+                for name in names { tokens.push(scalar(row.get(name) ?? std.json.Value.Null)) }
+                lines.push("$pad${std.text.join(tokens, ",")}")
+            }
+        }
+    }
+}
+
+priv fn emit_fields(mut lines: Vec<str>, value: std.json.Value, pad: str, item: bool) {
+    let first = item
+    for name in fields(value) {
+        let token = key_token(name)
+        let prefix = if first { "${pad[0..pad.len()-2]}- $token" } else { "$pad$token" }
+        first = false
+        let .Some(v) = value.get_view(name) else { continue }
+        if v.is_array() {
+            emit_list(mut lines, v, prefix, "$pad  ", false)
+        } else if v.is_object() {
+            lines.push("$prefix:")
+            emit_fields(mut lines, v, "$pad  ", false)
+        } else {
+            lines.push("$prefix: ${scalar(v)}")
+        }
+    }
+}
+
+pub fn toon(value: std.json.Value) -> str {
+    let lines: Vec<str> = []
+    if value.is_array() {
+        emit_list(mut lines, value, "", "  ", false)
+    } else if value.is_object() {
+        emit_fields(mut lines, value, "", false)
+    } else {
+        return scalar(value)
+    }
+    std.text.join(lines, "\n")
+}
+
+test "TOON sorts and quotes table fields and nests mixed arrays" {
+    let v = std.json.Value.parse("{\"z\":[{},[1,2],{\"k\":[3,null],\"a\":1}],\"a\":[{\"b\":false,\"a\":\".2\"},{\"a\":\"x,y\",\"b\":\"abc\"}]}") ?? .Null
+    assert toon(v) == "a[2]{a,b}:\n  \".2\",false\n  \"x,y\",abc\nz[3]:\n  -\n  - [2]: 1,2\n  - a: 1\n    k[2]: 3,null"
+}
+
+// TOON uses decimal notation from 1e-6 up to (but excluding) 1e21.
+// Keep integer JSON tokens exact, including values beyond binary64.
+priv fn decimal(v: std.json.Value) -> str {
+    let raw = v.encode()
+    if !raw.contains(".") && !raw.contains("e") && !raw.contains("E") { return raw }
+    let .Some(n) = v.as_f64() else { return raw }
+    if n == 0.0 { return "0" }
+    let canonical = std.json.encode(n).replace("e+", "e")
+    let pieces = canonical.split("e")
+    let base = pieces[0].clone()
+    if base.ends_with(".0") { base = base[0..base.len() - 2].clone() }
+    if pieces.len() == 1 { return base }
+    let exponent = std.num.parse_i64(pieces[1]) ?? 0
+    if exponent < -6 || exponent >= 21 { return "${base}e$exponent" }
+    let sign = if base.starts_with("-") { "-" } else { "" }
+    let digits = base.replace("-", "").replace(".", "")
+    if exponent < 0 { return "${sign}0.${std.text.repeat("0", (-exponent - 1).to_u64())}$digits" }
+    let point = exponent.to_u64() + 1
+    if point >= digits.len() { return "$sign$digits${std.text.repeat("0", point - digits.len())}" }
+    "$sign${digits[0..point]}.${digits[point..digits.len()]}"
+}
+
+test "TOON keeps integer precision and normalizes floating point text" {
+    let values = sympp.parse("[0.0,-0.0,1.20,1.2e-6,-1.2e-9,3e30,2e19,9007199254740993]")
+    assert toon(values) == "[8]: 0,0,1.2,0.0000012,-1.2e-9,3e30,20000000000000000000,9007199254740993"
+}

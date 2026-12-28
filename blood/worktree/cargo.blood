@@ -1,0 +1,58 @@
+namespace sympp.worktree;
+
+// Cargo clean may reach outside the worktree. Only clean a private build
+// directory, overriding a shared target with a disposable local directory.
+priv fn cargo(path: str, args: Vec<str>) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("cargo")
+    cmd.cwd = path.clone()
+    cmd.args = args.clone()
+    let result = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => return ""
+        std.sys.Nonzero { .. } => return ""
+    }
+    result.stdout
+}
+
+priv fn cargo_dirs(path: str, manifest: str, config: str) -> (str, str, str) needs { sympp.Runtime } {
+    let args: Vec<str> = ["metadata","--manifest-path", manifest.clone(),"--no-deps","--offline","--locked","--format-version","1","--quiet"]
+    if !config.is_empty() {
+        args.push("--config")
+        args.push(config.clone())
+    }
+    let meta = sympp.parse(cargo(path, args))
+    let target = canonical(sympp.text(meta,"target_directory"))
+    let build = sympp.text(meta,"build_directory")
+    (canonical(sympp.text(meta,"workspace_root")), target, if build.is_empty() { target.clone() } else { canonical(build) })
+}
+
+priv fn clean_cargo(path: str) needs { sympp.Runtime } {
+    let manifest = ""
+    let depth = std.u64.MAX
+    for name in read_git(path, ["ls-files","--","Cargo.toml","*/Cargo.toml"]).lines() {
+        let count = name.split("/").len()
+        if !name.is_empty() && count < depth {
+            depth = count
+            manifest = std.path.join(path, name)
+        }
+    }
+    if manifest.is_empty() { return }
+    let (workspace, target, build) = cargo_dirs(path, manifest,"")
+    if workspace != path && !inside(workspace, path) { return }
+    if target.is_empty() || build.is_empty() || build == path { return }
+    if !inside(build, path) {
+        let config = r#"build.build-dir="{cargo-cache-home}/build/{workspace-path-hash}""#
+        let args: Vec<str> = ["metadata","--manifest-path", manifest.clone(),"--no-deps","--offline","--locked","--format-version","1","--quiet","--config", config]
+        let expected = sympp.text(sympp.parse(cargo(path, args)),"build_directory")
+        if expected != build || canonical(expected) != build { return }
+    }
+    let args: Vec<str> = ["clean","--manifest-path", manifest,"--offline","--locked","--quiet"]
+    if !inside(target, path) {
+        let local = "${path}/.sympp-cargo-clean-target"
+        if !inside(canonical(local), path) { return }
+        let (_, _, overridden) = cargo_dirs(path, args[2],"build.target-dir=${std.json.encode(local)}")
+        if overridden != build { return }
+        args.push("--target-dir")
+        args.push(local)
+    }
+    let _ = cargo(path, args)
+}

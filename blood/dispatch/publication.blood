@@ -1,0 +1,117 @@
+namespace sympp.dispatch
+
+// A rebase may detach HEAD. The Git backlink still identifies this worktree.
+priv fn existing(dir: str, file: str, path: str) -> bool needs { std.sys.Fs } {
+    let info = std.sys.Fs.stat(file) ?? return false
+    if info.kind != .File { return false }
+    let link = std.sys.Fs.read_text("$dir/gitdir") ?? return false
+    let source = std.sys.Fs.resolve(std.path.join(dir, link.trim())) ?? return false
+    let expected = std.sys.Fs.resolve("$path/.git") ?? return false
+    source == expected
+}
+
+// Match the public File error without exposing the path or process diagnostics.
+priv fn write_error(cause: str) -> sympp.Error {
+    sympp.err("{:assignment_write_failed, :$cause}")
+}
+
+priv fn io_error(kind: std.sys.IoKind) -> sympp.Error {
+    let cause = match kind {
+        .NotFound => "enoent",
+        .Denied => "eacces",
+        .Exists => "eexist",
+        .NotDir => "enotdir",
+        .IsDir => "eisdir",
+        .Invalid => "einval",
+        .NotEmpty => "enotempty",
+        .TimedOut => "etimedout",
+        .BrokenPipe => "epipe",
+        .WouldBlock => "eagain",
+        .NotPermitted => "eperm",
+        .UnexpectedEof => "eio",
+        .Other(code) => {
+            let name = std.os.Errno { code }.name()
+            if name.is_empty() { "errno_$code" } else { std.text.ascii_lower_str(name) }
+        },
+    }
+    write_error(cause)
+}
+
+priv fn replace_file(file: str, content: str) needs { sympp.Runtime } fails { sympp.Error } {
+    let tmp = "$file.${sympp.id("tmp")?}"
+    let fd = std.sys.Fs.open(tmp, .CreateNew) catch { std.sys.IoError { kind, .. } => fail io_error(kind) }
+    errdefer { std.sys.Fs.remove(tmp) ?? () }
+    std.sys.Fs.write_all(fd, std.bytes.of_str(content)) catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Fs.close(move fd) ?? ()
+            fail io_error(kind)
+        }
+    }
+    std.sys.Fs.close(move fd) catch { std.sys.IoError { kind, .. } => fail io_error(kind) }
+    std.sys.Fs.rename(tmp, file) catch { std.sys.IoError { kind, .. } => fail io_error(kind) }
+}
+
+// Publish under the ledger writer lock. A WorkRequest edit may have changed
+// the assignment even when the package revision has stayed the same.
+priv fn publish(ctx: sympp.Context, pkg: std.json.Value, original: std.json.Value, branch: str) -> str needs { sympp.Runtime } fails { sympp.Error } {
+    let path = sympp.text(pkg, "worktree_path")
+    let result = sympp.process.run("git", ["-C", path.clone(), "rev-parse", "--absolute-git-dir"], "", [], "", 0) ?? fail write_error("git_not_found")
+    let dir = result.stdout.trim()
+    if result.status != 0 || dir.is_empty() { fail write_error("git_dir_unavailable") }
+    let file = "$dir/sympp-assignment.md"
+    begin_write(ctx.db)?
+    errdefer { sympp.rollback(ctx.db) }
+    let current = find(ctx, sympp.text(pkg, "work_request_id"), sympp.text(pkg, "id"))?
+    if sympp.get(current, "contract_revision") != sympp.get(pkg, "contract_revision") || sympp.text(current, "worktree_path") != path {
+        fail sympp.err("stale_contract_revision")
+    }
+    if !in_flight(current) { fail sympp.err("stale_dispatch") }
+    if original == .Null {
+        if !existing(dir, file, path) { fail sympp.err("missing_assignment") }
+    } else if !same_review(current, original) {
+        fail sympp.err("stale_dispatch")
+    }
+    replace_file(file, render(current, assignment(ctx, current)?, branch, file))?
+    ctx.db.script("COMMIT")?
+    file
+}
+
+priv fn refreshed(ctx: sympp.Context, pkg: std.json.Value) -> bool needs { sympp.Runtime } {
+    let path = sympp.text(pkg, "worktree_path")
+    let branch = sympp.worktree.live_branch(path) ?? ""
+    let file = publish(ctx, pkg, .Null, branch) ?? ""
+    !file.is_empty()
+}
+
+pub fn refresh_assignment(ctx: sympp.Context, pkg: std.json.Value, receipt: std.json.Value) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    let result = receipt.clone()
+    if sympp.get(pkg, "worktree_path") != .Null && !refreshed(ctx, pkg) {
+        sympp.put(mut result, "assignment_refresh_failed", sympp.arr([sympp.get(pkg, "id")]))
+    }
+    result
+}
+
+pub fn refresh_assignments(ctx: sympp.Context, id: str, applied: Vec<std.json.Value>) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    let receipt = sympp.obj([("applied", sympp.arr(applied.clone()))])
+    let all = false
+    let ids: Set<str> = Set.new()
+    for edit in applied {
+        if sympp.text(edit, "op") == "update_request" { all = true }
+        let pid = sympp.text(edit, "work_package_id")
+        ids.insert(if pid.is_empty() { sympp.text(edit, "from") } else { pid })
+    }
+    let failed: Vec<std.json.Value> = []
+    let rows = ctx.db.rows("SELECT * FROM sympp_work_packages WHERE work_request_id=? AND status IN ('dispatched','ready') AND worktree_path IS NOT NULL ORDER BY sequence", [sympp.s(id)]) catch {
+        sympp.Error { .. } => {
+            failed.push(sympp.s(id))
+            []
+        }
+    }
+    for pkg in rows {
+        if (all || ids.contains(sympp.text(pkg, "id"))) && !refreshed(ctx, pkg) {
+            failed.push(sympp.get(pkg, "id"))
+        }
+    }
+    if !failed.is_empty() { sympp.put(mut receipt, "assignment_refresh_failed", sympp.arr(failed)) }
+    receipt
+}

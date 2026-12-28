@@ -1,0 +1,132 @@
+namespace sympp.dispatch
+
+priv fn audit(ctx: sympp.Context, pid: str, worktree: std.json.Value) needs { sympp.Runtime } fails { sympp.Error } {
+    let status = sympp.text(worktree, "status")
+    let path = sympp.text(worktree, "worktree_path")
+    let branch = sympp.text(worktree, "branch")
+    let hash = sympp.domain.sha256_url("$status\x00$path\x00$branch")
+    let summary = if status == "already_prepared" { "WorkPackage worktree already prepared" } else { "Prepared WorkPackage worktree" }
+    let payload = sympp.obj([("type", sympp.s("worktree_lifecycle")), ("source_tool", sympp.s("dispatch_work_package")),
+        ("work_package_id", sympp.s(pid)), ("worktree_path", sympp.s("[REDACTED]")), ("target_repo_root", sympp.s("[REDACTED]")),
+        ("branch", sympp.s(branch)), ("base_branch", sympp.get(worktree, "base_branch")), ("status", sympp.s(status))])
+    let event = sympp.obj([("summary", sympp.s(summary)), ("status", sympp.s(status)), ("payload", move payload),
+        ("idempotency_key", sympp.s("worktree_lifecycle:dispatch_work_package:$pid:$hash"))])
+    begin_write(ctx.db)?
+    errdefer { sympp.rollback(ctx.db) }
+    sympp.planning.append_event(ctx, pid, event)?
+    ctx.db.script("COMMIT")?
+}
+
+priv fn record_audit(ctx: sympp.Context, pkg: std.json.Value, worktree: std.json.Value) needs { sympp.Runtime } fails { sympp.Error } {
+    audit(ctx, sympp.text(pkg, "id"), worktree) catch {
+        sympp.Error { code, data, .. } => {
+            let detail = if data == .Null { sympp.obj([]) } else { data }
+            sympp.put(mut detail, "stage", sympp.s("worktree_progress"))
+            fail sympp.detail(code, detail)
+        }
+    }
+}
+
+priv fn prepare(ctx: sympp.Context, pkg: std.json.Value, root: str) -> (std.json.Value, str) needs { sympp.Runtime } fails { sympp.Error } {
+    let worktree = sympp.worktree.prepare(ctx, pkg, root)?
+    record_audit(ctx, pkg, worktree)?
+    let file = publish(ctx, sympp.get(worktree, "work_package"), pkg, sympp.text(worktree, "branch"))?
+    (worktree, file)
+}
+
+priv fn failed(receipt: std.json.Value, error: sympp.Error, mode: str) -> std.json.Value {
+    let result = receipt.clone()
+    let storage: Vec<str> = ["database_busy", "database_error", "storage_failed", "migration_failed"]
+    let reason = if storage.contains(error.code) {
+        let public = fields(error.data, ["stage"], true)
+        sympp.put(mut public, "resource", sympp.s("dispatch_work_package"))
+        sympp.put(mut public, "reason", sympp.s("ledger_unavailable"))
+        public
+    } else {
+        let public = fields(error.data, ["tool"], false)
+        sympp.put(mut public, "reason", sympp.s(error.code))
+        public
+    }
+    sympp.put(mut result, "error", move reason)
+    let next = if error.code == "stale_dispatch" { "read_work_request" } else {
+        "Fix the error, then call dispatch_work_package again with review_mode $mode. Keep the same arguments, including any machine override, to reuse this dispatch."
+    }
+    sympp.put(mut result, "next_action", sympp.s(next))
+    sympp.obj([("receipt", move result), ("launch", .Null)])
+}
+
+pub fn dispatch(ctx: sympp.Context, raw: std.json.Value, reuse: bool) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    let args = validate(raw)?
+    let agent = if sympp.get(args, "agent") == .Null { "codex" } else { sympp.text(args, "agent") }
+    let local = sympp.ownership.machine_name()?
+    let (pkg, replay) = commit_dispatch(ctx, args, reuse, local) catch {
+        sympp.Error { code, data, internal } => {
+            if code == "review_in_progress" {
+                let mode = sympp.get(data, "review_mode")
+                let machine = sympp.get(data, "launch_machine")
+                let hint = "Replay dispatch_work_package with review_mode $mode and machine $machine. For an upgrade, resolve any pause and use --restart-mode on the current review."
+                fail sympp.detail(code, sympp.obj([("review_mode", mode), ("machine", machine), ("next_action", sympp.s(hint))]))
+            }
+            if code == "database_busy" {
+                fail sympp.detail(code, sympp.obj([("remediation", sympp.s("Another ledger writer prevented dispatch. Read the WorkPackage status before dispatching again."))]))
+            }
+            fail sympp.Error { code, data, internal }
+        }
+    }
+    let work = fields(pkg, ["id", "status", "review_mode", "review_id"], true)
+    let receipt = sympp.obj([("work_package", move work), ("replay", .Bool(replay))])
+    let (tree, file) = prepare(ctx, pkg, sympp.text(args, "target_repo_root")) catch {
+        sympp.Error {code, data, ..} => return failed(receipt, sympp.detail(code, data), sympp.text(pkg, "review_mode"))
+    }
+    let machine = sympp.text(pkg, "launch_machine")
+    let target = launch_target(pkg, sympp.text(tree, "worktree_path"))
+    let info = sympp.obj([("machine", sympp.s(machine)), ("path", sympp.get(tree, "worktree_path")),
+        ("branch", sympp.get(tree, "branch")), ("base_branch", sympp.get(tree, "base_branch"))])
+    sympp.put(mut receipt, "worktree", move info)
+    sympp.put(mut receipt, "assignment_file", sympp.s(file))
+    sympp.put(mut receipt, "launch_line", sympp.s(launch_line(target, file, agent, local)))
+    let next = if replay { "If a worker already holds this package, message it to re-read assignment_file; do not launch another. Otherwise: " } else { "" }
+    next.push("Run launch_line. If the harness asks to trust the folder, approve it, then send the task if first_message.sent is false.")
+    next.push(" Run local launch lines on $machine; --on requires a registered Herdr route from the command host.")
+    sympp.put(mut receipt, "next_action", sympp.s(next))
+    sympp.obj([("receipt", move receipt), ("launch", move target)])
+}
+
+pub fn call(ctx: sympp.Context, _name: str, args: std.json.Value) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    let result = dispatch(ctx, args, ctx.launch)?
+    let receipt = sympp.get(result, "receipt")
+    let target = sympp.get(result, "launch")
+    if ctx.launch && target != .Null {
+        sympp.put(mut receipt, "_meta", sympp.obj([("herdr/launch", move target)]))
+    }
+    receipt
+}
+
+priv fn validate(raw: std.json.Value) -> std.json.Value fails { sympp.Error } {
+    let args = sympp.obj([])
+    for key in ["work_request_id", "work_package_id"] {
+        let id = sympp.text(raw, key).trim()
+        if id.is_empty() { fail sympp.err("missing_$key") }
+        sympp.put(mut args, key, sympp.s(id))
+    }
+    for key in ["review_mode", "agent"] {
+        if sympp.get(raw, key) == .Null { continue }
+        let allowed: Vec<str> = if key == "agent" { ["codex", "claude"] } else { ["fast", "normal", "deep", "none"] }
+        let value = sympp.text(raw, key).trim()
+        if !allowed.contains(value) {
+            let choices: Vec<std.json.Value> = []
+            for choice in allowed { choices.push(sympp.s(choice)) }
+            let issue = sympp.obj([("field", sympp.s(key)), ("reason", sympp.s("invalid_value")), ("allowed_values", sympp.arr(move choices))])
+            fail sympp.detail("invalid_$key", sympp.obj([("validation_errors", sympp.arr([move issue]))]))
+        }
+        sympp.put(mut args, key, sympp.s(value))
+    }
+    for key in ["machine", "target_repo_root"] {
+        let value = sympp.get(raw, key)
+        if value == .Null { continue }
+        let .Str(item) = value else { fail sympp.err("invalid_$key") }
+        let trimmed = item.trim()
+        if !trimmed.is_empty() { sympp.put(mut args, key, sympp.s(trimmed)) }
+    }
+    args
+}
