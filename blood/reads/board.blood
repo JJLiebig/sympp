@@ -1,0 +1,106 @@
+namespace sympp.reads;
+
+priv fn recovery(action: str) -> std.json.Value {
+    match action {
+        "decide_review" => sympp.s("Read view package with work_package_id. Would you choose this design today? Use approve_review only if the design is sound and one correction can finish it."),
+        "split_or_redesign" => sympp.s("Stop revising this PR. Commit and push outstanding work before cleanup. Create one successor in the same WorkRequest only for an independent split or a different approach. Dependents follow it automatically. Add dependencies for any inputs it omits. Use close_work_package on the original with outcome superseded, successor_work_package_id and rationale. Preserve review history, depth and CI requirements."),
+        "resolve_review_convergence" | "approve_review" | "resolve_review_deadlock" | "restart_mode" => sympp.s("Read view package with work_package_id for approved scope and cited decisions before deciding."),
+        "run_launch_line" => sympp.s("If no worker holds the package, repeat dispatch_work_package with its review_mode and run launch_line."),
+        "inspect_worker" => sympp.s("Check the worker and PR. Repeat dispatch_work_package with its review_mode to refresh the assignment."),
+        "sync_pr" => sympp.s("Read the PR on GitHub and sync_pr with its URL."),
+        "replan" => sympp.s("Replace the impossible prerequisite or change the plan."),
+        "reclassify" => sympp.s("Record the hold's replacement, then clear it with set_blocker(blocker_id, active: false)."),
+        _ => .Null,
+    }
+}
+
+priv fn checks(pr: std.json.Value, summary: std.json.Value) -> std.json.Value needs { sympp.domain.Pcre } {
+    let ci = sympp.get(pr, "checks")
+    if !ci.is_object() { return .Null }
+    let result = take(ci, "status current total")
+    let failing = sympp.get(ci, "failing")
+    let first = if failing.is_array() { failing.at(0) ?? .Null } else { failing }
+    present(mut result, "failing", preview(first, 120))
+    let head = sympp.get(pr, "head_sha")
+    if !head.is_null() && head == sympp.get(sympp.get(summary, "ci_override"), "head") {
+        sympp.put(mut result, "override", .Bool(true))
+    }
+    result
+}
+
+priv fn board_blockers(mut result: std.json.Value, summary: std.json.Value) {
+    let active = sympp.items(sympp.get(sympp.get(summary, "blocker_state"), "active_ids"))
+    let visible: Vec<std.json.Value> = []
+    for id in active {
+        if visible.len() < 8 && (id.as_str() ?? "").len() <= 256 { visible.push(id.clone()) }
+    }
+    if active.len() > visible.len() { sympp.put(mut result, "more_blockers", sympp.n(active.len() - visible.len())) }
+    if !visible.is_empty() { sympp.put(mut result, "blocker_ids", sympp.arr(visible)) }
+    let ids = sympp.items(sympp.get(summary, "stacked_on"))
+    if ids.is_empty() {
+        for blocker in sympp.items(sympp.get(summary, "blockers")) {
+            for id in sympp.items(sympp.get(blocker, "waiting_for")) {
+                if !ids.contains(id) { ids.push(id.clone()) }
+            }
+        }
+    }
+    waiting(mut result, ids)
+}
+
+priv fn board_row(row: std.json.Value, phase: str) -> std.json.Value needs { sympp.domain.Pcre } {
+    let (action, actor) = activity(row, phase)
+    let state = sympp.get(row, "operational_state")
+    let signal = sympp.get(state, "activity_signal")
+    let summary = sympp.get(row, "work_package")
+    let pr = pull_request(summary)
+    let eligibility = if phase == "archived" {
+        sympp.obj([("eligible", .Bool(false)), ("reason_codes", sympp.arr([sympp.s("work_request_archived")])), ("next_action", sympp.s("restore"))])
+    } else {
+        take(sympp.get(row, "merge_eligibility"), "eligible reason_codes next_action")
+    }
+    let result = sympp.obj([
+        ("id", sympp.get(row, "id")),
+        ("state", sympp.get(state, "key")),
+        ("status", sympp.get(row, "raw_status")),
+        ("next_action", preview(action, 140)),
+        ("next_actor", actor),
+        ("merge_eligibility", eligibility),
+    ])
+    present(mut result, "waiting_reason", sympp.get(signal, "waiting_reason"))
+    present(mut result, "github_hold", sympp.get(summary, "github_hold"))
+    let stale = sympp.get(summary, "observation_stale")
+    if stale != sympp.arr([]) { present(mut result, "observation_stale", stale) }
+    board_blockers(mut result, summary)
+    present(mut result, "worker", sympp.get(sympp.get(summary, "worker_terminal"), "address"))
+    present(mut result, "pr_url", sympp.get(pr, "url"))
+    present(mut result, "head_sha", sympp.get(pr, "head_sha"))
+    if sympp.get(pr, "head_sha") != sympp.get(pr, "current_head_sha") {
+        present(mut result, "current_head_sha", sympp.get(pr, "current_head_sha"))
+    }
+    present(mut result, "ci", checks(pr, summary))
+    let review = sympp.get(summary, "review_signal")
+    if review.is_object() {
+        sympp.put(mut result, "review", take(review, "status evidence_id accepted_head reviewed_head current_head round provider_status decision next_action comments conformance deslop_comments"))
+    }
+    if action == sympp.s("run_launch_line") || action == sympp.s("inspect_worker") {
+        present(mut result, "review_mode", sympp.get(sympp.get(row, "package"), "review_mode"))
+    }
+    result
+}
+
+priv fn board(id: str, move payload: std.json.Value, phase: str, rows: Vec<std.json.Value>, blockers: Vec<std.json.Value>, cursor: str) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    let packages: Vec<std.json.Value> = []
+    let hints = sympp.obj([])
+    for row in rows {
+        let pkg = board_row(row, phase)
+        let action = sympp.text(pkg, "next_action")
+        present(mut hints, action, recovery(action))
+        packages.push(pkg)
+    }
+    sympp.put(mut payload, "delivery_board", sympp.obj([
+        ("work_packages", sympp.arr(packages)),
+        ("blockers", blocker_rows(blockers, rows, phase)),
+        ("recovery", hints),
+    ]))
+    row_page(payload, id, "board", cursor, [["delivery_board", "work_packages"], ["delivery_board", "blockers"]])?
+}

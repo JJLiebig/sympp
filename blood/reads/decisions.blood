@@ -1,0 +1,113 @@
+namespace sympp.reads;
+
+priv struct References {
+    ids: Set<str>,
+    ranges: Vec<(u64, u64)>,
+}
+
+// Bare numbers and D2/D3 are technical labels. Only count numbered
+// decisions inside explicit citations, stopping at the next prose clause.
+priv fn citation_pattern() -> str {
+    let number = r"D?[1-9][0-9]{0,18}\b(?!/D?[0-9])"
+    let item = "$number(?:\\s*[-–—]\\s*$number)?"
+    let separator = r"\s*(?:$|[,;:!?)]|\.(?![0-9])|and\b|&)"
+    let list = "$item(?:\\s*,\\s*$item(?=$separator))*(?:,?\\s+(?:and|&)\\s+$item)?"
+    "(*UTF)(*UCP)(?<![\\w-])wrd_[\\w-]+|(?i:\\bdecision\\s+$item|\\bdecisions\\s+$list)"
+}
+
+priv fn references(mut refs: References, value: std.json.Value, pattern: str) needs { sympp.domain.Pcre } {
+    match value {
+        .Str(raw) => {
+            for hit in sympp.domain.regex_scan(pattern, raw) {
+                if hit[0].starts_with("wrd_") {
+                    let _ = refs.ids.insert(hit[0].clone())
+                } else {
+                    for part in sympp.domain.regex_scan(r"(*UTF)(*UCP)([0-9]+)(?:\s*[-–—]\s*[Dd]?([0-9]+))?", hit[0]) {
+                        let start = std.num.parse_u64(part[1]) ?? 0
+                        let end = if part.len() > 2 { std.num.parse_u64(part[2]) ?? start } else { start }
+                        refs.ranges.push((start, end))
+                    }
+                }
+            }
+        }
+        .Object { keys: _, values } => {
+            for i in 0..values.len() { references(mut refs, values[i], pattern) }
+        }
+        .List(values) => {
+            for i in 0..values.len() { references(mut refs, values[i], pattern) }
+        }
+        _ => ()
+    }
+}
+
+priv fn cites(refs: References, decision: std.json.Value) -> bool {
+    if refs.ids.contains(sympp.text(decision, "id")) { return true }
+    let sequence = sympp.get(decision, "sequence").as_u64() ?? 0
+    for range in refs.ranges {
+        let (start, end) = range
+        if sequence >= start && sequence <= end { return true }
+    }
+    false
+}
+
+priv fn direct_edges(edges: Vec<std.json.Value>, pid: str) -> Vec<std.json.Value> {
+    edges.filter { edge => sympp.text(edge, "dependent_work_package_id") == pid }
+}
+
+priv fn selected(ctx: sympp.Context, request: std.json.Value, pkg: std.json.Value, direct: Vec<std.json.Value>) -> Vec<std.json.Value> needs { sympp.Runtime } fails { sympp.Error } {
+    let id = sympp.get(request, "id")
+    let decisions = ctx.db.rows("SELECT id,sequence,decision,rationale,scope_impact FROM sympp_work_request_decision_logs WHERE work_request_id=? ORDER BY sequence,id", [id.clone()])?
+    if decisions.is_empty() { return [] }
+    let refs = References { ids: Set.new(), ranges: [] }
+    let edge_ids: Set<str> = Set.new()
+    for edge in direct {
+        for dep in sympp.items(sympp.get(edge, "dependency_ids")) {
+            let _ = edge_ids.insert(dep.as_str() ?? "")
+        }
+    }
+    if edge_ids.len() > 0 {
+        for row in ctx.db.rows("SELECT id,decision_ref FROM sympp_product_tree_dependency_edges WHERE work_request_id=? AND decision_ref IS NOT NULL", [id.clone()])? {
+            if edge_ids.contains(sympp.text(row, "id")) {
+                let _ = refs.ids.insert(sympp.text(decoded(row, "decision_ref"), "id"))
+            }
+        }
+    }
+    let cited = take(pkg, "title goal engineering_scope")
+    for field in ["acceptance_criteria", "validation_steps", "stop_conditions", "review_requirement"] {
+        sympp.put(mut cited, field, decoded(pkg, field))
+    }
+    let fields = sympp.arr([cited, take(request, "title approved_scope human_description"), constraints(request)])
+    references(mut refs, sympp.mcp.agent_safe(fields), citation_pattern())
+    let result: Vec<std.json.Value> = []
+    for decision in decisions {
+        if cites(refs, decision) { result.push(sympp.domain.redact_output(decision)) }
+    }
+    result
+}
+
+pub fn worker_context(ctx: sympp.Context, pkg: std.json.Value) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    let result = sympp.obj([("completion", sympp.obj([("next_owner", sympp.s("orchestrator")), ("next_action", sympp.s("return_pr_or_evidence"))]))])
+    let id = sympp.text(pkg, "work_request_id")
+    if id.is_empty() { return result }
+    let request = request_row(ctx, id)?
+    let direct = direct_edges(sympp.signals.effective_edges(ctx, id)?, sympp.text(pkg, "id"))
+    sympp.put(mut result, "parent_work_request", sympp.domain.redact_output(sympp.obj([
+        ("id", sympp.s(id)),
+        ("title", sympp.get(request, "title")),
+        ("goal", sympp.get(request, "human_description")),
+        ("approved_scope", sympp.get(request, "approved_scope")),
+        ("constraints", constraints(request)),
+    ])))
+    let ids: Set<str> = Set.new()
+    for edge in direct {
+        let _ = ids.insert(sympp.text(edge, "prerequisite_work_package_id"))
+    }
+    let dependencies: Vec<std.json.Value> = []
+    for row in ctx.db.rows("SELECT id,status FROM sympp_work_packages WHERE work_request_id=? ORDER BY id", [sympp.s(id)])? {
+        if ids.contains(sympp.text(row, "id")) { dependencies.push(row.clone()) }
+    }
+    sympp.put(mut result, "direct_dependencies", sympp.arr(dependencies))
+    sympp.put(mut result, "selected_decisions", sympp.arr(selected(ctx, request, pkg, direct)?))
+    sympp.put(mut result, "dependency_selections", sympp.arr(direct))
+    result
+}
