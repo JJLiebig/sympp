@@ -44,6 +44,27 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorktreeCleanupQueue do
     GenServer.start_link(__MODULE__, opts, if(name, do: [name: name], else: []))
   end
 
+  # Old worktrees without a recorded checkout root may need Git to prove
+  # ownership. Keep their deferred transaction and do not queue behind Git.
+  # Current checkouts record the path and root together.
+  @spec write_with_cleanup(module(), {:work_request_id | :id, String.t()}, (-> {:ok, value} | {:error, term()})) ::
+          {:ok, value} | {:error, term()}
+        when value: term()
+  def write_with_cleanup(repo, {key, id}, fun) do
+    if not repo.in_transaction?() and legacy_checkout?(repo, key, id),
+      do: repo.transact(fun, mode: :deferred),
+      else: MCPRepository.write(repo, fun)
+  end
+
+  defp legacy_checkout?(repo, key, id) do
+    repo.exists?(
+      from(package in WorkPackage,
+        where: field(package, ^key) == ^id,
+        where: not is_nil(package.worktree_path) and is_nil(package.worktree_target_repo_root)
+      )
+    )
+  end
+
   @spec enqueue_terminal(module(), WorkPackage.t() | [WorkPackage.t()], keyword()) :: :ok | {:error, term()}
   def enqueue_terminal(repo, work_packages, opts \\ []) do
     cond do

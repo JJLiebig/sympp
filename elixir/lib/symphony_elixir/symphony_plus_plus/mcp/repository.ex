@@ -16,7 +16,11 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.Repository do
   # another process could otherwise invalidate. Keep provider calls outside.
   @spec write(module(), (-> {:ok, result} | {:error, term()})) :: {:ok, result} | {:error, term()} when result: term()
   def write(repo, fun) do
-    with_writer(repo, fn -> repo.transact(fun, mode: :immediate) end)
+    # Audited board actions already own their transaction. Taking the queue
+    # inside it could wait on a writer that needs the lock we hold.
+    if repo.in_transaction?(),
+      do: repo.transact(fun),
+      else: with_writer(repo, fn -> repo.transact(fun, mode: :immediate) end)
   end
 
   @spec with_writer(module(), (-> result)) :: result | {:error, term()} when result: term()

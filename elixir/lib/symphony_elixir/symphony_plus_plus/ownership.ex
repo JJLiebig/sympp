@@ -23,7 +23,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Ownership do
 
   alias SymphonyElixir.SymphonyPlusPlus.Dashboard.Inputs
   alias SymphonyElixir.SymphonyPlusPlus.{DashboardPubSub, HerdrCore, Id, OperatorAudit}
-  alias SymphonyElixir.SymphonyPlusPlus.MCP.{ClientLeases, HTTPStateStore}
+  alias SymphonyElixir.SymphonyPlusPlus.MCP.{ClientLeases, HTTPStateStore, Repository}
   alias SymphonyElixir.SymphonyPlusPlus.Ownership.{Terminal, WorkedOn}
   alias SymphonyElixir.SymphonyPlusPlus.WorkRequests.WorkRequest
 
@@ -206,7 +206,8 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Ownership do
   end
 
   @doc "Operator Release: ends a WorkRequest's live ownership so another terminal can take it."
-  @spec release(repo(), String.t()) :: {:ok, WorkedOn.t()} | {:error, :not_found | :not_owned}
+  @spec release(repo(), String.t()) ::
+          {:ok, WorkedOn.t()} | {:error, :not_found | :not_owned | :database_busy | {:storage_failed, atom()}}
   def release(repo, work_request_id) when is_binary(work_request_id), do: release(repo, work_request_id, nil)
 
   @doc "Ends a WorkRequest's live ownership and records the chief who released it."
@@ -215,21 +216,15 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Ownership do
     do: release(repo, work_request_id, terminal)
 
   defp release(repo, work_request_id, chief) do
-    repo.transaction(
-      fn ->
-        cond do
-          is_nil(repo.get(WorkRequest, work_request_id)) -> {:error, :not_found}
-          row = live_row(repo, @subject, work_request_id) -> finish_release(repo, row, chief)
-          true -> {:error, :not_owned}
-        end
-      end,
-      mode: :immediate
-    )
-    |> case do
-      {:ok, {:ok, row}} -> DashboardPubSub.broadcast_changed_on_success({:ok, row})
-      {:ok, error} -> error
-      {:error, reason} -> {:error, reason}
-    end
+    repo
+    |> Repository.write(fn ->
+      cond do
+        is_nil(repo.get(WorkRequest, work_request_id)) -> {:error, :not_found}
+        row = live_row(repo, @subject, work_request_id) -> finish_release(repo, row, chief)
+        true -> {:error, :not_owned}
+      end
+    end)
+    |> DashboardPubSub.broadcast_changed_on_success()
   end
 
   defp finish_release(repo, row, nil), do: {:ok, finish(repo, row, "released_by_operator")}

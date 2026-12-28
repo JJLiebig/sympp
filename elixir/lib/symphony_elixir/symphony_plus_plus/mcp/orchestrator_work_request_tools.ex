@@ -92,6 +92,9 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorWorkRequestTools do
       {:error, :invalid_repo_remote} ->
         invalid_params_error(tool, "invalid_repo")
 
+      {:error, :database_busy} ->
+        ErrorDetails.ledger_busy(tool)
+
       {:error, {:attached_pull_requests, packages}} ->
         {:error, -32_009, "Move blocked",
          %{

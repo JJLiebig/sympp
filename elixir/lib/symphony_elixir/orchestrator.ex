@@ -796,7 +796,11 @@ defmodule SymphonyElixir.Orchestrator do
   defp dispatch_issue(%State{} = state, issue, attempt \\ nil, preferred_worker_host \\ nil, opts \\ []) do
     case revalidate_issue_for_dispatch(issue, &Tracker.fetch_issue_states_by_ids/1, terminal_state_set()) do
       {:ok, %Issue{} = refreshed_issue} ->
-        do_dispatch_issue(state, refreshed_issue, attempt, preferred_worker_host, opts)
+        if dispatch_slots_available?(refreshed_issue, state) do
+          do_dispatch_issue(state, refreshed_issue, attempt, preferred_worker_host, opts)
+        else
+          state
+        end
 
       {:skip, :missing} ->
         Logger.info("Skipping dispatch; issue no longer active or visible: #{issue_context(issue)}")
@@ -1490,15 +1494,14 @@ defmodule SymphonyElixir.Orchestrator do
   end
 
   defp handle_active_retry(state, issue, attempt, metadata) do
-    if retry_candidate_issue?(issue, terminal_state_set()) and
-         dispatch_slots_available?(issue, state) and
-         worker_slots_available?(state, metadata[:worker_host]) do
+    if dispatch_slots_available?(issue, state) and worker_slots_available?(state, metadata[:worker_host]) do
       retry_opts = [
         replace_agent_run_id: metadata[:agent_run_id],
         replace_confirmed_dead_worker: metadata[:confirmed_worker_down] == true
       ]
 
-      {:noreply, dispatch_issue(state, issue, attempt, metadata[:worker_host], retry_opts)}
+      # Retry lookup already refreshed this issue by ID. Launch the same snapshot we checked for capacity.
+      {:noreply, do_dispatch_issue(state, issue, attempt, metadata[:worker_host], retry_opts)}
     else
       Logger.debug("No available slots for retrying #{issue_context(issue)}; retrying again")
 

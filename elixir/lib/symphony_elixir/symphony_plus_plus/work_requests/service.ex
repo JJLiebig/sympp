@@ -21,7 +21,11 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.Service do
           | {:worktree_cleanup_failed, WorkPackageService.error()}
 
   @spec create(Repository.repo(), map()) :: {:ok, WorkRequest.t()} | {:error, error()}
-  def create(repo, attrs), do: notify_dashboard(Repository.create(repo, attrs))
+  def create(repo, attrs) do
+    repo
+    |> MCPRepository.write(fn -> Repository.create(repo, attrs) end)
+    |> notify_dashboard()
+  end
 
   @spec get(Repository.repo(), String.t()) :: {:ok, WorkRequest.t()} | {:error, error()}
   def get(repo, id), do: Repository.get(repo, id)
