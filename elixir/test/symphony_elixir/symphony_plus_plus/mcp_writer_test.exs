@@ -44,6 +44,24 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCPWriterTest do
     assert %{title: "Committed", human_description: "Updated", report: %{"brief" => %{"text" => "Published"}}} = Repo.reload!(request)
   end
 
+  test "a chief can ask and resolve while an edit holds the writer", %{request: request} do
+    ask = %{"work_request_id" => request.id, "question" => "Which target?"}
+    assert %{"result" => %{"structuredContent" => %{"ask" => %{"id" => id}}}} = chief("ask", ask)
+    MCPHarness.observe_lock_requests()
+
+    assert {:ok, {opening, resolving}} =
+             Repository.write(Repo, fn ->
+               opening = Task.async(fn -> chief("ask", %{ask | "question" => "Which branch?"}) end)
+               resolving = Task.async(fn -> chief("resolve_ask", %{"ask_id" => id, "to" => "withdrawn"}) end)
+               MCPHarness.assert_lock_requested(opening)
+               MCPHarness.assert_lock_requested(resolving)
+               {:ok, {opening, resolving}}
+             end)
+
+    assert %{"result" => %{"structuredContent" => %{"ask" => %{"question" => "Which branch?"}}}} = Task.await(opening)
+    assert %{"result" => %{"isError" => false}} = Task.await(resolving)
+  end
+
   test "a writer outside the queue returns a retryable busy error without applying the requested change", %{request: request} do
     claim(request)
     {:ok, package} = Requests.add_work_package(Repo, request.id, %{title: "Publish", goal: "Publish"})

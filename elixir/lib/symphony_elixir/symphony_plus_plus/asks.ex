@@ -28,7 +28,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Asks do
 
   alias SymphonyElixir.SymphonyPlusPlus.Asks.{Ask, ScopeChange}
   alias SymphonyElixir.SymphonyPlusPlus.Cards.Card
-  alias SymphonyElixir.SymphonyPlusPlus.MCP.WorkPackageLaunch
+  alias SymphonyElixir.SymphonyPlusPlus.MCP.{Repository, WorkPackageLaunch}
   alias SymphonyElixir.SymphonyPlusPlus.Ownership.{Terminal, WorkedOn}
   alias SymphonyElixir.SymphonyPlusPlus.Planning.Redactor
   alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorkPackage
@@ -47,7 +47,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Asks do
     with {:ok, question} <- text(attrs["question"], :invalid_question),
          {:ok, prompt} <- decision_prompt(attrs["decision_prompt"]) do
       repo
-      |> transact(fn -> insert(repo, new_ask(terminal, question, prompt), attrs["work_request_id"], attrs["work_package_id"], attrs["scope_change"]) end)
+      |> Repository.write(fn -> insert(repo, new_ask(terminal, question, prompt), attrs["work_request_id"], attrs["work_package_id"], attrs["scope_change"]) end)
       |> DashboardPubSub.broadcast_changed_on_success()
     end
   end
@@ -111,7 +111,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Asks do
   @spec resolve(repo(), Terminal.t(), String.t(), String.t(), String.t() | nil, map() | nil) ::
           {:ok, Ask.t(), map() | nil} | {:error, term()}
   def resolve(repo, %Terminal{} = terminal, ask_id, to, answer, decision) when to in ["answered", "withdrawn"] do
-    case transact(repo, fn -> resolve_in_transaction(repo, terminal, ask_id, to, answer, decision) end) do
+    case Repository.write(repo, fn -> resolve_in_transaction(repo, terminal, ask_id, to, answer, decision) end) do
       {:ok, {:resolved, ask, decision}} ->
         DashboardPubSub.broadcast_changed()
         {:ok, ask, decision}
@@ -167,7 +167,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Asks do
   @spec answer_by_operator(repo(), String.t(), map(), keyword()) :: {:ok, Ask.t(), delivery()} | {:error, term()}
   def answer_by_operator(repo, ask_id, params, opts \\ []) when is_map(params) do
     repo
-    |> transact(fn ->
+    |> Repository.write(fn ->
       with {:ok, ask} <- fetch_open(repo, ask_id),
            {:ok, answer} <- HumanDecisionPrompt.answer_text_result(ask.decision_prompt, params),
            {:ok, answer} <- text(answer, :missing_answer),
@@ -428,20 +428,6 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Asks do
       {:ok, normalized} -> {:ok, normalized}
       {:error, reason} -> {:error, {:invalid_decision_prompt, HumanDecisionPrompt.error_message(reason)}}
     end
-  end
-
-  # `fun` returns `{:ok, value}` or `{:error, reason}`; an error rolls back
-  # everything the transaction wrote.
-  defp transact(repo, fun) do
-    repo.transaction(
-      fn ->
-        case fun.() do
-          {:ok, value} -> value
-          {:error, reason} -> repo.rollback(reason)
-        end
-      end,
-      mode: :immediate
-    )
   end
 
   defp iso(nil), do: nil
