@@ -2,7 +2,7 @@ namespace sympp.domain;
 
 // PCRE2's 8-bit interface on Linux x86_64. The Blood [u8] ABI passes pointer
 // and length together, so subjects may contain NULs.
-pub extern service Pcre {
+pub shareable extern service Pcre {
     fn compile(pattern: [u8], flags: u32, mut error: i32, mut offset: u64, context: u64) -> u64 = "pcre2_compile_8"
     fn free(code: u64) = "pcre2_code_free_8"
     fn data(code: u64, context: u64) -> u64 = "pcre2_match_data_create_from_pattern_8"
