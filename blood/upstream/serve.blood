@@ -338,9 +338,11 @@ priv fn wait_painted(news: std.sync.Channel<News>, last: u64) needs { std.sys.Cl
     }
 }
 
-/// Runs the workflow's before_remove hook for a workspace about to go, as workspace removal does.
+/// Runs the workflow's before_remove hook for a workspace about to go, as workspace removal does. The
+/// packaged runtime names its workflow in SYMPP_WORKFLOW_FILE.
 pub fn before_remove(path: str) needs { sympp.Runtime } {
-    let file = expand_path("WORKFLOW.md")
+    let chosen = (std.sys.Env.var("SYMPP_WORKFLOW_FILE") ?? "").trim()
+    let file = expand_path(if chosen.is_empty() { "WORKFLOW.md" } else { chosen })
     let workflow = load_workflow(file) catch { Fault { .. } => {
         std.sys.Stdio.eprintln("Skipping before_remove hook: workflow configuration is unavailable")
         return

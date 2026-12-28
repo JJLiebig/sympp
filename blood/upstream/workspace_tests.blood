@@ -49,6 +49,18 @@ test "a remote command reaches the login shell as one literal argument" {
     }
 }
 
+test "a packaged workflow file supplies the before_remove hook" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sympp.db.Sqlite, sympp.domain.Pcre } {
+        let dir = scratch("packaged")?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        std.sys.Fs.make_dir_all("$dir/checkout")?
+        std.sys.write_text("$dir/service.md", "---\nhooks:\n  before_remove: touch hooked\n---\nx")?
+        let env = std.sys.EnvMap.from([("PATH", "/usr/bin:/bin"), ("SYMPP_WORKFLOW_FILE", " $dir/service.md ")])?
+        provide { std.sys.Env.Fixed(env) } { before_remove("$dir/checkout") }
+        assert(std.sys.Fs.exists("$dir/checkout/hooked")?)
+    }
+}
+
 test "only the shipped before_remove command is replaced" {
     provide { std.sys.Host } {
         assert(native_hook("cd elixir && mise exec -- mix workspace.before_remove").ends_with(" workspace.before_remove"))

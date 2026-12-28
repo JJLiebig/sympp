@@ -4,8 +4,15 @@ test "credentials in Codex or hook output are not repeated" {
     let said = scrub("curl -H 'Authorization: lin_api_Abc-1_2' -H 'Authorization: Bearer abcdef0123456789'")
     assert(!said.contains("Abc-1_2") && !said.contains("abcdef0123456789") && said.starts_with("curl"))
     assert(scrub("+ MCP_AUTH_TOKEN='opaque value' LEVEL=3\nDB_PASSWORD=xyz\ndone") == "+ MCP_AUTH_TOKEN=[REDACTED] LEVEL=3\nDB_PASSWORD=[REDACTED]\ndone")
-    assert(scrub("{\"MCP_AUTH_TOKEN\": \"opa\\\"que\", \"level\": 3, \"api_key\":null}") == "{\"MCP_AUTH_TOKEN\":[REDACTED], \"level\": 3, \"api_key\":[REDACTED]}")
+    assert(scrub("{\"MCP_AUTH_TOKEN\": \"opa\\\"que\", \"level\": 3, \"api_key\":null}") == "{\"MCP_AUTH_TOKEN\": [REDACTED], \"level\": 3, \"api_key\":[REDACTED]}")
     assert(scrub("env: {\\\"DB_PASSWORD\\\":\\\"opaque\\\",\\\"n\\\":1}") == "env: {\\\"DB_PASSWORD\\\":[REDACTED],\\\"n\\\":1}")
+    assert(scrub("{'MCP_AUTH_TOKEN': 'opaque', 'n': 1}") == "{'MCP_AUTH_TOKEN': [REDACTED], 'n': 1}")
+    assert(scrub("%{\"api_key\" => \"opaque\", n: 1}") == "%{\"api_key\" => [REDACTED], n: 1}")
+    assert(scrub("{\"n\": 1, \"api_key\": [\"opaque\", \"b\"]}") == "{\"n\": 1, \"api_key\": [REDACTED]")
+    assert(scrub("{\"MCP_AUTH_TOKEN\": {\"v\": \"opa que\"}}") == "{\"MCP_AUTH_TOKEN\": [REDACTED]")
+    assert(scrub("{\\\"api_key\\\":\\\"a\\\\\\\"opaque\\\",\\\"n\\\":1}") == "{\\\"api_key\\\":[REDACTED],\\\"n\\\":1}")
+    assert(scrub("db_password: opa que\nport: 1") == "db_password: [REDACTED]\nport: 1")
+    assert(scrub("DB_PASSWORD = opaque\nport = 1") == "DB_PASSWORD = [REDACTED]\nport = 1")
     assert(scrub("unexpected token: ident") == "unexpected token: ident")
 }
 

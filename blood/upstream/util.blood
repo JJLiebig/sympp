@@ -167,8 +167,9 @@ priv fn scrub_known(s: str) -> str {
     out
 }
 
-/// `s` without credentials, those assigned as in `API_TOKEN=…` or held by a JSON field included. For
-/// logs, errors and the state API.
+/// `s` without credentials, whichever way a dump names them: `API_TOKEN=…`, a JSON, Python or Elixir
+/// field, a YAML line or a header. What cannot be delimited safely is dropped too. For logs, errors and
+/// the state API.
 pub fn scrub(s: str) -> str {
     let raw = scrub_known(s)
     let out = ""
@@ -179,27 +180,53 @@ pub fn scrub(s: str) -> str {
         i += 1
         if mark != 61 && mark != 58 { continue }
         let end = i - 1
-        while end > at && (raw.byte(end - 1) == 34 || raw.byte(end - 1) == 92 || (mark == 58 && raw.byte(end - 1) == 32)) { end -= 1 }
-        // A colon ends a name only after a quote, so prose keeps its words.
-        if mark == 58 && !cut(raw, end, i).contains("\"") { continue }
+        while end > at && (is_quote(raw.byte(end - 1)) || raw.byte(end - 1) == 92 || is_gap(raw.byte(end - 1))) { end -= 1 }
         let from = end
         while from > at && (std.text.is_ascii_alnum(raw.byte(from - 1)) || raw.byte(from - 1) == 95 || raw.byte(from - 1) == 45) { from -= 1 }
-        if from == end || !sympp.domain.sensitive_key(cut(raw, from, end)) { continue }
+        let name = cut(raw, from, end)
+        if name.is_empty() || !sympp.domain.sensitive_key(name) { continue }
+        let gap = cut(raw, end, i)
+        let field = gap.contains("\"") || gap.contains("'")
+        // Prose such as "unexpected token: x" keeps its words.
+        if mark == 58 && !field && !name.contains("_") && !name.contains("-") { continue }
         let start = i
-        while start < raw.len() && (raw.byte(start) == 92 || (mark == 58 && raw.byte(start) == 32)) { start += 1 }
+        if mark == 61 && start < raw.len() && raw.byte(start) == 62 { start += 1 }
+        while start < raw.len() && (is_gap(raw.byte(start)) || (field && raw.byte(start) <= 32)) { start += 1 }
         if start == raw.len() { break }
-        let quote = raw.byte(start)
-        let quoted = quote == 34 || quote == 39
-        // Text quoted once more ends its values with an escaped quote, other text does not.
-        let escaped = start > i && raw.byte(start - 1) == 92
-        let stop = if quoted { start + 1 } else { start }
-        while stop < raw.len() && (if quoted { raw.byte(stop) != quote || (raw.byte(stop - 1) == 92) != escaped } else { raw.byte(stop) > 32 && (mark == 61 || (raw.byte(stop) != 44 && raw.byte(stop) != 125)) }) { stop += 1 }
-        if quoted && stop < raw.len() { stop += 1 }
-        out.push(cut(raw, at, i))
+        if cut(raw, start, raw.len()).starts_with("[REDACTED]") { continue }
+        let stop = secret_end(raw, start, mark == 58 && !field, mark == 61)
+        out.push(cut(raw, at, start))
         out.push("[REDACTED]")
         at = stop
         i = stop
     }
     out.push(cut(raw, at, raw.len()))
     out
+}
+
+priv fn is_quote(b: u8) -> bool { b == 34 || b == 39 }
+
+priv fn is_gap(b: u8) -> bool { b == 32 || b == 9 }
+
+/// Where the value starting at `start` ends. `line` values run to the end of their line, `word`
+/// values to the next space, lists and objects to the end of the text.
+priv fn secret_end(raw: str, start: u64, line: bool, word: bool) -> u64 {
+    let open = start
+    while open < raw.len() && raw.byte(open) == 92 { open += 1 }
+    let stop = open
+    if open < raw.len() && is_quote(raw.byte(open)) {
+        // A quote inside the value carries more backslashes than the quotes around it.
+        let depth = open - start
+        let run: u64 = 0
+        stop += 1
+        while stop < raw.len() {
+            if raw.byte(stop) == raw.byte(open) && (run < depth || run % (2 * (depth + 1)) == depth) { return stop + 1 }
+            run = if raw.byte(stop) == 92 { run + 1 } else { 0 }
+            stop += 1
+        }
+        return stop
+    }
+    if open < raw.len() && (raw.byte(open) == 91 || raw.byte(open) == 123) { return raw.len() }
+    while stop < raw.len() && (if line { raw.byte(stop) != 10 } else { raw.byte(stop) > 32 && (word || (raw.byte(stop) != 44 && raw.byte(stop) != 125)) }) { stop += 1 }
+    stop
 }
