@@ -3,6 +3,7 @@ import { performance } from "node:perf_hooks";
 
 const base = `http://127.0.0.1:${process.env.PERF_PORT}`;
 const raw = [];
+const compare = process.env.PERF_COMPARE === "1" ? [] : null;
 let id = 0;
 let dispatch = 0;
 // Every client is the same orchestrator terminal, so its writes share ownership of
@@ -25,6 +26,7 @@ function client(concurrency) {
     let result;
     try { result = JSON.parse(text); } catch {}
     const metric = measurement(response, text, start);
+    compare?.push({ method, concurrency, text });
     if (!response.ok || !result || typeof result !== "object" || !Object.hasOwn(result, "result") || result.error || result.result?.isError) {
       raw.push({ operation: params?.name ?? method, concurrency, failed: true, status: response.status,
         ...metric });
@@ -51,13 +53,17 @@ try {
             let validBoard = false;
             try { validBoard = Array.isArray(JSON.parse(text).work_request_details); } catch {}
             metric = measurement(response, text, start);
+            compare?.push({ method: "board", concurrency, text });
             if (!response.ok || !validBoard) {
               raw.push({ operation, concurrency, ...metric, failed: true, status: response.status });
               throw Error(`Invalid board: HTTP ${response.status}`);
             }
           } else {
             const args = operation === "list_work_requests" ? {} : { work_request_id: "WR-FIXTURE-FANOUT" };
-            if (operation === "dispatch_work_package") Object.assign(args, { work_package_id: `WP-PERF-${++dispatch}`, review_mode: "none" });
+            if (operation === "dispatch_work_package") {
+              Object.assign(args, { work_package_id: `WP-PERF-${++dispatch}`, review_mode: "none" });
+              if (compare && process.env.PERF_CHECKOUT) args.target_repo_root = process.env.PERF_CHECKOUT;
+            }
             if (operation === "plan_view") args.view = "plan";
             metric = await call("tools/call", { name: operation === "plan_view" ? "read_work_request" : operation, arguments: args });
           }
@@ -71,6 +77,7 @@ try {
 } finally {
   fs.mkdirSync(process.env.PERF_OUTPUT, { recursive: true });
   fs.writeFileSync(`${process.env.PERF_OUTPUT}/raw.json`, JSON.stringify(raw, null, 2));
+  if (compare) fs.writeFileSync(`${process.env.PERF_OUTPUT}/responses.json`, JSON.stringify(compare));
 }
 const summary = [];
 for (const concurrency of [1, 10]) for (const operation of [...new Set(raw.map(x => x.operation))]) {
