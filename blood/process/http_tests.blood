@@ -19,3 +19,9 @@ test "HTTP errors preserve the response body and repeated headers" {
     assert(result.headers[0] == ("x-reason", "one"))
     assert(result.headers[1] == ("x-reason", "two"))
 }
+
+test "loopback exclusions preserve proxy bypass settings" {
+    assert(exclusions("", "internal.example") == "localhost,127.0.0.1,::1,internal.example")
+    assert(exclusions("*", "internal.example") == "*")
+    assert(exclusions("service.example", "*") == "localhost,127.0.0.1,::1,service.example")
+}

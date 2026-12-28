@@ -31,14 +31,13 @@ priv fn io_failure(kind: std.sys.IoKind) -> sympp.Error {
     sympp.err("process_failed")
 }
 
-priv fn command(program: str, args: Vec<str>, cwd: str, env: Vec<(str, str)>, timeout_ms: u64) -> std.sys.Command needs { std.sys.Env } fails { sympp.Error } {
+priv fn command(program: str, args: Vec<str>, cwd: str, timeout_ms: u64) -> std.sys.Command fails { sympp.Error } {
     if timeout_ms > std.u64.MAX / 1_000_000 {
         fail sympp.err("process_timeout")
     }
     let cmd = std.sys.command(program)
     cmd.args = args.clone()
     cmd.cwd = cwd.clone()
-    cmd.env = environment(env)?
     cmd.timeout_ns = timeout_ms * 1_000_000
     cmd
 }
@@ -54,7 +53,8 @@ priv fn exit_code(status: std.sys.Exit) -> i64 fails { sympp.Error } {
 /// Run an argv directly. The piped child owns its process group and the same
 /// deadline covers stdin, draining both streams and waiting for termination.
 pub fn run(program: str, args: Vec<str>, cwd: str, env: Vec<(str, str)>, stdin: str, timeout_ms: u64) -> Output needs { std.sys.Process, std.sys.Env } fails { sympp.Error } {
-    let cmd = command(program, args, cwd, env, timeout_ms)?
+    let cmd = command(program, args, cwd, timeout_ms)?
+    cmd.env = environment(env)?
     let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch {
         std.sys.IoError { kind, .. } => fail io_failure(kind)
     }
@@ -73,8 +73,8 @@ pub fn run(program: str, args: Vec<str>, cwd: str, env: Vec<(str, str)>, stdin: 
 }
 
 /// Enforce a byte limit per stream during capture, before decoding.
-pub fn run_limited(program: str, args: Vec<str>, cwd: str, env: Vec<(str, str)>, timeout_ms: u64, limit: u64) -> Output needs { std.sys.Process, std.sys.Env } fails { sympp.Error } {
-    let cmd = command(program, args, cwd, env, timeout_ms)?
+pub fn run_limited(program: str, args: Vec<str>, cwd: str, timeout_ms: u64, limit: u64) -> Output needs { std.sys.Process } fails { sympp.Error } {
+    let cmd = command(program, args, cwd, timeout_ms)?
     let result = std.sys.run_bytes(cmd, limit) catch {
         std.sys.IoError { kind, .. } => fail io_failure(kind)
     }

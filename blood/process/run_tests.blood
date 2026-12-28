@@ -11,9 +11,9 @@ test "child receives literal arguments, cwd, environment and stdin and preserves
 
 test "limit rejects truncated output and accepts a complete response at the boundary" {
     provide { std.sys.Host } {
-        let complete = run_limited("/usr/bin/printf", ["text"], "", [], 5000, 4)?
+        let complete = run_limited("/usr/bin/printf", ["text"], "", 5000, 4)?
         assert(complete.stdout == "text")
-        let failure = try run_limited("/usr/bin/printf", ["texts"], "", [], 5000, 4)
+        let failure = try run_limited("/usr/bin/printf", ["texts"], "", 5000, 4)
         let .Err(error) = failure else {
             assert(false)
             return

@@ -59,12 +59,24 @@ priv fn response(move output: Output) -> Response fails { sympp.Error } {
     Response { status, body: output.stdout, headers: move headers }
 }
 
+// --noproxy replaces curl's environment exclusions. Preserve the effective
+// list, including the standalone wildcard, when adding local peers.
+priv fn exclusions(lower: str, upper: str) -> str {
+    let current = if lower.is_empty() { upper.clone() } else { lower.clone() }
+    if current == "*" { return "*" }
+    if current.is_empty() { return "localhost,127.0.0.1,::1" }
+    "localhost,127.0.0.1,::1,$current"
+}
+
 /// Callers select the destination. Never follow redirects or read a user
 /// curlrc. Keep request data off argv and response metadata off stdout.
 pub fn request(method: str, url: str, headers: Vec<(str, str)>, body: str, timeout_ms: u64) -> Response needs { std.sys.Process, std.sys.Env } fails { sympp.Error } {
     let input = config(method, url, headers, body)?
+    let excluded = exclusions(std.sys.Env.var("no_proxy") ?? "", std.sys.Env.var("NO_PROXY") ?? "")
+    let bypass = quoted(excluded)?
+    input.push("noproxy = $bypass\n")
     let args: Vec<str> = ["--disable", "--silent", "--globoff", "--proto", "=http,https",
-        "--noproxy", "localhost,127.0.0.1,::1", "--write-out", "%{stderr}%{response_code}\n%{header_json}", "--config", "-"]
+        "--write-out", "%{stderr}%{response_code}\n%{header_json}", "--config", "-"]
     let output = run("/usr/bin/curl", args, "", [], input, timeout_ms) catch {
         sympp.Error { code, .. } => {
             if code == "process_timeout" { fail sympp.err("http_timeout") }
