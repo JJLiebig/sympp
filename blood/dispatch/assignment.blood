@@ -90,7 +90,7 @@ priv fn render(pkg: std.json.Value, data: std.json.Value, branch: str, file: str
         brief.push("<!-- $review_id $size -->")
     }
     let step = review_step(pkg, file)
-    """
+    let text = """
     ${brief}
 
     ## Worker details
@@ -108,6 +108,7 @@ priv fn render(pkg: std.json.Value, data: std.json.Value, branch: str, file: str
     Review mode: `${mode}`.
     ${step}
     """
+    "$text\n"
 }
 priv fn review_step(pkg: std.json.Value, file: str) -> str {
     let mode = sympp.text(pkg, "review_mode")

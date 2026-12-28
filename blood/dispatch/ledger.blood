@@ -100,7 +100,7 @@ priv fn commit_dispatch(ctx: sympp.Context, args: std.json.Value, reuse: bool, l
     sympp.delivery.replay(ctx, checked, initial, host)?
     ctx.db.script("BEGIN IMMEDIATE")?
     errdefer { sympp.rollback(ctx.db) }
-    sympp.ownership.require_owner(ctx, id)?
+    if sympp.ownership.role(ctx.terminal) != "chief" { sympp.ownership.require_owner(ctx, id)? }
     sympp.requests.writable(ctx, id)?
     let pkg = find(ctx, id, pid)?
     let (resolved, target) = options(pkg, mode, machine, reuse)?

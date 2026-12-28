@@ -21,7 +21,7 @@ test "launch quotes untrusted labels and paths as single arguments on remote rou
 }
 
 test "refresh only replaces a regular assignment with a matching Git backlink" {
-    provide { std.sys.Host, sympp.db.Sqlite, std.tasks.PoolTasks } {
+    provide { std.sys.Host, sympp.db.Sqlite, std.tasks.PoolTasks, sympp.domain.Pcre } {
         let dir = std.test.TempDir.new()?
         defer dir.close_quiet()
         let path = dir.path()
@@ -47,7 +47,7 @@ priv fn seed_ready(ctx: sympp.Context) needs { sympp.db.Sqlite } fails { sympp.E
 }
 
 test "ready replay keeps the review and dispatch timestamp until the mode changes" {
-    provide { std.sys.Host, sympp.db.Sqlite, std.tasks.PoolTasks } {
+    provide { std.sys.Host, sympp.db.Sqlite, std.tasks.PoolTasks, sympp.domain.Pcre } {
         let ctx = sympp.Context { db: sympp.db.open(":memory:")? }
         defer ctx.db.close()
         seed_ready(ctx)?
@@ -81,7 +81,7 @@ test "invalid dispatch mode returns choices before any ledger write" {
 }
 
 test "failed assignment rename gives callers the filesystem cause without the path" {
-    provide { std.sys.Host, sympp.db.Sqlite, std.tasks.PoolTasks } {
+    provide { std.sys.Host, sympp.db.Sqlite, std.tasks.PoolTasks, sympp.domain.Pcre } {
         let dir = std.test.TempDir.new()?
         defer dir.close_quiet()
         let file = dir.join("sympp-assignment.md")?
@@ -93,7 +93,7 @@ test "failed assignment rename gives callers the filesystem cause without the pa
 }
 
 test "a competing writer after dispatch returns a retryable audit failure receipt" {
-    provide { std.sys.Host, sympp.db.Sqlite, std.tasks.PoolTasks } {
+    provide { std.sys.Host, sympp.db.Sqlite, std.tasks.PoolTasks, sympp.domain.Pcre } {
         let dir = std.test.TempDir.new()?
         defer dir.close_quiet()
         let path = dir.join("ledger.db")?
