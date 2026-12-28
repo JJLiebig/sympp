@@ -230,6 +230,13 @@ pub fn temp_dir() -> str needs { std.sys.Env } {
     "/tmp"
 }
 
+/// A blank name would mean this machine.
+priv fn host_names(raw: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for h in raw { if !h.trim().is_empty() && !out.contains(h.trim()) { out.push(h.trim()) } }
+    out
+}
+
 pub fn read_settings(source: std.json.Value) -> Settings needs { std.sys.Env } fails { Fault } {
     let config = without_nulls(source)
     let errors: Vec<str> = []
@@ -277,7 +284,7 @@ pub fn read_settings(source: std.json.Value) -> Settings needs { std.sys.Env } f
         terminal_states: str_list(mut tracker, "terminal_states", ["Closed", "Cancelled", "Canceled", "Duplicate", "Done"])
         interval_ms: int_or(mut polling, "interval_ms", 30000, 1)
         root
-        ssh_hosts: str_list(mut worker, "ssh_hosts", [])
+        ssh_hosts: host_names(str_list(mut worker, "ssh_hosts", []))
         per_host: opt_int(mut worker, "max_concurrent_agents_per_host", 1)
         max_agents: int_or(mut agent, "max_concurrent_agents", 10, 1)
         max_turns: int_or(mut agent, "max_turns", 20, 1)

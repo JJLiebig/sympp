@@ -120,7 +120,7 @@ priv fn link_host(host: str) -> str {
 
 priv fn squeeze(s: str) -> str {
     let words = s.replace("\n", " ").replace("\t", " ").replace("\r", " ").split(" ").filter({ w => !w.is_empty() })
-    std.text.join(words, " ")
+    printable(std.text.join(words, " "))
 }
 
 priv fn count_chars(s: str) -> u64 {
@@ -170,14 +170,14 @@ priv fn retry_line(r: Retry) -> str {
     if failed.len() > 96 { failed = "${first_chars(failed, 96)}..." }
     let why = if failed.is_empty() { "" } else { " ${paint("error=$failed", DIM)}" }
     let ms = "${1000 + r.due % 1000}"
-    "│  ${paint("↻", YELLOW)} ${paint(r.identifier, RED)} ${paint("attempt=${r.attempt}", YELLOW)}${paint(" in ", DIM)}${paint("${r.due / 1000}.${cut(ms, 1, 4)}s", CYAN)}$why"
+    "│  ${paint("↻", YELLOW)} ${paint(squeeze(r.identifier), RED)} ${paint("attempt=${r.attempt}", YELLOW)}${paint(" in ", DIM)}${paint("${r.due / 1000}.${cut(ms, 1, 4)}s", CYAN)}$why"
 }
 
 priv fn limits_text(v: std.json.Value) -> str {
     if v.is_null() { return paint("unavailable", GRAY) }
     let bar = paint(" | ", GRAY)
     let id = first_key(v, ["limit_id", "limit_name"])
-    "${paint(shown(id), YELLOW)}$bar${paint("primary ${bucket_text(field(v, "primary"))}", CYAN)}$bar${paint("secondary ${bucket_text(field(v, "secondary"))}", CYAN)}$bar${paint(credits_text(field(v, "credits")), GREEN)}"
+    "${paint(squeeze(shown(id)), YELLOW)}$bar${paint("primary ${bucket_text(field(v, "primary"))}", CYAN)}$bar${paint("secondary ${bucket_text(field(v, "secondary"))}", CYAN)}$bar${paint(credits_text(field(v, "credits")), GREEN)}"
 }
 
 priv fn bucket_text(v: std.json.Value) -> str {

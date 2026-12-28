@@ -3,4 +3,6 @@ namespace sympp.upstream
 test "terminal escapes and control bytes from Codex never reach the operator's terminal" {
     let said = humanize("other_message", js("cmd: \u{1b}[31mRED\u{1b}[0m\0 after\nline"))
     assert(said == "cmd: RED after line")
+    let output = jobj([("payload", jobj([("method", js("item/commandExecution/outputDelta")), ("params", jobj([("outputDelta", js("ok\u{1b}[2J\u{1b}[H gone"))]))]))])
+    assert(humanize("notification", output) == "command output streaming: ok gone")
 }

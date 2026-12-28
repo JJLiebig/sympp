@@ -9,6 +9,8 @@ pub shareable service Daemon {
     /// Asks worker `run` to end.
     fn stop(run: u64)
     fn stopped(run: u64) -> bool
+    /// Drops the stop request of a worker that has ended.
+    fn forget(run: u64)
 }
 
 priv const LOG_BYTES: u64 = 10485760
@@ -46,6 +48,7 @@ pub layer Daemon.Live(path: str, log_file: str, initial: Workflow): Daemon needs
     }
 
     fn stop(run: u64) { std.sync.Shared.with_mutex(stops, { mut s => { let _ = s.insert(run) } }) }
+    fn forget(run: u64) { std.sync.Shared.with_mutex(stops, { mut s => { let _ = s.remove(run) } }) }
     fn stopped(run: u64) -> bool { std.sync.Shared.with_mutex(stops, { mut s => s.contains(run) }) }
 }
 
@@ -72,7 +75,12 @@ priv fn refresh(path: str, mut s: WorkflowState) -> str needs { std.sys.Fs, std.
         std.Malformed { .. } => return "{:workflow_parse_error, \"invalid UTF-8\"}"
     }
     if content != s.content {
-        let next = try { parse_workflow(content)? } catch { Fault { text } => return text }
+        let next = try {
+            let parsed = parse_workflow(content)?
+            // Variables change what a setting holds, never whether it is allowed.
+            provide { std.sys.Env.Empty } { let _ = read_settings(parsed.config)? }
+            parsed
+        } catch { Fault { text } => return text }
         s.workflow = next
         s.content = content
     }

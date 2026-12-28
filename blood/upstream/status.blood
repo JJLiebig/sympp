@@ -189,7 +189,7 @@ pub fn humanize(event: str, message: std.json.Value) -> str {
         let p = field(message, "payload")
         if truthy(p) { inner = p }
     }
-    shorten(say_event(event, message, inner) ?? say_payload(inner), 140)
+    shorten(printable(say_event(event, message, inner) ?? say_payload(inner)), 140)
 }
 
 priv fn say_event(event: str, message: std.json.Value, p: std.json.Value) -> Option<str> {

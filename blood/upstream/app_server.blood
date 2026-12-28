@@ -9,6 +9,7 @@ pub enum Msg {
     Snapshot { ticket: u64 }
     Refresh { ticket: u64 }
     Listening { port: i64 }
+    Drained
     WebFailed { reason: str }
 }
 
@@ -110,8 +111,28 @@ pub fn end_session(move session: Session) needs { std.sys.Process } {
 }
 
 /// A process that has gone is reported when its output is read, so a failed write is ignored here.
-priv fn send(mut session: Session, message: std.json.Value) {
-    session.child.write_all(std.bytes.of_str("${message.encode()}\n").view_of()) ?? ()
+priv fn send(mut session: Session, message: std.json.Value) needs { sympp.Runtime, Daemon } {
+    let line = "${message.encode()}\n"
+    let (pid, run) = (session.pid.clone(), session.run)
+    let done = std.sync.Channel.unbounded<bool>()
+    scope {
+        // Codex may have stopped reading, which would block the write for good.
+        let guard = fork { provide { std.sys.Env.Snapshot, std.tasks.PoolTasks } { end_when_stopped(pid, run, done) } }
+        session.child.write_all(std.bytes.of_str(line).view_of()) ?? ()
+        let _ = std.sync.Channel.send(done, true)
+        std.tasks.Task.join_ok(move guard)
+    }
+    std.sync.Channel.release(move done)
+}
+
+/// Kills process group `pid` if `run` is stopped before `done` arrives.
+priv fn end_when_stopped(pid: str, run: u64, done: std.sync.Channel<bool>) needs { sympp.Runtime, Daemon } {
+    while std.sync.Channel.recv_timeout(done, WINDOW_NS) is .Err(_) {
+        if Daemon.stopped(run) {
+            let _ = exec(["/bin/sh", "-c", "kill -9 -$pid"], "/", 5000, 0) catch { Halt.Timeout | Halt.Stopped | Halt.Failed { .. } => return }
+            return
+        }
+    }
 }
 
 /// The next complete line. `late` is the failure for `timeout_ms` without one.
@@ -119,6 +140,8 @@ priv fn next_line(mut session: Session, timeout_ms: i64, late: str) -> str needs
     let deadline = std.sys.Clock.now() + timeout_ms.to_u64() * 1000000
     let chunks: u64 = session.buf.len() / CHUNK
     loop {
+        // Checked first, so that nothing already read is acted on after a stop.
+        if Daemon.stopped(session.run) { fail fault(":stopped") }
         let n = session.buf.len()
         while session.scanned < n && session.buf.byte(session.scanned) != 10 { session.scanned += 1 }
         if session.scanned < n {
@@ -127,7 +150,6 @@ priv fn next_line(mut session: Session, timeout_ms: i64, late: str) -> str needs
             session.scanned = 0
             return line
         }
-        if Daemon.stopped(session.run) { fail fault(":stopped") }
         // A long line in progress counts as activity each time another MiB of it has arrived.
         if n / CHUNK > chunks {
             chunks = n / CHUNK
@@ -229,6 +251,7 @@ pub fn run_turn(mut session: Session, prompt: str, issue: Issue, out: std.sync.S
 }
 
 priv fn start_turn(mut session: Session, prompt: str, issue: Issue) -> str needs { sympp.Runtime, Daemon } fails { Fault } {
+    if Daemon.stopped(session.run) { fail fault(":stopped") }
     send(mut session, jobj([
         ("method", js("turn/start")), ("id", ji(3)),
         ("params", jobj([

@@ -17,14 +17,13 @@ pub struct Core {
     totals: Totals
     limits: std.json.Value
     last_run: u64
-    launch: Vec<Job>
 }
 
 pub fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1000000 }
 pub fn wall_us() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1000 }
 
 pub fn new_core(s: Settings) -> Core needs { std.sys.Clock } {
-    Core { interval: s.interval_ms, max_agents: s.max_agents, due: .Some(now_ms()), cycle: .None, running: [], claimed: Set.new(), retries: [], totals: Totals {}, limits: .Null, last_run: 0, launch: [] }
+    Core { interval: s.interval_ms, max_agents: s.max_agents, due: .Some(now_ms()), cycle: .None, running: [], claimed: Set.new(), retries: [], totals: Totals {}, limits: .Null, last_run: 0 }
 }
 
 priv fn about(i: Issue) -> str { "issue_id=${i.id} issue_identifier=${i.identifier}" }
@@ -45,8 +44,8 @@ pub fn startup_cleanup() needs { sympp.Runtime, Daemon } {
     for i in found { if !i.identifier.is_empty() { remove_workspaces(i.identifier, "") } }
 }
 
-/// Runs every timer that is due.
-pub fn step(mut c: Core) needs { sympp.Runtime, Daemon } {
+/// Runs every timer that is due. Each accepted issue goes to `jobs` at once.
+pub fn step(mut c: Core, jobs: std.sync.Channel<Job>) needs { sympp.Runtime, Daemon } {
     let now = now_ms()
     if c.due is .Some(at) {
         if at <= now {
@@ -59,13 +58,13 @@ pub fn step(mut c: Core) needs { sympp.Runtime, Daemon } {
         if at <= now {
             c.cycle = .None
             adopt_settings(mut c)
-            poll(mut c) catch { Fault { text } => oops("Failed to fetch from Linear: $text") }
+            poll(mut c, jobs) catch { Fault { text } => oops("Failed to fetch from Linear: $text") }
             c.due = .Some(now_ms() + c.interval.to_u64())
         }
     }
     let ready: Vec<Retry> = []
     for r in c.retries { if r.due <= now_ms() { ready.push(r.clone()) } }
-    for r in ready { retry(mut c, r) }
+    for r in ready { retry(mut c, r, jobs) }
 }
 
 /// Milliseconds until the next timer.
@@ -87,7 +86,7 @@ priv fn adopt_settings(mut c: Core) needs { sympp.Runtime, Daemon } {
     c.max_agents = s.max_agents
 }
 
-priv fn poll(mut c: Core) needs { sympp.Runtime, Daemon } fails { Fault } {
+priv fn poll(mut c: Core, jobs: std.sync.Channel<Job>) needs { sympp.Runtime, Daemon } fails { Fault } {
     let s = settings()?
     stop_stalled(mut c, s)
     refresh_running(mut c, s)
@@ -105,7 +104,10 @@ priv fn poll(mut c: Core) needs { sympp.Runtime, Daemon } fails { Fault } {
     for i in issues {
         if !wanted(i, s) || c.claimed.contains(i.id) || (running_at(c, i.id) is .Some(_)) { continue }
         if free_slots(c) == 0 || !state_has_room(c, s, i.state) || (pick_host(c, s, "") is .None) { continue }
-        dispatch(mut c, s, i, .None, "")
+        let fresh = match look_again(i, s) { .Some(x) => x, .None => continue }
+        // The issue may have moved to a state that is already full.
+        if !state_has_room(c, s, fresh.state) { continue }
+        launch(mut c, s, fresh, .None, "", jobs)
     }
 }
 
@@ -160,21 +162,26 @@ priv fn running_at(c: Core, id: str) -> Option<u64> {
     .None
 }
 
-/// Starts a worker once a fresh look confirms the issue still wants one.
-priv fn dispatch(mut c: Core, s: Settings, known: Issue, attempt: Option<i64>, preferred: str) needs { sympp.Runtime, Daemon } {
+/// The issue as it is now, if it still wants a worker.
+priv fn look_again(known: Issue, s: Settings) -> Option<Issue> needs { sympp.Runtime, Daemon } {
     let found = fetch_by_ids([known.id.clone()]) catch { Fault { text } => {
         warn("Skipping dispatch; issue refresh failed for ${about(known)}: $text")
-        return
+        return .None
     } }
     if found.is_empty() {
         info("Skipping dispatch; issue no longer active or visible: ${about(known)}")
-        return
+        return .None
     }
     let issue = found[0].clone()
     if !wanted(issue, s) {
         info("Skipping stale dispatch after issue refresh: ${about(issue)} state=${inspect_str(issue.state)} blocked_by=${issue.blockers.len()}")
-        return
+        return .None
     }
+    .Some(issue)
+}
+
+/// Hands `issue`, just looked up, to a new worker.
+priv fn launch(mut c: Core, s: Settings, issue: Issue, attempt: Option<i64>, preferred: str, jobs: std.sync.Channel<Job>) needs { sympp.Runtime, Daemon } {
     let host = match pick_host(c, s, preferred) {
         .Some(h) => h
         .None => {
@@ -191,7 +198,7 @@ priv fn dispatch(mut c: Core, s: Settings, known: Issue, attempt: Option<i64>, p
     })
     let _ = c.claimed.insert(issue.id.clone())
     c.retries.retain({ r => r.id != issue.id })
-    c.launch.push(Job { run: c.last_run, issue, attempt, host })
+    let _ = std.sync.Channel.send(jobs, Job { run: c.last_run, issue: issue.clone(), attempt, host })
 }
 
 /// Takes the running entry of `id` out and books its running time.
@@ -278,7 +285,7 @@ priv fn schedule(mut c: Core, attempt: i64, delay: i64, r: Retry) needs { sympp.
     c.retries.push(next)
 }
 
-priv fn retry(mut c: Core, r: Retry) needs { sympp.Runtime, Daemon } {
+priv fn retry(mut c: Core, r: Retry, jobs: std.sync.Channel<Job>) needs { sympp.Runtime, Daemon } {
     c.retries.retain({ x => x.id != r.id })
     let found = try { (settings()?, fetch_by_ids([r.id.clone()])?) } catch { Fault { text } => {
         warn("Retry poll failed for issue_id=${r.id} issue_identifier=${r.identifier}: $text")
@@ -308,7 +315,7 @@ priv fn retry(mut c: Core, r: Retry) needs { sympp.Runtime, Daemon } {
         return
     }
     if free_slots(c) > 0 && state_has_room(c, s, issue.state) && (pick_host(c, s, r.host) is .Some(_)) {
-        dispatch(mut c, s, issue, .Some(r.attempt), r.host)
+        launch(mut c, s, issue, .Some(r.attempt), r.host, jobs)
         return
     }
     Daemon.log("debug", "No available slots for retrying ${about(issue)}; retrying again")

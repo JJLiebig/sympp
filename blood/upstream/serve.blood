@@ -3,6 +3,7 @@ namespace sympp.upstream
 
 /// How long a request to end may wait for the loop.
 priv const SIGNAL_MS: u64 = 200
+priv const DRAIN_NS: u64 = 5000000000
 priv const ANSWER_NS: u64 = 15000000000
 priv const USAGE: str = "Usage: symphony [--logs-root <path>] [--port <port>] [path-to-WORKFLOW.md]"
 priv const ACKNOWLEDGE: str = "--i-understand-that-this-will-be-running-without-the-usual-guardrails"
@@ -196,19 +197,17 @@ priv fn run(s: Settings, port: Option<i64>) needs { sympp.Runtime, std.sys.Tty, 
             let web = fork { provide { std.sys.Env.Snapshot } { web(s.host, p, out, answers, tickets) } }
             tasks.push_linear(move web)
         }
+        let starter = fork { provide { std.sys.Env.Snapshot, std.tasks.PoolTasks } { launcher(jobs, out) } }
+        tasks.push_linear(move starter)
         loop {
             if (std.sys.Signals.try_recv(signals) ?? .None) is .Some(_) {
+                stop_workers(core, jobs)
+                wait_drained(inbox)
                 show_offline()
                 std.sys.Process.exit(0)
             }
-            step(mut core)
+            step(mut core, jobs)
             draw(mut board, core)
-            for job in core.launch {
-                let _ = std.sync.Channel.send(jobs, job.clone())
-                let t = fork { provide { std.sys.Env.Snapshot, std.tasks.PoolTasks } { worker(jobs, out) } }
-                tasks.push_linear(move t)
-            }
-            core.launch = []
             let wait = frame_ms(board, idle_ms(core))
             if wait > SIGNAL_MS { wait = SIGNAL_MS }
             match std.sync.Channel.recv_timeout(inbox, wait * 1000000) {
@@ -220,6 +219,7 @@ priv fn run(s: Settings, port: Option<i64>) needs { sympp.Runtime, std.sys.Tty, 
                     .Snapshot { ticket } => { let _ = std.sync.Channel.send(answers, .Snap { ticket, snap: snapshot(core) }) }
                     .Refresh { ticket } => { let _ = std.sync.Channel.send(answers, .Refresh { ticket, coalesced: request_poll(mut core), at: wall_us() }) }
                     .Listening { port: bound } => board.port = .Some(bound)
+                    .Drained => ()
                     .WebFailed { reason } => {
                         failure = reason
                         break
@@ -227,7 +227,7 @@ priv fn run(s: Settings, port: Option<i64>) needs { sympp.Runtime, std.sys.Tty, 
                 }
             }
         }
-        for e in core.running { Daemon.stop(e.run) }
+        stop_workers(core, jobs)
         Vec.drain_with(move tasks, { move t => std.tasks.Task.join_ok(move t) })
     }
     std.sys.Signals.close(move signals) ?? ()
@@ -254,9 +254,47 @@ priv fn web(host: str, port: i64, out: std.sync.Sink<Msg>, answers: std.sync.Cha
     let _ = out.send(.WebFailed { reason })
 }
 
-priv fn worker(jobs: std.sync.Channel<Job>, out: std.sync.Sink<Msg>) needs { sympp.Runtime, Daemon } {
-    let job = std.sync.Channel.recv(jobs) catch { std.sync.ChannelClosed {} => return }
+/// Starts a worker for each job as it comes, and answers `Drained` once `jobs` is closed and all have ended.
+priv fn launcher(jobs: std.sync.Channel<Job>, out: std.sync.Sink<Msg>) needs { sympp.Runtime, Daemon } {
+    let taken = std.sync.Channel.unbounded<Job>()
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        loop {
+            let job = std.sync.Channel.recv(jobs) catch { std.sync.ChannelClosed {} => break }
+            let live: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            while !Vec.is_empty_linear(tasks) {
+                let old = Vec.pop_linear(mut tasks) catch { std.NotFound { .. } => break }
+                if std.tasks.Task.is_finished(old) { std.tasks.Task.join_ok(move old) } else { live.push_linear(move old) }
+            }
+            Vec.drain_with(move tasks, { move t => std.tasks.Task.join_ok(move t) })
+            tasks = move live
+            let _ = std.sync.Channel.send(taken, move job)
+            let t = fork { provide { std.sys.Env.Snapshot, std.tasks.PoolTasks } { worker(taken, out) } }
+            tasks.push_linear(move t)
+        }
+        Vec.drain_with(move tasks, { move t => std.tasks.Task.join_ok(move t) })
+    }
+    std.sync.Channel.release(move taken)
+    let _ = out.send(.Drained)
+}
+
+priv fn worker(taken: std.sync.Channel<Job>, out: std.sync.Sink<Msg>) needs { sympp.Runtime, Daemon } {
+    let job = std.sync.Channel.recv(taken) catch { std.sync.ChannelClosed {} => return }
     work(job, out)
+    Daemon.forget(job.run)
+}
+
+priv fn stop_workers(c: Core, jobs: std.sync.Channel<Job>) needs { Daemon } {
+    for e in c.running { Daemon.stop(e.run) }
+    std.sync.Channel.close(jobs)
+}
+
+/// Gives stopped workers a moment to end their hooks and Codex processes.
+priv fn wait_drained(inbox: std.sync.Channel<Msg>) needs { std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + DRAIN_NS
+    while std.sys.Clock.now() < deadline {
+        if std.sync.Channel.recv_timeout(inbox, deadline - std.sys.Clock.now()) is .Ok(.Drained) { return }
+    }
 }
 
 /// Runs the workflow's before_remove hook for a workspace about to go, as workspace removal does.
