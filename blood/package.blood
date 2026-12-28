@@ -12,7 +12,7 @@ Package {
         Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
     ]
     ffi: Ffi {
-        symbols: ["sqlite3_*", "memcpy", "strlen", "pcre2_*"]
+        symbols: ["sqlite3_*", "memcpy", "strlen", "pcre2_*", "chmod"]
         linux: Link { libs: ["sqlite3", "pcre2-8"] }
     }
 }

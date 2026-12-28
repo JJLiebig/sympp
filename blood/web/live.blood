@@ -29,7 +29,8 @@ pub layer Live(state: std.sync.Shared<State>): sympp.transport.App needs { sympp
         names.push("web:watch")
         names.push("web:deployments")
         names.push("web:open")
-        if ctx.offline || artifact() { names.push("web:retention") }
+        // The cockpit's wait loop and the packaged service both run retention.
+        names.push("web:retention")
         names
     }
     fn job(ctx: sympp.Context, name: str) {
@@ -44,12 +45,6 @@ pub layer Live(state: std.sync.Shared<State>): sympp.transport.App needs { sympp
             }
         }
     }
-}
-
-/// Whether this process is the installed runtime rather than a development server.
-priv fn artifact() -> bool needs { std.sys.Env } {
-    let value = std.text.ascii_lower_str((std.sys.Env.var("SYMPP_RUNTIME_ARTIFACT") ?? "").trim())
-    value == "1" || value == "true" || value == "yes" || value == "on"
 }
 
 priv fn unix_millis() -> i64 needs { std.sys.Clock } { std.time.wall_ns() / 1_000_000 }

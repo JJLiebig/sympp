@@ -73,9 +73,7 @@ priv fn connect(path: str, readonly: bool) -> Db needs { Sqlite } fails { sympp.
     let db = Db { raw }
     errdefer db.close()
     db.check(rc)?
-    if !readonly {
-        db.script("PRAGMA busy_timeout=2000; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON; PRAGMA cache_size=-64000; PRAGMA temp_store=MEMORY;")?
-    }
+    if !readonly { db.script("PRAGMA busy_timeout=2000")? }
     db
 }
 
@@ -88,11 +86,24 @@ pub fn initialize() -> bool needs { Sqlite } {
 }
 
 pub fn open(path: str) -> Db needs { Sqlite } fails { sympp.Error } {
-    connect(path, false)?
+    let db = open_unconfigured(path)?
+    errdefer db.close()
+    db.configure()?
+    db
 }
 
 pub fn open_readonly(path: str) -> Db needs { Sqlite } fails { sympp.Error } {
     connect(path, true)?
+}
+
+/// The entry point checks the offline marker on this exact connection
+/// before enabling WAL. A refused snapshot must keep its journal mode.
+pub fn open_unconfigured(path: str) -> Db needs { Sqlite } fails { sympp.Error } {
+    connect(path, false)?
+}
+
+pub fn Db.configure(db: Db) needs { Sqlite } fails { sympp.Error } {
+    db.script("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON; PRAGMA cache_size=-64000; PRAGMA temp_store=MEMORY;")?
 }
 
 pub fn Db.close(db: Db) needs { Sqlite } {
