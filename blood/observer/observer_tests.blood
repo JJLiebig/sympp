@@ -40,3 +40,21 @@ test "commit inclusion beats PR age and a known blocker beats an unreadable sibl
     assert verdict(["b"], true) == sympp.arr([.Str("b")])
     assert verdict([], true) == .Str("unknown")
 }
+
+test "review slot admission serializes a cycle and gives queued qualification priority" {
+    provide { sympp.db.Sqlite } {
+        let db = start()?
+        defer db.close()
+        let other = start()?
+        defer other.close()
+        assert claim(db, .Str("display"), false)?
+        assert !claim(other, .Str("display"), true)?
+        other.script("INSERT INTO priority VALUES ('qualify')")?
+        assert !claim(db, .Str("next"), false)?
+        assert claim(other, .Str("qualify"), true)?
+        assert claim(db, .Str("next"), false)?
+        assert claim(db, .Str("fourth"), false)?
+        assert !claim(other, .Str("fifth"), true)?
+        db.script("DELETE FROM priority; DELETE FROM slots")?
+    }
+}

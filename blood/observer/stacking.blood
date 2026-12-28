@@ -61,7 +61,7 @@ priv struct Comparison {
 priv fn compare(ctx: sympp.Context, check: Comparison, a: str, b: str) -> std.json.Value needs { Compare } {
     if a.is_empty() || b.is_empty() { return .Null }
     let mode = if std.sys.Clock.now() >= check.deadline { "cached_only" } else { check.mode.clone() }
-    sympp.gh.compare(ctx, check.repo, a, b, mode) ?? .Null
+    sympp.gh.compare_until(ctx, check.repo, a, b, mode, if mode == "cached_only" { 0 } else { check.deadline }) ?? .Null
 }
 
 priv fn reachable(ctx: sympp.Context, check: Comparison, sha: str, tip: str) -> Option<bool> needs { Compare } {

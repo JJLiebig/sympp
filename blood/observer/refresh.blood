@@ -9,6 +9,9 @@ pub fn start() -> sympp.db.Db needs { sympp.db.Sqlite } fails { sympp.Error } {
         db.script("""
             BEGIN IMMEDIATE;
             CREATE TABLE IF NOT EXISTS timer(id INTEGER PRIMARY KEY, due TEXT);
+            CREATE TABLE IF NOT EXISTS slots(cycle TEXT PRIMARY KEY);
+            CREATE TABLE IF NOT EXISTS priority(cycle TEXT PRIMARY KEY);
+            CREATE TABLE IF NOT EXISTS closeouts(ledger TEXT,address TEXT,pid TEXT,PRIMARY KEY(ledger,address));
             CREATE TABLE IF NOT EXISTS demand(ledger TEXT, pid TEXT, requested INTEGER, complete INTEGER DEFAULT 0, PRIMARY KEY(ledger,pid));
             COMMIT;
         """)?
@@ -102,11 +105,30 @@ pub fn pump(ctx: sympp.Context) needs { sympp.Runtime } fails { sympp.Error } {
         if pos == cycles.len() { cycles.push(cycle.clone()) }
         records.push((row,pos))
     }
-    let results = read_reviews(cycles)?
-    for record in records {
-        let (row,pos) = record
-        publish_display(ctx, row, results[pos])?
+    let host = runner()
+    let ready = std.sync.Channel.new<(u64,std.json.Value)>(0)
+    scope {
+        let task = fork {
+            let _ = std.tasks.for_n_bounded(cycles.len(), 4) { index =>
+                let result = run_cycle(host, cycles[index], false)
+                let _ = ready.send((index, result))
+                true
+            }
+            ready.close()
+        }
+        loop {
+            let (index,result) = ready.recv() ?? break
+            for record in records {
+                let (row,pos) = record
+                if index == pos {
+                    publish_display(ctx, row, result) ?? ()
+                    let _ = db.exec("UPDATE demand SET complete=1 WHERE ledger=? AND pid=?", [sympp.s(ctx.database),sympp.get(row,"work_package_id")]) ?? 0
+                }
+            }
+        }
+        std.tasks.Task.join_ok(move task)
     }
+    std.sync.Channel.release(move ready)
     for job in jobs {
         let _ = db.exec("UPDATE demand SET complete=1 WHERE ledger=? AND pid=?", [sympp.s(ctx.database),sympp.get(job,"pid")])?
     }
