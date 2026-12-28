@@ -153,6 +153,28 @@ test "a board on an unreadable ledger reports the failure instead of building fo
     } }
 }
 
+test "only a local write wakes the watcher, once however many there are" {
+    provide { std.sys.Host, sympp.db.Sqlite, sympp.domain.Pcre } { provide { std.sys.Env.Snapshot, std.tasks.PoolTasks } {
+        let core = sympp.transport.core()?
+        defer sympp.transport.release(move core)
+        let shared = state(Options {})
+        defer release(move shared)
+        let ctx = sympp.Context { db: sympp.db.open(":memory:")?, http: true, offline: true }
+        sympp.schema.migrate(ctx.db)?
+        let body = "{\"title\":\"New\",\"repo\":\"example/repo\",\"base_branch\":\"main\",\"human_description\":\"Show it\"}"
+        provide { sympp.transport.Live(core), Live(shared) } {
+            let _ = sympp.transport.App.handle(ctx, operator_request("GET", "config", ""))
+            assert sympp.transport.App.handle(ctx, operator_request("POST", "work-requests", "{")).status == 400
+            assert !woken(shared)
+            for _ in 0..2 { assert sympp.transport.App.handle(ctx, operator_request("POST", "work-requests", body)).status == 201 }
+            assert woken(shared) && !woken(shared)
+        }
+        ctx.db.close()
+    } }
+}
+
+priv fn woken(state: std.sync.Shared<State>) -> bool { std.sync.Shared.with(state) { s => s.wakes.try_recv().is_ok() } }
+
 priv struct Heard { stop: std.sync.WaitFlag, topics: std.sync.Channel<str> }
 
 /// A Hub whose every topic has a reader, for tests without sockets.

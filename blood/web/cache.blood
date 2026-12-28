@@ -5,6 +5,7 @@ const SURFACES: [str; 5] = ["priority", "archived", "hydrated", "herdr", "deferr
 const DETAIL: u64 = 5
 
 const READ_BUDGET_NS: u64 = 2_000_000_000
+const POLL_NS: u64 = 250_000_000
 const MAX_RETRY_NS: u64 = 30_000_000_000
 
 priv fn surface_index(name: str) -> u64 {
@@ -240,7 +241,11 @@ priv fn request_build(state: State, index: u64, generation: str) needs { std.sys
 /// Runs builds for any view until shutdown. One of these runs per view.
 priv fn builder(state: State, ctx: sympp.Context) needs { sympp.Runtime, sympp.transport.Hub } {
     while !sympp.transport.Hub.wait(0) {
-        if state.builds.recv_timeout(500_000_000) is .Ok(index) { build(state, ctx, index) }
+        if state.builds.recv_timeout(500_000_000) is .Ok(index) {
+            build(state, ctx, index)
+            // The ledger may have moved on during the build.
+            wake(state)
+        }
     }
 }
 
@@ -283,14 +288,23 @@ priv fn publish_invalidated() needs { sympp.transport.Hub } {
 /// What one notification topic was last told about.
 priv struct Watch { topic: str, surfaces: Vec<u64>, revision: str = "", stale: Vec<str> = [] }
 
-/// Polls ledger revisions while a stream is open. Idle servers only count subscribers.
+/// Rows this connection has changed. A rolled back change counts too and costs one extra look.
+priv fn changes(ctx: sympp.Context) -> u64 needs { sympp.Runtime } {
+    sympp.get(ctx.db.one("SELECT total_changes() AS n", []) ?? .Null, "n").as_u64() ?? 0
+}
+
+/// Has the watcher look now. Other processes' writes wait for its next poll.
+priv fn wake(state: State) { let _ = state.wakes.try_send(true) }
+
+/// Checks ledger revisions while a stream is open, after a wake or every 250 ms. Idle servers only count subscribers.
 priv fn watch(state: State, ctx: sympp.Context) needs { sympp.Runtime, sympp.transport.Hub } {
     let watches = [
         Watch { topic: "operator", surfaces: [0, 4, 2, 1] },
         Watch { topic: "herdr", surfaces: [3] },
         Watch { topic: "detail", surfaces: [] },
     ]
-    while !sympp.transport.Hub.wait(250) {
+    while !sympp.transport.Hub.wait(0) {
+        let _ = state.wakes.recv_timeout(POLL_NS)
         let board = sympp.transport.Hub.subscribers("board") > 0
         let open = board
         for i in 0..watches.len() {
