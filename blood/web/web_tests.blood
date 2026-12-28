@@ -1,0 +1,134 @@
+namespace sympp.web
+
+priv fn at(method: str, path: str, known: str) -> Route {
+    match_route(method, segments(path), false, known)
+}
+
+test "routes and the methods they refuse" {
+    let api = "/api/v1/sympp"
+    assert at("GET", "/", "") == .Shell && at("HEAD", "/sympp/board/wr_1", "") == .Shell
+    assert at("POST", "/", "") == .NotAllowed && at("POST", "/sympp", "") == .Missing
+    assert at("GET", "$api/operator/dashboard", "") == .Board { surface: "priority" }
+    assert match_route("GET", segments("$api/operator/dashboard"), true, "") == .Board { surface: "archived" }
+    assert at("GET", "$api/operator/dashboard/hydrated", "") == .Board { surface: "hydrated" }
+    assert at("GET", "$api/herdr/dashboard", "") == .Board { surface: "herdr" }
+    assert at("GET", "$api/operator/dashboard/events", "") == .BoardEvents
+    assert at("GET", "$api/herdr/events", "") == .HerdrEvents
+    assert at("POST", "$api/herdr/events", "") == .NotAllowed
+    assert at("GET", "$api/herdr/dashboard/hydrated", "") == .Missing
+    assert at("OPTIONS", "$api/operator/anything/here", "") == .Preflight
+    assert at("OPTIONS", "$api/herdr/dashboard", "") == .NotAllowed
+    assert at("POST", "$api/operator/settings", "POST") == .Operator
+    assert at("GET", "$api/operator/settings", "POST") == .NotAllowed
+    assert at("HEAD", "$api/operator/work-requests/wr_1", "GET") == .Operator
+    assert at("GET", "$api/operator/unknown", "") == .Missing
+    assert at("POST", "$api/board-session", "") == .Missing
+    assert at("GET", "/api/v1/state", "") == .State && at("POST", "/api/v1/refresh", "") == .Refresh
+    assert at("GET", "/api/v1/ABC-1", "") == .Issue && at("GET", "/mcp/other", "") == .Missing
+}
+
+priv fn post(kind: str, body: str) -> sympp.transport.Request {
+    sympp.transport.Request { method: "POST", query: "a=1&b=x%20y+z&a=2", body: body.clone(), headers: [("content-type", kind.clone())] }
+}
+
+test "query and body fields combine and malformed input is refused" {
+    assert params(post("application/json", "{\"b\":{\"c\":true}}"))?.encode() == "{\"a\":\"2\",\"b\":{\"c\":true}}"
+    assert params(post("application/x-www-form-urlencoded", "b=%C3%A9"))?.encode() == "{\"a\":\"2\",\"b\":\"é\"}"
+    assert params(post("application/json", ""))?.encode() == "{\"a\":\"2\",\"b\":\"x y z\"}"
+    for bad in [post("application/json", "{"), sympp.transport.Request { query: "a=%zz" }] {
+        assert (try params(bad)) is .Err(_)
+    }
+}
+
+priv fn asset(path: str, headers: Vec<(str, str)>) -> Option<sympp.transport.Reply> needs { std.sys.Fs } {
+    static_file("/site", sympp.transport.Request { path: path.clone(), headers: headers.clone() })
+}
+
+test "static files validate, serve ranges and never leave their directory" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/site/assets")?
+        std.sys.Fs.write("/site/assets/app.js", std.bytes.of_str("0123456789"))?
+        std.sys.Fs.write("/site/index.html", std.bytes.of_str("<head></head>"))?
+        std.sys.Fs.write("/secret", std.bytes.of_str("no"))?
+        let full = asset("/assets/app.js", []) ?? fail NotFound {}
+        assert full.status == 200 && full.body.len() == 10
+        assert value(full, "cache-control") == IMMUTABLE && value(full, "content-type") == "text/javascript"
+        let same = asset("/assets/app.js", [("if-none-match", value(full, "etag"))]) ?? fail NotFound {}
+        assert same.status == 304 && same.body.len() == 0
+        for item in [("bytes=2-4", "234", "bytes 2-4/10"), ("bytes=-3", "789", "bytes 7-9/10"), ("bytes=8-99", "89", "bytes 8-9/10")] {
+            let part = asset("/assets/app.js", [("range", item.0.clone())]) ?? fail NotFound {}
+            assert part.status == 206 && part.body.to_str()? == item.1 && value(part, "content-range") == item.2
+        }
+        for path in ["/assets/../index.html", "/assets/%2e%2e/%2e%2e/secret", "/assets/..%2f..%2fsecret", "/assets/%zz"] {
+            let refused = asset(path, []) ?? fail NotFound {}
+            assert refused.status == 400
+        }
+        assert asset("/assets/missing.js", []) is .None && asset("/index.html", []) is .None && asset("/assets", []) is .None
+        let page = shell(Options { static_dir: "/site" }, sympp.transport.Request {}).body.to_str()?
+        assert page.contains("window.SYMPP_DASHBOARD_CONFIG = {\"apiBase\":\"/api/v1/sympp/operator\"")
+        assert shell(Options { static_dir: "/none" }, sympp.transport.Request {}).status == 503
+        let moved = shell(Options { dashboard_origin: "http://spp.localhost:5174/" }, sympp.transport.Request { path: "/sympp/board", query: "a=1" })
+        assert moved.status == 302 && value(moved, "location") == "http://spp.localhost:5174/sympp/board?a=1"
+    }
+}
+
+test "an answer schedules its delivery and hides internal fields" {
+    let payload = sympp.parse("{\"ok\":true,\"ask_id\":\"ask_1\",\"delivery\":{\"state\":\"pending\",\"assignment_refresh_failed\":[\"wp_1\"]}}")
+    let work = delivery_work(mut payload) ?? fail NotFound {}
+    assert !payload.encode().contains("assignment_refresh_failed") && payload.encode().contains("pending")
+    assert sympp.text(work, "kind") == "ask" && sympp.text(work, "id") == "ask_1" && work.encode().contains("wp_1")
+    let settled = sympp.parse("{\"decision_id\":\"d_1\",\"delivery\":{\"state\":\"delivered\"}}")
+    assert delivery_work(mut settled) is .None
+}
+
+test "a sign-in code works once, within a minute" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.sys.Env.Test } {
+        let shared = state(Options { service: true })
+        let results = std.sync.Shared.with(shared) { s =>
+            let code = issue_code(s) ?? ""
+            let first = [code.len() == 43, !consume_code(s, "other"), consume_code(s, code), !consume_code(s, code)]
+            let late = issue_code(s) ?? ""
+            std.sys.Clock.Test.advance(std.time.Duration { ns: 60_000_000_000 })
+            (first, !consume_code(s, late))
+        }
+        release(move shared)
+        assert results.0 == [true, true, true, true] && results.1
+    }
+}
+
+test "a remote browser signs in with a one-time code and then reads the board" {
+    provide { std.sys.Host, sympp.db.Sqlite, std.tasks.PoolTasks } {
+        let core = sympp.transport.core()
+        defer sympp.transport.release(move core)
+        let shared = state(Options { service: true, token_hash: std.crypto.sha256(std.bytes.of_str("synthetic-token")).to_vec() })
+        defer release(move shared)
+        let ctx = sympp.Context { db: sympp.db.open(":memory:")?, http: true, offline: true }
+        provide { sympp.transport.Live(core), Live(shared) } {
+            let send = "/api/v1/sympp/board-sign-in-code"
+            let enter = "/api/v1/sympp/board-session"
+            let feed = "/api/v1/sympp/operator/events"
+            assert sympp.transport.App.body_limit(remote("POST", send, "", "")) == 0
+            assert sympp.transport.App.handle(ctx, remote("POST", send, "", "")).body.to_str()? == "{\"error\":\"unauthorized\"}"
+            let issued = sympp.transport.App.handle(ctx, remote("POST", send, "authorization", "Bearer synthetic-token"))
+            assert issued.status == 200 && value(issued, "cache-control") == "no-store"
+            let code = "Board ${sympp.text(sympp.parse(issued.body.to_str()?), "code")}"
+            // Sizing the body must not spend the code.
+            assert sympp.transport.App.body_limit(remote("POST", enter, "authorization", code)) > 0
+            let entered = sympp.transport.App.handle(ctx, remote("POST", enter, "authorization", code))
+            assert entered.status == 204
+            assert sympp.transport.App.handle(ctx, remote("POST", enter, "authorization", code)).status == 401
+            let cookie = value(entered, "set-cookie").split(";")[0].clone()
+            let opened = sympp.transport.App.handle(ctx, remote("GET", feed, "cookie", cookie))
+            let topics = match opened.stream { .Some(s) => s.topics.clone(), .None => [] }
+            assert opened.status == 200 && topics == ["operator"]
+            assert sympp.transport.App.handle(ctx, remote("GET", "/mcp", "cookie", cookie)).status == 401
+            assert sympp.transport.App.handle(ctx, remote("GET", feed, "", "")).status == 401
+        }
+        ctx.db.close()
+    }
+}
+
+priv fn remote(method: str, path: str, name: str, content: str) -> sympp.transport.Request {
+    let headers: Vec<(str, str)> = if name.is_empty() { [] } else { [(name.clone(), content.clone())] }
+    sympp.transport.Request { method: method.clone(), path: path.clone(), headers, peer: "203.0.113.2", host: "factory.example", port: 4000 }
+}

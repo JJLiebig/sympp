@@ -1,0 +1,328 @@
+namespace sympp.web
+
+/// Cached board views, in the order of their columns in sympp_dashboard_revisions.
+const SURFACES: [str; 5] = ["priority", "archived", "hydrated", "herdr", "deferred"]
+const DETAIL: u64 = 5
+
+const READ_BUDGET_NS: u64 = 2_000_000_000
+const MAX_RETRY_NS: u64 = 30_000_000_000
+
+priv fn surface_index(name: str) -> u64 {
+    for i in 0..SURFACES.len() { if SURFACES[i] == name { return i } }
+    0
+}
+
+pub struct Entry {
+    generation: str
+    body: str
+    etag: str
+    /// Unix microseconds after which time alone changes the view. 0 is never.
+    expires_us: i64 = 0
+    /// Values read outside the ledger, checked by board.inputs_current.
+    inputs: std.json.Value = .Null
+}
+
+pub struct Build { generation: str, started: u64 }
+
+/// One view. At most one build runs at a time, and a failed build is retried later and later.
+pub struct Slot {
+    entry: Option<Entry> = .None
+    build: Option<Build> = .None
+    /// Completed builds, successful or not. Waiting readers watch it.
+    serial: u64 = 0
+    /// Installed entries.
+    installs: u64 = 0
+    error: str = ""
+    retry_at: u64 = 0
+    delay: u64 = 0
+}
+
+@derive(Eq, Show)
+pub enum Answer {
+    Fresh { body: str, etag: str }
+    Stale { body: str, etag: str }
+    Building
+    Failed { code: str }
+}
+
+pub fn Slot.fresh(slot: Slot, generation: str, now_us: i64) -> bool {
+    let .Some(entry) = slot.entry else { return false }
+    entry.generation == generation && (entry.expires_us == 0 || entry.expires_us > now_us)
+}
+
+/// What a reader gets while the current view is not available.
+pub fn Slot.pending(slot: Slot) -> Answer {
+    if slot.entry is .Some(entry) { return .Stale { body: entry.body.clone(), etag: entry.etag.clone() } }
+    if slot.error.is_empty() { .Building } else { .Failed { code: slot.error.clone() } }
+}
+
+/// Claims the next build. False while one is running or a failure is still backing off.
+pub fn Slot.start(mut slot: Slot, generation: str, now: u64) -> bool {
+    if slot.build is .Some(_) || now < slot.retry_at { return false }
+    slot.build = .Some(Build { generation: generation.clone(), started: now })
+    true
+}
+
+/// Whether a reader of `generation` can still wait for the running build.
+pub fn Slot.joinable(slot: Slot, generation: str, now: u64) -> bool {
+    let .Some(build) = slot.build else { return false }
+    build.generation == generation && now < build.started + READ_BUDGET_NS
+}
+
+/// Installs a finished build. True when open boards should read again.
+pub fn Slot.succeed(mut slot: Slot, move entry: Entry) -> bool {
+    let changed = match slot.entry { .Some(old) => old.etag != entry.etag, .None => true }
+    slot.build = .None
+    slot.serial += 1
+    slot.installs += 1
+    slot.error = ""
+    slot.retry_at = 0
+    slot.delay = 0
+    slot.entry = .Some(entry)
+    changed
+}
+
+/// Records a failed build and keeps the last view. True when readers have nothing else and the error is new.
+pub fn Slot.fail_build(mut slot: Slot, code: str, now: u64) -> bool {
+    let news = slot.entry is .None && slot.error != code
+    slot.build = .None
+    slot.serial += 1
+    slot.error = code.clone()
+    slot.delay = if slot.delay == 0 { READ_BUDGET_NS } else { std.num.min(2 * slot.delay, MAX_RETRY_NS) }
+    slot.retry_at = now + slot.delay
+    news
+}
+
+/// The six ledger revisions, or an empty list when the ledger cannot be read right now.
+priv fn revisions(ctx: sympp.Context) -> Vec<str> needs { sympp.Runtime } {
+    let row = ctx.db.one("SELECT priority, archived, live, native, deferred, detail FROM sympp_dashboard_revisions", []) ?? .Null
+    let out: Vec<str> = []
+    for name in ["priority", "archived", "live", "native", "deferred", "detail"] {
+        let .Some(value) = row.get_view(name) else { return [] }
+        out.push(value.encode())
+    }
+    out
+}
+
+/// Builds one view inside a single read snapshot.
+priv fn build_view(ctx: sympp.Context, surface: str) -> sympp.board.Snapshot needs { sympp.Runtime } fails { sympp.Error } {
+    ctx.db.script("BEGIN")?
+    // Nothing was written, so ending the snapshot either way is the same.
+    defer sympp.rollback(ctx.db)
+    sympp.board.snapshot(ctx, surface)?
+}
+
+priv fn entry_of(surface: str, generation: str, move built: sympp.board.Snapshot) -> Entry {
+    let etag = "\"${std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(identity(built.payload).encode())))}\""
+    let payload = built.payload
+    if surface == "herdr" { sympp.put(mut payload, "etag", sympp.s(etag)) }
+    Entry { generation: generation.clone(), body: payload.encode(), etag, expires_us: built.expires_us, inputs: built.inputs }
+}
+
+/// The payload without values that change on every read, so an unchanged board keeps its ETag.
+priv fn identity(payload: std.json.Value) -> std.json.Value {
+    let out: Vec<(str, std.json.Value)> = []
+    let .Object { keys, values } = payload else { return payload.clone() }
+    for i in 0..keys.len() {
+        let key = keys.get(i)
+        let value = values.get(i)
+        if key == "generated_at" || key == "etag" { continue }
+        if key == "work_request_details" {
+            let details = sympp.items(value)
+            for j in 0..details.len() {
+                let request = without_observation_times(sympp.get(details[j], "work_request"))
+                sympp.put(mut details[j], "work_request", request)
+            }
+            out.push((key.clone(), sympp.arr(details)))
+        } else if key == "work_requests" {
+            let section = value.clone()
+            let requests: Vec<std.json.Value> = []
+            for request in sympp.items(sympp.get(value, "work_requests")) { requests.push(without_observation_times(request)) }
+            sympp.put(mut section, "work_requests", sympp.arr(requests))
+            out.push((key.clone(), section))
+        } else {
+            out.push((key.clone(), value.clone()))
+        }
+    }
+    sympp.obj(out)
+}
+
+/// Only the first deployment observation is news. Later fetch times are not.
+priv fn without_observation_times(request: std.json.Value) -> std.json.Value {
+    let .Object { keys: repos, values: environments } = sympp.get(request, "deployments") else { return request.clone() }
+    let deployments: Vec<(str, std.json.Value)> = []
+    for i in 0..repos.len() {
+        let badges: Vec<(str, std.json.Value)> = []
+        if environments.get(i) is .Object { keys, values } {
+            for j in 0..keys.len() { badges.push((keys.get(j).clone(), badge_signal(values.get(j)))) }
+        }
+        deployments.push((repos.get(i).clone(), sympp.obj(badges)))
+    }
+    let out = request.clone()
+    sympp.put(mut out, "deployments", sympp.obj(deployments))
+    out
+}
+
+priv fn badge_signal(badge: std.json.Value) -> std.json.Value {
+    let .Object { keys, values } = badge else { return badge.clone() }
+    let out: Vec<(str, std.json.Value)> = []
+    let known = false
+    let seen = false
+    for i in 0..keys.len() {
+        if keys.get(i) == "observed_at" {
+            known = true
+            seen = !values.get(i).is_null()
+        } else {
+            out.push((keys.get(i).clone(), values.get(i).clone()))
+        }
+    }
+    if known { out.push(("observed", .Bool(seen))) }
+    sympp.obj(out)
+}
+
+priv fn now_us() -> i64 needs { std.sys.Clock } { std.time.wall_ns() / 1000 }
+
+/// Reads a view, waiting up to two seconds for a build before offering the last one.
+priv fn read_view(state: State, ctx: sympp.Context, index: u64) -> Answer needs { sympp.Runtime, sympp.transport.Hub } {
+    let known = revisions(ctx)
+    if known.is_empty() { return std.sync.Mutex.with(state.cells) { mut c => c.slots[index].pending() } }
+    let generation = known[index].clone()
+    if view_current(state, ctx, index, generation) {
+        return std.sync.Mutex.with(state.cells) { mut c =>
+            match c.slots[index].pending() { .Stale { body, etag } => Answer.Fresh { body, etag }, other => other }
+        }
+    }
+    let now = std.sys.Clock.now()
+    // Claiming the build and reading the serial together means a quick build cannot be missed.
+    let (started, before, refused): (bool, u64, Option<Answer>) = std.sync.Mutex.with(state.cells) { mut c =>
+        let claimed = c.slots[index].start(generation, now)
+        let answer = c.slots[index].pending()
+        let failed = match answer { .Failed(_) => true, _ => false }
+        let wait = !failed && c.slots[index].joinable(generation, now)
+        (claimed, c.slots[index].serial, if wait { Option.None } else { Option.Some(answer) })
+    }
+    if started { let _ = state.builds.send(index) }
+    if refused is .Some(answer) { return answer.clone() }
+    loop {
+        let done: Option<Answer> = std.sync.Mutex.with(state.cells) { mut c =>
+            let slot = c.slots[index]
+            if slot.serial == before && slot.joinable(generation, std.sys.Clock.now()) { return Option.None }
+            match slot.pending() {
+                .Stale { body, etag } => Option.Some(if slot.serial != before && slot.error.is_empty() { Answer.Fresh { body, etag } } else { Answer.Stale { body, etag } }),
+                other => Option.Some(other),
+            }
+        }
+        if done is .Some(answer) { return answer.clone() }
+        if sympp.transport.Hub.wait(10) { return .Building }
+    }
+}
+
+/// Whether the stored view still matches the ledger, the clock and everything else it read.
+priv fn view_current(state: State, ctx: sympp.Context, index: u64, generation: str) -> bool needs { sympp.Runtime } {
+    let now = now_us()
+    let inputs: Option<std.json.Value> = std.sync.Mutex.with(state.cells) { mut c =>
+        if !c.slots[index].fresh(generation, now) { return Option.None }
+        match c.slots[index].entry { .Some(entry) => Option.Some(entry.inputs.clone()), .None => Option.None }
+    }
+    let .Some(values) = inputs else { return false }
+    sympp.board.inputs_current(ctx, values) ?? false
+}
+
+priv fn request_build(state: State, index: u64, generation: str) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let started = std.sync.Mutex.with(state.cells) { mut c => c.slots[index].start(generation, now) }
+    if started { let _ = state.builds.send(index) }
+}
+
+/// Runs builds for any view until shutdown. One of these runs per view.
+priv fn builder(state: State, ctx: sympp.Context) needs { sympp.Runtime, sympp.transport.Hub } {
+    while !sympp.transport.Hub.wait(0) {
+        if state.builds.recv_timeout(500_000_000) is .Ok(index) { build(state, ctx, index) }
+    }
+}
+
+priv fn build(state: State, ctx: sympp.Context, index: u64) needs { sympp.Runtime, sympp.transport.Hub } {
+    let surface = SURFACES[index]
+    let generation = std.sync.Mutex.with(state.cells) { mut c =>
+        match c.slots[index].build { .Some(b) => b.generation.clone(), .None => "" }
+    }
+    let news = match try build_view(ctx, surface) {
+        .Ok(built) => {
+            let entry = entry_of(surface, generation, built)
+            let changed = std.sync.Mutex.with(state.cells) { mut c => c.slots[index].succeed(entry) }
+            if changed { publish_invalidated() }
+            changed
+        },
+        .Err(e) => {
+            std.sys.Stdio.eprintln("board_refresh_failed surface=$surface")
+            let code = if e.code == "database_busy" { "database_busy" } else { "storage_failed" }
+            let now = std.sys.Clock.now()
+            std.sync.Mutex.with(state.cells) { mut c => c.slots[index].fail_build(code, now) }
+        },
+    }
+    if news && (surface == "archived" || surface == "hydrated") { publish_board(state) }
+}
+
+priv fn publish_board(state: State) needs { sympp.transport.Hub } {
+    let version = std.sync.Mutex.with(state.cells) { mut c =>
+        c.version += 1
+        c.version
+    }
+    let _ = sympp.transport.Hub.publish("board", "event: dashboard_changed\ndata: {\"schema_version\":1,\"version\":$version}\n\n")
+}
+
+const INVALIDATED: str = "event: invalidated\ndata: {}\n\n"
+
+priv fn publish_invalidated() needs { sympp.transport.Hub } {
+    for topic in ["operator", "herdr", "detail"] { let _ = sympp.transport.Hub.publish(topic, INVALIDATED) }
+}
+
+/// What one notification topic was last told about.
+priv struct Watch { topic: str, surfaces: Vec<u64>, revision: str = "", stale: Vec<str> = [] }
+
+/// Polls ledger revisions while a stream is open. Idle servers only count subscribers.
+priv fn watch(state: State, ctx: sympp.Context) needs { sympp.Runtime, sympp.transport.Hub } {
+    let watches = [
+        Watch { topic: "operator", surfaces: [0, 4, 2, 1] },
+        Watch { topic: "herdr", surfaces: [3] },
+        Watch { topic: "detail", surfaces: [] },
+    ]
+    while !sympp.transport.Hub.wait(250) {
+        let board = sympp.transport.Hub.subscribers("board") > 0
+        let open = board
+        for i in 0..watches.len() {
+            if sympp.transport.Hub.subscribers(watches[i].topic) > 0 { open = true } else { watches[i].revision = "" }
+        }
+        if !open { continue }
+        let known = revisions(ctx)
+        if known.is_empty() { continue }
+        if board {
+            for index in [1u64, 2] {
+                if !view_current(state, ctx, index, known[index]) { request_build(state, index, known[index]) }
+            }
+        }
+        let config = sympp.board.config_revision(ctx) ?? ""
+        for i in 0..watches.len() {
+            if sympp.transport.Hub.subscribers(watches[i].topic) > 0 { notify(state, ctx, mut watches[i], "${known[DETAIL]} $config") }
+        }
+    }
+}
+
+/// Wakes a topic when the ledger or config moved, or a view its readers hold went stale by itself.
+priv fn notify(state: State, ctx: sympp.Context, mut watch: Watch, revision: str) needs { sympp.Runtime, sympp.transport.Hub } {
+    let stale: Vec<str> = []
+    let news = watch.revision != revision
+    for index in watch.surfaces {
+        let held: Option<(str, u64)> = std.sync.Mutex.with(state.cells) { mut c =>
+            match c.slots[index].entry { .Some(entry) => Option.Some((entry.generation.clone(), c.slots[index].installs)), .None => Option.None }
+        }
+        let .Some(seen) = held else { continue }
+        if view_current(state, ctx, index, seen.0) { continue }
+        let key = "$index:${seen.1}"
+        if !watch.stale.contains(key) { news = true }
+        stale.push(key)
+    }
+    if news { let _ = sympp.transport.Hub.publish(watch.topic, INVALIDATED) }
+    watch.revision = revision.clone()
+    watch.stale = stale
+}
