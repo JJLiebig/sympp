@@ -26,6 +26,10 @@ test "credentials in Codex or hook output are not repeated" {
     assert(scrub("{\"password\", \"value opaque\"}") == "{\"password\", [REDACTED]}")
     assert(scrub("password: 123,opaque\nn: 1") == "password: [REDACTED]\nn: 1")
     assert(!scrub("token:\n- first\n- second\nport: 1").contains("second"))
+    assert(!scrub("private_payload:\n  first: one\n\n  # note\n  second: opaque\nport: 1").contains("opaque"))
+    assert(scrub("password: 123)!opaque\nn: 1") == "password: [REDACTED]\nn: 1")
+    assert(scrub("{\"password\", \"value=first second\"}") == "{\"password\", [REDACTED]}")
+    assert(scrub("Authorization: \"key\" opaque\nn: 1") == "Authorization: [REDACTED]\nn: 1")
     assert(scrub("unexpected token: ident") == "unexpected token: ident")
 }
 
