@@ -181,6 +181,10 @@ defmodule SymphonyElixir.WorkspaceAndConfigTest do
       {"apiKey": "sentinel", "n": 1}
       db_password: sentinel
       > Authorization: Basic sentinel
+      > Cookie: session=sentinel
+      + docker login --username ci --password sentinel registry.example.test
+      + MODE=ci login --password 'first
+      sentinel' registry.example.test
       fatal: unable to access 'https://user:sentinel+A=@example.test/repo.git/'
       -----BEGIN PRIVATE KEY-----
       sentinel

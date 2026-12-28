@@ -11,7 +11,7 @@ defmodule SymphonyElixir.Workspace do
   @after_create_marker_prefix ".symphony-after-create"
 
   @max_hook_output_bytes 2_048
-  @credential_words "token|secret|passw|passphrase|_pass\\b|api[_-]?key|access[_-]?key|private[_-]?key|credential|authorization"
+  @credential_words "token|secret|passw|passphrase|_pass\\b|api[_-]?key|access[_-]?key|private[_-]?key|credential|authorization|cookie"
 
   @type worker_host :: String.t() | nil
 
@@ -456,15 +456,16 @@ defmodule SymphonyElixir.Workspace do
   defp known_secret_pattern(secret) when byte_size(secret) < 8, do: ~r/(?<!\w)#{Regex.escape(secret)}(?!\w)/
   defp known_secret_pattern(secret), do: secret
 
-  # Matches an uppercase shell assignment, or a credential name before `=`, `:` or `=>`. The value
-  # runs to the end of its line, because `env` prints values unquoted, and past line breaks inside
-  # quoted values.
+  # Matches an uppercase shell assignment, a credential name before `=`, `:` or `=>`, or a credential
+  # flag before a space. The value runs to the end of its line, because `env` prints values unquoted,
+  # and past line breaks inside quoted values.
   defp named_value_pattern do
     name = ~S/(?<!\w)[A-Z_][A-Z0-9_]*+=/
     credential = "(?i:#{@credential_words})" <> ~S/[\w.-]*+["'\\]*+[ \t]*+(?:=>|[:=])[ \t]*+/
+    flag = ~S/(?<![\w-])--[\w-]*?/ <> "(?i:#{@credential_words})" <> ~S/[\w-]*+[ \t]++/
     quoted = ~S/(?:\$?"(?:[^"\\]++|\\.)*+"|\$?'[^']*+')?/
 
-    ~r/(#{name}|#{credential})#{quoted}(?:=#{quoted}|[^\n=]++)*+/s
+    ~r/(#{name}|#{credential}|#{flag})#{quoted}(?:[= \t]#{quoted}|[^\n= \t]++)*+/s
   end
 
   defp truncate_hook_output(output) when byte_size(output) <= @max_hook_output_bytes, do: output
