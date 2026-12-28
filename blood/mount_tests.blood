@@ -77,6 +77,7 @@ test "only a request with the authority to do so creates or migrates the ledger,
                     assert reply.status == 200 && reply.stream is .Some(_)
                 }
                 assert sent(base, "POST", "/mcp", "unknown", CALL).status == 404
+                assert sent(base, "POST", "/mcp/client-lease", "", "{\"client_id\":\"bridge\",\"action\":\"detach\"}").status == 200
                 assert std.sys.Fs.read(path)? == before && std.sys.Fs.list(dir)?.len() == 1
 
                 assert sent(base, "POST", "/mcp", session, CALL).status == 200

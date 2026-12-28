@@ -106,7 +106,7 @@ layer Mounted(web: std.sync.Shared<sympp.web.State>, ledger: std.sync.Shared<Led
                 reply
             },
             .Err(e) => {
-                if mcp && use == .Create && !lease_path(req) { return tool_unreadable(req) }
+                if mcp && use == .Create { return tool_unreadable(req) }
                 // The board's configuration only leaves its first view out.
                 if !mcp && route != .Config { return unreadable(e) }
                 provide { sympp.web.Live(web) } { sympp.transport.App.handle(closed, req) }
@@ -189,21 +189,20 @@ priv enum Use {
     None
     /// Reads it if it was initialized before. Never writes to it.
     Read
-    /// Uses the one this server initialized.
+    /// Uses the one that is there, without migrating it.
     Write
     /// Creates or migrates it first if this server has not done so yet.
     Create
 }
 
-priv fn lease_path(req: sympp.transport.Request) -> bool { req.path == "/mcp/client-lease" }
-
 /// Only a tool call within a session of this very ledger may create it.
 priv fn mcp_use(ledger: std.sync.Shared<Ledger>, path: str, places: Vec<str>, req: sympp.transport.Request) -> Use needs { Runtime } {
     let local = req.method == "POST" && req.path != "/mcp/readiness" && sympp.transport.local_error(req, false).is_empty()
-    if local && lease_path(req) {
+    if local && req.path == "/mcp/client-lease" {
         // The last bridge of a terminal ends its ownership, also in a ledger that nothing has used since a restart.
+        // That needs no migration, as a ledger too old for owners has none.
         let body = std.json.Value.parse(req.body) catch { std.json.Bad { .. } => std.json.Value.Null }
-        if text(body, "action") == "detach" && !file_id(path).is_empty() { return .Create }
+        if text(body, "action") == "detach" && !sympp.ownership.key(get(body, "terminal")).is_empty() && !file_id(path).is_empty() { return .Write }
     } else if local {
         let keys = sympp.transport.header_values(req, "mcp-session-id")
         // Without a usable place, sessions belong to the first one.
@@ -254,7 +253,10 @@ priv fn opened(ledger: std.sync.Shared<Ledger>, base: Context, path: str, use: U
         }
         return own
     }
-    if use == .Write { return existing(base, path, in_use(ledger).file)? }
+    if use == .Write {
+        let now = in_use(ledger)
+        return existing(base, path, if now.path == path { now.file } else { "" })?
+    }
     loop {
         let at = std.sys.Clock.now() / 1000000 + 1
         let (ready, since) = std.sync.Shared.with(ledger) { l => std.sync.Mutex.with(l.making) { mut since =>
@@ -298,7 +300,7 @@ priv fn bound(base: Context, path: str, file: str, db: sympp.db.Db) -> Context n
     own
 }
 
-/// A ledger that this server initialized. Does not bring back one that is gone, nor take another file for
+/// A ledger that is already there. Does not bring back one that is gone, nor take another file for
 /// `file`. An empty `file` stands for any.
 priv fn existing(base: Context, path: str, file: str) -> Context needs { Runtime } fails { Error } {
     let now = file_id(path)
