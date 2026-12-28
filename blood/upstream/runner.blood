@@ -58,6 +58,7 @@ priv fn turns(mut session: Session, job: Job, workspace: str, max_turns: i64, ou
     let turn: i64 = 1
     loop {
         let prompt = if turn == 1 { first_prompt(issue, job.attempt)? } else { next_prompt(turn, max_turns) }
+        if turn > 1 { check_continuation(session.workspace, job.host, job.run)? }
         let id = run_turn(mut session, prompt, issue, out)?
         let who = "issue_id=${issue.id} issue_identifier=${issue.identifier}"
         info("Completed agent run for $who session_id=$id workspace=$workspace turn=$turn/$max_turns")
