@@ -111,7 +111,7 @@ test "sign-in routes and the codes they accept" {
     assert offered_code(ask("203.0.113.2", HERE, "POST", "/mcp", code)) == ""
     assert offered_code(ask("203.0.113.2", HERE, "GET", SESSION, code)) == ""
     let cookie = session_cookie(factory().token_hash, false, NOW)
-    assert cookie.contains("; max-age=2592000") && cookie.contains("; HttpOnly") && cookie.contains("; SameSite=Strict")
+    assert cookie.contains("; path=/; expires=Sun, 14 Feb 2027 08:00:00 GMT; max-age=2592000") && cookie.contains("; HttpOnly") && cookie.contains("; SameSite=Strict")
     assert !cookie.contains("secure") && session_cookie(factory().token_hash, true, NOW).contains("; secure")
 }
 

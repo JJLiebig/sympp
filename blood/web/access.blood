@@ -185,7 +185,9 @@ pub fn verify_session(token_hash: Vec<u8>, value: str, now: i64) -> bool {
 
 pub fn session_cookie(token_hash: Vec<u8>, https: bool, now: i64) -> str {
     let secure = if https { "; secure" } else { "" }
-    "$COOKIE=${sign_session(token_hash, now)}; path=/; max-age=$SESSION_SECONDS$secure; HttpOnly; SameSite=Strict"
+    let ends = std.time.utc(std.time.Timestamp { ns: (now + SESSION_SECONDS) * 1_000_000_000 })
+    let expires = std.time.format_civil(ends, "%a, %d %b %Y %H:%M:%S GMT")
+    "$COOKIE=${sign_session(token_hash, now)}; path=/; expires=$expires; max-age=$SESSION_SECONDS$secure; HttpOnly; SameSite=Strict"
 }
 
 // Per-route guards. The gate and the operator routes read "local" and

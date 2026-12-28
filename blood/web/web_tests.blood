@@ -97,8 +97,8 @@ test "a sign-in code works once, within a minute" {
 }
 
 test "a remote browser signs in with a one-time code and then reads the board" {
-    provide { std.sys.Host, sympp.db.Sqlite, std.tasks.PoolTasks } {
-        let core = sympp.transport.core()
+    provide { std.sys.Host, sympp.db.Sqlite, sympp.domain.Pcre } { provide { std.sys.Env.Snapshot, std.tasks.PoolTasks } {
+        let core = sympp.transport.core()?
         defer sympp.transport.release(move core)
         let shared = state(Options { service: true, token_hash: std.crypto.sha256(std.bytes.of_str("synthetic-token")).to_vec() })
         defer release(move shared)
@@ -109,12 +109,17 @@ test "a remote browser signs in with a one-time code and then reads the board" {
             let feed = "/api/v1/sympp/operator/events"
             assert sympp.transport.App.body_limit(remote("POST", send, "", "")) == 0
             assert sympp.transport.App.handle(ctx, remote("POST", send, "", "")).body.to_str()? == "{\"error\":\"unauthorized\"}"
-            let issued = sympp.transport.App.handle(ctx, remote("POST", send, "authorization", "Bearer synthetic-token"))
+            let asked = remote("POST", send, "authorization", "Bearer synthetic-token")
+            assert sympp.transport.App.body_limit(asked) == 0
+            let issued = sympp.transport.App.handle(ctx, asked)
             assert issued.status == 200 && value(issued, "cache-control") == "no-store"
             let code = "Board ${sympp.text(sympp.parse(issued.body.to_str()?), "code")}"
             // Sizing the body must not spend the code.
-            assert sympp.transport.App.body_limit(remote("POST", enter, "authorization", code)) > 0
-            let entered = sympp.transport.App.handle(ctx, remote("POST", enter, "authorization", code))
+            assert sympp.transport.App.body_limit(remote("POST", enter, "authorization", code)) == 0
+            // Sign-in ignores a body, so one that transport dropped does not matter.
+            let unread = remote("POST", enter, "authorization", code)
+            unread.body_state = 1
+            let entered = sympp.transport.App.handle(ctx, unread)
             assert entered.status == 204
             assert sympp.transport.App.handle(ctx, remote("POST", enter, "authorization", code)).status == 401
             let cookie = value(entered, "set-cookie").split(";")[0].clone()
@@ -125,10 +130,89 @@ test "a remote browser signs in with a one-time code and then reads the board" {
             assert sympp.transport.App.handle(ctx, remote("GET", feed, "", "")).status == 401
         }
         ctx.db.close()
-    }
+    } }
 }
 
 priv fn remote(method: str, path: str, name: str, content: str) -> sympp.transport.Request {
     let headers: Vec<(str, str)> = if name.is_empty() { [] } else { [(name.clone(), content.clone())] }
     sympp.transport.Request { method: method.clone(), path: path.clone(), headers, peer: "203.0.113.2", host: "factory.example", port: 4000 }
+}
+
+priv struct Heard { stop: std.sync.WaitFlag, topics: std.sync.Channel<str> }
+
+/// A Hub whose every topic has a reader, for tests without sockets.
+layer Listening(heard: std.sync.Shared<Heard>): sympp.transport.Hub {
+    fn publish(topic: str, frame: str) -> u64 {
+        std.sync.Shared.with(heard) { h => { let _ = h.topics.send(topic.clone()) } }
+        1
+    }
+    fn subscribers(topic: str) -> u64 { 1 }
+    fn after(work: std.json.Value) { }
+    fn wait(ms: u64) -> bool { std.sync.Shared.with(heard) { h => h.stop.is_set() || h.stop.wait_timeout(ms * 1_000_000) } }
+    fn stop() { std.sync.Shared.with(heard) { h => h.stop.notify_all() } }
+}
+
+priv fn next_board_event(heard: std.sync.Shared<Heard>) -> bool {
+    std.sync.Shared.with(heard) { h =>
+        loop {
+            let .Ok(topic) = h.topics.recv_timeout(10_000_000_000) else { return false }
+            if topic == "board" { return true }
+        }
+    }
+}
+
+priv fn operator_request(method: str, path: str, body: str) -> sympp.transport.Request {
+    sympp.transport.Request { method: method.clone(), path: "/api/v1/sympp/operator/$path", body: body.clone(), peer: "127.0.0.1", host: "localhost", port: 4000,
+        headers: [("origin", "http://localhost:4000"), ("content-type", "application/json")] }
+}
+
+test "an open board hears of a committed change and then reads it" {
+    provide { std.sys.Host, sympp.db.Sqlite, sympp.domain.Pcre } { provide { std.sys.Env.Snapshot, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("ledger.db")?
+        let db = sympp.db.open(path)?
+        defer db.close()
+        sympp.schema.migrate(db)?
+        let anchors = [sympp.ownership.start()?, sympp.board.start()?, sympp.observer.start()?, sympp.worktree.start()?]
+        defer { for anchor in anchors.clone() { anchor.close() } }
+        let ctx = sympp.Context { db: db.clone(), database: path.clone(), http: true, offline: true }
+        let heard = std.sync.Shared.new(Heard { stop: std.sync.WaitFlag.new(), topics: std.sync.Channel.unbounded<str>() })
+        defer std.sync.Shared.release_with(move heard) { move h =>
+            let Heard { topics, .. } = move h
+            topics.release()
+        }
+        let shared = state(Options {})
+        defer release(move shared)
+        provide { Listening(heard), Live(shared) } {
+            let result = scope {
+                let jobs = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+                for name in ["web:build", "web:watch"] { jobs.push_linear(fork { background(path, name) }) }
+                let outcome = try board_round_trip(ctx, heard)
+                sympp.transport.Hub.stop()
+                jobs.drain_with { move job => std.tasks.Task.join_ok(move job) }
+                outcome
+            }
+            let (first, created, heard_change, after) = result?
+            assert first == 200 && created == 201 && heard_change
+            assert after.contains("Visible to every open board")
+        }
+    } }
+}
+
+priv fn background(path: str, name: str) needs { sympp.Runtime, sympp.transport.App } {
+    let db = sympp.db.open(path) catch { e => { warn(name, e); return } }
+    sympp.transport.App.job(sympp.Context { db: db.clone(), database: path.clone(), http: true, offline: true }, name)
+    db.close()
+}
+
+priv fn board_round_trip(ctx: sympp.Context, heard: std.sync.Shared<Heard>) -> (u64, u64, bool, str) needs { sympp.transport.App } fails { std.Malformed } {
+    let first = sympp.transport.App.handle(ctx, operator_request("GET", "dashboard/hydrated", ""))
+    // Both watched views are built once the watcher starts.
+    let _ = next_board_event(heard) && next_board_event(heard)
+    let body = "{\"title\":\"Visible to every open board\",\"repo\":\"example/repo\",\"base_branch\":\"main\",\"human_description\":\"Show it\"}"
+    let created = sympp.transport.App.handle(ctx, operator_request("POST", "work-requests", body))
+    let news = next_board_event(heard)
+    let after = sympp.transport.App.handle(ctx, operator_request("GET", "dashboard/hydrated", ""))
+    (first.status, created.status, news, after.body.to_str()?)
 }

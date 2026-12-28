@@ -301,7 +301,7 @@ priv fn watch(state: State, ctx: sympp.Context) needs { sympp.Runtime, sympp.tra
                 if !view_current(state, ctx, index, known[index]) { request_build(state, index, known[index]) }
             }
         }
-        let config = sympp.board.config_revision(ctx) ?? ""
+        let config = sympp.board.config_revision(ctx)
         for i in 0..watches.len() {
             if sympp.transport.Hub.subscribers(watches[i].topic) > 0 { notify(state, ctx, mut watches[i], "${known[DETAIL]} $config") }
         }

@@ -15,13 +15,9 @@ pub struct Options {
 /// One unused sign-in code. Codes live in memory only and end with the process.
 priv struct Code { value: str, expires: u64 }
 
-/// One review refresh scope: a WorkRequest id, or an empty string for all of them.
-priv struct Review { scope: str, done_at: Option<u64> = .None }
-
 priv struct Cells {
     codes: Vec<Code> = []
     slots: Vec<Slot> = []
-    reviews: Vec<Review> = []
     version: u64 = 0
 }
 
@@ -31,7 +27,6 @@ pub struct State {
     priv factory: Factory
     priv cells: std.sync.Mutex<Cells>
     priv builds: std.sync.Channel<u64>
-    priv reviews: std.sync.Channel<str>
     /// The bound port, for the browser opener. 0 until the server listens.
     priv port: std.sync.Atomic<u64>
 }
@@ -50,7 +45,6 @@ pub fn state(options: Options) -> std.sync.Shared<State> needs { std.sys.Env } {
         factory,
         cells: std.sync.Mutex.new(Cells { slots }),
         builds: std.sync.Channel.unbounded<u64>(),
-        reviews: std.sync.Channel.unbounded<str>(),
         port: std.sync.Atomic.new(0),
     })
 }
@@ -62,9 +56,8 @@ pub fn listening(state: std.sync.Shared<State>, port: u64) {
 
 pub fn release(move state: std.sync.Shared<State>) {
     std.sync.Shared.release_with(move state) { move s =>
-        let State { builds, reviews, cells, .. } = move s
+        let State { builds, cells, .. } = move s
         builds.release()
-        reviews.release()
         let _ = std.sync.Mutex.into_inner(move cells)
     }
 }
