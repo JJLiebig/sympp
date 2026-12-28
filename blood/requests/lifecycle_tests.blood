@@ -1,7 +1,7 @@
 namespace sympp.requests
 
 test "parking rejects indirect cycles atomically and preserves prior fields" {
-    provide { std.sys.Host, std.tasks.PoolTasks, sympp.db.Sqlite } {
+    provide { std.sys.Host, std.tasks.PoolTasks, sympp.db.Sqlite, sympp.domain.Pcre } {
         let ctx = sympp.Context { db: sympp.db.open(":memory:")?, offline: true }
         defer ctx.db.close()
         sympp.schema.migrate(ctx.db)?
@@ -28,7 +28,7 @@ test "parking rejects indirect cycles atomically and preserves prior fields" {
 }
 
 test "failed chief audit rolls back completion and deletion together" {
-    provide { std.sys.Host, std.tasks.PoolTasks, sympp.db.Sqlite } {
+    provide { std.sys.Host, std.tasks.PoolTasks, sympp.db.Sqlite, sympp.domain.Pcre } {
         let ctx = sympp.Context { db: sympp.db.open(":memory:")?, offline: true,
             terminal: sympp.parse(r#"{"core_id":"test","terminal_id":"desk","labels":{"sympp.role":"chief"}}"#) }
         defer ctx.db.close()
@@ -61,4 +61,29 @@ test "an unavailable observation cannot repeat an impossible blocker notificatio
     let visible = blockers(exposed)
     assert sympp.text(visible[0],"state") == "waiting"
     assert sympp.get(visible[0],"unknown") == .Bool(true)
+}
+
+test "an open ask keeps a report watched without polling its merged PR" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sympp.db.Sqlite, sympp.domain.Pcre } {
+        let ctx = sympp.Context { db: sympp.db.open(":memory:")?, offline: true }
+        defer ctx.db.close()
+        sympp.schema.migrate(ctx.db)?
+        let attrs = sympp.parse(r#"{"id":"wr2","repo":"a/b","base_branch":"main","title":"Report","work_type":"docs","human_description":"Track wait","desired_dispatch_shape":"single_package"}"#)
+        let _ = create(ctx,attrs)?
+        let now = sympp.now()
+        let _ = ctx.db.exec("""
+            INSERT INTO sympp_asks(id,work_request_id,question,state,inserted_at,updated_at)
+            VALUES ('ask1','wr2','Proceed?','open',?1,?1)
+            """,[sympp.s(now)])?
+        let args = sympp.parse(r#"{"work_request_id":"wr2","parking":{"summary":"approval","blocked_step":"Release","targets":[{"kind":"ask","id":"ask1"},{"kind":"pr","id":"a/b#5"}]}}"#)
+        let _ = call(ctx,"set_report",args)?
+        let before = watch(ctx)?
+        assert pr_entries(before) == ["a/b#5"]
+        let changes = publish(ctx,before,sympp.parse(r#"{"a/b#5":{"ok":{"merged":true}}}"#))?
+        assert changes.len() == 1
+        let after = watch(ctx)?
+        assert after.len() == 1
+        assert pr_entries(after).is_empty()
+        assert sympp.get(after[0],"targets").len() == 2
+    }
 }

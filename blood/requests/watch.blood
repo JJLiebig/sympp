@@ -61,7 +61,7 @@ pub fn pr_entries(watching: Vec<std.json.Value>) -> Vec<str> {
     let ids = Vec.new<str>()
     for entry in watching {
         for t in sympp.items(sympp.get(entry,"targets")) {
-            if sympp.text(t,"kind") == "pr" { ids.push(sympp.text(t,"id")) }
+            if sympp.text(t,"kind") == "pr" && sympp.text(t,"state") != "cleared" { ids.push(sympp.text(t,"id")) }
         }
     }
     ids
