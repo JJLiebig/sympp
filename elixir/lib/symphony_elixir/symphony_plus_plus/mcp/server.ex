@@ -483,6 +483,9 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.Server do
       {:error, :not_owned} ->
         {:error, -32_003, "Forbidden", %{"tool" => tool, "reason" => "not_owned", "message" => "This WorkRequest has no live owner.", "next_action" => "read_work_request"}}
 
+      {:error, :database_busy} ->
+        ErrorDetails.ledger_busy(tool)
+
       {:error, :not_found} ->
         not_found_error(tool)
 
@@ -603,8 +606,8 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.Server do
   defp create_work_request_error(:id_already_exists),
     do: {:error, -32_602, "Invalid params", %{"tool" => "create_work_request", "reason" => "id_already_exists"}}
 
-  defp create_work_request_error(reason) when reason == :database_busy or (is_tuple(reason) and elem(reason, 0) == :storage_failed),
-    do: service_error("create_work_request")
+  defp create_work_request_error(:database_busy), do: ErrorDetails.ledger_busy("create_work_request")
+  defp create_work_request_error({:storage_failed, _reason}), do: service_error("create_work_request")
 
   defp create_work_request_error(reason),
     do: ErrorDetails.invalid_params_error("create_work_request", reason)

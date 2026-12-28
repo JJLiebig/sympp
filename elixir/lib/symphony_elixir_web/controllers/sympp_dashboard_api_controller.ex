@@ -14,6 +14,7 @@ defmodule SymphonyElixirWeb.SymppDashboardApiController do
   alias SymphonyElixir.SymphonyPlusPlus.Dashboard
   alias SymphonyElixir.SymphonyPlusPlus.DashboardCache
   alias SymphonyElixir.SymphonyPlusPlus.DashboardPubSub
+  alias SymphonyElixir.SymphonyPlusPlus.MCP.Repository
   alias SymphonyElixir.SymphonyPlusPlus.Observer.ReviewRefresh
   alias SymphonyElixir.SymphonyPlusPlus.OperatorAudit
   alias SymphonyElixir.SymphonyPlusPlus.OperatorAudit.Target
@@ -781,8 +782,8 @@ defmodule SymphonyElixirWeb.SymppDashboardApiController do
   defp local_operator_response(repo, conn, action, %Target{} = target, tool_name, fun)
        when action in @dangerous_local_operator_actions do
     audit = fn -> OperatorAudit.append(repo, action, target, operator_request_metadata(conn), operator_tool_metadata(tool_name)) end
-    mode = if tool_name in @immediate_operator_tools, do: :immediate, else: :deferred
-    {result, invalidated?} = DashboardPubSub.coalesce_changed(fn -> commit_operator_action(repo, fun, audit, mode) end)
+    commit = fn -> commit_operator_action(repo, fun, audit, tool_name) end
+    {result, invalidated?} = DashboardPubSub.coalesce_changed(commit)
 
     with {:ok, result} <- result do
       repo
@@ -796,16 +797,17 @@ defmodule SymphonyElixirWeb.SymppDashboardApiController do
     finalize_local_operator_result(result, action, invalidated?)
   end
 
-  defp commit_operator_action(repo, fun, audit, mode) do
-    repo.transact(
-      fn ->
-        with {:ok, result} <- fun.(repo),
-             {:ok, %OperatorAudit{}} <- audit.() do
-          {:ok, result}
-        end
-      end,
-      mode: mode
-    )
+  defp commit_operator_action(repo, fun, audit, tool_name) do
+    commit = fn ->
+      with {:ok, result} <- fun.(repo),
+           {:ok, %OperatorAudit{}} <- audit.() do
+        {:ok, result}
+      end
+    end
+
+    if tool_name in @immediate_operator_tools,
+      do: Repository.write(repo, commit),
+      else: repo.transact(commit, mode: :deferred)
   end
 
   defp audited_operator_response(repo, conn, :operator_update_settings, settings) do

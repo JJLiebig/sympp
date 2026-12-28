@@ -8,6 +8,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.Blockers do
 
   alias SymphonyElixir.SymphonyPlusPlus.Dashboard.BlockerProjection
   alias SymphonyElixir.SymphonyPlusPlus.{DashboardPubSub, Id}
+  alias SymphonyElixir.SymphonyPlusPlus.MCP.Repository
   alias SymphonyElixir.SymphonyPlusPlus.Planning.{Actor, Redactor}
   alias SymphonyElixir.SymphonyPlusPlus.Planning.Repository, as: PlanningRepository
   alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorkPackage
@@ -37,7 +38,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.Blockers do
   end
 
   defp transact(repo, change) do
-    case repo.transaction(fn -> transaction_result(repo, change.()) end, mode: :immediate) do
+    case Repository.write(repo, fn -> transaction_result(change.()) end) do
       {:ok, {blocker, :changed}} ->
         DashboardPubSub.broadcast_changed()
         {:ok, blocker, :changed}
@@ -50,8 +51,8 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.Blockers do
     end
   end
 
-  defp transaction_result(_repo, {:ok, blocker, how}), do: {blocker, how}
-  defp transaction_result(repo, {:error, reason}), do: repo.rollback(reason)
+  defp transaction_result({:ok, blocker, how}), do: {:ok, {blocker, how}}
+  defp transaction_result({:error, reason}), do: {:error, reason}
 
   defp set_in_transaction(repo, actor, work_package_id, blocker, snapshots) do
     with {:ok, %WorkPackage{} = work_package} <- lock(repo, work_package_id),

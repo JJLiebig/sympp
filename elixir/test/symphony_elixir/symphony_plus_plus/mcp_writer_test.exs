@@ -67,6 +67,8 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCPWriterTest do
 
     assert_receive :locked, 5_000
     assert_busy(edit_description(id))
+    assert_busy(call("create_work_request", new_request()))
+    assert_busy(call("move_work_request", id, %{"repo" => "nextide/destination", "rationale" => "Move the project"}))
     assert_busy(call("set_report", id, %{"brief" => "Updated"}))
     assert_busy(call("set_blocker", %{"work_package_id" => package.id, "active" => true, "summary" => "Wait", "blocked_step" => "deliver", "target" => target}))
     assert_busy(chief("ask", Map.put(ask, "question", "Another?")))
@@ -87,6 +89,37 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCPWriterTest do
   defp chief(name, args) do
     params = %{"name" => name, "arguments" => args}
     MCPHarness.request(%{"jsonrpc" => "2.0", "id" => 1, "method" => "tools/call", "params" => params}, repo: Repo, terminal: "chief", labels: %{"sympp.role" => "chief"})
+  end
+
+  defp new_request do
+    %{"repo" => "nextide/repo", "base_branch" => "main", "title" => "New intake", "work_type" => "feature", "description" => "Accept new work"}
+  end
+
+  test "intake, moves, blockers and releases wait for a local writer without losing changes", %{request: request} do
+    moving = create_work_request!(Repo, %{title: "Moving"})
+    releasing = create_work_request!(Repo, %{title: "Releasing"})
+    Enum.each([request, moving, releasing], &claim/1)
+    {:ok, package} = Requests.add_work_package(Repo, request.id, %{title: "Publish", goal: "Publish"})
+    target = %{"kind" => "work_request", "id" => releasing.id}
+    blocker = %{"work_package_id" => package.id, "active" => true, "summary" => "Wait", "blocked_step" => "deliver", "target" => target}
+    MCPHarness.observe_lock_requests()
+
+    assert {:ok, jobs} =
+             Repository.write(Repo, fn ->
+               jobs = [
+                 Task.async(fn -> call("create_work_request", new_request()) end),
+                 Task.async(fn -> call("move_work_request", moving.id, %{"repo" => "nextide/destination", "rationale" => "Move the project"}) end),
+                 Task.async(fn -> call("set_blocker", blocker) end),
+                 Task.async(fn -> chief("release_work_request", %{"work_request_id" => releasing.id}) end)
+               ]
+
+               Enum.each(jobs, &MCPHarness.assert_lock_requested/1)
+               {:ok, jobs}
+             end)
+
+    for job <- jobs, do: assert(%{"result" => %{"isError" => false}} = Task.await(job))
+    assert %{repo: "nextide/destination"} = Repo.reload!(moving)
+    assert is_nil(Ownership.owner(Repo, releasing.id))
   end
 
   test "recording a revision with a live worker does not call Herdr inside a transaction", %{request: request} do
