@@ -11,7 +11,7 @@ case "$1" in
     connect)
         read -r line
         case "$line" in
-            *terminal.list*) echo '{"id":1,"result":{"terminals":[{"address":"a","state":"live","argv":["sensitive"]}]}}';;
+            *terminal.list*) echo '{"id":1,"result":{"terminals":[{"address":"a","state":"live","argv":["sensitive"]},{"address":"chief","state":"live","labels":{"sympp.role":"chief"}}]}}';;
         esac
         read -r more;;
     send) printf '%s\n' "$2" "$3" "$4" > "$0.sent";;
@@ -35,6 +35,27 @@ esac
             assert !std.sys.Fs.exists("$path.sent")?
             assert deliver("local/a","value <> &")?
             assert std.sys.Fs.read_text("$path.sent")? == "--raw\na\nvalue <> &\n"
+            let ctx = sympp.Context { db: sympp.db.open(":memory:")? }
+            defer ctx.db.close()
+            sympp.schema.migrate(ctx.db)?
+            ctx.db.script("""
+                INSERT INTO sympp_work_requests(id,title,repo,base_branch,work_type,human_description,
+                    desired_dispatch_shape,inserted_at,updated_at)
+                VALUES ('work','Test','repo','main','task','description','shape','now','now');
+            """)?
+            ctx.terminal = sympp.parse(r#"{"core_id":"local","terminal_id":"old"}"#)
+            acquire(ctx,"work")?
+            observe_core(ctx,core,[],"9999")?
+            vacancies(ctx,core,"9999")?
+            assert std.sys.Fs.read_text("$path.sent")? == "--raw\nchief\n<sympp> work No owner. Assign an orchestrator.</sympp>\n"
+            std.sys.write_text("$path.sent","")?
+            vacancies(ctx,core,"9999")?
+            assert std.sys.Fs.read_text("$path.sent")? == ""
+            ctx.terminal = sympp.parse(r#"{"core_id":"local","terminal_id":"a"}"#)
+            acquire(ctx,"work")?
+            let transition = sympp.parse(r#"{"work_request_id":"work","target":{"id":"wp"},"state":"impossible"}"#)
+            owner_notices(ctx,[transition.clone(),transition])?
+            assert std.sys.Fs.read_text("$path.sent")? == "--raw\na\n<sympp> work wp impossible. Replan.</sympp>\n"
             assert close_worker("w","wp-b")?
             assert !std.sys.Fs.exists("$path.killed")?
             assert close_worker("w","wp-a")?
