@@ -4,7 +4,7 @@ namespace sympp.board
 /// every decision and the plan as the board shows it.
 pub fn detail(ctx: sympp.Context, id: str, pid: str, herdr: bool) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
     let request = request_row(ctx, id)?
-    let loaded = load(ctx, [request.clone()])?
+    let loaded = load(ctx, [request.clone()], false)?
     let selected: std.json.Value = .Null
     if pid.len() > 0 {
         for package in rows_of(loaded.packages, id) { if str_is(package, "id", pid) { selected = package.clone() } }
@@ -32,15 +32,15 @@ pub fn detail(ctx: sympp.Context, id: str, pid: str, herdr: bool) -> std.json.Va
         ("summary", sympp.obj([("open_ask_count", open_count(asks)), ("decision_count", sympp.n(decisions.len()))])),
     ])
     if !selected.is_null() { sympp.put(mut out, "work_packages", sympp.arr([package_payload(selected, false)])) }
-    if herdr { put_plan(ctx, mut out, project(ctx, loaded, true)?, id)? }
+    if herdr { put_plan(mut out, project(ctx, loaded, true)?, id) }
     out
 }
 
 /// Adds the packages, the plan, what needs attention and live worker sessions.
-priv fn put_plan(ctx: sympp.Context, mut out: std.json.Value, all: Projected, id: str) needs { sympp.Runtime } fails { sympp.Error } {
+priv fn put_plan(mut out: std.json.Value, all: Projected, id: str) needs { std.sys.Clock } {
     let shown = shown_of(all, id, true)
-    let graph = sympp.get(all.boards.get(id) ?? .Null, "execution_graph")
-    let tree = product_tree(load_plans(ctx, [id.clone()])?, id, graph, shown.payloads)
+    let graph = board_field(all, id, "execution_graph")
+    let tree = product_tree(all.plans, id, graph, shown.payloads)
     sympp.put(mut out, "execution_graph", sympp.get(tree, "execution_graph"))
     sympp.put(mut out, "product_tree", tree)
     let now = wall_us()
@@ -55,7 +55,7 @@ priv fn put_plan(ctx: sympp.Context, mut out: std.json.Value, all: Projected, id
     }
     sympp.put(mut out, "attention_keys", strs(attention_keys(shown.payloads)))
     sympp.put(mut out, "worker_sessions", sympp.arr(move sessions))
-    sympp.put(mut out, "work_packages", sympp.arr(shown.payloads.clone()))
+    sympp.put(mut out, "work_packages", sympp.arr(std.mem.replace(mut shown.payloads, [])))
 }
 
 /// Packages needing attention and every group above them, so the inspector can

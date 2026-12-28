@@ -3,17 +3,12 @@ namespace sympp.board
 /// Everything the board derives for one package from its ledger records.
 priv struct PackageContext {
     package: std.json.Value
-    plan_nodes: Vec<std.json.Value>
     events: Vec<std.json.Value>
-    artifacts: Vec<std.json.Value>
     runs: Vec<std.json.Value>
-    lineage: std.json.Value
-    successors: Vec<str>
     activity: std.json.Value
     blockers: Vec<std.json.Value>
     runtime: std.json.Value
     metadata: std.json.Value
-    failures: Vec<std.json.Value>
     state: std.json.Value
 }
 
@@ -60,8 +55,6 @@ priv fn package_contexts(ctx: sympp.Context, packages: Vec<std.json.Value>, line
     for id in ids { let _ = shown.insert(id.clone()) }
     let visible: Option<Set<str>> = .Some(shown)
     let all_events = package_events(ctx, ids)?
-    let all_nodes = grouped(ctx, "SELECT * FROM sympp_plan_nodes WHERE work_package_id IN (SELECT value FROM json_each(?)) ORDER BY work_package_id, position, inserted_at", ids, "work_package_id")?
-    let all_artifacts = grouped(ctx, "SELECT * FROM sympp_artifacts WHERE work_package_id IN (SELECT value FROM json_each(?)) ORDER BY work_package_id, sequence, inserted_at", ids, "work_package_id")?
     let all_runs = package_runs(ctx, ids)?
     let now = wall_us()
     for package in packages {
@@ -76,11 +69,8 @@ priv fn package_contexts(ctx: sympp.Context, packages: Vec<std.json.Value>, line
         let shown = package_state(package, events, runs, holds, meta, failures, links, sympp.get(seen, "worker_signal"))
         out.insert(id.clone(), PackageContext {
             package: package.clone()
-            plan_nodes: rows_of(all_nodes, id)
-            artifacts: rows_of(all_artifacts, id)
-            successors: if lineage.error.len() > 0 { ["lineage_unavailable"] } else { successors_of(lineage, package) }
             runtime: runtime_summary(runs, now)
-            lineage: links, activity: seen, blockers: holds, metadata: meta, failures, state: shown, events, runs
+            activity: seen, blockers: holds, metadata: meta, state: shown, events, runs
         })
     }
     out
@@ -91,9 +81,7 @@ priv fn board_context(context: PackageContext) -> std.json.Value {
     let out = context.activity.clone()
     sympp.put(mut out, "work_package", context.package.clone())
     sympp.put(mut out, "progress_events", sympp.arr(context.events.clone()))
-    sympp.put(mut out, "agent_runs", sympp.arr(context.runs.clone()))
-    sympp.put(mut out, "delivery_successor_ids", strs(context.successors))
-    sympp.put(mut out, "card", sympp.obj([("metadata", context.metadata.clone()), ("operational_state", context.state.clone())]))
+    sympp.put(mut out, "metadata", context.metadata.clone())
     out
 }
 
