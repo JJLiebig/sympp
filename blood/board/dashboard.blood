@@ -150,10 +150,9 @@ priv fn labelled(ctx: sympp.Context, all: Projected, names: std.json.Value, conf
     out
 }
 
-priv fn ticket_cards(ctx: sympp.Context) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
-    let days = sympp.get(sympp.operator.settings(ctx)?, "card_retention_days").as_u64() ?? 30
-    sympp.arr(sympp.cards.list(ctx, days)?)
-}
+priv fn card_days(ctx: sympp.Context) -> u64 needs { sympp.Runtime } fails { sympp.Error } { sympp.get(sympp.operator.settings(ctx)?, "card_retention_days").as_u64() ?? 30 }
+
+priv fn ticket_cards(ctx: sympp.Context) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } { sympp.arr(sympp.cards.list(ctx, card_days(ctx)?)?) }
 
 /// The sections that need every package's evidence.
 priv fn execution(ctx: sympp.Context, all: Projected, names: std.json.Value, config: std.json.Value, owners: Map<str, std.json.Value>) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
@@ -173,35 +172,52 @@ priv fn execution(ctx: sympp.Context, all: Projected, names: std.json.Value, con
     ])
 }
 
-/// One of the board's payloads: priority, deferred, hydrated, archived or herdr.
-/// The caller holds the read transaction.
-pub fn dashboard(ctx: sympp.Context, view: str) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+/// A payload and the deployment signals it shows.
+priv struct Built {
+    payload: std.json.Value
+    deployments: std.json.Value = .Null
+}
+
+priv fn payload(ctx: sympp.Context, view: str) -> Built needs { sympp.Runtime } fails { sympp.Error } {
     if view == "archived" {
         let requests = ctx.db.rows("SELECT * FROM sympp_work_requests WHERE archived_at IS NOT NULL ORDER BY inserted_at, id", [])?
         let names = stored_catalog(ctx)?
         let cards = full_cards(ctx, load(ctx, requests)?, names)?
-        return sympp.obj([("generated_at", .Str(sympp.now())), ("archived_work_requests", request_list(cards))])
+        return Built { payload: sympp.obj([("generated_at", .Str(sympp.now())), ("archived_work_requests", request_list(cards))]) }
     }
     let config = board_config()
     let requests = ctx.db.rows(if view == "herdr" { "SELECT * FROM sympp_work_requests ORDER BY inserted_at, id" } else { LIVE_REQUESTS }, [])?
     let names = if view == "priority" { stored_catalog(ctx)? } else { catalog(ctx, requests)? }
     let ids = ids_in(requests)
     let loaded = load(ctx, requests)?
-    if view == "priority" { return priority(ctx, loaded, names, config, Map.new())? }
+    if view == "priority" { return Built { payload: priority(ctx, loaded, names, config, Map.new())? } }
     let working = owners(ctx, ids)?
     if view == "herdr" {
         let all = project(ctx, loaded, true)?
-        let details = [native_detail(detail) for detail in labelled(ctx, all, names, config, working)?]
+        let details = labelled(ctx, all, names, config, working)?
+        let deployments: std.json.Value = if ctx.offline { .Null } else { put_deployments(mut details, config)? }
         let root = std.sys.Env.var("SYMPP_REPOS_ROOT")
-        return sympp.obj([
+        let out = sympp.obj([
             ("generated_at", .Str(sympp.now())),
-            ("work_request_details", sympp.arr(move details)),
+            ("work_request_details", sympp.arr([native_detail(detail) for detail in details])),
             ("cards", ticket_cards(ctx)?),
             ("runtime", sympp.obj([("offline", .Bool(ctx.offline)), ("repos_root", if root is .Some(path) { .Str(path) } else { .Null })])),
         ])
+        return Built { payload: out, deployments }
     }
     let base = if view == "hydrated" { priority(ctx, loaded, names, config, working)? } else { sympp.obj([]) }
     merge(mut base, execution(ctx, project(ctx, loaded, true)?, names, config, working)?)
-    if view == "hydrated" { sympp.put(mut base, "runtime", sympp.obj([("offline", .Bool(ctx.offline))])) }
-    base
+    let deployments: std.json.Value = .Null
+    if view == "hydrated" {
+        sympp.put(mut base, "runtime", sympp.obj([("offline", .Bool(ctx.offline))]))
+        if !ctx.offline {
+            let details = sympp.items(sympp.get(base, "work_request_details"))
+            deployments = put_deployments(mut details, config)?
+            let cards = sympp.items(sympp.get(sympp.get(base, "work_requests"), "work_requests"))
+            copy_deployments(mut cards, details)
+            sympp.put(mut base, "work_requests", request_list(cards))
+            sympp.put(mut base, "work_request_details", sympp.arr(move details))
+        }
+    }
+    Built { payload: base, deployments }
 }

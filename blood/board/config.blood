@@ -1,10 +1,8 @@
 namespace sympp.board
 
 priv fn config_path() -> str needs { std.sys.Env } {
-    let direct = std.sys.Env.var("SYMPP_OPERATOR_CONFIG") ?? ""
-    if direct.len() > 0 { return direct }
-    let home = std.sys.Env.var("SYMPP_HOME") ?? ""
-    if home.len() == 0 { home = "${std.sys.Env.var("HOME") ?? ""}/.agents/splusplus" }
+    if std.sys.Env.var("SYMPP_OPERATOR_CONFIG") is .Some(path) { return path }
+    let home = std.sys.Env.var("SYMPP_HOME") ?? "${std.sys.Env.var("HOME") ?? ""}/.agents/splusplus"
     "$home/operator-board.json"
 }
 

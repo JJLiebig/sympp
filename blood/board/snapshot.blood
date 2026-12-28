@@ -1,0 +1,65 @@
+namespace sympp.board
+
+/// A board payload with what makes it outdated besides ledger writes.
+pub struct Snapshot {
+    pub payload: std.json.Value
+    /// Unix microseconds after which time alone changes the payload. 0 is never.
+    pub expires_us: i64 = 0
+    /// What the payload read outside the ledger, for inputs_current.
+    pub inputs: std.json.Value = .Null
+}
+
+const HEARTBEAT_US: i64 = 300000000
+const DELIVERY_US: i64 = 90001000
+const RECHECK_US: i64 = 30000000
+
+/// The earliest future deadline: earliest row time plus a span.
+priv fn deadline(ctx: sympp.Context, sql: str, span: i64, now: i64) -> i64 needs { sympp.Runtime } fails { sympp.Error } {
+    // Stored times sort as text down to the microsecond, with or without Z.
+    let since = sympp.datetime(now - span)
+    let at = sympp.timestamp(sympp.text(ctx.db.one(sql, [.Str(since[0..since.len() - 1].clone())])?, "at"))
+    if at == 0 { 0 } else { at + span }
+}
+
+priv fn soonest(a: i64, b: i64) -> i64 { if a == 0 { b } else if b == 0 { a } else { std.num.min(a, b) } }
+
+/// When a heartbeat turns stale, a card leaves the board, a delivery counts as
+/// interrupted, or a repository checkout is due for another look.
+priv fn expiry(ctx: sympp.Context, view: str) -> i64 needs { sympp.Runtime } fails { sympp.Error } {
+    let now = wall_us()
+    let out: i64 = 0
+    // Git and workflow files have no change signal. Look again as often as before.
+    if !ctx.offline { out = now + RECHECK_US }
+    if view == "priority" { return out }
+    out = soonest(out, deadline(ctx, "SELECT min(last_seen_at) AS at FROM sympp_agent_runs WHERE status IN ('starting', 'running', 'retrying') AND last_seen_at > ?", HEARTBEAT_US, now)?)
+    if view == "archived" { return out }
+    out = soonest(out, deadline(ctx, "SELECT min(resolved_at) AS at FROM sympp_asks WHERE undelivered_reason = 'delivering' AND delivered_at IS NULL AND resolved_at > ?", DELIVERY_US, now)?)
+    out = soonest(out, deadline(ctx, "SELECT min(reviewed_at) AS at FROM sympp_work_request_decision_logs WHERE undelivered_reason = 'delivering' AND reviewed_at > ?", DELIVERY_US, now)?)
+    soonest(out, deadline(ctx, "SELECT min(ended_at) AS at FROM sympp_cards WHERE state NOT IN ('working', 'review_ci') AND ended_at > ?", card_days(ctx)?.to_i64() * 86400000000, now)?)
+}
+
+/// One board payload: priority, deferred, hydrated, archived or herdr. The
+/// caller holds a read transaction.
+pub fn snapshot(ctx: sympp.Context, view: str) -> Snapshot needs { sympp.Runtime } fails { sympp.Error } {
+    // Read before the payload, so a change during the build shows up afterwards.
+    let inputs = sympp.obj([("config", .Str(config_revision(ctx))), ("terminals", sympp.n(sympp.ownership.revision()?))])
+    let expires_us = expiry(ctx, view)?
+    let built = payload(ctx, view)?
+    sympp.put(mut inputs, "deployments", built.deployments)
+    Snapshot { payload: built.payload, expires_us, inputs }
+}
+
+pub fn dashboard(ctx: sympp.Context, view: str) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } { payload(ctx, view)?.payload }
+
+/// Whether everything a snapshot read outside the ledger is unchanged. Starts
+/// no process and does not use the network.
+pub fn inputs_current(ctx: sympp.Context, inputs: std.json.Value) -> bool needs { sympp.Runtime } fails { sympp.Error } {
+    if sympp.get(inputs, "config") != sympp.s(config_revision(ctx)) { return false }
+    if sympp.get(inputs, "terminals") != sympp.n(sympp.ownership.revision()?) { return false }
+    let seen = sympp.get(inputs, "deployments")
+    let .Object { keys, .. } = seen else { return true }
+    if keys.len() == 0 { return true }
+    let names: Vec<str> = []
+    for i in 0..keys.len() { names.push(keys.get(i).clone()) }
+    signal_state(names, stored_signals(names)?) == seen
+}

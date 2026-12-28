@@ -40,8 +40,8 @@ priv fn without_nulls(v: std.json.Value) -> std.json.Value {
     out.finish()
 }
 
-/// An id as one path segment, encoded as a form value.
-priv fn segment(id: str) -> str {
+/// An id as one path segment. A form value writes a space as +, a path as %20.
+priv fn segment(id: str, space: str) -> str {
     let hex = "0123456789ABCDEF"
     let out: str = ""
     for i in 0..id.len() {
@@ -49,7 +49,7 @@ priv fn segment(id: str) -> str {
         if is_alnum(c) || c == '-' || c == '_' || c == '.' || c == '~' {
             out.push(id[i..i + 1])
         } else if c == ' ' {
-            out.push("+")
+            out.push(space)
         } else {
             let high: u64 = (c >> 4).to_u64()
             let low: u64 = (c & 15).to_u64()
@@ -65,12 +65,12 @@ priv fn native_ask(ask: std.json.Value) -> std.json.Value {
     let out = only(ask, ["id", "work_package_id", "decision_prompt", "asked_by", "asked_at"])
     sympp.put(mut out, "kind", .Str("ask"))
     sympp.put(mut out, "text", sympp.get(ask, "question"))
-    sympp.put(mut out, "answer_route", .Str("/api/v1/sympp/herdr/asks/${segment(sympp.text(ask, "id"))}/answer"))
+    sympp.put(mut out, "answer_route", .Str("/api/v1/sympp/herdr/asks/${segment(sympp.text(ask, "id"), "+")}/answer"))
     out
 }
 
 priv fn native_decision(decision: std.json.Value) -> std.json.Value {
-    let base = "/api/v1/sympp/herdr/decisions/${segment(sympp.text(decision, "id"))}"
+    let base = "/api/v1/sympp/herdr/decisions/${segment(sympp.text(decision, "id"), "+")}"
     let out = decision.clone()
     match sympp.text(decision, "next_action") {
         "ack or feedback" => {
