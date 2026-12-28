@@ -129,7 +129,15 @@ priv fn Db.query(db: Db, sql: str, params: Vec<std.json.Value>, limit: u64) -> V
         db.check(Sqlite.prepare(db.raw, s, -1, mut stmt, 0))?
     }
     if stmt == 0 { fail error("empty statement") }
-    defer { let _ = Sqlite.finalize(stmt) }
+    let result = try db.collect(stmt, params, limit)
+    // RETURNING can yield its first row before a deferred constraint fails.
+    let rc = Sqlite.finalize(stmt)
+    let rows = result?
+    db.check(rc)?
+    rows
+}
+
+priv fn Db.collect(db: Db, stmt: u64, params: Vec<std.json.Value>, limit: u64) -> Vec<std.json.Value> needs { Sqlite } fails { sympp.Error } {
     if Sqlite.count(stmt).to_u64() != params.len() { fail error("incorrect parameter count") }
     for i in 0..params.len() {
         db.check(bind(stmt, (i + 1).to_i32(), params[i])?)?

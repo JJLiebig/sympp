@@ -35,6 +35,9 @@ test "constraint errors allow rollback and keep diagnostics private" {
         assert (try db.exec("INSERT INTO parent VALUES (?)", [])).is_err()
         db.script("ROLLBACK")?
         assert db.rows("SELECT * FROM parent", [])?.is_empty()
+        db.script("CREATE TABLE deferred_child(k REFERENCES parent(k) DEFERRABLE INITIALLY DEFERRED)")?
+        assert (try db.one("INSERT INTO deferred_child VALUES (1) RETURNING k", [])).is_err()
+        assert db.rows("SELECT * FROM deferred_child", [])?.is_empty()
     }
 }
 
