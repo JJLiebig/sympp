@@ -167,3 +167,25 @@ pub fn scrub(s: str) -> str {
     }
     out
 }
+
+/// Command output without credentials, those assigned to a variable such as `API_TOKEN=…` included.
+pub fn scrub_output(s: str) -> str {
+    let raw = scrub(s)
+    let out = ""
+    let at: u64 = 0
+    loop {
+        let eq = raw.find_from("=", at) catch { std.NotFound {} => break }
+        let from = eq
+        while from > at && (std.text.is_ascii_alnum(raw.byte(from - 1)) || raw.byte(from - 1) == 95) { from -= 1 }
+        out.push(cut(raw, at, eq + 1))
+        at = eq + 1
+        if from == eq || !sympp.domain.sensitive_key(cut(raw, from, eq)) || at == raw.len() { continue }
+        let quote = raw.byte(at)
+        if quote == 34 || quote == 39 { at += 1 } else { quote = 0 }
+        while at < raw.len() && (if quote > 0 { raw.byte(at) != quote } else { raw.byte(at) > 32 }) { at += 1 }
+        if quote > 0 && at < raw.len() { at += 1 }
+        out.push("[REDACTED]")
+    }
+    out.push(cut(raw, at, raw.len()))
+    out
+}

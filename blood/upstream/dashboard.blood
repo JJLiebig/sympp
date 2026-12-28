@@ -21,15 +21,14 @@ pub fn new_board() -> Board { Board { on: false, refresh: 1000, render: 16, samp
 
 priv fn paint(s: str, color: str) -> str { "$color$s\u{1b}[0m" }
 
-/// Shows `c` when it changed since the last frame and that frame is old enough.
-pub fn draw(mut b: Board, c: Core) needs { sympp.Runtime, std.sys.Tty, Daemon } {
+/// Shows `snap` when it changed since the last frame and that frame is old enough.
+pub fn draw(mut b: Board, snap: Snap) needs { sympp.Runtime, std.sys.Tty, Daemon } {
     let s = settings() catch { Fault { .. } => return () }
     b.on = s.dashboard_enabled
     if !b.on { return () }
     b.refresh = s.refresh_ms.to_u64()
     b.render = s.render_ms.to_u64()
     let now = now_ms()
-    let snap = snapshot(c)
     b.samples.push((now, snap.totals.total))
     b.samples.retain({ x => x.0 + RATE_MS >= now })
     if now / 1000 != b.second || b.shown_at == 0 {

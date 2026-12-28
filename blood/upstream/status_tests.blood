@@ -3,6 +3,7 @@ namespace sympp.upstream
 test "credentials in Codex or hook output are not repeated" {
     let said = scrub("curl -H 'Authorization: lin_api_Abc-1_2' -H 'Authorization: Bearer abcdef0123456789'")
     assert(!said.contains("Abc-1_2") && !said.contains("abcdef0123456789") && said.starts_with("curl"))
+    assert(scrub_output("+ MCP_AUTH_TOKEN='opaque value' LEVEL=3\nDB_PASSWORD=xyz\ndone") == "+ MCP_AUTH_TOKEN=[REDACTED] LEVEL=3\nDB_PASSWORD=[REDACTED]\ndone")
 }
 
 test "terminal escapes and control bytes from Codex never reach the operator's terminal" {

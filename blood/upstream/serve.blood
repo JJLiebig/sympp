@@ -158,7 +158,7 @@ pub fn main(args: Vec<str>) -> u8 needs { sympp.Runtime, std.sys.Tty } {
         let failed = "Failed to start Symphony with workflow $path"
         let workflow = load_workflow(path) catch { Fault { text } => fail fault("$failed: $text") }
         let s = read_settings(workflow.config) catch { Fault { text } => fail fault("$failed: $text") }
-        provide { Daemon.Live(path, "${expand_path(o.logs)}/log/symphony.log", workflow) } {
+        provide { Daemon.Live(path, "${expand_path(o.logs)}/log/symphony.log", workflow, std.sys.Env.snapshot()) } {
             run(s, if o.port is .Some(_) { o.port } else { s.port }) catch { Fault { text } => fail fault("$failed: $text") }
         }
     } catch { Fault { text } => {
@@ -180,71 +180,93 @@ priv fn listen(host: str, port: i64) -> std.os.Fd needs { std.sys.Net, std.sys.D
     std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 1024 }) catch { std.sys.IoError { kind, .. } => fail fault(":${posix(kind)}") }
 }
 
+/// Owns the terminal and the signals, and waits for nothing else, so that a stop is never held up.
 priv fn run(s: Settings, port: Option<i64>) needs { sympp.Runtime, std.sys.Tty, Daemon } fails { Fault } {
-    let core = new_core(s)
     let board = new_board()
-    // Opened before any task starts, so that every thread leaves these signals to the loop.
+    // Opened before any task starts, so that every thread leaves these signals to this one.
     let signals = std.sys.Signals.open([.Term, .Int]) catch { std.sys.IoError { kind, .. } => fail fault(":${posix(kind)}") }
-    startup_cleanup()
     let inbox = std.sync.Channel.unbounded<Msg>()
     let answers = std.sync.Channel.unbounded<Answer>()
     let jobs = std.sync.Channel.unbounded<Job>()
+    let news = std.sync.Channel.unbounded<News>()
     let tickets = std.sync.Shared.new_atomic<u64>(1)
     let out = inbox.sink()
+    let tell = news.sink()
     let failure = ""
     scope {
         let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
-        if port is .Some(p) {
-            let web = fork { provide { std.sys.Env.Snapshot } { web(s.host, p, out, answers, tickets) } }
-            tasks.push_linear(move web)
-        }
-        let starter = fork { provide { std.sys.Env.Snapshot, std.tasks.PoolTasks } { launcher(jobs, out) } }
+        let starter = fork { provide { std.sys.Env.Snapshot, std.tasks.PoolTasks } { launcher(jobs, out, tell) } }
         tasks.push_linear(move starter)
+        let conductor = fork { provide { std.sys.Env.Snapshot, std.tasks.PoolTasks } { conduct(s, inbox, answers, jobs, tell) } }
+        tasks.push_linear(move conductor)
+        let view: Option<Snap> = .None
         loop {
             if (std.sys.Signals.try_recv(signals) ?? .None) is .Some(_) {
-                stop_workers(core, jobs)
-                wait_drained(inbox)
+                stop_all(jobs)
+                wait_drained(news)
                 show_offline()
                 std.sys.Process.exit(0)
             }
-            step(mut core, jobs)
-            draw(mut board, core)
-            let wait = frame_ms(board, idle_ms(core))
-            if wait > SIGNAL_MS { wait = SIGNAL_MS }
-            match std.sync.Channel.recv_timeout(inbox, wait * 1000000) {
+            if view is .Some(snap) { draw(mut board, snap) }
+            match std.sync.Channel.recv_timeout(news, frame_ms(board, SIGNAL_MS) * 1000000) {
                 .Err(_) => {}
-                .Ok(m) => match m {
-                    .Runtime { run, host, workspace, .. } => on_runtime(mut core, run, host, workspace)
-                    .Update { run, event, at, data, .. } => on_update(mut core, run, event, at, data)
-                    .Exit { run, issue, failure } => on_exit(mut core, run, issue, failure)
-                    .Snapshot { ticket } => { let _ = std.sync.Channel.send(answers, .Snap { ticket, snap: snapshot(core) }) }
-                    .Refresh { ticket } => { let _ = std.sync.Channel.send(answers, .Refresh { ticket, coalesced: request_poll(mut core), at: wall_us() }) }
+                .Ok(n) => match n {
+                    .Ready => if port is .Some(p) {
+                        let web = fork { provide { std.sys.Env.Snapshot } { web(s.host, p, out, answers, tickets, tell) } }
+                        tasks.push_linear(move web)
+                    }
+                    .View { snap } => view = .Some(snap)
                     .Listening { port: bound } => board.port = .Some(bound)
-                    .Drained => ()
                     .WebFailed { reason } => {
                         failure = reason
                         break
                     }
+                    .Drained => ()
                 }
             }
         }
-        stop_workers(core, jobs)
+        stop_all(jobs)
         Vec.drain_with(move tasks, { move t => std.tasks.Task.join_ok(move t) })
     }
     std.sys.Signals.close(move signals) ?? ()
     std.sync.Sink.release(move out)
+    std.sync.Sink.release(move tell)
     std.sync.Channel.release(move inbox)
     std.sync.Channel.release(move answers)
     std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move news)
     std.sync.Shared.release_atomic(move tickets)
     fail fault(failure)
 }
 
-priv fn web(host: str, port: i64, out: std.sync.Sink<Msg>, answers: std.sync.Channel<Answer>, tickets: std.sync.Shared<std.sync.Atomic<u64>>) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Env, Daemon } {
+/// The orchestrator loop: runs what is due, then books what workers and the HTTP side tell it.
+priv fn conduct(s: Settings, inbox: std.sync.Channel<Msg>, answers: std.sync.Channel<Answer>, jobs: std.sync.Channel<Job>, tell: std.sync.Sink<News>) needs { sympp.Runtime, Daemon } {
+    let core = new_core(s)
+    startup_cleanup()
+    let _ = tell.send(.Ready)
+    while !Daemon.stopped(EVERY) {
+        step(mut core, jobs)
+        let _ = tell.send(.View { snap: snapshot(core) })
+        let wait = idle_ms(core)
+        if wait > SIGNAL_MS { wait = SIGNAL_MS }
+        match std.sync.Channel.recv_timeout(inbox, wait * 1000000) {
+            .Err(_) => {}
+            .Ok(m) => match m {
+                .Runtime { run, host, workspace, .. } => on_runtime(mut core, run, host, workspace)
+                .Update { run, event, at, data, .. } => on_update(mut core, run, event, at, data)
+                .Exit { run, issue, failure } => on_exit(mut core, run, issue, failure)
+                .Snapshot { ticket } => { let _ = std.sync.Channel.send(answers, .Snap { ticket, snap: snapshot(core) }) }
+                .Refresh { ticket } => { let _ = std.sync.Channel.send(answers, .Refresh { ticket, coalesced: request_poll(mut core), at: wall_us() }) }
+            }
+        }
+    }
+}
+
+priv fn web(host: str, port: i64, out: std.sync.Sink<Msg>, answers: std.sync.Channel<Answer>, tickets: std.sync.Shared<std.sync.Atomic<u64>>, tell: std.sync.Sink<News>) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Env, Daemon } {
     let reason = try {
         let listener = listen(host, port)?
         let bound = std.sys.Net.local_port(listener) ?? 0
-        let _ = out.send(.Listening { port: bound.to_i64() })
+        let _ = tell.send(.Listening { port: bound.to_i64() })
         info("Running SymphonyElixirWeb.Endpoint at ${if host.contains(":") { "[$host]" } else { host.clone() }}:$bound (http)")
         provide { Routes(out, answers, tickets) } {
             http.serve_on(listener, http.ServeOptions {}, { _ => .Continue }) ?? ()
@@ -252,11 +274,11 @@ priv fn web(host: str, port: i64, out: std.sync.Sink<Msg>, answers: std.sync.Cha
         std.sys.Net.close_quiet(move listener)
         ":closed"
     } catch { Fault { text } => text }
-    let _ = out.send(.WebFailed { reason })
+    let _ = tell.send(.WebFailed { reason })
 }
 
 /// Starts a worker for each job as it comes, and answers `Drained` once `jobs` is closed and all have ended.
-priv fn launcher(jobs: std.sync.Channel<Job>, out: std.sync.Sink<Msg>) needs { sympp.Runtime, Daemon } {
+priv fn launcher(jobs: std.sync.Channel<Job>, out: std.sync.Sink<Msg>, tell: std.sync.Sink<News>) needs { sympp.Runtime, Daemon } {
     let taken = std.sync.Channel.unbounded<Job>()
     scope {
         let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
@@ -276,7 +298,7 @@ priv fn launcher(jobs: std.sync.Channel<Job>, out: std.sync.Sink<Msg>) needs { s
         Vec.drain_with(move tasks, { move t => std.tasks.Task.join_ok(move t) })
     }
     std.sync.Channel.release(move taken)
-    let _ = out.send(.Drained)
+    let _ = tell.send(.Drained)
 }
 
 priv fn worker(taken: std.sync.Channel<Job>, out: std.sync.Sink<Msg>) needs { sympp.Runtime, Daemon } {
@@ -285,16 +307,16 @@ priv fn worker(taken: std.sync.Channel<Job>, out: std.sync.Sink<Msg>) needs { sy
     Daemon.forget(job.run)
 }
 
-priv fn stop_workers(c: Core, jobs: std.sync.Channel<Job>) needs { Daemon } {
-    for e in c.running { Daemon.stop(e.run) }
+priv fn stop_all(jobs: std.sync.Channel<Job>) needs { Daemon } {
+    Daemon.stop(EVERY)
     std.sync.Channel.close(jobs)
 }
 
 /// Gives stopped workers a moment to end their hooks and Codex processes.
-priv fn wait_drained(inbox: std.sync.Channel<Msg>) needs { std.sys.Clock } {
+priv fn wait_drained(news: std.sync.Channel<News>) needs { std.sys.Clock } {
     let deadline = std.sys.Clock.now() + DRAIN_NS
     while std.sys.Clock.now() < deadline {
-        if std.sync.Channel.recv_timeout(inbox, deadline - std.sys.Clock.now()) is .Ok(.Drained) { return }
+        if std.sync.Channel.recv_timeout(news, deadline - std.sys.Clock.now()) is .Ok(.Drained) { return }
     }
 }
 
@@ -305,5 +327,5 @@ pub fn before_remove(path: str) needs { sympp.Runtime } {
         std.sys.Stdio.eprintln("Skipping before_remove hook: workflow configuration is unavailable")
         return
     } }
-    provide { Daemon.Live(file, "", workflow) } { run_before_remove(path, "") }
+    provide { Daemon.Live(file, "", workflow, std.sys.Env.snapshot()) } { run_before_remove(path, "") }
 }

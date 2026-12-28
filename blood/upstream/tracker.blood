@@ -121,7 +121,7 @@ priv fn read_time(v: std.json.Value) -> (Option<i64>, std.json.Value) {
 priv fn issues_in(body: std.json.Value, only: Option<str>) -> Vec<Issue> fails { Fault } {
     let nodes = dig(body, ["data", "issues", "nodes"])
     if !nodes.is_array() {
-        if has_key(body, "errors") { fail fault("{:linear_graphql_errors, ${inspect(field(body, "errors"))}}") }
+        if has_key(body, "errors") { fail fault("{:linear_graphql_errors, ${scrub(inspect(field(body, "errors")))}}") }
         fail fault(":linear_unknown_payload")
     }
     let out: Vec<Issue> = []
@@ -216,7 +216,7 @@ pub fn provider_api(args: Vec<str>) -> u8 needs { sympp.Runtime } {
         std.sys.Stdio.eprintln(text)
         return 1
     } }
-    provide { Daemon.Live(expand_path(args[0]), "", workflow) } {
+    provide { Daemon.Live(expand_path(args[0]), "", workflow, std.sys.Env.snapshot()) } {
         let result = try {
             if args[1] == "issues" {
                 let found = fetch_by_ids(items_of(input).map({ x => x.as_str() ?? "" }))?

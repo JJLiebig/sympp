@@ -8,9 +8,15 @@ pub enum Msg {
     Exit { run: u64, issue: str, failure: Option<str> }
     Snapshot { ticket: u64 }
     Refresh { ticket: u64 }
+}
+
+/// What the main thread hears. `Ready` follows the startup cleanup, `Drained` the end of all workers.
+pub enum News {
+    Ready
+    View { snap: Snap }
     Listening { port: i64 }
-    Drained
     WebFailed { reason: str }
+    Drained
 }
 
 priv const NO_OPERATOR: str = "This is a non-interactive session. Operator input is unavailable."
@@ -127,7 +133,7 @@ priv fn send(mut session: Session, message: std.json.Value) needs { sympp.Runtim
 }
 
 priv fn kill_group(pid: str) needs { sympp.Runtime, Daemon } {
-    let _ = exec(["/bin/sh", "-c", "kill -9 -$pid"], "/", 5000, 0) catch { Halt.Timeout | Halt.Stopped | Halt.Failed { .. } => return }
+    let _ = exec(["/bin/sh", "-c", "kill -9 -$pid"], "/", 5000, NEVER) catch { Halt.Timeout | Halt.Stopped | Halt.Failed { .. } => return }
 }
 
 priv fn end_when_late(pid: str, limit_ms: i64, done: std.sync.Channel<bool>) needs { sympp.Runtime, Daemon } {

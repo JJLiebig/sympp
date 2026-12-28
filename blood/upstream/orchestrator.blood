@@ -290,6 +290,7 @@ priv fn schedule(mut c: Core, attempt: i64, delay: i64, r: Retry) needs { sympp.
     warn("Retrying issue_id=${r.id} issue_identifier=${r.identifier} in ${wait}ms (attempt $attempt)${if r.error.is_empty() { "" } else { " error=${r.error}" }}")
     let next = r.clone()
     next.attempt = attempt
+    next.error = scrub(r.error)
     next.due = now_ms() + wait.to_u64()
     c.retries.push(next)
 }
