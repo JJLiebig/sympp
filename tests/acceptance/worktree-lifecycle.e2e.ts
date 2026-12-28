@@ -236,3 +236,20 @@ for (const mode of ['factory', 'local']) {
     expect(retry.worktree).toMatchObject({ path: replay.worktree.path });
   });
 }
+
+test('dispatch can prepare a new branch while another writer holds the shared Git config lock', async ({ processes }) => {
+  const { root } = processes;
+  const repo = await repository(root, 'source');
+  const client = await processes.factory().client();
+  const wp = await workPackage(client, repo.origin, 'feature/independent');
+  const lock = join(repo.checkout, '.git', 'config.lock');
+  await writeFile(lock, 'other writer', { flag: 'wx' });
+
+  const result = await client.call('dispatch_work_package', {
+    work_package_id: wp, review_mode: 'none', target_repo_root: repo.checkout,
+  });
+  expect(result.error).toBeUndefined();
+  expect(await readFile(lock, 'utf8')).toBe('other writer');
+  expect(await git(root, result.worktree.path, 'branch', '--show-current')).toBe('feature/independent');
+  expect(await git(root, result.worktree.path, 'rev-parse', 'HEAD')).toBe(await git(root, repo.checkout, 'rev-parse', 'origin/beta'));
+});
