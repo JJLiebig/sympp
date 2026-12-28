@@ -93,12 +93,12 @@ pub fn Slot.fail_build(mut slot: Slot, code: str, now: u64) -> bool {
     news
 }
 
-/// The six ledger revisions, or an empty list when the ledger cannot be read right now.
-priv fn revisions(ctx: sympp.Context) -> Vec<str> needs { sympp.Runtime } {
-    let row = ctx.db.one("SELECT priority, archived, live, native, deferred, detail FROM sympp_dashboard_revisions", []) ?? .Null
+/// The six ledger revisions.
+priv fn revisions(ctx: sympp.Context) -> Vec<str> needs { sympp.Runtime } fails { sympp.Error } {
+    let row = ctx.db.one("SELECT priority, archived, live, native, deferred, detail FROM sympp_dashboard_revisions", [])?
     let out: Vec<str> = []
     for name in ["priority", "archived", "live", "native", "deferred", "detail"] {
-        let .Some(value) = row.get_view(name) else { return [] }
+        let .Some(value) = row.get_view(name) else { fail sympp.err("storage_failed") }
         out.push(value.encode())
     }
     out
@@ -184,8 +184,11 @@ priv fn now_us() -> i64 needs { std.sys.Clock } { std.time.wall_ns() / 1000 }
 
 /// Reads a view, waiting up to two seconds for a build before offering the last one.
 priv fn read_view(state: State, ctx: sympp.Context, index: u64) -> Answer needs { sympp.Runtime, sympp.transport.Hub } {
-    let known = revisions(ctx)
-    if known.is_empty() { return std.sync.Mutex.with(state.cells) { mut c => c.slots[index].pending() } }
+    let known = revisions(ctx) catch { e => {
+        // Without revisions no build starts, so only a busy ledger is worth asking again.
+        let held = std.sync.Mutex.with(state.cells) { mut c => c.slots[index].pending() }
+        return if held is .Building && e.code != "database_busy" { Answer.Failed { code: "storage_failed" } } else { held }
+    } }
     let generation = known[index].clone()
     if view_current(state, ctx, index, generation) {
         return std.sync.Mutex.with(state.cells) { mut c =>
@@ -294,7 +297,7 @@ priv fn watch(state: State, ctx: sympp.Context) needs { sympp.Runtime, sympp.tra
             if sympp.transport.Hub.subscribers(watches[i].topic) > 0 { open = true } else { watches[i].revision = "" }
         }
         if !open { continue }
-        let known = revisions(ctx)
+        let known = revisions(ctx) ?? []
         if known.is_empty() { continue }
         if board {
             for index in [1u64, 2] {
