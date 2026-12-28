@@ -193,6 +193,12 @@ pub fn scrub(s: str) -> str {
         if ![from, two, part].any({ at => sympp.domain.sensitive_key(cut(raw, at, i)) }) { continue }
         let .Some(found) = secret_after(raw, from, i, true) else { continue }
         let (start, stop) = found
+        // A key block in plain text spans lines.
+        let block = cut(raw, start, stop)
+        if block.contains("-----BEGIN ") && !block.contains("-----END ") {
+            stop = raw.find_from("-----END ", stop) ?? raw.len()
+            while stop < raw.len() && raw.byte(stop) != 10 { stop += 1 }
+        }
         if stop <= start || cut(raw, start, std.num.min(start + 10, raw.len())) == "[REDACTED]" { continue }
         // A parser's complaint is not a credential.
         if raw.byte(i) == 58 && std.text.ascii_lower_str(cut(raw, at, from)).ends_with("unexpected ") { continue }
@@ -223,38 +229,90 @@ priv fn secret_after(raw: str, from: u64, end: u64, name: bool) -> Option<(u64, 
     }
     if p == raw.len() { return .None }
     let mark = raw.byte(p)
+    if tagged(raw, from, end) is .Some(found) { return .Some(found) }
     // --token 'x'
     if raw.byte(from) == 45 && is_gap(raw.byte(end)) && mark != 61 && mark != 58 {
         let start = gap_end(raw, end, false)
         return .Some((start, word_end(raw, start)))
     }
     let next: u8 = if p + 1 < raw.len() { raw.byte(p + 1) } else { 0 }
-    if mark == 61 && next == 62 { return value_from(raw, from, gap_end(raw, p + 2, true)) }
+    if mark == 61 && next == 62 && (p > end || (from > 0 && raw.byte(from - 1) == 58)) { return value_from(raw, from, gap_end(raw, p + 2, true)) }
     if mark == 61 && p == end {
         let start = gap_end(raw, p + 1, false)
-        return .Some((start, word_end(raw, start)))
+        return .Some((start, words_end(raw, start)))
     }
     if mark == 61 { return value_from(raw, from, gap_end(raw, p + 1, false)) }
     if mark == 58 { return value_from(raw, from, gap_end(raw, if next == 61 { p + 2 } else { p + 1 }, quoted)) }
-    if mark == 62 && p == end && from > 0 && raw.byte(from - 1) == 60 {
-        return .Some((p + 1, raw.find_from("</${cut(raw, from, end)}", p + 1) ?? raw.len()))
-    }
     if !name { return .None }
-    // {"name": "TOKEN", "value": "x"} and its like, before pairs such as {"token", "x"}.
-    let v = end
-    while v < raw.len() && v < end + 40 && (!in_name(raw.byte(v)) || (raw.byte(v - 1) == 92 && is_break(raw.byte(v)))) { v += 1 }
-    if v + 5 < raw.len() && std.text.ascii_lower_str(cut(raw, v, v + 5)) == "value" && !in_name(raw.byte(v + 5)) && is_quote(raw.byte(v - 1)) == is_quote(raw.byte(gap_of(raw, v + 5))) {
-        if secret_after(raw, v, v + 5, false) is .Some(found) { return .Some(found) }
-    }
+    if record_value(raw, end) is .Some(found) { return .Some(found) }
     if mark == 44 && quoted { return value_from(raw, from, gap_end(raw, p + 1, true)) }
     .None
 }
 
 priv fn value_from(raw: str, from: u64, start: u64) -> Option<(u64, u64)> { .Some((start, value_end(raw, from, start))) }
 
+/// The content of the XML element that the name at `from..end` opens, with its attributes if it has any.
+priv fn tagged(raw: str, from: u64, end: u64) -> Option<(u64, u64)> {
+    let tag = from
+    if tag > 0 && raw.byte(tag - 1) == 58 {
+        tag -= 1
+        while tag > 0 && in_name(raw.byte(tag - 1)) { tag -= 1 }
+    }
+    if tag == 0 || raw.byte(tag - 1) != 60 || end >= raw.len() || (raw.byte(end) != 62 && raw.byte(end) > 32) { return .None }
+    let open = raw.find_from(">", end) ?? raw.len()
+    if open < raw.len() && raw.byte(open - 1) == 47 { return .Some((end, open - 1)) }
+    let start = if open == end { end + 1 } else { end }
+    .Some((start, raw.find_from("</${cut(raw, tag, end)}", start) ?? raw.len()))
+}
+
+/// The value in a record that gives its field's name first: {"name": "TOKEN", "type": "env", "value": "x"}.
+priv fn record_value(raw: str, end: u64) -> Option<(u64, u64)> {
+    let i = end
+    let close = gap_of(raw, i)
+    if is_quote(raw.byte(close)) { i = close + 1 }
+    let fields: u64 = 0
+    while fields < 8 {
+        fields += 1
+        i = gap_end(raw, i, false)
+        if i == raw.len() { return .None }
+        let next = gap_end(raw, if raw.byte(i) == 44 { i + 1 } else { i }, true)
+        if next == i { return .None }
+        let .Some(key) = key_at(raw, next) else { return .None }
+        let (from, stop, mark) = key
+        if std.text.ascii_lower_str(cut(raw, from, stop)) == "value" { return secret_after(raw, from, stop, false) }
+        i = mark + 1
+        if i < raw.len() && (raw.byte(i) == 62 || raw.byte(i) == 61) { i += 1 }
+        i = gap_end(raw, i, false)
+        let after = quoted_end(raw, i)
+        if after == i { while after < raw.len() && raw.byte(after) != 44 && raw.byte(after) != 10 && raw.byte(after) != 92 && !is_closer(raw.byte(after)) { after += 1 } }
+        i = after
+    }
+    .None
+}
+
+/// The field name at `at`, without its quotes, and the place of the : or = behind it.
+priv fn key_at(raw: str, at: u64) -> Option<(u64, u64, u64)> {
+    let after = quoted_end(raw, at)
+    let from = at
+    let stop = after
+    if after > at {
+        from = gap_of(raw, at) + 1
+        stop = after - 1
+        while stop > from && raw.byte(stop - 1) == 92 { stop -= 1 }
+    } else {
+        if from < raw.len() && raw.byte(from) == 58 { from += 1 }
+        stop = from
+        while stop < raw.len() && in_name(raw.byte(stop)) { stop += 1 }
+        after = stop
+    }
+    let mark = gap_end(raw, after, false)
+    if stop <= from || mark >= raw.len() || (raw.byte(mark) != 58 && raw.byte(mark) != 61) { return .None }
+    .Some((from, stop, mark))
+}
+
 /// The first byte from `at` that is no backslash, or the last byte.
 priv fn gap_of(raw: str, at: u64) -> u64 {
-    let i = at
+    let i = std.num.min(at, raw.len() - 1)
     while i + 1 < raw.len() && raw.byte(i) == 92 { i += 1 }
     i
 }
@@ -305,15 +363,29 @@ priv fn word_end(raw: str, start: u64) -> u64 {
     i
 }
 
+/// The end of what follows NAME=. `env` quotes nothing, so it is the line's end or the next NAME=.
+priv fn words_end(raw: str, start: u64) -> u64 {
+    let i = start
+    loop {
+        i = word_end(raw, i)
+        let next = gap_end(raw, i, false)
+        if next >= raw.len() || raw.byte(next) <= 32 { return i }
+        let stop = next
+        while stop < raw.len() && in_name(raw.byte(stop)) { stop += 1 }
+        if stop > next && stop < raw.len() && raw.byte(stop) == 61 { return i }
+        i = next
+    }
+}
+
 /// The end of a field's value. Quoted text and plain scalars have one. Other text fills its line and the
 /// deeper ones below. A list, an object or a YAML block can hold anything, so nothing after it is kept.
 priv fn value_end(raw: str, from: u64, start: u64) -> u64 {
     if start >= raw.len() { return start }
     let after = quoted_end(raw, start)
-    if after > start && quote_ends(raw, after) { return after }
+    if after > start && is_over(raw, after, true) { return after }
     let i = after
     while i < raw.len() && in_name(raw.byte(i)) { i += 1 }
-    if keyed(raw, start) && is_scalar(cut(raw, start, i)) && scalar_ends(raw, i) { return i }
+    if after == start && keyed(raw, start) && is_scalar(cut(raw, start, i)) && is_over(raw, i, false) { return i }
     if raw.byte(start) == 124 || raw.byte(start) == 62 { return raw.len() }
     while i < raw.len() && raw.byte(i) > 32 {
         if raw.byte(i) == 91 || raw.byte(i) == 123 || raw.byte(i) == 40 || raw.byte(i) == 60 { return raw.len() }
@@ -342,21 +414,39 @@ priv fn value_end(raw: str, from: u64, start: u64) -> u64 {
     }
 }
 
-/// Whether quoted text ending at `at` is the whole value. In a header it may be the first word only.
-priv fn quote_ends(raw: str, at: u64) -> bool {
-    let next = gap_end(raw, at, false)
-    next == raw.len() || !(in_name(raw.byte(next)) || raw.byte(next) > 127 || raw.byte(next) == 36 || raw.byte(next) == 47 || raw.byte(next) == 43 || raw.byte(next) == 61 || raw.byte(next) == 58)
+/// Whether a value that may end at `at` surely does: the text, the line or the data around it goes on
+/// there. Everything else can be more of the value.
+priv fn is_over(raw: str, at: u64, quoted: bool) -> bool {
+    let i = at
+    let closed = false
+    loop {
+        i = gap_end(raw, i, false)
+        if i == raw.len() { return true }
+        let mark = gap_of(raw, i)
+        if raw.byte(i) == 10 || raw.byte(i) == 13 || (mark > i && (raw.byte(mark) == 110 || raw.byte(mark) == 114)) {
+            // Python wraps a long text as several quoted ones.
+            let next = gap_end(raw, i, true)
+            return closed || (quoted && (next == raw.len() || !is_quote(raw.byte(gap_of(raw, next))) || field_at(raw, next)))
+        }
+        if raw.byte(i) == 44 {
+            let next = gap_end(raw, i + 1, true)
+            return next == raw.len() || (closed && is_opener(raw.byte(next))) || field_at(raw, next)
+        }
+        if is_closer(raw.byte(i)) { closed = true } else if !is_quote(raw.byte(mark)) { return false }
+        i = mark + 1
+    }
 }
 
-/// Whether a structure goes on at `at`, so that a plain scalar cannot. A comma alone may be part of the value.
-priv fn scalar_ends(raw: str, at: u64) -> bool {
-    if at == raw.len() { return true }
-    let next = gap_end(raw, at + 1, true)
-    if raw.byte(at) == 44 { return next < raw.len() && (is_quote(raw.byte(next)) || raw.byte(next) == 92) }
-    is_closer(raw.byte(at)) && (next == raw.len() || is_closer(raw.byte(next)) || raw.byte(next) == 44 || is_quote(raw.byte(next)) || raw.byte(next) == 92)
+/// Whether a field starts at `at`. A bare name needs a space behind its mark, or it may be text.
+priv fn field_at(raw: str, at: u64) -> bool {
+    let .Some(key) = key_at(raw, at) else { return false }
+    let (from, _, mark) = key
+    from > at || (mark + 1 < raw.len() && raw.byte(mark + 1) <= 32)
 }
 
-priv fn is_closer(b: u8) -> bool { b == 125 || b == 93 || b == 41 }
+priv fn is_closer(b: u8) -> bool { b == 125 || b == 93 || b == 41 || b == 62 }
+
+priv fn is_opener(b: u8) -> bool { b == 123 || b == 91 || b == 40 || b == 37 }
 
 /// Whether the value at `start` follows a quoted name or an arrow, as in data and unlike plain text.
 priv fn keyed(raw: str, start: u64) -> bool {

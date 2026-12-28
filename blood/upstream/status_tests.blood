@@ -30,12 +30,17 @@ test "credentials in Codex or hook output are not repeated" {
     assert(scrub("password: 123)!opaque\nn: 1") == "password: [REDACTED]\nn: 1")
     assert(scrub("{\"password\", \"value=first second\"}") == "{\"password\", [REDACTED]}")
     assert(scrub("Authorization: \"key\" opaque\nn: 1") == "Authorization: [REDACTED]\nn: 1")
+    assert(scrub("DB_PASSWORD=first opaque\nPRIVATE_KEY=-----BEGIN KEY-----\nopaque\n-----END KEY-----\nn=1") == "DB_PASSWORD=[REDACTED]\nPRIVATE_KEY=[REDACTED]\nn=1")
+    assert(!scrub("{'token': 'first '\n          'opaque',\n 'n': 1}").contains("opaque"))
+    assert(!scrub("{\"password\": 123,\"opaque\nAuthorization: \"key\" \"opaque\"").contains("opaque"))
+    assert(scrub("{\"Name\": \"DB_PASSWORD\", \"Type\": \"String\", \"Value\": \"opaque\", \"n\": 1}") == "{\"Name\": \"DB_PASSWORD\", \"Type\": \"String\", \"Value\": [REDACTED], \"n\": 1}")
+    assert(scrub("<w:Password Type=\"t\">opaque</w:Password><n>1</n>") == "<w:Password[REDACTED]</w:Password><n>1</n>")
     assert(scrub("unexpected token: ident") == "unexpected token: ident")
 }
 
 test "terminal escapes and control bytes from Codex never reach the operator's terminal" {
     let said = humanize("other_message", js("cmd: \u{1b}[31mRED\u{1b}[0m\0 after\nline"))
     assert(said == "cmd: RED after line")
-    let output = jobj([("payload", jobj([("method", js("item/commandExecution/outputDelta")), ("params", jobj([("outputDelta", js("MCP_AUTH_TOKEN=opaque ok\u{1b}[2J\u{1b}[H gone"))]))]))])
-    assert(humanize("notification", output) == "command output streaming: MCP_AUTH_TOKEN=[REDACTED] ok gone")
+    let output = jobj([("payload", jobj([("method", js("item/commandExecution/outputDelta")), ("params", jobj([("outputDelta", js("MCP_AUTH_TOKEN=opaque N=1\u{1b}[2J\u{1b}[H gone"))]))]))])
+    assert(humanize("notification", output) == "command output streaming: MCP_AUTH_TOKEN=[REDACTED] N=1 gone")
 }
