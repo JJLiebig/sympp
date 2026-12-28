@@ -2,6 +2,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.Service do
   @moduledoc false
 
   alias SymphonyElixir.SymphonyPlusPlus.DashboardPubSub
+  alias SymphonyElixir.SymphonyPlusPlus.MCP.Repository, as: MCPRepository
   alias SymphonyElixir.SymphonyPlusPlus.Ownership.Terminal
   alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.Service, as: WorkPackageService
   alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorkPackage
@@ -37,7 +38,11 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.Service do
   def update(repo, id, attrs), do: notify_dashboard(Repository.update(repo, id, attrs))
 
   @spec record_decision(Repository.repo(), String.t(), map()) :: {:ok, DecisionLogEntry.t()} | {:error, error()}
-  def record_decision(repo, work_request_id, attrs), do: notify_dashboard(Repository.record_decision(repo, work_request_id, attrs))
+  def record_decision(repo, work_request_id, attrs) do
+    repo
+    |> MCPRepository.write(fn -> Repository.record_decision(repo, work_request_id, attrs) end)
+    |> notify_dashboard()
+  end
 
   @doc """
   Applies plan operations atomically. The caller notifies the dashboard with

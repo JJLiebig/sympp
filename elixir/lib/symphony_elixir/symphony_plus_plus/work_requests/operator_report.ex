@@ -9,6 +9,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.OperatorReport do
   """
 
   alias SymphonyElixir.SymphonyPlusPlus.DashboardPubSub
+  alias SymphonyElixir.SymphonyPlusPlus.MCP.Repository
   alias SymphonyElixir.SymphonyPlusPlus.Planning.{ProgressEvent, Redactor}
   alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorkPackage
   alias SymphonyElixir.SymphonyPlusPlus.WorkRequests.{BlockerObservations, BlockerTarget, WorkRequest}
@@ -25,7 +26,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.OperatorReport do
          {:ok, patch} <- normalize_patch(arguments),
          snapshots = BlockerTarget.initial_snapshot(patch["parking"]["targets"] || []),
          {:ok, work_request} <-
-           repo.transaction(fn -> store_patch(repo, work_request_id, patch, snapshots) end, mode: :immediate)
+           Repository.write(repo, fn -> {:ok, store_patch(repo, work_request_id, patch, snapshots)} end)
            |> DashboardPubSub.broadcast_changed_on_success() do
       applied =
         Map.new(patch, fn

@@ -37,7 +37,11 @@ test('demo CLI requires an explicit database and force before replacing selected
 });
 
 test('cockpit CLI refuses public hosts and remote origins before starting a ledger', async ({ tasks }) => {
-  for (const args of [['--host', '0.0.0.0'], ['--dashboard-origin', 'http://example.com:5174']]) {
+  for (const args of [
+    ['--host', '0.0.0.0'],
+    ['--dashboard-origin', 'http://example.com:5174'],
+    ['--dashboard-origin', 'http://example.invalid\\@localhost'],
+  ]) {
     const result = await tasks.run(['sympp.cockpit', '--database', join(tasks.root, 'refused.sqlite3'), ...args]);
     expect(result.code).not.toBe(0);
     expect(result.output).toContain('loopback');
