@@ -5,9 +5,14 @@ defmodule SymphonyElixir.Workspace do
 
   require Logger
   alias SymphonyElixir.{Config, PathSafety, Shell, SSH}
+  alias SymphonyElixir.SymphonyPlusPlus.Planning.Redactor
 
   @remote_workspace_marker "__SYMPHONY_WORKSPACE__"
   @after_create_marker_prefix ".symphony-after-create"
+
+  @max_hook_output_bytes 2_048
+  @min_known_secret_bytes 8
+  @credential_words "token|secret|passw|passphrase|api[_-]?key|access[_-]?key|private[_-]?key|credential|authorization"
 
   @type worker_host :: String.t() | nil
 
@@ -414,9 +419,9 @@ defmodule SymphonyElixir.Workspace do
   end
 
   defp handle_hook_command_result({output, status}, workspace, issue_context, hook_name) do
-    sanitized_output = sanitize_hook_output_for_log(output)
+    output = sanitize_hook_output(output)
 
-    Logger.warning("Workspace hook failed hook=#{hook_name} #{issue_log_context(issue_context)} workspace=#{workspace} status=#{status} output=#{inspect(sanitized_output)}")
+    Logger.warning("Workspace hook failed hook=#{hook_name} #{issue_log_context(issue_context)} workspace=#{workspace} status=#{status} output=#{inspect(output)}")
 
     {:error, {:workspace_hook_failed, hook_name, status, output}}
   end
@@ -425,17 +430,40 @@ defmodule SymphonyElixir.Workspace do
     Shell.find_posix_shell(["sh", "bash"])
   end
 
-  defp sanitize_hook_output_for_log(output, max_bytes \\ 2_048) do
-    binary_output = IO.iodata_to_binary(output)
-
-    case byte_size(binary_output) <= max_bytes do
-      true ->
-        binary_output
-
-      false ->
-        binary_part(binary_output, 0, max_bytes) <> "... (truncated)"
-    end
+  # Failed hook output reaches logs, exceptions and retry errors. Redact before truncating so a cut
+  # cannot leave part of a credential that no longer matches.
+  defp sanitize_hook_output(output) do
+    output
+    |> IO.iodata_to_binary()
+    |> String.replace(inherited_secrets(), "[REDACTED]")
+    |> String.replace(~r/-----BEGIN [^\n]*PRIVATE KEY.*?(?:-----END [^\n]*|\z)/s, "[REDACTED]")
+    |> String.replace(named_value_pattern(), "\\1[REDACTED]")
+    |> String.replace(~r{(://)[^\s/]*@}, "\\1[REDACTED]@")
+    |> Redactor.redact_text()
+    |> truncate_hook_output()
+    |> String.replace_invalid()
   end
+
+  defp inherited_secrets do
+    for {name, value} <- System.get_env(),
+        byte_size(value) >= @min_known_secret_bytes,
+        name =~ ~r/#{@credential_words}/i,
+        do: value
+  end
+
+  # Matches an uppercase shell assignment, or a credential name before `=`, `:` or `=>`. The value
+  # runs to the end of its line, because `env` prints values unquoted, or of the line that closes its
+  # opening quote.
+  defp named_value_pattern do
+    name = ~S/(?<!\w)[A-Z_][A-Z0-9_]*+=/
+    credential = "(?i:#{@credential_words})" <> ~S/[\w.-]*+["'\\]*+[ \t]*+(?:=>|[:=])[ \t]*+/
+    quoted = ~S/\$?"(?:[^"\\]++|\\.)*+"|\$?'[^']*+'/
+
+    ~r/(#{name}|#{credential})(?:#{quoted})?[^\n]*/s
+  end
+
+  defp truncate_hook_output(output) when byte_size(output) <= @max_hook_output_bytes, do: output
+  defp truncate_hook_output(output), do: binary_part(output, 0, @max_hook_output_bytes) <> "... (truncated)"
 
   defp validate_workspace_path(workspace, nil) when is_binary(workspace) do
     expanded_workspace = Path.expand(workspace)
