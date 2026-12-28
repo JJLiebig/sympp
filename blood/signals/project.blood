@@ -664,29 +664,30 @@ pub fn project(ctx: sympp.Context, request: std.json.Value, opts: Options) -> st
     sympp.get(project_many(ctx, [request.clone()], sympp.obj([(id.clone(), packages)]), opts)?, id)
 }
 
-/// Board rows of the packages that have not ended, each with its raw row under
-/// `package`. Ended packages only resolve dependencies.
+/// Board rows of the packages that have not ended. Load the fields used by
+/// live signals and the read views in one pass, keeping historical contracts
+/// out of memory. Ended packages resolve dependencies.
 pub fn live(ctx: sympp.Context, request: std.json.Value) -> Vec<std.json.Value> needs { sympp.Runtime } fails { sympp.Error } {
     let id = sympp.get(request, "id")
     let packages = ctx.db.rows("""
-        SELECT id,work_request_id,sequence,title,"group",status,contract_revision,inserted_at,updated_at,dispatched_at,owner_id,review_mode
+        SELECT id,work_request_id,sequence,title,"group",status,contract_revision,inserted_at,updated_at,
+               dispatched_at,owner_id,review_mode,kind,repo,base_branch,branch_pattern,policy_template,
+               review_id,ci_override,CASE WHEN status!='ended' THEN review_requirement END AS review_requirement
         FROM sympp_work_packages WHERE work_request_id=? ORDER BY sequence,id
-        """, [id.clone()])?
+        """, [id])?
     let open: Vec<str> = []
     let ended = std.json.object()
+    let known: Map<str, std.json.Value> = Map.new()
     for package in packages {
         let id = sympp.text(package, "id")
         if sympp.text(package, "status") == "ended" {
             ended.push(id, sympp.obj([("work_package", package.clone()), ("progress_events", sympp.arr([]))]))
-        } else { open.push(id) }
+        } else {
+            known.insert(id.clone(), package.clone())
+            open.push(id)
+        }
     }
     if open.is_empty() { return [] }
-    // Long requests keep many ended packages, so only open ones load their documents.
-    let known = keyed(ctx.db.rows("SELECT * FROM sympp_work_packages WHERE work_request_id=? AND status<>'ended'", [id])?, "id")
-    for i in 0..packages.len() {
-        let full = found_in(known, sympp.text(packages[i], "id"))
-        if !full.is_null() { packages[i] = full }
-    }
     let opts = Options {
         visible: .Some(row_ids_of(packages))
         row_ids: .Some(open)
