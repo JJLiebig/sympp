@@ -33,11 +33,8 @@ priv fn stored_catalog(ctx: sympp.Context) -> std.json.Value needs { sympp.Runti
 
 /// Live owners by request id.
 priv fn owners(ctx: sympp.Context, ids: Vec<str>) -> Map<str, std.json.Value> needs { sympp.Runtime } fails { sympp.Error } {
-    let out: Map<str, std.json.Value> = Map.new()
-    for row in ctx.db.rows("SELECT * FROM sympp_worked_on WHERE subject_kind = 'work_request' AND state = 'live' AND subject_id IN (SELECT value FROM json_each(?))", [id_param(ids)])? {
-        out.insert(sympp.text(row, "subject_id"), sympp.ownership.public_owner(ctx, row)?)
-    }
-    out
+    let rows = ctx.db.rows("SELECT * FROM sympp_worked_on WHERE subject_kind = 'work_request' AND state = 'live' AND subject_id IN (SELECT value FROM json_each(?))", [id_param(ids)])?
+    sympp.ownership.public_owners(rows)?
 }
 
 /// Adds where the request belongs on the board and who works on it.
