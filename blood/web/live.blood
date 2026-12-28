@@ -192,7 +192,7 @@ priv fn board_reply(state: State, ctx: sympp.Context, req: sympp.transport.Reque
     if reviewed { sympp.observer.refresh(ctx, "", "", true) catch { e => warn("review refresh", e) } }
     // The observer waits up to its two second budget and returns early once every review is read.
     let waiting = reviewed && std.sys.Clock.now() >= started + READ_BUDGET_NS
-    let reply = view_reply(read_view(state, ctx, surface_index(surface)), surface, req)
+    let reply = view_reply(read_view(state, ctx, surface_index(surface), sympp.transport.header_values(req, "if-none-match")), surface, req)
     if waiting && !has_header(reply, "retry-after") { reply.headers.push(("retry-after", "1")) }
     reply
 }
@@ -202,10 +202,10 @@ priv fn has_header(reply: sympp.transport.Reply, name: str) -> bool {
     false
 }
 
-priv fn view_reply(answer: Answer, surface: str, req: sympp.transport.Request) -> sympp.transport.Reply {
-    let (body, etag, stale) = match answer {
-        .Fresh { body, etag } => (body.clone(), etag.clone(), false),
-        .Stale { body, etag } => (body.clone(), etag.clone(), true),
+priv fn view_reply(move answer: Answer, surface: str, req: sympp.transport.Request) -> sympp.transport.Reply {
+    let (body, etag, stale) = match move answer {
+        .Fresh { body, etag } => (body, etag, false),
+        .Stale { body, etag } => (body, etag, true),
         .Building => return building(),
         .Failed(code) => return storage_failure(code),
     }
@@ -213,8 +213,11 @@ priv fn view_reply(answer: Answer, surface: str, req: sympp.transport.Request) -
     for value in sympp.transport.header_values(req, "if-none-match") { if value == etag { same = true } }
     // Herdr sees bodies but no headers, so a 304 would hide that a refresh is pending.
     if stale && same && surface == "herdr" { return building() }
-    let text = if stale && surface == "herdr" { "{\"refresh_pending\":true,${body[1..]}" } else { body }
-    let reply = if same { sympp.transport.Reply { status: 304, body: std.bytes.Bytes.new() } } else { sympp.transport.text(200, "application/json; charset=utf-8", text) }
+    let reply = if same { sympp.transport.Reply { status: 304, body: std.bytes.Bytes.new() } } else {
+        let text = if stale && surface == "herdr" { "{\"refresh_pending\":true,${body[1..]}" } else { body }
+        // A board can be several megabytes, so it moves into the reply.
+        sympp.transport.Reply { headers: [("content-type", "application/json; charset=utf-8")], body: std.text.into_bytes(move text) }
+    }
     reply.headers.push(("etag", etag))
     reply.headers.push(("cache-control", "private, no-cache"))
     if stale {
