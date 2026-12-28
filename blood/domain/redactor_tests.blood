@@ -1,0 +1,23 @@
+namespace sympp.domain;
+
+test "signed query masks encoded credentials and preserves ordinary parameters" {
+    let url = "https://example.test/?X-Amz-Signature=dummy&ok=x&k=Bearer+abcdefgh&%73ig#top"
+    assert(redact_text(url) == "https://example.test/?X-Amz-Signature=[REDACTED]&ok=x&k=[REDACTED]&%73ig=[REDACTED]#top")
+}
+
+test "redact_output preserves colliding masked keys and nested fields" {
+    assert(sensitive_key("APIKey"))
+    assert(!sensitive_key(""))
+    let v = std.json.Value.parse(r#"{"raw_secret_a":["raw_secret_x"],"raw_secret_b":{"myAPIKey":"example"}}"#) ?? .Null
+    let out = redact_output(v)
+    assert(out.encode() == r#"{"[REDACTED]":["[REDACTED]"],"[REDACTED]#2":{"myAPIKey":"[REDACTED]"}}"#)
+    assert(redact(v).encode().contains("raw_secret_x"))
+}
+
+test "paths stay copyable while standalone keys and userinfo are masked" {
+    let key = "sk-0123456789abcdefghijklmnopqrstuv"
+    assert(redact_text("/work/$key") == "/work/$key")
+    assert(redact_text("é/$key") == "é/$key")
+    assert(redact_text("token: $key.") == "token: [REDACTED].")
+    assert(redact_text("https://$key@example.test") == "https://[REDACTED]@example.test")
+}

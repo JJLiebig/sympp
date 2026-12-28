@@ -1,9 +1,10 @@
 import { rejects } from 'node:assert/strict';
 import { expect } from 'e2e';
 import { execFile } from 'node:child_process';
-import { join, delimiter } from 'node:path';
+import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { readFile, stat, unlink, writeFile } from 'node:fs/promises';
+import { childPath } from '../support/backend.js';
 import { contract, exportProposal } from '../support/factory.js';
 import { head, installReviewSuite, pr, prUrl, test } from '../support/delivery.js';
 import { git, repository, githubOrigin } from '../support/worktree-git.js';
@@ -90,7 +91,7 @@ test('plan edits are atomic, dispatch respects the effective graph and failed ha
   for (const text of ['Unrelated import policy.', 'Unrelated metadata.', 'Unrelated fixtures.', 'Accept estimates.']) expect(assignment).not.toContain(text);
   const command = assignment.match(/```sh\n([\s\S]*?)\n\s*```/)![1];
   const launch = async () => {
-    const { stdout } = await promisify(execFile)('sh', ['-c', command], { env: { PATH: `${root}${delimiter}${process.env.PATH}` } });
+    const { stdout } = await promisify(execFile)('sh', ['-c', command], { env: { PATH: childPath(root, root) } });
     const args = JSON.parse(stdout);
     expect(args.slice(0, -1)).toEqual(['--id', recovered.work_package.review_id, '--mode', 'fast', '--cd', recovered.worktree.path]);
     expect(args.at(-1)).toMatch(/^--review-brief=## WorkRequest/);
