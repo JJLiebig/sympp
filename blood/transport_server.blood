@@ -155,6 +155,8 @@ priv struct Reactor {
     now: u64 = 0
     draining: bool = false
     paused: bool = false
+    /// When draining ends, for the sockets and then the threads.
+    until: u64 = 0
 }
 
 priv fn fd_of(id: u64) -> u64 { id & 0xffffffff }
@@ -587,7 +589,6 @@ priv fn context(cfg: Config) -> sympp.Context needs { sympp.db.Sqlite } fails { 
     ctx
 }
 
-priv fn begin(core: Core) { let _ = core.running.fetch_add(1, .AcqRel) }
 priv fn end(core: Core) { let _ = core.running.fetch_sub(1, .AcqRel) }
 
 /// Without its ledger connection a thread would leave requests, deliveries or a job unserved.
@@ -605,7 +606,6 @@ priv fn thread_context(core: Core, cfg: Config) -> Option<sympp.Context> needs {
 }
 
 priv fn worker(core: Core, cfg: Config) needs { App, sympp.db.Sqlite, std.sys.Stdio } {
-    begin(core)
     defer end(core)
     let .Some(ctx) = thread_context(core, cfg) else { return }
     loop {
@@ -629,7 +629,6 @@ priv fn worker(core: Core, cfg: Config) needs { App, sympp.db.Sqlite, std.sys.St
 }
 
 priv fn after_worker(core: Core, cfg: Config) needs { App, sympp.db.Sqlite, std.sys.Stdio } {
-    begin(core)
     defer end(core)
     let .Some(ctx) = thread_context(core, cfg) else { return }
     loop {
@@ -642,7 +641,6 @@ priv fn after_worker(core: Core, cfg: Config) needs { App, sympp.db.Sqlite, std.
 }
 
 priv fn job_worker(core: Core, cfg: Config, name: str) needs { App, sympp.db.Sqlite, std.sys.Stdio } {
-    begin(core)
     defer end(core)
     let .Some(ctx) = thread_context(core, cfg) else { return }
     App.job(ctx, name)
@@ -747,6 +745,8 @@ priv fn with_reactor(core: Core, cfg: Config, listeners: Vec<std.os.Fd>, ports: 
     ready(ports)
     scope {
         let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        // Counted here, because a stop can come before a queued task has started.
+        let _ = core.running.fetch_add(workers + AFTER_WORKERS + jobs.len(), .AcqRel)
         for _ in 0..workers { tasks.push_linear(fork { worker(core, cfg) }) }
         for _ in 0..AFTER_WORKERS { tasks.push_linear(fork { after_worker(core, cfg) }) }
         for i in 0..jobs.len() { tasks.push_linear(fork { job_worker(core, cfg, jobs[i]) }) }
@@ -755,8 +755,8 @@ priv fn with_reactor(core: Core, cfg: Config, listeners: Vec<std.os.Fd>, ports: 
         core.stop.notify_all()
         core.work.close()
         core.later.close()
-        let until = std.sys.Clock.now() + DRAIN_MS * 1000000
-        while core.running.load(.Acquire) > 0 && std.sys.Clock.now() < until { std.sys.Clock.sleep(std.time.Duration { ns: 5000000 }) }
+        let until = if r.until > 0 { r.until } else { std.sys.Clock.now() / 1000000 + DRAIN_MS }
+        while core.running.load(.Acquire) > 0 && std.sys.Clock.now() / 1000000 < until { std.sys.Clock.sleep(std.time.Duration { ns: 5000000 }) }
         // A provider call can outlast the shutdown budget. SQLite recovers from an abrupt exit.
         if core.running.load(.Acquire) > 0 { std.sys.Process.exit(if core.failed.is_set() { 1 } else { 0 }) }
         tasks.drain_with { move t => std.tasks.Task.join_ok(move t) }
@@ -783,7 +783,6 @@ priv fn turns(core: Core, mut r: Reactor, listeners: Vec<std.os.Fd>, signals: st
     let events: Vec<std.sys.PollEvent> = Vec.with_capacity(256)
     let swept = r.now
     let muted = false
-    let drain_until: u64 = 0
     loop {
         let timeout: Option<u64> = if r.open > 0 || r.draining || r.paused { .Some(1000000000) } else { .None }
         if r.draining { timeout = .Some(20000000) }
@@ -809,7 +808,7 @@ priv fn turns(core: Core, mut r: Reactor, listeners: Vec<std.os.Fd>, signals: st
         }
         if core.stop.is_set() && !r.draining {
             r.draining = true
-            drain_until = r.now + DRAIN_MS
+            r.until = r.now + DRAIN_MS
             if !muted { for i in 0..listeners.len_linear() { std.sys.Poll.deregister_fd(mut r.poll, listeners[i].borrow()) ?? () } }
             sweep(mut r, core)
         } else if r.now >= swept + 1000 {
@@ -821,6 +820,6 @@ priv fn turns(core: Core, mut r: Reactor, listeners: Vec<std.os.Fd>, signals: st
                 listen_on(mut r, listeners)?
             }
         }
-        if r.draining && (r.open == 0 || r.now >= drain_until) { break }
+        if r.draining && (r.open == 0 || r.now >= r.until) { break }
     }
 }
