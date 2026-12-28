@@ -2,7 +2,7 @@ namespace sympp.db
 
 // SQLite handles and borrowed C pointers are machine words on Linux x86_64.
 // Copy result buffers before the next step or finalize invalidates them.
-pub extern service Sqlite {
+pub shareable extern service Sqlite {
     fn connect(path: std.ffi.CStr, mut db: u64, flags: i32, vfs: u64) -> i32 = "sqlite3_open_v2"
     fn close(db: u64) -> i32 = "sqlite3_close_v2"
     fn message(db: u64) -> u64 = "sqlite3_errmsg"
@@ -20,6 +20,7 @@ pub extern service Sqlite {
     fn kind(stmt: u64, i: i32) -> i32 = "sqlite3_column_type"
     fn integer(stmt: u64, i: i32) -> i64 = "sqlite3_column_int64"
     fn real(stmt: u64, i: i32) -> f64 = "sqlite3_column_double"
+    fn blob(stmt: u64, i: i32) -> u64 = "sqlite3_column_blob"
     fn text(stmt: u64, i: i32) -> u64 = "sqlite3_column_text"
     fn bytes(stmt: u64, i: i32) -> i32 = "sqlite3_column_bytes"
     fn changes(db: u64) -> i64 = "sqlite3_changes64"
@@ -35,12 +36,16 @@ priv fn error(msg: str) -> sympp.Error {
     sympp.Error { code: "database_error", internal: msg.clone() }
 }
 
-priv fn read(p: u64, n: u64) -> str needs { Sqlite } fails { sympp.Error } {
-    if n == 0 { return "" }
+priv fn read_bytes(p: u64, n: u64) -> Vec<u8> needs { Sqlite } fails { sympp.Error } {
+    if n == 0 { return [] }
     if p == 0 { fail error("missing column value") }
     let buf = Vec.filled<u8>(n, 0)
     let _ = Sqlite.copy(mut buf.items.slice_mut(0, n), p, n)
-    std.text.from_utf8(buf) catch { _ => fail error("invalid UTF-8 in database") }
+    buf
+}
+
+priv fn read(p: u64, n: u64) -> str needs { Sqlite } fails { sympp.Error } {
+    std.text.from_utf8(read_bytes(p, n)?) catch { _ => fail error("invalid UTF-8 in database") }
 }
 
 priv fn c_text(p: u64) -> str needs { Sqlite } fails { sympp.Error } {
@@ -49,7 +54,10 @@ priv fn c_text(p: u64) -> str needs { Sqlite } fails { sympp.Error } {
 }
 
 priv fn Db.check(db: Db, rc: i32) needs { Sqlite } fails { sympp.Error } {
-    if rc != 0 { fail error(c_text(Sqlite.message(db.raw))?) }
+    if rc == 0 { return }
+    let message = c_text(Sqlite.message(db.raw))?
+    if rc == 5 || rc == 6 { fail sympp.Error { code: "database_busy", internal: message } }
+    fail error(message)
 }
 
 priv fn connect(path: str, readonly: bool) -> Db needs { Sqlite } fails { sympp.Error } {
@@ -114,6 +122,11 @@ priv fn column(stmt: u64, i: i32) -> std.json.Value needs { Sqlite } fails { sym
     match Sqlite.kind(stmt, i) {
         1 => std.json.Value.from_i64(Sqlite.integer(stmt, i)),
         2 => std.json.Value.from_f64(Sqlite.real(stmt, i)),
+        // The ledger stores scope digests and archive revisions as binary.
+        4 => {
+            let p = Sqlite.blob(stmt, i)
+            .Str(std.enc.hex_str(read_bytes(p, Sqlite.bytes(stmt, i).to_u64())?))
+        },
         5 => .Null,
         _ => {
             let p = Sqlite.text(stmt, i)

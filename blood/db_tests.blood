@@ -10,6 +10,8 @@ test "SQLite preserves bound values after finalizing" {
         assert db.exec("INSERT INTO t VALUES (1, ?, ?, NULL)", [.Str(""), .Null])? == 1
         assert db.exec("CREATE INDEX names ON t(name)", [])? == 0
         let rows = db.rows("SELECT * FROM t ORDER BY k", [])?
+        let revision = db.one("SELECT X'00FFCAA2' AS revision", [])?
+        assert revision.get("revision")? == .Str("00ffcaa2")
         assert rows.len() == 2
         assert rows[0].get("name")? == .Str(name.clone())
         assert rows[0].get("k")?.as_i64() == .Some(-9007199254740993)
@@ -55,5 +57,24 @@ test "read-only probes see committed changes and cannot write" {
         db.script("COMMIT")?
         assert probe.one("SELECT * FROM t", [])?.get("k")?.as_i64() == .Some(1)
         assert (try probe.script("DELETE FROM t")).is_err()
+    }
+}
+
+test "competing ledger writers distinguish lock contention" {
+    provide { std.sys.Host, Sqlite } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("ledger.sqlite3")?
+        let db = open(path)?
+        defer db.close()
+        let peer = open(path)?
+        defer peer.close()
+        peer.script("PRAGMA busy_timeout=0")?
+        db.script("BEGIN IMMEDIATE")?
+        let result = try peer.script("BEGIN IMMEDIATE")
+        let .Err(e) = result else { assert false; return }
+        assert e.code == "database_busy"
+        db.script("ROLLBACK")?
+        peer.script("BEGIN IMMEDIATE; ROLLBACK")?
     }
 }
