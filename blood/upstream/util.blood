@@ -189,6 +189,8 @@ pub fn scrub(s: str) -> str {
         last = from
         last_end = i
         if !names_secret(raw, from, i) && !names_secret(raw, two, i) { continue }
+        // A parser's complaint is not a credential.
+        if i < raw.len() && raw.byte(i) == 58 && follows_unexpected(raw, from, at) { continue }
         let .Some(found) = secret_after(raw, from, i, true) else { continue }
         let (start, stop) = found
         // A key block in plain text spans lines.
@@ -198,8 +200,6 @@ pub fn scrub(s: str) -> str {
             while stop < raw.len() && raw.byte(stop) != 10 { stop += 1 }
         }
         if stop <= start || cut(raw, start, std.num.min(start + 10, raw.len())) == "[REDACTED]" { continue }
-        // A parser's complaint is not a credential.
-        if raw.byte(i) == 58 && std.text.ascii_lower_str(cut(raw, at, from)).ends_with("unexpected ") { continue }
         out.push(cut(raw, at, start))
         out.push("[REDACTED]")
         at = stop
@@ -207,6 +207,13 @@ pub fn scrub(s: str) -> str {
     }
     out.push(cut(raw, at, raw.len()))
     out
+}
+
+/// A long list of parser diagnostics should never rescan the log before each "token:".
+/// Stop at the previous redaction so a hidden value cannot exempt the next field.
+priv fn follows_unexpected(s: str, from: u64, floor: u64) -> bool {
+    let prefix = "unexpected "
+    from >= floor + prefix.len() && std.text.ascii_lower_str(cut(s, from - prefix.len(), from)) == prefix
 }
 
 /// Whether the name at `from..end`, or its last dotted part, is a credential's.
