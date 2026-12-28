@@ -21,7 +21,7 @@ priv fn delivery_status(row: std.json.Value) -> std.json.Value needs { sympp.Run
 }
 
 priv fn apply_scope(ctx: sympp.Context, row: std.json.Value, prompt: std.json.Value, params: std.json.Value) -> bool needs { sympp.Runtime } fails { sympp.Error } {
-    if sympp.text(params, "answer_choice").trim() != "approve_change" { return false }
+    if sympp.domain.trim(sympp.text(params, "answer_choice")) != "approve_change" { return false }
     let .Str(expected) = sympp.get(row, "scope_base") else { return false }
     let id = sympp.text(row, "work_request_id")
     let request = sympp.requests.writable(ctx, id)?
@@ -51,7 +51,7 @@ priv fn operator_answer(ctx: sympp.Context, params: std.json.Value) -> (std.json
     let row = ask_row(ctx, id)?
     require_open(ctx, row)?
     let prompt = json_column(row, "decision_prompt")
-    let answer = sympp.domain.redact_text(answer_text(prompt, params)?.trim())
+    let answer = sympp.domain.redact_text(sympp.domain.trim(answer_text(prompt, params)?))
     if answer.is_empty() { fail sympp.err("missing_answer") }
     let changed = apply_scope(ctx, row, prompt, params)?
     let reason = if sympp.get(row, "asked_by_terminal") is .Null { sympp.s("no_asking_terminal") } else { sympp.s("delivering") }

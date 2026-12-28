@@ -71,7 +71,7 @@ priv fn clear(ctx: sympp.Context, pid: str, bid: str, summary: str) -> (std.json
 
 pub fn clear_blocker(ctx: sympp.Context, pid: str, bid: str, summary: str) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
     package_request(ctx, pid)?
-    let (row, _) = clear(ctx, pid, bid, sympp.domain.redact_text(summary.trim()))?
+    let (row, _) = clear(ctx, pid, bid, sympp.domain.redact_text(sympp.domain.trim(summary)))?
     row
 }
 

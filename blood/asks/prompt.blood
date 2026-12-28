@@ -12,7 +12,7 @@ priv fn check_fields(input: std.json.Value, allowed: Vec<str>, message: str) fai
 }
 
 priv fn prompt_text(input: std.json.Value, key: str) -> str fails { sympp.Error } {
-    let value = sympp.text(input, key).trim()
+    let value = sympp.domain.trim(sympp.text(input, key))
     if value.is_empty() { fail bad_prompt("must contain nonblank strings") }
     value
 }
@@ -35,16 +35,14 @@ priv fn option(input: std.json.Value) -> std.json.Value fails { sympp.Error } {
         let result: Vec<std.json.Value> = []
         for entry in entries.view_of() {
             let .Str(line) = entry else { fail bad_prompt("must contain string lists") }
-            if line.trim().is_empty() { fail bad_prompt("must contain string lists") }
-            result.push(.Str(line.trim()))
+            if sympp.domain.trim(line).is_empty() { fail bad_prompt("must contain string lists") }
+            result.push(.Str(sympp.domain.trim(line)))
         }
         sympp.put(mut output, key, sympp.arr(result))
     }
-    if input is .Object { .. } {
-        if input.get_view("recommended").is_some() {
-            let .Bool(flag) = sympp.get(input, "recommended") else { fail bad_prompt("recommended must be a boolean") }
-            sympp.put(mut output, "recommended", .Bool(flag))
-        }
+    if input.get_view("recommended").is_some() {
+        let .Bool(flag) = sympp.get(input, "recommended") else { fail bad_prompt("recommended must be a boolean") }
+        sympp.put(mut output, "recommended", .Bool(flag))
     }
     output
 }
@@ -89,10 +87,10 @@ priv fn choice_answer(prompt: std.json.Value, choice: str) -> str fails { sympp.
 
 priv fn answer_text(stored: std.json.Value, params: std.json.Value) -> str fails { sympp.Error } {
     let prompt = normalize_prompt(stored) ?? std.json.Value.Null
-    let choice = sympp.text(params, "answer_choice").trim()
-    let note = sympp.text(params, "answer_note").trim()
+    let choice = sympp.domain.trim(sympp.text(params, "answer_choice"))
+    let note = sympp.domain.trim(sympp.text(params, "answer_note"))
     if prompt is .Null {
-        let free = sympp.text(params, "answer").trim()
+        let free = sympp.domain.trim(sympp.text(params, "answer"))
         if !free.is_empty() { return free }
         if choice.is_empty() && note.is_empty() { fail sympp.err("missing_answer") }
         if choice == "redirect" && note.is_empty() { fail sympp.err("missing_custom_redirect_note") }

@@ -9,14 +9,14 @@ priv fn field_value(row: std.json.Value, key: str, fallback: std.json.Value) -> 
     let value = sympp.get(row, key)
     if value is .Null { return fallback.clone() }
     let .Str(text) = value else { fail sympp.err("invalid_$key") }
-    if text.trim().is_empty() { fallback.clone() } else { .Str(text.trim()) }
+    if sympp.domain.trim(text).is_empty() { fallback.clone() } else { .Str(sympp.domain.trim(text)) }
 }
 
 priv fn record_tool(ctx: sympp.Context, args: std.json.Value) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
     let terminal = sympp.ownership.terminal(ctx.terminal)
     let attrs = sympp.obj([])
     for key in ["work_request_id", "decision", "rationale", "scope_impact"] {
-        let value = sympp.text(args, key).trim()
+        let value = sympp.domain.trim(sympp.text(args, key))
         if value.is_empty() { fail sympp.err("missing_$key") }
         sympp.put(mut attrs, key, .Str(value))
     }
@@ -27,15 +27,13 @@ priv fn record_tool(ctx: sympp.Context, args: std.json.Value) -> std.json.Value 
     sympp.put(mut attrs, "recorded_by_terminal", sympp.get(terminal, "key"))
     sympp.put(mut attrs, "recorded_by_address", move address)
     let flag = false
-    if args is .Object { .. } {
-        if args.get_view("flag").is_some() {
-            let .Bool(value) = sympp.get(args, "flag") else { fail sympp.err("invalid_flag") }
-            flag = value
-        }
+    if args.get_view("flag").is_some() {
+        let .Bool(value) = sympp.get(args, "flag") else { fail sympp.err("invalid_flag") }
+        flag = value
     }
     if flag {
-        if sympp.domain.regex_scan(r"\X", sympp.text(attrs, "decision")).len() > 160 ||
-            sympp.domain.regex_scan(r"\X", sympp.text(attrs, "rationale")).len() > 240 {
+        if std.text.grapheme_count(sympp.text(attrs, "decision")) > 160 ||
+            std.text.grapheme_count(sympp.text(attrs, "rationale")) > 240 {
             fail sympp.err("flagged_decision_too_long")
         }
         sympp.put(mut attrs, "flagged", .Bool(true))
@@ -51,7 +49,7 @@ pub fn record(ctx: sympp.Context, id: str, attrs: std.json.Value) -> std.json.Va
     sympp.requests.writable(ctx, id)?
     let errors: Vec<std.json.Value> = []
     for key in ["source_type", "decision", "rationale", "scope_impact", "created_by"] {
-        if sympp.text(attrs, key).trim().is_empty() {
+        if sympp.domain.trim(sympp.text(attrs, key)).is_empty() {
             let value = sympp.get(attrs, key)
             let missing = value is .Null || value is .Str(_)
             let reason = if missing { "required" } else { "cast" }

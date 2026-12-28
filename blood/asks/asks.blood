@@ -27,7 +27,7 @@ priv fn stored_json(value: std.json.Value) -> std.json.Value {
 }
 
 priv fn required(input: std.json.Value, key: str, reason: str) -> str fails { sympp.Error } {
-    let value = sympp.domain.redact_text(sympp.text(input, key).trim())
+    let value = sympp.domain.redact_text(sympp.domain.trim(sympp.text(input, key)))
     if value.is_empty() { fail sympp.err(reason) }
     value
 }
@@ -58,19 +58,29 @@ pub fn public_ask(row: std.json.Value) -> std.json.Value needs { sympp.Runtime }
     result
 }
 
+priv fn invalid_scope() -> sympp.Error {
+    sympp.detail("invalid_scope_change", sympp.obj([("next_action", .Str("Omit decision_prompt and fill every scope_change field with non-sensitive text."))]))
+}
+
 priv fn scope_prompt(question: str, proposal: std.json.Value) -> std.json.Value fails { sympp.Error } {
     let lines: Vec<str> = []
     for key in ["example", "evidence", "consequence", "unaffected", "recommendation"] {
-        let line = sympp.text(proposal, key).trim()
-        if line.is_empty() { fail sympp.err("invalid_scope_change") }
+        let line = sympp.domain.trim(sympp.text(proposal, key))
+        if line.is_empty() { fail invalid_scope() }
         lines.push(move line)
     }
-    let words: Vec<str> = []
-    for group in sympp.domain.regex_scan(r"\S+", sympp.text(proposal, "change")) {
-        words.push(group[0].clone())
+    let change = ""
+    let gap = false
+    for c in sympp.text(proposal, "change").chars() {
+        if std.text.is_whitespace(c) {
+            gap = !change.is_empty()
+        } else {
+            if gap { change.push(" ") }
+            std.text.push_char(mut change, c)
+            gap = false
+        }
     }
-    if words.is_empty() { fail sympp.err("invalid_scope_change") }
-    let change = std.text.join(words, " ")
+    if change.is_empty() { fail invalid_scope() }
     let keep = sympp.obj([("id", .Str("keep")), ("label", .Str("Keep the agreed plan")), ("answer", .Str("Keep the agreed plan"))])
     let approve = sympp.obj([("id", .Str("approve_change")), ("label", .Str("Approve only this change")),
         ("description", sympp.s(change)), ("answer", sympp.s(change))])
@@ -78,7 +88,7 @@ priv fn scope_prompt(question: str, proposal: std.json.Value) -> std.json.Value 
         ("options", sympp.arr([keep, approve])), ("custom_redirect_label", .Str("Give a different direction"))])
     // Neither operator client may approve material hidden by its sanitizer.
     if sympp.board.redacted_json(prompt) != prompt || sympp.domain.redact_output(prompt) != prompt {
-        fail sympp.err("invalid_scope_change")
+        fail invalid_scope()
     }
     prompt
 }
@@ -123,7 +133,7 @@ priv fn open_ask(ctx: sympp.Context, args: std.json.Value) -> std.json.Value nee
     } else {
         let request = open_request(ctx, sympp.text(args, "work_request_id"), package_id)?
         if proposal != std.json.Value.Null {
-            if prompt != std.json.Value.Null { fail sympp.err("invalid_scope_change") }
+            if prompt != std.json.Value.Null { fail invalid_scope() }
             prompt = scope_prompt(question, proposal)?
             let digest = sympp.domain.sha256(sympp.text(request, "approved_scope"))
             base = "X'$digest'"
