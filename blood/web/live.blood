@@ -52,12 +52,12 @@ priv fn artifact() -> bool needs { std.sys.Env } {
     value == "1" || value == "true" || value == "yes" || value == "on"
 }
 
-priv fn unix_seconds() -> i64 needs { std.sys.Clock } { std.time.wall_ns() / 1_000_000_000 }
+priv fn unix_millis() -> i64 needs { std.sys.Clock } { std.time.wall_ns() / 1_000_000 }
 
 /// Refuses the body of a request the gate will refuse. A sign-in code is only looked at, not used.
 priv fn limit(state: State, req: sympp.transport.Request) -> u64 needs { std.sys.Clock } {
     let maybe = !offered_code(req).is_empty()
-    match gate(state.factory, req, maybe, unix_seconds()) {
+    match gate(state.factory, req, maybe, unix_millis()) {
         // Neither sign-in route reads a body.
         .Refused(_) | .IssueCode | .SignIn => return 0,
         .Local | .Remote => (),
@@ -71,7 +71,7 @@ priv fn mcp_path(path: str) -> bool {
 }
 
 priv fn respond(state: State, ctx: sympp.Context, req: sympp.transport.Request) -> sympp.transport.Reply needs { sympp.Runtime, sympp.transport.Hub } {
-    let now = unix_seconds()
+    let now = unix_millis()
     let verdict = gate(state.factory, req, false, now)
     let code = offered_code(req)
     // The code is spent only when nothing else admits the request.
@@ -86,7 +86,7 @@ priv fn respond(state: State, ctx: sympp.Context, req: sympp.transport.Request) 
         },
         .SignIn => sympp.transport.Reply {
             status: 204,
-            headers: [("cache-control", "no-store"), ("set-cookie", session_cookie(state.factory.token_hash, req.scheme == "https", now))],
+            headers: [("cache-control", "no-store"), ("set-cookie", session_cookie(state.factory.board_key, req.scheme == "https", now))],
             body: std.bytes.Bytes.new(),
         },
         .Local => routed(state, ctx, req, false),

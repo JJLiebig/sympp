@@ -37,6 +37,7 @@ pub fn state(options: Options) -> std.sync.Shared<State> needs { std.sys.Env } {
     let factory = Factory {
         service: options.service,
         token_hash: options.token_hash.clone(),
+        board_key: board_key(options.token_hash),
         hostname: std.sys.Env.hostname() ?? "",
         dashboard_origin: options.dashboard_origin.clone(),
     }
