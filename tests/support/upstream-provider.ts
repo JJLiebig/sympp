@@ -22,6 +22,7 @@ export class UpstreamProvider {
   requests: any[] = [];
   pollFault?: Fault;
   refreshFault?: Fault;
+  beforeRefresh?: (ids: string[]) => void;
   toolReply: Fault = { status: 200, body: { data: { viewer: { id: 'external-viewer' } } } };
   mutationSuccess = true;
   stateAvailable = true;
@@ -44,6 +45,7 @@ export class UpstreamProvider {
         let result: Fault;
         const variables = body.variables ?? {};
         if (body.query.includes('SymphonyLinearIssuesById')) {
+          this.beforeRefresh?.(variables.ids);
           result = this.refreshFault ?? { status: 200, body: { data: { issues: {
             nodes: this.issues.filter((row) => variables.ids.includes(row.id)),
           } } } };
