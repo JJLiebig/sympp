@@ -71,7 +71,7 @@ priv fn project(ctx: sympp.Context, move loaded: Loaded, live: bool) -> Projecte
         for request in requests {
             for package in rows_of(loaded.packages, sympp.text(request, "id")) {
                 let id = sympp.text(package, "id")
-                if contexts.get_view(id) is .Some(context) { shown.push(id.clone(), board_context(context)) }
+                if contexts.get_view(id) is .Some(context) { shown.push(id, board_context(context)) }
                 visible.push(id)
             }
         }
@@ -81,7 +81,7 @@ priv fn project(ctx: sympp.Context, move loaded: Loaded, live: bool) -> Projecte
             let more = package_contexts(ctx, outside, links)?
             more.for_each { id, context =>
                 visible.push(id.clone())
-                shown.push(id.clone(), board_context(context))
+                shown.push(id, board_context(context))
             }
         }
         let projected = sympp.signals.project_many(ctx, requests, packages_value(requests, loaded.packages), sympp.signals.Options {

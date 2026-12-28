@@ -297,6 +297,7 @@ priv fn newer_run(a: std.json.Value, b: std.json.Value) -> std.Ordering {
     (sympp.get(b, "id").as_i64() ?? 0).cmp(sympp.get(a, "id").as_i64() ?? 0)
 }
 
+@derive(Copy)
 enum Contains { Yes, No, Unknown }
 
 /// Whether a run's commit includes every merged revision.
