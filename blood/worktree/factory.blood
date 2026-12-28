@@ -212,11 +212,7 @@ pub fn repo_signals(repos: Vec<str>) -> std.json.Value needs { sympp.Runtime } f
                 signal = workflow_signal(path)
             }
         }
-        signals.push(repo.clone(), signal)
+        signals.push(repo, signal)
     }
     std.json.ObjectBuilder.finish(move signals)
-}
-
-pub fn repo_signal(repo: str) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
-    sympp.get(repo_signals([repo.clone()])?, repo)
 }

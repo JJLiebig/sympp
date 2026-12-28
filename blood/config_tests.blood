@@ -1,0 +1,34 @@
+namespace sympp
+
+test "an indirect SQLite URI cannot turn an offline snapshot into a live ledger" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sympp.db.Sqlite, sympp.domain.Pcre } {
+        let tmp = std.test.TempDir.new()?
+        defer tmp.close_quiet()
+        let run = tmp.join("data/run")?
+        std.sys.Fs.make_dir_all(run)?
+        std.sys.Fs.symlink(run, tmp.join("current")?)?
+        let path = tmp.join("data/snapshot.sqlite3")?
+        let db = sympp.db.open_unconfigured(path)?
+        db.script("PRAGMA journal_mode=DELETE; CREATE TABLE sympp_offline_sandbox(id INTEGER)")?
+        db.close()
+
+        provide { std.sys.Env.Test } {
+            // SQLite resolves the symlink before it collapses missing/.. .
+            let uri = "file:${tmp.path()}/current/missing/../../snapshot.sqlite3"
+            let file = ledger_path(uri)?
+            let reason = try {
+                let opened = migrated(file, false)?
+                opened.close()
+                ""
+            } catch {
+                sympp.tasks.Raise { message } => message,
+                Error { code, .. } => code,
+            }
+            assert reason.contains("offline snapshot")
+        }
+        let read = sympp.db.open_readonly(path)?
+        defer read.close()
+        assert text(read.one("PRAGMA journal_mode", [])?, "journal_mode") == "delete"
+        assert read.one("SELECT name FROM sqlite_master WHERE name='schema_migrations'", [])?.is_null()
+    }
+}

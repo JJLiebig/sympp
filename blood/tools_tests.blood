@@ -1,0 +1,29 @@
+namespace sympp
+
+test "ownership survives a failed report write and the next call can retry" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sympp.db.Sqlite, sympp.domain.Pcre } {
+        let path = std.test.TempDir.new()?
+        defer path.close_quiet()
+        let file = path.join("ledger.sqlite3")?
+        let db = migrated(file, false)?
+        defer db.close()
+        let peer = sympp.db.open(file)?
+        defer peer.close()
+        let attrs = parse(r#"{"id":"wr_1","repo":"org/service","base_branch":"main","title":"Atomic update","work_type":"feature","human_description":"Goal","desired_dispatch_shape":"single_package"}"#)
+        let ctx = Context { db: db.clone(), database: file, terminal: parse(r#"{"core_id":"factory","terminal_id":"worker"}"#) }
+        let _ = sympp.requests.create(ctx, attrs)?
+        db.script("CREATE TRIGGER refuse_report BEFORE UPDATE OF report ON sympp_work_requests BEGIN SELECT RAISE(ABORT,'report failed'); END")?
+        let patch = parse(r#"{"work_request_id":"wr_1","brief":"Ready for review"}"#)
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH", path.path())
+            let attempt = try call(ctx, "set_report", patch)
+            assert attempt.is_err()
+            assert text(peer.one("SELECT terminal_key FROM sympp_worked_on WHERE subject_id='wr_1' AND state='live'", [])?, "terminal_key") == "factory/worker"
+            assert !text(peer.one("SELECT report FROM sympp_work_requests", [])?, "report").contains("Ready for review")
+            peer.script("DROP TRIGGER refuse_report")?
+            let _ = call(ctx, "set_report", patch)?
+        }
+        let report = parse(text(peer.one("SELECT report FROM sympp_work_requests", [])?, "report"))
+        assert text(get(report, "brief"), "text") == "Ready for review"
+    }
+}

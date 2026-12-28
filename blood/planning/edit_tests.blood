@@ -19,7 +19,7 @@ priv fn package_op(key: str) -> std.json.Value {
 }
 
 test "a stale later change rolls back the request and earlier key references" {
-    provide { std.sys.Host, std.tasks.Tasks.Deterministic, sympp.db.Sqlite } {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic, sympp.db.Sqlite, sympp.domain.Pcre } {
         let ctx = ledger()?
         defer ctx.db.close()
         let change = sympp.parse(r#"{"op":"update_request","title":"Changed","constraints":{"approved_scope":"Ignored"}}"#)
@@ -35,7 +35,7 @@ test "a stale later change rolls back the request and earlier key references" {
 }
 
 test "package keys resolve edges and only attributed replay survives archive" {
-    provide { std.sys.Host, std.tasks.Tasks.Deterministic, sympp.db.Sqlite } {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic, sympp.db.Sqlite, sympp.domain.Pcre } {
         let ctx = ledger()?
         defer ctx.db.close()
         let dependency = sympp.parse(r#"{"op":"set_dependency","from":"two","to":"one","reason":"API","blocked_step":"UI"}"#)
@@ -60,7 +60,7 @@ test "package keys resolve edges and only attributed replay survives archive" {
 }
 
 test "request constraints never amend approved scope and package defaults use earlier request changes" {
-    provide { std.sys.Host, std.tasks.Tasks.Deterministic, sympp.db.Sqlite } {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic, sympp.db.Sqlite, sympp.domain.Pcre } {
         let ctx = ledger()?
         defer ctx.db.close()
         let update = sympp.parse(r#"{"op":"update_request","description":"Updated","constraints":{"approved_scope":"Changed","notes":["retain"]}}"#)
@@ -95,7 +95,7 @@ test "a secondary repository requires its own base and nested review credentials
 }
 
 test "legacy long titles do not block regrouping and nested progress follows caller rollback" {
-    provide { std.sys.Host, std.tasks.Tasks.Deterministic, sympp.db.Sqlite } {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic, sympp.db.Sqlite, sympp.domain.Pcre } {
         let ctx = ledger()?
         defer ctx.db.close()
         let pid = add_package(ctx, "request", package_op("legacy"))?
@@ -127,7 +127,7 @@ test "legacy long titles do not block regrouping and nested progress follows cal
 }
 
 test "progress reads archive and replay state only after acquiring the writer" {
-    provide { std.sys.Host, sympp.db.Sqlite } {
+    provide { std.sys.Host, sympp.db.Sqlite, sympp.domain.Pcre } {
         let temp = std.r#test.TempDir.with_prefix("plan-write")?
         defer std.r#test.TempDir.close(move temp) ?? ()
         let path = temp.join("ledger.sqlite")?
