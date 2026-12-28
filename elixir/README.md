@@ -183,6 +183,8 @@ Notes:
   identifier, title, and body.
 - Use `hooks.after_create` to bootstrap a fresh workspace. For a Git-backed repo, you can run
   `git clone ... .` there, along with any other setup commands you need.
+- When a local hook exceeds `hooks.timeout_ms` (default 60 seconds), Symphony stops its process
+  group on Unix or uses `taskkill /T /F` on Windows. Detached processes may survive.
 - If a hook needs `mise exec` inside a freshly cloned workspace, trust the repo config and fetch
   the project dependencies in `hooks.after_create` before invoking `mise` later from other hooks.
 - `tracker.api_key` reads from `LINEAR_API_KEY` when unset or when value is `$LINEAR_API_KEY`.
@@ -204,8 +206,9 @@ codex:
 ```
 
 - If `WORKFLOW.md` is missing or has invalid YAML at startup, Symphony does not boot.
-- If a later reload fails, Symphony keeps running with the last known good workflow and logs the
-  reload error until the file is fixed.
+- If a later edit has invalid YAML or fails settings validation (for example, a nonnumeric
+  `polling.interval_ms`), Symphony keeps the previous settings and prompt and logs the reload
+  error until the file is fixed.
 - `server.port` or CLI `--port` enables the optional Phoenix dashboard and JSON API at
   `/`, `/api/v1/state`, `/api/v1/<issue_identifier>`, and `/api/v1/refresh`.
 

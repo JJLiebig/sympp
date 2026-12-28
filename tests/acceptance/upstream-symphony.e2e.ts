@@ -5,6 +5,36 @@ import { issue } from '../support/upstream-provider.js';
 import { test } from '../support/upstream-runtime.js';
 
 // Expectations come from SPEC sections 5-13/17, not the legacy test bodies.
+test('upstream respects refreshed state limits on dispatch and retry', async ({ upstream: u }) => {
+  const p = u.provider;
+  await u.configure({ agent: { max_concurrent_agents: 2, max_concurrent_agents_by_state: { Todo: 1 } } });
+  const busy = issue('BUSY-1');
+  const moving = issue('MOVE-1', { state: { name: 'In Progress' } });
+  p.issues = [busy];
+  await u.start();
+  await u.worker(busy.id);
+  p.beforeRefresh = (ids) => {
+    if (ids.includes(moving.id)) moving.state.name = 'Todo';
+  };
+  p.issues.push(moving);
+  await expect.poll(() => moving.state.name).toBe('Todo');
+  expect((await u.state()).running.map((r) => r.issue_identifier)).toEqual([busy.id]);
+
+  p.beforeRefresh = undefined;
+  moving.state.name = 'In Progress';
+  const first = await u.worker(moving.id);
+  p.send(first, { exit: 17 });
+  await expect.poll(async () => (await u.state()).retrying[0]?.attempt).toBe(1);
+  moving.state.name = 'Todo';
+  await expect.poll(async () => (await u.request('/api/v1/MOVE-1')).body.last_error).toBe('no available orchestrator slots');
+  expect(p.workers).toHaveLength(2);
+  busy.state.name = 'Done';
+  await expect.poll(() => p.workers.length).toBe(3);
+  const resumed = await u.worker(moving.id);
+  expect(resumed.turns[0].params.input[0].text).toContain('attempt=2');
+  expect((await u.state()).counts.retrying).toBe(0);
+});
+
 test('upstream polls pages, routes eligible issues and reconciles real workspaces', async ({ upstream: u }) => {
   const p = u.provider;
   const policy = { type: 'externalSandbox', profile: 'controlled-peer' };
@@ -118,6 +148,12 @@ test('upstream reload keeps the last valid workflow and applies new prompts with
   p.issues.push(issue('RELOAD-2'));
   const second = await u.worker('RELOAD-2');
   expect(second.turns[0].params.input[0].text).toContain('Work RELOAD-2');
+  await u.configure({ polling: { interval_ms: 'invalid' } }, 'Rejected {{ issue.identifier }}');
+  await expect.poll(() => u.runtimeLog()).toContain('polling.interval_ms');
+  p.issues[1].state.name = 'Review';
+  p.issues.push(issue('RELOAD-TYPED'));
+  const retained = await u.worker('RELOAD-TYPED');
+  expect(retained.turns[0].params.input[0].text).toContain('Work RELOAD-TYPED');
   await u.configure({ agent: { max_concurrent_agents: 2 } }, 'Changed {{ issue.identifier }}');
   p.issues.push(issue('RELOAD-3'));
   const third = await u.worker('RELOAD-3');

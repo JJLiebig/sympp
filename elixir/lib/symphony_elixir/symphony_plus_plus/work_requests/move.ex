@@ -4,6 +4,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.Move do
   alias Ecto.Changeset
   alias SymphonyElixir.SymphonyPlusPlus.{BaseBranch, DashboardPubSub, FactoryRepos}
   alias SymphonyElixir.SymphonyPlusPlus.GitHub.{DefaultClient, PullRequest, PullRequestProgress}
+  alias SymphonyElixir.SymphonyPlusPlus.MCP.Repository, as: MCPRepository
   alias SymphonyElixir.SymphonyPlusPlus.Ownership
   alias SymphonyElixir.SymphonyPlusPlus.Ownership.Terminal
   alias SymphonyElixir.SymphonyPlusPlus.Planning.{Actor, ProgressEvent}
@@ -42,11 +43,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.Move do
       # The proof covers any newer attachment from the same source repository.
       target = Map.put(target, :renamed_to, canonical_destination(repo, source, target.key))
 
-      result =
-        repo.transact(
-          fn -> apply_move(repo, request.id, source, target, terminal) end,
-          mode: :immediate
-        )
+      result = MCPRepository.write(repo, fn -> apply_move(repo, request.id, source, target, terminal) end)
 
       case result do
         {:ok, %{"status" => "moved"}} = moved -> DashboardPubSub.broadcast_changed_on_success(moved)
