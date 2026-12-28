@@ -238,9 +238,7 @@ priv fn fetch(ctx: sympp.Context, mut state: Refresh, path: str) -> (std.json.Va
         return (.Null, .Null)
     }
     state.budget -= 1
-    let reply = sympp.gh.get_json(ctx, path) ?? .Null
-    // One call can outlast the time left for this signal. Then it counts as unavailable.
-    if mono_ms() >= state.deadline { reply = .Null }
+    let reply = sympp.gh.get_json_until(ctx, path, state.deadline.to_u64() * 1000000) ?? .Null
     let at = sympp.now()
     let _ = state.db.exec("INSERT OR REPLACE INTO replies(path, read_at, value, observed_at) VALUES(?, ?, ?, ?)", [sympp.s(path), int(mono_ms()), .Str(reply.encode()), sympp.s(at)])?
     (reply, .Str(at))
