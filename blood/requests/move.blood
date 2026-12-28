@@ -1,0 +1,223 @@
+namespace sympp.requests
+
+priv struct Scope {
+    key: str
+    rows: Vec<std.json.Value>
+    links: Map<str,std.json.Value>
+}
+
+priv fn stored_key(repo: str) -> str needs { sympp.Runtime } fails { sympp.Error } {
+    let key = sympp.text(sympp.worktree.repository_scope(repo)?,"key")
+    if key.is_empty() { "stored:$repo" } else { key }
+}
+
+priv fn checkout(repo: str) -> str needs { sympp.Runtime } fails { sympp.Error } {
+    let key = stored_key(repo)?
+    if !key.starts_with("stored:") { return key }
+    let origin = sympp.worktree.checkout_key(repo)?
+    if origin.is_empty() { key } else { origin }
+}
+
+priv fn attachment_key(link: std.json.Value) -> str {
+    let repo = std.text.lower(sympp.text(sympp.get(link,"ref"),"repository"))
+    if repo.is_empty() { "" } else { "github:$repo" }
+}
+
+priv fn blocked(reason: str) -> sympp.Error {
+    let (message,action) = match reason {
+        "ambiguous_source_repository" => ("The recorded checkout and pull requests do not establish the previous repository.",
+            "Resolve conflicting source PRs or point the recorded checkout back to its original repository, then retry."),
+        "work_request_owner_changed" => ("Ownership changed while the move was running.","Ask the current owner or a chief to move the WorkRequest."),
+        "attached_pull_requests" => ("These packages have pull requests that cannot follow the move.",
+            "Reconcile merged PRs or close the source PRs and end or supersede their packages. Then retry the move."),
+        _ => ("Repository scope changed while this call was running.","Read the WorkRequest and retry if needed."),
+    }
+    sympp.detail(reason,sympp.obj([("message",sympp.s(message)),("next_action",sympp.s(action))]))
+}
+
+// Only packages sharing the recorded checkout establish its prior repository.
+// Other package scopes can be intentional overrides.
+priv fn source_key(repo: str, destination: str, rows: Vec<std.json.Value>, links: Map<str,std.json.Value>, keys: Map<str,str>) -> str needs { sympp.Runtime } fails { sympp.Error } {
+    let stored = stored_key(repo)?
+    if !stored.starts_with("stored:") { return stored }
+    let prior = ""
+    for p in rows {
+        if sympp.text(p,"repo") != repo { continue }
+        let key = attachment_key(links.get(sympp.text(p,"id")) ?? .Null)
+        if key.is_empty() || key == destination { continue }
+        if !prior.is_empty() && prior != key { fail blocked("ambiguous_source_repository") }
+        prior = key
+    }
+    if !prior.is_empty() { return prior }
+    let origin = keys.get(repo) ?? stored.clone()
+    if origin != stored && origin != destination { return origin }
+    for p in rows {
+        let key = keys.get(sympp.text(p,"repo")) ?? ""
+        let pr = attachment_key(links.get(sympp.text(p,"id")) ?? .Null)
+        if (key != origin && key != destination) || (!pr.is_empty() && pr != destination) { fail blocked("ambiguous_source_repository") }
+    }
+    stored
+}
+
+priv fn scope_for(ctx: sympp.Context, row: std.json.Value, destination: str, keys: Map<str,str>) -> Scope needs { sympp.Runtime } fails { sympp.Error } {
+    let repo = sympp.text(row,"repo")
+    let links = Map.new<str,std.json.Value>()
+    let open = Vec.new<std.json.Value>()
+    for p in packages(ctx,sympp.text(row,"id"))? {
+        if sympp.text(p,"status") == "ended" { continue }
+        if !keys.contains(sympp.text(p,"repo")) { fail blocked("work_request_scope_changed") }
+        let pid = sympp.text(p,"id")
+        let link = attachment(ctx,pid)?
+        if !link.is_null() { links.insert(pid,link) }
+        open.push(p.clone())
+    }
+    let source = source_key(repo,destination,open,links,keys)?
+    let moving = Vec.new<std.json.Value>()
+    for p in open {
+        let own = sympp.text(p,"repo")
+        let pid = sympp.text(p,"id")
+        if own == repo || (keys.get(own) ?? "") == source || (stored_key(own)?.starts_with("stored:") && attachment_key(links.get(pid) ?? .Null) == source) {
+            moving.push(p.clone())
+        } else {
+            let _ = links.remove(pid)
+        }
+    }
+    Scope { key: source, rows: moving, links }
+}
+
+priv fn canonical_destination(ctx: sympp.Context, scope: Scope, destination: str) -> str needs { sympp.Runtime } fails { sympp.Error } {
+    if !scope.key.starts_with("github:") || !destination.starts_with("github:") || destination == scope.key { return "" }
+    let source = scope.key[7..scope.key.len()].clone()
+    if scope.links.len() == 0 && !sympp.delivery.repository_has_ci(ctx,source)? { return "" }
+    let response = sympp.gh.get_json(ctx,"repos/$source") ?? .Null
+    let canonical = sympp.text(response,"full_name")
+    if (sympp.get(response,"id").as_u64() ?? 0) > 0 && "github:${std.text.lower(canonical)}" == destination { canonical } else { "" }
+}
+
+priv fn require_portable(scope: Scope, destination: str, renamed: bool) fails { sympp.Error } {
+    let ids = Vec.new<str>()
+    for pid in scope.links.keys_view() { ids.push(pid.clone()) }
+    ids.sort()
+    let blockers = Vec.new<std.json.Value>()
+    for pid in ids {
+        let link = scope.links.get(pid) ?? .Null
+        let key = attachment_key(link)
+        if key != destination && !(renamed && key == scope.key) {
+            blockers.push(sympp.obj([("work_package_id",sympp.s(pid)),("pr_url",sympp.get(sympp.get(link,"ref"),"url"))]))
+        }
+    }
+    if !blockers.is_empty() {
+        let error = blocked("attached_pull_requests")
+        sympp.put(mut error.data,"packages",sympp.arr(blockers))
+        fail error
+    }
+}
+
+priv fn carry_links(ctx: sympp.Context, scope: Scope, canonical: str, decision: str) needs { sympp.Runtime } fails { sympp.Error } {
+    for pid in scope.links.keys_view() {
+        let link = scope.links.get(pid) ?? .Null
+        if attachment_key(link) != scope.key { continue }
+        let previous = ctx.db.one("SELECT payload FROM sympp_progress_events WHERE work_package_id=? AND sequence=?",
+            [sympp.s(pid),sympp.get(link,"sequence")])?
+        let payload = sympp.parse(sympp.text(previous,"payload"))
+        if !payload.is_object() { fail blocked("work_request_scope_changed") }
+        let updated = sympp.gh.parse_number(sympp.get(sympp.get(link,"ref"),"number"),canonical)?
+        if updated is .Object { keys,values } {
+            for i in 0..keys.len() { sympp.put(mut payload,keys.get(i),values.get(i).clone()) }
+        }
+        sympp.put(mut payload,"source_tool",sympp.s("attach_pr"))
+        let _ = sympp.planning.append_event(ctx,pid,sympp.obj([
+            ("summary",sympp.s("Pull request link updated after repository rename")),("status",sympp.s("pr_attached")),
+            ("idempotency_key",sympp.s("move_work_request:$decision")),("payload",payload)]))?
+    }
+    if sympp.delivery.repository_has_ci(ctx,scope.key[7..scope.key.len()])? {
+        sympp.delivery.mark_repository_has_ci(ctx,std.text.lower(canonical))?
+    }
+}
+
+priv fn result(status: str, id: str, repo: str, base: str, count: u64) -> std.json.Value {
+    sympp.domain.redact_output(sympp.obj([("status",sympp.s(status)),("work_request_id",sympp.s(id)),
+        ("repo",sympp.s(repo)),("base_branch",sympp.s(base)),("moved_work_package_count",sympp.n(count))]))
+}
+
+priv fn unchanged(row: std.json.Value) -> std.json.Value {
+    result("unchanged",sympp.text(row,"id"),sympp.text(row,"repo"),sympp.text(row,"base_branch"),0)
+}
+
+priv fn persist_move(ctx: sympp.Context, current: std.json.Value, scope: Scope, repo: str, branch: str, rationale: str, canonical: str) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    let id = sympp.text(current,"id")
+    let old_repo = sympp.text(current,"repo")
+    let old_base = sympp.text(current,"base_branch")
+    let base = if branch.is_empty() { old_base.clone() } else { branch.clone() }
+    let terminal = sympp.ownership.terminal(ctx.terminal)
+    let now = sympp.now()
+    let _ = ctx.db.exec("UPDATE sympp_work_requests SET repo=?,base_branch=?,updated_at=? WHERE id=?",
+        [sympp.s(repo),sympp.s(base),sympp.s(now),sympp.s(id)])?
+    let decision = sympp.asks.record(ctx,id,sympp.obj([
+        ("source_type",sympp.get(terminal,"role")),("source_id",sympp.s("move_work_request")),
+        ("decision",sympp.s("Moved the WorkRequest from $old_repo ($old_base) to $repo ($base).")),
+        ("rationale",sympp.s(rationale)),("scope_impact",sympp.s("Repository scope for open work")),
+        ("created_by",sympp.get(terminal,"display_address")),("recorded_by_terminal",sympp.get(terminal,"key")),
+        ("recorded_by_address",sympp.get(terminal,"display_address"))]))?
+    for p in scope.rows {
+        let pid = sympp.text(p,"id")
+        let own = sympp.text(p,"base_branch")
+        let inherits = base != old_base && sympp.get(p,"worktree_path").is_null() && !scope.links.contains(pid) &&
+            sympp.domain.base_branch(own) == sympp.domain.base_branch(old_base)
+        let _ = ctx.db.exec("UPDATE sympp_work_packages SET repo=?,base_branch=?,contract_revision=contract_revision+1,updated_at=? WHERE id=?",
+            [sympp.s(repo),if inherits { sympp.s(base) } else { sympp.s(own) },sympp.s(now),sympp.s(pid)])?
+    }
+    if !canonical.is_empty() { carry_links(ctx,scope,canonical,sympp.text(decision,"id"))? }
+    result("moved",id,repo,base,scope.rows.len())
+}
+
+priv fn validate_branch(branch: str) needs { sympp.Runtime } fails { sympp.Error } {
+    if branch.is_empty() { return }
+    if branch.contains("\0") { fail sympp.err("invalid_base_branch") }
+    let output = sympp.process.run("git",["check-ref-format","--branch",branch.clone()],"",[],"",0) catch {
+        sympp.Error { .. } => fail sympp.err("git_not_found"),
+    }
+    if output.status != 0 || output.stdout.trim() != branch { fail sympp.err("invalid_base_branch") }
+}
+
+priv fn move_request(ctx: sympp.Context, args: std.json.Value) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    let id = required(args,"work_request_id")?
+    let repo = required(args,"repo")?
+    let branch = sympp.domain.base_branch(optional(args,"base_branch")?.as_str() ?? "")
+    let rationale = required(args,"rationale")?
+    let target = sympp.worktree.repository_scope(repo)?
+    if target.is_null() { fail sympp.err("invalid_repo") }
+    let destination = sympp.text(target,"key")
+    let row = writable(ctx,id)?
+    let original = sympp.text(row,"repo")
+    if stored_key(original)? == destination { return unchanged(row) }
+    validate_branch(branch)?
+    let keys = Map.new<str,str>()
+    keys.insert(original.clone(),checkout(original)?)
+    for p in packages(ctx,id)? {
+        let own = sympp.text(p,"repo")
+        if sympp.text(p,"status") == "ended" || keys.contains(own) { continue }
+        keys.insert(own.clone(),checkout(own)?)
+    }
+    let source = scope_for(ctx,row,destination,keys)?
+    let canonical = canonical_destination(ctx,source,destination)?
+    // Recheck ownership, scope and the latest PRs after potentially slow
+    // checkout and GitHub reads. No provider calls under the write lock.
+    ctx.db.script("BEGIN IMMEDIATE")?
+    errdefer sympp.rollback(ctx.db)
+    let current = writable(ctx,id)?
+    if sympp.ownership.role(ctx.terminal) != "chief" {
+        let owner = sympp.ownership.owner(ctx,id)?
+        if owner.is_null() || sympp.text(owner,"terminal_key") != sympp.ownership.key(ctx.terminal) { fail blocked("work_request_owner_changed") }
+    }
+    let receipt = unchanged(current)
+    if stored_key(sympp.text(current,"repo"))? != destination {
+        if sympp.text(current,"repo") != original { fail blocked("work_request_scope_changed") }
+        let scope = scope_for(ctx,current,destination,keys)?
+        if scope.key != source.key { fail blocked("work_request_scope_changed") }
+        require_portable(scope,destination,!canonical.is_empty())?
+        receipt = persist_move(ctx,current,scope,sympp.text(target,"scope"),branch,rationale,canonical)?
+    }
+    ctx.db.script("COMMIT")?
+    receipt
+}
