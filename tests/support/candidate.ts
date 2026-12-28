@@ -3,9 +3,10 @@ import { once } from 'node:events';
 import { createWriteStream } from 'node:fs';
 import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { basename, delimiter, join, resolve } from 'node:path';
+import { basename, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { test as base } from 'e2e';
+import { backend, backendEnv, blood } from './backend.js';
 
 // `watcher` runs the factory runtime with its Observer (tests/support/watcher.exs)
 // against the given loopback GitHub endpoint, instead of the cockpit. `env` adds
@@ -31,14 +32,14 @@ export class Candidate {
     this.log = createWriteStream(this.logPath);
     const args = transport === 'stdio'
       ? ['sympp.mcp', '--database', this.database, '--repo-root', resolve('.')]
-      : options.watcher ? ['run', '--no-start', resolve('tests/support/watcher.exs')]
+      : options.watcher ? (blood ? ['watcher'] : ['run', '--no-start', resolve('tests/support/watcher.exs')])
       : ['sympp.cockpit', '--database', this.database, '--port', '0', '--no-open-dashboard',
         '--dashboard-origin', 'http://127.0.0.1:1'];
-    this.process = spawn('mix', args, {
+    this.process = spawn(backend, args, {
       cwd: resolve('elixir'),
       // Deliberate allowlist: no live provider, host authentication, or plugin settings.
       env: {
-        PATH: provider ? `${provider.bin}${delimiter}${process.env.PATH}` : process.env.PATH,
+        ...backendEnv(root, provider?.bin),
         ...(provider ? { ACCEPTANCE_PROVIDER: provider.endpoint } : {}),
         ...(options.offline ? { SYMPP_OFFLINE_SANDBOX: '1' } : {}),
         // A synthetic credential: GitHub here is the loopback provider.

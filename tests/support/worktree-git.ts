@@ -2,6 +2,7 @@ import { execFile } from 'node:child_process';
 import { appendFile, writeFile } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import { promisify } from 'node:util';
+import { childPath } from './backend.js';
 import { contract, type Client } from './factory.js';
 
 // Only disposable hosted fixtures invoke Git. Retain failed commands as well as
@@ -10,7 +11,7 @@ export async function git(root: string, cwd: string, ...args: string[]) {
   let receipt: object;
   try {
     const result = await promisify(execFile)('git', args, { cwd,
-      env: { PATH: process.env.PATH, HOME: root, LANG: 'C.UTF-8', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null',
+      env: { PATH: childPath(root), HOME: root, LANG: 'C.UTF-8', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null',
         GIT_AUTHOR_NAME: 'Acceptance', GIT_AUTHOR_EMAIL: 'acceptance@example.invalid',
         GIT_COMMITTER_NAME: 'Acceptance', GIT_COMMITTER_EMAIL: 'acceptance@example.invalid' },
     });
