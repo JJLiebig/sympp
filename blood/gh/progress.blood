@@ -56,9 +56,7 @@ priv fn event_payload(event: std.json.Value) -> std.json.Value {
 priv fn sequence(event: std.json.Value) -> u64 { field(event, "sequence").as_u64() ?? 0 }
 
 priv fn event_time(event: std.json.Value) -> i64 {
-    let time = text(event, "created_at")
-    let stamp = std.time.parse_rfc3339(time) ?? (std.time.parse_rfc3339("${time}Z") ?? std.time.Timestamp { ns: 0 })
-    stamp.ns
+    sympp.timestamp(text(event, "created_at"))
 }
 
 priv fn latest_first(a: std.json.Value, b: std.json.Value) -> Ordering {

@@ -25,7 +25,7 @@ pub fn authenticated(ctx: sympp.Context) -> bool needs { Api } {
     (try credential(ctx, db)).is_ok()
 }
 
-priv fn request(ctx: sympp.Context, db: sympp.db.Db, token: str, path: str, payload: str, conditional: bool) -> std.json.Value needs { Api } fails { sympp.Error } {
+priv fn request(ctx: sympp.Context, db: sympp.db.Db, token: str, path: str, payload: str, conditional: bool, deadline_ns: u64) -> std.json.Value needs { Api } fails { sympp.Error } {
     let key = sympp.domain.sha256(token)
     let post = payload != ""
     allow(db, key, if post { "graphql" } else { "core" }, false, std.time.wall_ns().to_u64() / 1000000)?
@@ -35,8 +35,9 @@ priv fn request(ctx: sympp.Context, db: sympp.db.Db, token: str, path: str, payl
     let outgoing = headers(token)
     if !cached.is_null() { outgoing.push(("if-none-match", text(cached, "etag"))) }
     if post { outgoing.push(("content-type", "application/json")) }
-    let base = if ctx.github_api == "" { "https://api.github.com" } else { ctx.github_api.clone() }
-    let response = sympp.process.request(if post { "POST" } else { "GET" }, "$base/$path", outgoing, payload, 10000) catch {
+    let base = api_base(ctx)?
+    let timeout = remaining_ms(deadline_ns)?
+    let response = sympp.process.request(if post { "POST" } else { "GET" }, "$base/$path", outgoing, payload, timeout) catch {
         sympp.Error { .. } => fail sympp.err("request_failed"),
     }
     if response.status == 401 {
@@ -61,7 +62,7 @@ priv fn graphql(ctx: sympp.Context, query: str, variables: std.json.Value) -> st
     defer db.close()
     let token = credential(ctx, db)?
     let input = sympp.obj([("query", sympp.s(query)), ("variables", variables.clone())])
-    let data = field(request(ctx, db, token, "graphql", input.encode(), false)?, "data")
+    let data = field(request(ctx, db, token, "graphql", input.encode(), false, 0)?, "data")
     if !data.is_object() { fail sympp.err("request_failed") }
     data
 }
@@ -70,14 +71,26 @@ pub fn rest_get(ctx: sympp.Context, path: str) -> std.json.Value needs { Api } f
     if !path.starts_with("repos/") { fail sympp.err("request_failed") }
     let db = start()?
     defer db.close()
-    request(ctx, db, credential(ctx, db)?, path, "", true)?
+    request(ctx, db, credential(ctx, db)?, path, "", true, 0)?
 }
 
 priv fn valid_commit(sha: str) -> bool {
     sha.len() == 40 && sha_prefix(sha) && sha == lower(sha)
 }
 
+priv fn remaining_ms(deadline_ns: u64) -> u64 needs { std.sys.Clock } fails { sympp.Error } {
+    if deadline_ns == 0 { return 10000 }
+    let now = std.sys.Clock.now()
+    if now >= deadline_ns || deadline_ns - now < 1000000 { fail sympp.err("request_failed") }
+    std.num.min(10000, (deadline_ns - now) / 1000000)
+}
+
 pub fn compare(ctx: sympp.Context, repository: str, left: str, right: str, mode: str) -> std.json.Value needs { Api } fails { sympp.Error } {
+    compare_until(ctx, repository, left, right, mode, 0)?
+}
+
+pub fn compare_until(ctx: sympp.Context, repository: str, left: str, right: str, mode: str, deadline_ns: u64) -> std.json.Value needs { Api } fails { sympp.Error } {
+    let _ = remaining_ms(deadline_ns)?
     if !valid_commit(left) || !valid_commit(right) { fail sympp.err("request_failed") }
     let db = start()?
     defer db.close()
@@ -90,7 +103,8 @@ pub fn compare(ctx: sympp.Context, repository: str, left: str, right: str, mode:
     let summary = sympp.parse(text(row, "body"))
     if summary.is_null() {
         if mode == "cached_only" { fail sympp.err("request_failed") }
-        let body = request(ctx, db, token, path, "", false)?
+        let body = request(ctx, db, token, path, "", false, deadline_ns)?
+        let _ = remaining_ms(deadline_ns)?
         let base = text(field(body, "merge_base_commit"), "sha")
         let ahead = field(body, "ahead_by")
         let behind = field(body, "behind_by")

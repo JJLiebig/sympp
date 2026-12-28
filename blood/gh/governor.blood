@@ -29,7 +29,7 @@ priv fn refused(status: u64, headers: Vec<(str, str)>, body: std.json.Value) -> 
 }
 
 priv fn millis(value: str) -> Option<u64> {
-    let seconds = std.num.parse_u64(value.trim()) catch { _ => return .None }
+    let seconds = std.num.parse_u64(value.trim()) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
     if seconds > std.i64.MAX.to_u64() / 1000 { return .None }
     .Some(seconds * 1000)
 }

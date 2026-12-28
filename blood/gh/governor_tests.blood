@@ -35,3 +35,11 @@ test "Late responses cannot shorten a rate limit pause" {
         allow(db, "limited", "graphql", false, 122000)?
     }
 }
+
+test "A stacking read never starts a provider request beyond its sweep budget" {
+    provide { std.sys.Clock.Fixed } {
+        assert remaining_ms(12000000000)? == 10000
+        assert remaining_ms(1250000000)? == 1250
+        assert (try remaining_ms(999999)).is_err()
+    }
+}
