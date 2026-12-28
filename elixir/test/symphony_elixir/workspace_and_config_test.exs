@@ -369,6 +369,10 @@ defmodule SymphonyElixir.WorkspaceAndConfigTest do
         optional: false
         value: sentinel
       - {"value": "sentinel", "name": "SMTP_PASS"}
+      {"region": "north", "credentials": {"user": "sentinel",
+        "account": "sentinel"}}
+      raw_secret_key: |
+        sentinel
       level=debug name=SMTP_PASS value=sentinel
       api_key: |
         sentinel
@@ -390,6 +394,7 @@ defmodule SymphonyElixir.WorkspaceAndConfigTest do
       sentinel
       -----END PRIVATE KEY-----
       EOF
+      printf 'password: %s\n  lockfile missing\n' "$HOOK_TEST_TOKEN"
       echo "received $HOOK_TEST_TOKEN $HOOK_TEST_TRACKER user:$HOOK_TEST_DB_PASS"
       echo "error: lockfile is out of date (é)"
       head -c 9000 /dev/zero | tr '\\0' .
@@ -413,6 +418,8 @@ defmodule SymphonyElixir.WorkspaceAndConfigTest do
       assert text =~ "17"
       assert text =~ "fetching dependencies"
       assert text =~ "DATABASE_DSN=[REDACTED]"
+      assert text =~ "north"
+      assert text =~ "lockfile missing"
       assert text =~ "port: 5432"
       assert text =~ "zone: east"
       assert text =~ "@example.test/repo.git/"

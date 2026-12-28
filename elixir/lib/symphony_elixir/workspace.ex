@@ -513,15 +513,16 @@ defmodule SymphonyElixir.Workspace do
   end
 
   # Output of a failed hook or SSH preparation reaches logs, exceptions and retry errors. Named values go
-  # last because they consume whole lines, and truncation follows so a cut cannot leave part of a credential.
+  # behind URL logins because they consume whole lines, and before token shapes because those can occur in a
+  # name. Truncation follows so a cut cannot leave part of a credential.
   defp sanitize_hook_output(output) do
     output
     |> IO.iodata_to_binary()
     |> redact_known_secrets()
     |> String.replace(~r/-----BEGIN [^\n]*PRIVATE KEY.*?(?:-----END [^\n]*|\z)/s, "[REDACTED]")
     |> String.replace(~r{(://)[^\s/]*@}, "\\1[REDACTED]@")
-    |> Redactor.redact_text()
     |> String.replace(credential_pattern(), "\\1\\4[REDACTED]")
+    |> Redactor.redact_text()
     |> truncate_hook_output()
     |> String.replace_invalid()
   end
@@ -551,9 +552,9 @@ defmodule SymphonyElixir.Workspace do
 
     # A YAML or JSON field with its value in the deeper lines or list items below. The field itself is empty or
     # opens a block, so the stack trace of a `TokenError: text` stays. Behind a `- ` a field starts two columns
-    # further in, so its siblings stay as well.
-    block_field = ~S/^(([ \t]*)(- +)?["'\\]*+/ <> "(?:[Vv]alue|#{name})#{mark})"
-    block = "(?:(?=[|>&!#\\[{])#{value})?" <> ~S/(?:\s*\n\2(?(3)[ ]{2})(?:[ \t]|- )[ \t]*+/ <> "#{value})+"
+    # further in, so its siblings stay as well. Behind a `{` or `,` every indented line below counts as deeper.
+    block_field = ~S/((?:^([ \t]*)(- +)?|[{,][ \t]*+)["'\\]*+/ <> "(?:[Vv]alue|#{name})#{mark})"
+    block = "(?:(?=[|>&!{#]|\\[(?!REDACTED\\]))#{value})?" <> ~S/(?:\s*\n(?(2)\2)(?(3)[ ]{2})(?:[ \t]|- )[ \t]*+/ <> "#{value})+"
 
     # The `value` field of a name/value record is an assignment whatever its name. Behind other words only
     # `value=` counts, so `invalid value: text` stays.
