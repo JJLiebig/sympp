@@ -76,21 +76,30 @@ defmodule SymphonyElixir.WorkspaceAndConfigTest do
   test "run hooks refuse a workspace that setup replaced with a link outside the root" do
     if symlink_supported?() do
       %{root: root, outside: outside} = containment_fixture!()
+      # The system follows "jump" before "..", so "jump/../checkout" is outside/checkout.
+      File.mkdir_p!(Path.join(outside, "nested"))
+      File.mkdir_p!(Path.join(outside, "checkout"))
+      File.ln_s!(Path.join(outside, "nested"), Path.join(root, "jump"))
 
-      write_workflow_file!(Workflow.workflow_file_path(),
-        workspace_root: root,
-        hook_after_create: replace_with_link(outside),
-        hook_before_run: "touch before_run",
-        hook_after_run: "touch after_run"
-      )
+      for {identifier, target, reason} <- [
+            {"MT-OUT", outside, :workspace_symlink_escape},
+            {"MT-NESTED", "jump/../checkout", :workspace_symlink_escape},
+            {"MT-LOOP", "MT-LOOP", :workspace_path_unreadable}
+          ] do
+        write_workflow_file!(Workflow.workflow_file_path(),
+          workspace_root: root,
+          hook_after_create: replace_with_link(target),
+          hook_before_run: "touch before_run",
+          hook_after_run: "touch after_run"
+        )
 
-      assert {:ok, workspace} = Workspace.create_for_issue("MT-SWAP")
+        assert {:ok, workspace} = Workspace.create_for_issue(identifier)
+        assert {:error, {^reason, ^workspace, _detail}} = Workspace.run_before_run_hook(workspace, identifier)
+        assert :ok = Workspace.run_after_run_hook(workspace, identifier)
+      end
 
-      assert {:error, {:workspace_symlink_escape, ^workspace, _root}} =
-               Workspace.run_before_run_hook(workspace, "MT-SWAP")
-
-      assert :ok = Workspace.run_after_run_hook(workspace, "MT-SWAP")
-      assert File.ls!(outside) == []
+      assert Enum.sort(File.ls!(outside)) == ["checkout", "nested"]
+      assert File.ls!(Path.join(outside, "checkout")) == []
     end
   end
 
@@ -288,7 +297,7 @@ defmodule SymphonyElixir.WorkspaceAndConfigTest do
   end
 
   defp replace_with_link(target) do
-    "workspace=$(pwd -P) && cd .. && rmdir \"$workspace\" && ln -s #{shell_path(target)} \"$workspace\""
+    "workspace=$(pwd -P) && cd .. && rmdir \"$workspace\" && ln -s '#{target}' \"$workspace\""
   end
 
   defp configure_remote_markers!(root, removed_log, after_create) do
