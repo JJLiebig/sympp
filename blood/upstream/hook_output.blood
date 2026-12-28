@@ -10,24 +10,20 @@ pub fn scrub_hook(output: str, api_key: Option<str>) -> str needs { std.sys.Env 
         if names_credential(entry.0) || sympp.domain.sensitive_key(entry.0) { known.push(entry.1.trim()) }
     }
     known.sort_by { a, b => b.len().cmp(a.len()) }
+    // One value may hold the scheme, header or address that gives another credential away, as in
+    // TOKEN_TYPE=Bearer, so they go last, as written or as the other rules leave them. Those rules can
+    // split a whole document, which gives nothing else away and goes first.
     let out = output.clone()
-    for value in known { if goes_first(value) { out = without_value(out, value) } }
+    for value in known { if is_document(value) { out = without_value(out, value) } }
     out = without_marked(out)
-    for value in known { out = without_value(out, value) }
+    for value in known { out = without_value(without_value(out, value), without_marked(value)) }
     out
 }
 
+priv fn is_document(value: str) -> bool { value.contains("\n") || value.starts_with("{") || value.starts_with("[") }
+
 /// `s` without the credentials that their surroundings or their shape give away.
 priv fn without_marked(s: str) -> str { without_named(scrub(without_logins(without_key_blocks(s)))) }
-
-/// Held values go last, because one may hold the scheme, header or address that gives another credential
-/// away, as in TOKEN_TYPE=Bearer. Only one that would lose a part before, and leave the rest, goes first.
-priv fn goes_first(value: str) -> bool {
-    if value.contains("\n") || value.starts_with("{") || value.starts_with("[") { return true }
-    if value.contains("://") || without_marked(value) == value { return false }
-    // A header such as "Authorization: token" would take what follows it.
-    without_marked("$value next-word").contains("next-word")
-}
 
 /// A short value such as "true" also occurs inside ordinary words, so it must stand alone.
 priv fn without_value(s: str, value: str) -> str {
@@ -128,7 +124,7 @@ priv fn named_value(s: str, from: u64, end: u64) -> u64 {
     let name = cut(s, from, end)
     if !names_credential(name) { return 0 }
     // --password x
-    if name.starts_with("--") && !name.contains(".") && end < s.len() && is_gap(s.byte(end)) { return gap_end(s, end, false) }
+    if name.starts_with("--") && !name.ends_with(".") && end < s.len() && is_gap(s.byte(end)) { return gap_end(s, end, false) }
     let mark = end
     while mark < s.len() && (is_quote(s.byte(mark)) || s.byte(mark) == 92) { mark += 1 }
     mark = gap_end(s, mark, false)
@@ -165,7 +161,7 @@ priv fn block_end(s: str, from: u64, start: u64, end: u64) -> u64 {
     let mark = start - 1
     while mark > from && is_gap(s.byte(mark)) { mark -= 1 }
     let field = s.byte(mark) == 58 || s.byte(mark) == 62
-    let opens = ["{", "[", "("].any({ x => head.ends_with(x) })
+    let opens = [("{", "}"), ("[", "]"), ("(", ")")].any({ x => head.ends_with(x.0) || (head.starts_with(x.0) && !head.ends_with(x.1) && !head.ends_with("${x.1},")) })
     if !opens && !(field && (head.is_empty() || head.starts_with("#") || head.starts_with("|") || head.starts_with(">"))) { return end }
     let line = from
     while line > 0 && s.byte(line - 1) != 10 { line -= 1 }

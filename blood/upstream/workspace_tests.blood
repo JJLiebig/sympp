@@ -128,6 +128,10 @@ ftp_pass: # set by CI
   opaque
 host: ftp
 + migrate --db-pass opaque
++ migrate --db.passphrase opaque
+"credentials": ["opaque",
+  "opaque"],
+"region": "north"
 GET https://store.example.test/box?part=1&sig=opaque
 > Authorization: token opaque
 "credentials": {
@@ -155,12 +159,12 @@ test "failed hook output shows no credentials in the log or the error, also wher
         defer { std.sys.Fs.remove_tree(dir) ?? () }
         std.sys.Fs.make_dir_all("$dir/root/MT-1")?
         let last = "${std.text.repeat("z", 1100)}secret: ${std.text.repeat("opaque", 200)}\n${std.text.repeat(".", 3000)}"
-        std.sys.write_text("$dir/output", "$HOOK_OUTPUT\nheld opaque-inherited opaque-tracker db:0paq1\n$last\n")?
+        std.sys.write_text("$dir/output", "$HOOK_OUTPUT\nheld opaque-inherited opaque-tracker b3BhcXVl/AQ== https://hooks.example.test/opaque?token=other db:0paq1\n$last\n")?
         // Stands in for ssh as well.
         std.sys.write_text("$dir/ssh", "#!/bin/sh\ncat '$dir/output'\nexit 17\n")?
         let _ = std.sys.Process.run(std.sys.argv_command(["chmod", "+x", "$dir/ssh"]))?
         let flow = Workflow { config: jobj([("workspace", jobj([("root", js("$dir/root"))])), ("tracker", jobj([("api_key", js("opaque-tracker"))]))]), prompt: "" }
-        let env = std.sys.EnvMap.from([("PATH", "$dir:/usr/bin:/bin"), ("HOOK_TEST_TOKEN", "opaque-inherited"), ("HOOK_TEST_DB_PASS", "0paq1"), ("TOKEN_TYPE", "Bearer"), ("TOKEN_NAME", "Authorization"), ("TOKEN_HEADER", "Authorization: token"), ("SECRET_STORE", "https://store.example.test/box")])?
+        let env = std.sys.EnvMap.from([("PATH", "$dir:/usr/bin:/bin"), ("HOOK_TEST_TOKEN", "opaque-inherited"), ("HOOK_TEST_DB_PASS", "0paq1"), ("TOKEN_TYPE", "Bearer"), ("TOKEN_NAME", "Authorization"), ("TOKEN_HEADER", "Authorization: token"), ("SECRET_STORE", "https://store.example.test/box"), ("PADDED_PASSWORD", "b3BhcXVl/AQ=="), ("WEBHOOK_SECRET", "https://hooks.example.test/opaque?token=other")])?
         provide { std.sys.Env.Fixed(env), Daemon.Live("$dir/none.md", "$dir/log", flow, std.sys.EnvMap.empty()) } {
             let who = IssueRef { id: .None, identifier: "MT-1" }
             let said: Vec<str> = []
@@ -169,8 +173,8 @@ test "failed hook output shows no credentials in the log or the error, also wher
             }
             said.push(std.sys.Fs.read_text("$dir/log.1")?)
             for text in said {
-                assert(!text.contains("opaque") && !text.contains("0paq1"))
-                for kept in ["before_run", "17", "fetching dependencies", "DATABASE_DSN=[REDACTED]", "port: 5432", "host: ftp", "@example.test/repo.git/", "error: lockfile is out of date (é)", "(truncated)"] { assert(text.contains(kept)) }
+                assert(!text.contains("opaque") && !text.contains("0paq1") && !text.contains("b3BhcXVl"))
+                for kept in ["before_run", "17", "fetching dependencies", "DATABASE_DSN=[REDACTED]", "port: 5432", "host: ftp", "north", "@example.test/repo.git/", "error: lockfile is out of date (é)", "(truncated)"] { assert(text.contains(kept)) }
             }
             let prepared = try { prepare_workspace(who, "build.test", NEVER)? } catch { Fault { text } => text }
             assert(prepared.contains("workspace_prepare_failed") && !prepared.contains("opaque"))
