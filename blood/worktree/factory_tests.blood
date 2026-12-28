@@ -39,6 +39,8 @@ test "factory discovery refuses ambiguous checkouts and symlinks beyond the repo
         let repos = "${tmp.path()}/repos"
         let env = std.sys.EnvMap.from([("SYMPP_REPOS_ROOT", repos.clone())])?
         provide { std.sys.Env.Fixed(move env) } {
+            let anchor = start()?
+            defer anchor.close()
             let expected = remote("example/tool", false)
             let external = "${tmp.path()}/external"
             let nested = "${repos}/group/tool"
@@ -52,7 +54,51 @@ test "factory discovery refuses ambiguous checkouts and symlinks beyond the repo
                 let selected = lookup_factory(expected, false)?
                 if dir == external || dir == second { assert selected.is_empty() }
                 else { assert selected == dir }
+                if dir == nested {
+                    std.sys.Fs.make_dir_all("${nested}/.github/workflows")?
+                    std.sys.write_text("${nested}/.github/workflows/test.yml", "name: ci")?
+                    let rows = repo_signals(["example/tool","example/tool","example/missing"])?
+                    assert sympp.get(sympp.get(rows, "example/tool"), "has_ci") == .Bool(true)
+                    assert sympp.get(rows, "example/missing") == sympp.obj([])
+                }
             }
+            // Dashboard reads still use the snapshot. A changed origin must
+            // invalidate its signal immediately, even before the next scan.
+            assert sympp.get(repo_signal("example/tool")?, "has_ci") == .Bool(true)
+            let _ = require_git(nested, ["remote", "set-url", "origin", "git@github.com:other/tool.git"])?
+            assert repo_signal("example/tool")? == sympp.obj([])
+            anchor.script("UPDATE roots SET expires=0")?
+            assert sympp.get(repo_signal("example/tool")?, "has_ci") == .Bool(false)
+        }
+    }
+}
+
+test "bare-name scope rejects unrelated subgroups and network scope recognizes bare Git roots" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic, sympp.db.Sqlite, sympp.domain.Pcre } {
+        let tmp = std.r#test.TempDir.with_prefix("sympp-scope")?
+        defer tmp.close_quiet()
+        let env = std.sys.EnvMap.from([("HOME", tmp.path())])?
+        provide { std.sys.Env.Fixed(move env) } {
+            let service = "${tmp.path()}/service"
+            let target = "${tmp.path()}/external/checkout"
+            let bare = "${tmp.path()}/source.git"
+            let db = sympp.db.open(":memory:")?
+            defer db.close()
+            let ctx = sympp.Context { db: db.clone(), root: service.clone() }
+            for dir in [service.clone(), target.clone()] {
+                let _ = require_git(tmp.path(), ["init", "-b", "main", dir.clone()])?
+            }
+            let _ = require_git(tmp.path(), ["init", "--bare", bare.clone()])?
+            for prefix in ["git@git.example:team", "https://git.example/team"] {
+                let _ = require_git(service, ["config", "remote.origin.url", "${prefix}/service.git"])?
+                let _ = require_git(target, ["config", "remote.origin.url", "${prefix}/other/client.git"])?
+                assert !matches(ctx, target, "client")?
+                let _ = require_git(target, ["config", "remote.origin.url", "${prefix}/client.git"])?
+                assert matches(ctx, target, "client")?
+            }
+            let _ = require_git(bare, ["remote", "add", "origin", "https://github.com/example/client.git"])?
+            assert matches(ctx, bare, "example/client")?
+            assert !matches(ctx, bare, "other/client")?
         }
     }
 }

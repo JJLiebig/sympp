@@ -12,6 +12,25 @@ priv fn candidates(repo: str, root: str) -> Vec<str> needs { sympp.Runtime } {
     list
 }
 
+// The local bare-name exception is narrower than a clone URL. Never
+// collapse subgroups by pairing the first and last components of an origin.
+priv fn owner_repo(url: str) -> (str, str, str) needs { sympp.domain.Pcre } {
+    let raw = strip_git(url.trim())
+    let scp = sympp.domain.regex_scan(r"\A[^@]+@([^:]+):([^/\\]+)[/\\]([^/\\]+)\z", raw)
+    if !scp.is_empty() {
+        return (std.text.ascii_lower_str(scp[0][1]), std.text.ascii_lower_str(scp[0][2]), scp[0][3].clone())
+    }
+    let uri = sympp.domain.regex_scan(r"\A[A-Za-z][A-Za-z0-9+.-]*://(?:[^/?#]*@)?(\[[^\]]+\]|[^:/?#]+)(?::\d+)?/+([^/\\?#]+)[/\\]+([^/\\?#]+)", raw)
+    if !uri.is_empty() {
+        return (std.text.ascii_lower_str(uri[0][1]), std.text.ascii_lower_str(uri[0][2]), uri[0][3].clone())
+    }
+    if slug_repo(raw) {
+        let pair = raw.split("/")
+        return ("", std.text.ascii_lower_str(pair[0]), pair[1].clone())
+    }
+    ("", "", "")
+}
+
 priv fn matches(ctx: sympp.Context, path: str, repo: str) -> bool needs { sympp.Runtime } fails { sympp.Error } {
     if path.is_empty() || !directory(path) || repo.is_empty() { return false }
     let expected = remote(repo, false)
@@ -26,9 +45,9 @@ priv fn matches(ctx: sympp.Context, path: str, repo: str) -> bool needs { sympp.
     let root = canonical(ctx.root)
     if root == path { trusted.push(url.clone()) }
     if sympp.domain.regex_match(r"\A[^/\\:]+\z", repo) {
-        let actual = remote(url, true)
-        let service = remote(sympp.domain.local_git_origin_remote(ctx, root), true)
-        if !actual.owner.is_empty() && actual.owner == service.owner && actual.host == service.host && actual.name == repo { return true }
+        let (host, owner, name) = owner_repo(url)
+        let (service_host, service_owner, _) = owner_repo(sympp.domain.local_git_origin_remote(ctx, root))
+        if !owner.is_empty() && owner == service_owner && host == service_host && name == repo { return true }
         for candidate in candidates(repo, root) {
             if path != root && canonical(candidate) == path { trusted.push(url.clone()) }
         }
