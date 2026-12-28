@@ -84,6 +84,7 @@ jobs:
           mkdir "$RUNNER_TEMP/deployed"
           tar -xzf blood/bin/sympp-linux-x86_64.tar.gz -C "$RUNNER_TEMP/deployed"
           export SYMPP_BLOOD_BIN="$RUNNER_TEMP/deployed/blood/bin/sympp"
+          node blood/check_release.mjs "$RUNNER_TEMP/deployed"
           npm --prefix elixir/assets run build:herdr
           npm exec -- e2e-web install chromium --with-deps
           trap 'mv .e2e evidence/browser' EXIT
