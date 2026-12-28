@@ -1,11 +1,15 @@
+Code.require_file("../../support/mcp_harness.exs", __DIR__)
+
 defmodule SymphonyElixir.SymphonyPlusPlus.DashboardApiTest do
   use ExUnit.Case, async: false
 
   import Phoenix.ConnTest
   import Plug.Conn, only: [put_req_header: 3]
 
+  alias SymphonyElixir.MCPHarness
   alias SymphonyElixir.SymphonyPlusPlus.AgentRuns.AgentRun
   alias SymphonyElixir.SymphonyPlusPlus.Cards.Card
+  alias SymphonyElixir.SymphonyPlusPlus.MCP.Repository
   alias SymphonyElixir.SymphonyPlusPlus.OperatorAudit
   alias SymphonyElixir.SymphonyPlusPlus.OperatorSettings.RetentionThrottle
   alias SymphonyElixir.SymphonyPlusPlus.OperatorSettings.Settings, as: OperatorSettings
@@ -154,7 +158,17 @@ defmodule SymphonyElixir.SymphonyPlusPlus.DashboardApiTest do
       repo.query!("DROP TRIGGER reject_release_audit")
     end
 
-    assert %{"ok" => true} = json_response(post(local_operator_conn(), path, %{}), 200)
+    MCPHarness.observe_lock_requests()
+
+    release =
+      Repository.with_writer(repo, fn ->
+        task = Task.async(fn -> post(local_operator_conn(), path, %{}) end)
+        MCPHarness.assert_lock_requested(task)
+        assert {:ok, :ok} = repo.transaction(fn -> :ok end, mode: :immediate)
+        task
+      end)
+
+    assert %{"ok" => true} = json_response(Task.await(release), 200)
     assert is_nil(Ownership.owner(repo, request_id))
     assert %{"error" => %{"code" => "not_owned"}} = json_response(post(local_operator_conn(), path, %{}), 409)
     assert [%OperatorAudit{target_id: ^request_id, tool_metadata: %{"name" => "operator_release_work_request"}}] = repo.all(OperatorAudit)

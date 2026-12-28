@@ -42,7 +42,9 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.BlockerTools do
   defp result({:error, :blocker_not_found}),
     do: precondition("blocker_not_found", "none", "No blocker names this target on the package.")
 
-  defp result({:error, reason}) when reason == :database_busy or (is_tuple(reason) and elem(reason, 0) in [:storage_failed, :migration_failed]),
+  defp result({:error, :database_busy}), do: ErrorDetails.ledger_busy("set_blocker")
+
+  defp result({:error, {reason, _detail}}) when reason in [:storage_failed, :migration_failed],
     do: {:error, -32_000, "Server error", %{"resource" => "set_blocker", "reason" => "ledger_unavailable"}}
 
   defp result({:error, reason}), do: ErrorDetails.invalid_params_error("set_blocker", reason)
