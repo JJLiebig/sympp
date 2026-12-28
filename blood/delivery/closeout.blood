@@ -146,8 +146,18 @@ priv fn check_evidence(ctx: sympp.Context, id: str, pid: str, attrs: std.json.Va
         if row.is_null() { fail sympp.err("successor_work_package_out_of_scope") }
     }
     if kind=="pr_merged" {
-        let url = sympp.get(attrs,"pr_url")
-        let reference = sympp.gh.parse(sympp.obj([("url",move url)]),"") ?? .Null
+        let link = sympp.text(attrs,"pr_url").trim()
+        // The URL parser repairs an empty authority (https:///path) into a host.
+        // Evidence must already be absolute before that normalization.
+        let parts = link.split("://")
+        if parts.len()<2 || parts[1].starts_with("/") || parts[1].starts_with("\\") { fail sympp.err("malformed_pr_evidence") }
+        let parsed = try std.url.parse(link)
+        let .Ok(url) = parsed else { fail sympp.err("malformed_pr_evidence") }
+        if (url.scheme != "http" && url.scheme != "https") || url.host.is_empty() { fail sympp.err("malformed_pr_evidence") }
+        // Only GitHub links have a known shape. Any other web address is accepted as given.
+        let host = std.text.ascii_lower_str(url.host)
+        if host != "github.com" && host != "www.github.com" { return }
+        let reference = sympp.gh.parse(sympp.obj([("url",.Str("https://github.com${url.path}"))]),"") ?? .Null
         let repository = sympp.text(attrs,"pr_repository")
         let number = sympp.get(attrs,"pr_number")
         if reference.is_null() || (!number.is_null() && number != sympp.get(reference,"number")) ||

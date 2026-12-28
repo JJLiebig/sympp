@@ -94,3 +94,26 @@ test "a repeated close can read the committed ending while another writer holds 
         assert sympp.text(result,"recorded_by") == "owner"
     }
 }
+
+
+test "merge evidence accepts web links and checks GitHub repository and PR number" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sympp.db.Sqlite, sympp.domain.Pcre } {
+        let db = sympp.db.open(":memory:")?
+        let ctx = sympp.Context { db }
+        defer ctx.db.close()
+        let attrs = sympp.obj([("outcome",.Str("pr_merged")),("idempotency_key",.Str("merge")),
+            ("pr_repository",.Str("owner/repo")),("pr_number",sympp.n(17)),
+            ("pr_merged_at",.Str("2026-12-01T00:00:00Z")),("merge_commit_sha",.Str("abc"))])
+        for link in ["https://example.invalid/changes/17", "http://internal.example/merge",
+                     "https://WWW.GITHUB.COM/Owner/Repo/pull/17/files?tab=diff"] {
+            sympp.put(mut attrs,"pr_url",sympp.s(link))
+            check_evidence(ctx,"wr","wp",attrs)?
+        }
+        for link in ["changes/17", "file:///tmp/change", "https:///merge", "https://github.com/owner/repo/issues/17",
+                     "https://www.github.com/owner/another/pull/17", "https://GITHUB.COM/owner/repo/pull/18"] {
+            sympp.put(mut attrs,"pr_url",sympp.s(link))
+            let .Err(error) = try check_evidence(ctx,"wr","wp",attrs) else { assert false; return }
+            assert error.code == "malformed_pr_evidence"
+        }
+    }
+}
