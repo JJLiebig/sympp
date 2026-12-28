@@ -23,8 +23,8 @@ test "ledger timestamps keep microseconds for revision and pagination comparison
     let first = timestamp("2026-12-28T20:40:10.000009")
     let next = timestamp("2026-12-28T20:40:10.000010Z")
     assert next == first + 1
-    assert datetime(first) == "2026-12-28T20:40:10.000009"
-    assert datetime(next) == "2026-12-28T20:40:10.000010"
+    assert datetime(first) == "2026-12-28T20:40:10.000009Z"
+    assert datetime(next) == "2026-12-28T20:40:10.000010Z"
 }
 
 test "patching a field retains the other fields and an explicit null" {

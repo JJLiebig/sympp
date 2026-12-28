@@ -100,14 +100,15 @@ pub fn id(prefix: str) -> str needs { std.sys.Random } fails { Error } {
     "${prefix}_$suffix"
 }
 
-/// The ledger stores Ecto's naive UTC text with six digits of precision.
-/// The public API uses the same instant with an explicit timezone.
+/// Ecto utc_datetime_usec uses six digits and an explicit UTC timezone.
+/// Imports from earlier ledgers may lack the timezone suffix.
 pub fn datetime(micros: i64) -> str {
     if micros < std.i64.MIN / 1000 || micros > std.i64.MAX / 1000 { return "" }
     let stamp = std.time.format_rfc3339(std.time.Timestamp { ns: micros * 1000 })
     let out = stamp[0..stamp.len() - 1].clone()
     if out.len() == 19 { out.push(".") }
     while out.len() < 26 { out.push("0") }
+    out.push("Z")
     out
 }
 
@@ -117,4 +118,4 @@ pub fn timestamp(value: str) -> i64 {
 }
 
 pub fn now() -> str needs { std.sys.Clock } { datetime(std.time.wall_ns() / 1000) }
-pub fn iso() -> str needs { std.sys.Clock } { "${now()}Z" }
+pub fn iso() -> str needs { std.sys.Clock } { now() }
