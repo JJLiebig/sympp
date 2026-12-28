@@ -184,18 +184,26 @@ priv fn edge_value(all: Endings, edge: Edge) -> std.json.Value {
     ])
 }
 
-/// The hard dependencies of one WorkRequest's packages, evaluated against how
-/// each prerequisite ended. All inputs are raw rows.
-pub fn evaluate(edges: Vec<std.json.Value>, packages: Vec<std.json.Value>, deliveries: Vec<std.json.Value>, successors: std.json.Value) -> std.json.Value {
-    let all = endings(packages, deliveries, successors)
-    let ids = all.packages.keys()
-    ids.sort()
+priv fn resolved_edges(all: Endings, edges: Vec<std.json.Value>) -> Vec<std.json.Value> {
     let effective: Vec<std.json.Value> = []
     for edge in collapse(edges) {
         if all.packages.contains(edge.prerequisite) && all.packages.contains(edge.dependent) {
             effective.push(edge_value(all, edge))
         }
     }
+    effective
+}
+
+/// The hard dependencies of one WorkRequest's packages, evaluated against how
+/// each prerequisite ended. All inputs are raw rows.
+pub fn evaluate(edges: Vec<std.json.Value>, packages: Vec<std.json.Value>, deliveries: Vec<std.json.Value>, successors: std.json.Value) -> std.json.Value {
+    full_graph(endings(packages, deliveries, successors), edges)
+}
+
+priv fn full_graph(all: Endings, edges: Vec<std.json.Value>) -> std.json.Value {
+    let ids = all.packages.keys()
+    ids.sort()
+    let effective = resolved_edges(all, edges)
     let resolutions: Vec<std.json.Value> = []
     for id in ids {
         let status = if all.packages.get_view(id) is .Some(package) { status_of(package) } else { "" }
