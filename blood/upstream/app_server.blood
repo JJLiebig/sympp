@@ -119,8 +119,9 @@ priv fn open_thread(mut session: Session, s: Settings) -> str needs { sympp.Runt
 pub fn end_session(move session: Session) needs { std.sys.Process, Daemon } {
     let Session { child, run, .. } = session
     child.close_stdin()
-    if !Daemon.stopped(run) { let _ = child.wait_within(2000000000) ?? .None }
-    child.abort()
+    let ended: Option<std.sys.Exit> = if Daemon.stopped(run) { Option.None } else { child.wait_within(2000000000) ?? .None }
+    // What Codex left running on purpose stays.
+    if ended is .Some(_) { leave(move child) } else { child.abort() }
 }
 
 /// A process that has gone is reported when its output is read, so a failed write is ignored here.

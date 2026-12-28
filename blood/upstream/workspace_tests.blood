@@ -79,6 +79,14 @@ test "children can be ended although this program holds back its own signals" {
     }
 }
 
+test "what a hook leaves running outlives it" {
+    provide { std.sys.Host, Daemon.Live("none.md", "", Workflow { config: .Null, prompt: "" }, std.sys.EnvMap.empty()) } {
+        let ran = exec(["/bin/sh", "-c", "sleep 60 >/dev/null 2>&1 & echo $$!"], "/", 5000, NEVER) catch { Halt.Timeout | Halt.Stopped | Halt.Failed { .. } => Ran { status: 1, output: "" } }
+        let ended = exec(["/bin/sh", "-c", "kill ${ran.output.trim()}"], "/", 5000, NEVER) catch { Halt.Timeout | Halt.Stopped | Halt.Failed { .. } => Ran { status: 1, output: "" } }
+        assert(ran.status == 0 && ended.status == 0)
+    }
+}
+
 test "a remote workspace that links outside its root is refused" {
     provide { std.sys.Host, Daemon.Live("none.md", "", Workflow { config: .Null, prompt: "" }, std.sys.EnvMap.empty()) } {
         let script = "set -eu; dir=$$(mktemp -d); trap 'rm -rf \"$$dir\"' EXIT; mkdir -p \"$$dir/out\" \"$$dir/real/MT-1\"; ln -s \"$$dir/out\" \"$$dir/real/MT-2\"; ln -s \"$$dir/real\" \"$$dir/root\"; root=\"$$dir/root\"; for n in MT-1 MT-2 . MT-1/../../gone; do workspace=\"$$dir/root/$$n\"; [ \"$$n\" = MT-1/../../gone ] && { workspace=\"$$dir/real/MT-1\"; root=\"$$dir/gone\"; }; (${REMOTE_ENTER}\n) 2>/dev/null && echo yes || echo no; done"

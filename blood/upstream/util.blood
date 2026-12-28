@@ -262,15 +262,25 @@ priv fn tagged(raw: str, from: u64, end: u64) -> Option<(u64, u64)> {
     let open = raw.find_from(">", end) ?? raw.len()
     if open < raw.len() && raw.byte(open - 1) == 47 { return .Some((end, open - 1)) }
     let start = if open == end { end + 1 } else { end }
-    .Some((start, raw.find_from("</${cut(raw, tag, end)}", start) ?? raw.len()))
+    let close = "</${cut(raw, tag, end)}"
+    let stop = start
+    loop {
+        stop = raw.find_from(close, stop) catch { std.NotFound {} => return .Some((start, raw.len())) }
+        let after = stop + close.len()
+        // </tokenType> does not close <token>.
+        if after == raw.len() || raw.byte(after) == 62 || raw.byte(after) <= 32 { return .Some((start, stop)) }
+        stop = after
+    }
 }
 
 /// The value in a record that gives its field's name first: {"name": "TOKEN", "type": "env", "value": "x"}.
+/// It starts at an earlier field that is secret by its own name.
 priv fn record_value(raw: str, end: u64) -> Option<(u64, u64)> {
     let i = end
     let close = gap_of(raw, i)
     if is_quote(raw.byte(close)) { i = close + 1 }
     let fields: u64 = 0
+    let first: Option<u64> = .None
     while fields < 8 {
         fields += 1
         i = gap_end(raw, i, false)
@@ -279,10 +289,14 @@ priv fn record_value(raw: str, end: u64) -> Option<(u64, u64)> {
         if next == i { return .None }
         let .Some(key) = key_at(raw, next) else { return .None }
         let (from, stop, mark) = key
-        if std.text.ascii_lower_str(cut(raw, from, stop)) == "value" { return secret_after(raw, from, stop, false) }
+        if std.text.ascii_lower_str(cut(raw, from, stop)) == "value" {
+            let (start, over) = secret_after(raw, from, stop, false)?
+            return .Some((first ?? start, over))
+        }
         i = mark + 1
         if i < raw.len() && (raw.byte(i) == 62 || raw.byte(i) == 61) { i += 1 }
         i = gap_end(raw, i, false)
+        if first is .None && sympp.domain.sensitive_key(cut(raw, from, stop)) { first = .Some(i) }
         let after = quoted_end(raw, i)
         if after == i { while after < raw.len() && raw.byte(after) != 44 && raw.byte(after) != 10 && raw.byte(after) != 92 && !is_closer(raw.byte(after)) { after += 1 } }
         i = after
@@ -386,7 +400,7 @@ priv fn value_end(raw: str, from: u64, start: u64) -> u64 {
     let i = after
     while i < raw.len() && in_name(raw.byte(i)) { i += 1 }
     if after == start && keyed(raw, start) && is_scalar(cut(raw, start, i)) && is_over(raw, i, false) { return i }
-    if raw.byte(start) == 124 || raw.byte(start) == 62 { return raw.len() }
+    if raw.byte(start) == 124 || raw.byte(start) == 62 || is_item(raw, start) { return raw.len() }
     while i < raw.len() && raw.byte(i) > 32 {
         if raw.byte(i) == 91 || raw.byte(i) == 123 || raw.byte(i) == 40 || raw.byte(i) == 60 { return raw.len() }
         i += 1
@@ -407,12 +421,15 @@ priv fn value_end(raw: str, from: u64, start: u64) -> u64 {
             row += 1
             below = gap_end(raw, row, false)
         }
-        if empty && below < raw.len() && raw.byte(below) == 45 { return raw.len() }
+        if is_item(raw, below) && !is_item(raw, line + depth) { return raw.len() }
         if below < row || below - row <= depth { return if empty { start } else { i } }
         empty = false
         i = below
     }
 }
+
+/// Whether a YAML list item starts at `at`.
+priv fn is_item(raw: str, at: u64) -> bool { at + 1 < raw.len() && raw.byte(at) == 45 && raw.byte(at + 1) <= 32 }
 
 /// Whether a value that may end at `at` surely does: the text, the line or the data around it goes on
 /// there. Everything else can be more of the value.

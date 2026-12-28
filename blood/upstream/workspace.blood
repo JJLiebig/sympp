@@ -17,6 +17,17 @@ pub fn exit_status(e: std.sys.Exit) -> i64 {
     match e { .Code(code) => code.to_i64(), .Signal(number) => 128 + number.to_i64(), .Unknown => 255 }
 }
 
+/// Lets go of a process that has ended, and of what it left running.
+pub fn leave(move child: std.sys.IoChild) needs { std.sys.Process } {
+    match child.detach() {
+        .Ok(_) => ()
+        .Err(e) => {
+            let std.sys.IoDetachError { child: back, .. } = move e
+            back.abort()
+        }
+    }
+}
+
 /// Runs a command with stderr merged into its output, until it exits, times out or `run` is stopped.
 pub fn exec(argv: Vec<str>, cwd: str, timeout_ms: i64, run: u64) -> Ran needs { std.sys.Process, std.sys.Clock, Daemon } fails { Halt } {
     let cmd = std.sys.argv_command(argv)
@@ -44,10 +55,10 @@ pub fn exec(argv: Vec<str>, cwd: str, timeout_ms: i64, run: u64) -> Ran needs { 
             }
         }
         if got > 0 { continue }
-        // A command that left something behind still holding its output has ended all the same.
+        // A command that left something running, such as a dev server, has ended all the same. What it left stays.
         let ended = child.try_wait() ?? .None
         if ended is .Some(e) {
-            child.abort()
+            leave(move child)
             return Ran { status: exit_status(e), output: buf.into_str_lossy() }
         }
         if !quiet { std.sys.Clock.sleep(std.time.Duration { ns: 5000000 }) }
