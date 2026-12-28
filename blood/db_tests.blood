@@ -1,0 +1,12 @@
+namespace sympp.db
+
+test "SQLite returns owned values after finalizing" {
+    provide { Sqlite } {
+        let db = open(":memory:")?
+        defer db.close()
+        db.script("CREATE TABLE t(k INTEGER PRIMARY KEY, name TEXT);")?
+        assert db.exec("INSERT INTO t(name) VALUES (?)", [.Str("hi")])? == 1
+        let row = db.one("SELECT * FROM t", [])?
+        assert row.get("name")? == .Str("hi")
+    }
+}
