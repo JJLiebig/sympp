@@ -249,6 +249,8 @@ priv fn builder(state: State, ctx: sympp.Context) needs { sympp.Runtime, sympp.t
     while !sympp.transport.Hub.wait(0) {
         if state.builds.recv_timeout(500_000_000) is .Ok(index) {
             build(state, ctx, index)
+            // A build frees far more than it keeps, and the allocator would hold on to it.
+            let _ = std.mem.trim_heap()
             // The ledger may have moved on during the build.
             wake(state)
         }
