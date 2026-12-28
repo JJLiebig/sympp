@@ -227,6 +227,8 @@ priv fn flush(mut r: Reactor, mut c: Conn) -> bool needs { std.sys.Poll, std.sys
                 c.deadline = r.now + WRITE_MS
             },
             .Blocked => {
+                // An idle stream has no deadline. A reader that stops must not stay subscribed.
+                if c.deadline == 0 { c.deadline = r.now + WRITE_MS }
                 watch(mut r, mut c, c.phase is .Stream, true)
                 return true
             },
