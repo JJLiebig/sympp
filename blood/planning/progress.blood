@@ -1,0 +1,154 @@
+namespace sympp.planning
+
+priv fn bound(value: std.json.Value, depth: u64) -> std.json.Value {
+    if depth == 0 { return sympp.s("[truncated]") }
+    match value {
+        .Object { keys, values } => {
+            let result = sympp.obj([])
+            for i in 0..std.num.min(keys.len(), 100) {
+                sympp.put(mut result, keys[i], bound(values[i], depth - 1))
+            }
+            if keys.len() > 100 { sympp.put(mut result, "__truncated__", .Bool(true)) }
+            result
+        },
+        .List(values) => {
+            let result: Vec<std.json.Value> = []
+            for i in 0..std.num.min(values.len(), 100) { result.push(bound(values[i], depth - 1)) }
+            if values.len() > 100 { result.push(sympp.s("[truncated]")) }
+            sympp.arr(result)
+        },
+        .Str(string) => {
+            let offset: u64 = 0
+            for _ in 0..4000 {
+                if offset == string.len() { return value.clone() }
+                offset = std.text.next_grapheme(string, offset)
+            }
+            if offset < string.len() {
+                let prefix = string[0..offset].clone()
+                return sympp.s("${prefix}[truncated]")
+            }
+            value.clone()
+        },
+        _ => value.clone(),
+    }
+}
+
+priv fn require_writable(ctx: sympp.Context, pid: str) needs { sympp.Runtime } fails { sympp.Error } {
+    let row = ctx.db.one("""
+        SELECT r.archived_at FROM sympp_work_packages p
+        LEFT JOIN sympp_work_requests r ON r.id=p.work_request_id WHERE p.id=?
+        """, [sympp.s(pid)])?
+    if row.is_null() { fail sympp.err("not_found") }
+    if !sympp.get(row, "archived_at").is_null() { fail sympp.err("work_request_archived") }
+}
+
+// SAVEPOINT works both standalone and inside dispatch or delivery. Acquire
+// SQLite's writer before looking up replay or archive state. The zero-row
+// update starts the write transaction without changing a row or firing triggers.
+priv fn lock_append(db: sympp.db.Db) needs { sympp.db.Sqlite } fails { sympp.Error } {
+    db.script("UPDATE sympp_work_packages SET status=status WHERE 0")?
+}
+
+priv fn cancel_append(db: sympp.db.Db) needs { sympp.db.Sqlite } {
+    db.script("ROLLBACK TO planning_append; RELEASE planning_append") ?? ()
+}
+
+pub fn append_plan_node(ctx: sympp.Context, attrs: std.json.Value) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    ctx.db.script("SAVEPOINT planning_append")?
+    errdefer cancel_append(ctx.db)
+    lock_append(ctx.db)?
+    let row = write_plan_node(ctx, attrs)?
+    ctx.db.script("RELEASE planning_append")?
+    row
+}
+
+priv fn write_plan_node(ctx: sympp.Context, attrs: std.json.Value) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    let pid = required(attrs, "work_package_id")?
+    require_writable(ctx, pid)?
+    let data = attrs.clone()
+    default_field(mut data, "status", sympp.s("pending"))
+    default_field(mut data, "id", sympp.s(sympp.id("plan")?))
+    let statuses: Vec<str> = ["pending", "in_progress", "done", "skipped"]
+    if !statuses.contains(sympp.text(data, "status")) { fail invalid("status") }
+    let _ = required(data, "title")?
+    ctx.db.one("""
+        INSERT INTO sympp_plan_nodes
+            (id,work_package_id,title,body,status,position,created_at,inserted_at,updated_at)
+        SELECT ?1,?2,?3,?4,?5,coalesce(max(position),0)+1,?6,?6,?6 FROM sympp_plan_nodes
+        WHERE work_package_id=?2 RETURNING *
+        """, [sympp.get(data, "id"), sympp.s(pid), sympp.get(data, "title"), sympp.get(data, "body"), sympp.get(data, "status"), sympp.s(sympp.now())])?
+}
+
+priv fn event_payload(ctx: sympp.Context, pid: str, payload: std.json.Value, now: str) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    if payload.is_null() { return sympp.obj([]) }
+    if !payload.is_object() { fail invalid("payload") }
+    let source = sympp.text(payload, "source_tool")
+    let stamped = if sympp.text(payload, "type") == "pr" && (source == "attach_pr" || source == "sync_pr") {
+        let events = ctx.db.rows("SELECT * FROM sympp_progress_events WHERE work_package_id=? ORDER BY sequence,id", [sympp.s(pid)])?
+        let current = sympp.gh.current_pr_state(events, true) ?? std.json.Value.Null
+        sympp.gh.stamp_observation(payload, sympp.get(current, "payload"), now)
+    } else { payload.clone() }
+    sympp.domain.redact(bound(stamped, 8))
+}
+
+priv struct Author {
+    scope: str
+    id: std.json.Value = .Null
+    kind: std.json.Value = .Null
+}
+
+priv fn author(ctx: sympp.Context, attrs: std.json.Value) -> Author {
+    let scope = sympp.text(attrs, "idempotency_scope")
+    if scope == "direct" { return Author { scope: "direct" } }
+    if scope == "system:observer" || sympp.text(attrs, "actor_id") == "observer" {
+        return Author { scope: "system:observer", id: sympp.s("observer"), kind: sympp.s("system") }
+    }
+    let terminal = sympp.ownership.terminal(ctx.terminal)
+    if terminal.is_null() { return Author { scope: "direct" } }
+    let key = sympp.text(terminal, "key")
+    Author { scope: "terminal:$key", id: sympp.get(terminal, "display_address"), kind: sympp.get(terminal, "role") }
+}
+
+/// Internal callers pass audit attributes, never a raw tool argument object.
+/// Attributed replay precedes the archive check so old receipts stay readable.
+pub fn append_event(ctx: sympp.Context, pid: str, attrs: std.json.Value) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    ctx.db.script("SAVEPOINT planning_append")?
+    errdefer cancel_append(ctx.db)
+    lock_append(ctx.db)?
+    let row = write_event(ctx, pid, attrs)?
+    ctx.db.script("RELEASE planning_append")?
+    row
+}
+
+priv fn write_event(ctx: sympp.Context, pid: str, attrs: std.json.Value) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    let actor = author(ctx, attrs)
+    let direct = actor.scope == "direct"
+    if direct { require_writable(ctx, pid)? }
+    let key = sympp.text(attrs, "idempotency_key").trim()
+    if !key.is_empty() {
+        let prior = ctx.db.one("""
+            SELECT * FROM sympp_progress_events WHERE work_package_id=? AND idempotency_scope=? AND idempotency_key=?
+            """, [sympp.s(pid), sympp.s(actor.scope), sympp.s(key)])?
+        if !prior.is_null() {
+            if !direct && (sympp.get(prior, "actor_id") != actor.id || sympp.get(prior, "actor_type") != actor.kind) {
+                fail sympp.err("idempotency_scope_conflict")
+            }
+            return prior
+        }
+    }
+    if !direct { require_writable(ctx, pid)? }
+    let _ = required(attrs, "summary")?
+    let now = sympp.now()
+    let payload = event_payload(ctx, pid, sympp.get(attrs, "payload"), now)?
+    let status = if sympp.text(attrs, "status").is_empty() { sympp.s("recorded") } else { sympp.get(attrs, "status") }
+    let run = if direct { std.json.Value.Null } else { sympp.get(attrs, "agent_run_id") }
+    let token = if key.is_empty() { std.json.Value.Null } else { sympp.s(key) }
+    ctx.db.one("""
+        INSERT INTO sympp_progress_events
+            (id,work_package_id,summary,body,status,sequence,created_at,inserted_at,updated_at,
+             idempotency_key,idempotency_scope,actor_id,actor_type,agent_run_id,payload)
+        SELECT ?1,?2,?3,?4,?5,coalesce(max(sequence),0)+1,?6,?6,?6,?7,?8,?9,?10,?11,?12
+        FROM sympp_progress_events WHERE work_package_id=?2 RETURNING *
+        """, [sympp.s(sympp.id("progress")?), sympp.s(pid), sympp.get(attrs, "summary"), sympp.get(attrs, "body"), status, sympp.s(now),
+               token, sympp.s(actor.scope), actor.id, actor.kind, run, sympp.s(payload.encode())])?
+}

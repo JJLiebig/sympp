@@ -1,0 +1,131 @@
+namespace sympp.planning
+
+/// One writer owns the authoring checks, all operations, and the audit snapshot.
+/// Publishing assignments requires a fresh transaction after the plan commits.
+pub fn call(ctx: sympp.Context, name: str, args: std.json.Value) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    if name != "edit_plan" { fail sympp.err("unknown_tool") }
+    let id = sympp.text(args, "work_request_id").trim()
+    if id.is_empty() { fail sympp.err("missing_work_request_id") }
+    let ops = sympp.items(sympp.get(args, "ops"))
+    if ops.is_empty() { fail sympp.err("invalid_ops") }
+    for op in ops { if !op.is_object() { fail sympp.err("invalid_ops") } }
+    let actor = sympp.text(sympp.ownership.terminal(ctx.terminal), "display_address")
+    let applied = edit(ctx, id, ops, actor)?
+    sympp.dispatch.refresh_assignments(ctx, id, applied)?
+}
+
+priv fn edit(ctx: sympp.Context, id: str, ops: Vec<std.json.Value>, actor: str) -> Vec<std.json.Value> needs { sympp.Runtime } fails { sympp.Error } {
+    ctx.db.script("BEGIN IMMEDIATE")?
+    errdefer { sympp.rollback(ctx.db) }
+    let request = ctx.db.one("SELECT archived_at,operator_completed_at FROM sympp_work_requests WHERE id=?", [sympp.s(id)])?
+    if request.is_null() { fail sympp.err("not_found") }
+    if !sympp.get(request, "archived_at").is_null() {
+        fail sympp.detail("work_request_archived", sympp.obj([("state", sympp.s("archived")), ("next_action", sympp.s("restore"))]))
+    }
+    if !sympp.get(request, "operator_completed_at").is_null() {
+        fail sympp.detail("work_request_terminal", sympp.obj([("state", sympp.s("done")), ("next_action", sympp.s("no_change"))]))
+    }
+    let keys: Map<str, str> = Map.new()
+    let applied: Vec<std.json.Value> = []
+    for index in 0..ops.len() {
+        let result = apply_op(ctx, id, ops[index], actor, mut keys) catch {
+            sympp.Error { code, data, .. } => {
+                let fields = if data.is_object() { data.clone() } else { sympp.obj([]) }
+                sympp.put(mut fields, "op_index", sympp.n(index))
+                let name = if code == "invalid_op" { std.json.Value.Null } else { sympp.get(ops[index], "op") }
+                sympp.put(mut fields, "op", move name)
+                sympp.put(mut fields, "applied", sympp.s("none: the whole edit was rolled back"))
+                if fields.get_view("next_action").is_none() {
+                    let action = if code == "database_busy" { "Another write held the ledger. Resend the edit." }
+                        else { "Fix the operation and resend the whole edit." }
+                    sympp.put(mut fields, "next_action", sympp.s(action))
+                }
+                fail sympp.detail(code, fields)
+            },
+        }
+        applied.push(move result)
+    }
+    record_revision(ctx, id, "Plan edited through MCP.", actor)?
+    ctx.db.script("COMMIT")?
+    applied
+}
+
+priv fn resolve(ctx: sympp.Context, id: str, reference: str, keys: Map<str, str>) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    let pid = keys.get(reference) ?? reference.clone()
+    let row = ctx.db.one("SELECT * FROM sympp_work_packages WHERE id=? AND work_request_id=?", [sympp.s(pid), sympp.s(id)])?
+    if row.is_null() {
+        fail sympp.detail("unknown_work_package", sympp.obj([
+            ("work_package_ref", sympp.s(reference)),
+            ("next_action", sympp.s("Use a WorkPackage id from read_work_request view: plan, or the key of an earlier add_package.")),
+        ]))
+    }
+    row
+}
+
+priv fn apply_op(ctx: sympp.Context, id: str, op: std.json.Value, actor: str, mut keys: Map<str, str>) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    let name = sympp.text(op, "op")
+    let result = sympp.obj([("op", sympp.s(name))])
+    match name {
+        "update_request" => {
+            update_request(ctx, id, op)?
+            sympp.put(mut result, "work_request_id", sympp.s(id))
+        },
+        "add_package" => {
+            let dependencies = sympp.get(op, "depends_on")
+            if !dependencies.is_null() && dependencies != sympp.arr([]) { fail invalid("depends_on") }
+            let key = if sympp.get(op, "key").is_null() { "" } else { required(op, "key")? }
+            if keys.contains(key) {
+                fail sympp.detail("duplicate_key", sympp.obj([("key", sympp.s(key)), ("next_action", sympp.s("Use a key not already used by an earlier add_package."))]))
+            }
+            let pid = add_package(ctx, id, op)?
+            sympp.put(mut result, "work_package_id", sympp.s(pid))
+            sympp.put(mut result, "revision", sympp.n(1))
+            if !key.is_empty() {
+                sympp.put(mut result, "key", sympp.s(key))
+                keys.insert(move key, move pid)
+            }
+        },
+        "update_package" => {
+            let reference = required(op, "work_package_id")?
+            let expected = sympp.get(op, "expected_revision").as_u64() ?? 0
+            if expected == 0 { fail invalid("expected_revision") }
+            let patch = sympp.get(op, "patch")
+            if !patch.is_object() || patch.len() == 0 { fail invalid("patch") }
+            let row = resolve(ctx, id, reference, keys)?
+            let revision = update_package(ctx, row, expected, patch)?
+            sympp.put(mut result, "work_package_id", sympp.get(row, "id"))
+            sympp.put(mut result, "revision", sympp.n(revision))
+        },
+        "set_dependency" | "remove_dependency" => {
+            let source = required(op, "from")?
+            let target = required(op, "to")?
+            let active = name == "set_dependency"
+            let summary = if active {
+                let reason = required(op, "reason")?
+                let step = required(op, "blocked_step")?
+                "$step requires $reason"
+            } else { "" }
+            let dependent = sympp.text(resolve(ctx, id, source, keys)?, "id")
+            let prerequisite = sympp.text(resolve(ctx, id, target, keys)?, "id")
+            if active && dependent == prerequisite {
+                fail sympp.detail("self_dependency", sympp.obj([("work_package_id", sympp.s(dependent)), ("next_action", sympp.s("A package cannot depend on itself."))]))
+            }
+            let changed = write_edge(ctx, id, dependent, prerequisite, active, summary, actor, true)?
+            if !changed && !active {
+                fail sympp.detail("dependency_not_found", sympp.obj([
+                    ("from", sympp.s(dependent)), ("to", sympp.s(prerequisite)),
+                    ("next_action", sympp.s("Nothing to remove: $dependent does not depend on $prerequisite.")),
+                ]))
+            }
+            sympp.put(mut result, "from", sympp.s(dependent))
+            sympp.put(mut result, "to", sympp.s(prerequisite))
+        },
+        _ => {
+            fail sympp.detail("invalid_op", sympp.obj([
+                ("allowed_ops", strings(["update_request", "add_package", "update_package", "set_dependency", "remove_dependency"])),
+                ("next_action", sympp.s("Set op to one of the allowed ops.")),
+            ]))
+        },
+    }
+    result
+}
