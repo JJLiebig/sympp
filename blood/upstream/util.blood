@@ -178,23 +178,34 @@ pub fn scrub(s: str) -> str {
     while i < raw.len() {
         let mark = raw.byte(i)
         i += 1
-        if mark != 61 && mark != 58 { continue }
+        if mark != 61 && mark != 58 && mark != 44 { continue }
         let end = i - 1
         while end > at && (is_quote(raw.byte(end - 1)) || raw.byte(end - 1) == 92 || is_gap(raw.byte(end - 1))) { end -= 1 }
         let from = end
         while from > at && (std.text.is_ascii_alnum(raw.byte(from - 1)) || raw.byte(from - 1) == 95 || raw.byte(from - 1) == 45) { from -= 1 }
+        // After an escaped line break, as in "\\npassword", the break's letter is not part of the name.
+        if from < end && from > at && raw.byte(from - 1) == 92 && is_break(raw.byte(from)) { from += 1 }
         let name = cut(raw, from, end)
         if name.is_empty() || !sympp.domain.sensitive_key(name) { continue }
         let gap = cut(raw, end, i)
         let field = gap.contains("\"") || gap.contains("'")
-        // Prose such as "unexpected token: x" keeps its words.
-        if mark == 58 && !field && !name.contains("_") && !name.contains("-") { continue }
-        let start = i
-        if mark == 61 && start < raw.len() && raw.byte(start) == 62 { start += 1 }
-        while start < raw.len() && (is_gap(raw.byte(start)) || (field && raw.byte(start) <= 32)) { start += 1 }
+        // A comma joins a name and its value only in pairs such as {"token", "x"}.
+        if mark == 44 && !field { continue }
+        // A parser's complaint is not a credential.
+        if mark == 58 && !field && std.text.ascii_lower_str(cut(raw, at, from)).ends_with("unexpected ") { continue }
+        let arrow = mark == 61 && i < raw.len() && raw.byte(i) == 62
+        let start = if arrow { i + 1 } else { i }
+        start = gap_end(raw, start, field)
         if start == raw.len() { break }
         if cut(raw, start, raw.len()).starts_with("[REDACTED]") { continue }
-        let stop = secret_end(raw, start, mark == 58 && !field, mark == 61)
+        let spaced = gap.starts_with(" ") || gap.starts_with("\t")
+        let stop = if mark == 61 && !arrow && !spaced { word_end(raw, start) } else { field_end(raw, start, !field && !arrow) }
+        // {"name": "TOKEN", "value": "x"} pairs a name with a field.
+        if mark == 44 && stop < raw.len() && raw.byte(stop) == 58 {
+            let value = gap_end(raw, stop + 1, true)
+            stop = if value < raw.len() { field_end(raw, value, false) } else { value }
+        }
+        if stop == start { continue }
         out.push(cut(raw, at, start))
         out.push("[REDACTED]")
         at = stop
@@ -208,25 +219,61 @@ priv fn is_quote(b: u8) -> bool { b == 34 || b == 39 }
 
 priv fn is_gap(b: u8) -> bool { b == 32 || b == 9 }
 
-/// Where the value starting at `start` ends. `line` values run to the end of their line, `word`
-/// values to the next space, lists and objects to the end of the text.
-priv fn secret_end(raw: str, start: u64, line: bool, word: bool) -> u64 {
+priv fn is_break(b: u8) -> bool { b == 110 || b == 114 || b == 116 }
+
+/// Where the space at `at` ends. `lines` takes line breaks along, also escaped ones.
+priv fn gap_end(raw: str, at: u64, lines: bool) -> u64 {
+    let i = at
+    while i < raw.len() {
+        if is_gap(raw.byte(i)) || (lines && raw.byte(i) <= 32) {
+            i += 1
+            continue
+        }
+        let mark = i
+        while mark < raw.len() && raw.byte(mark) == 92 { mark += 1 }
+        if !lines || mark == i || mark == raw.len() || !is_break(raw.byte(mark)) { break }
+        i = mark + 1
+    }
+    i
+}
+
+/// The end of the quoted text at `start`, or `start` if none begins there. A quote inside it carries
+/// more backslashes than the quotes around it.
+priv fn quoted_end(raw: str, start: u64) -> u64 {
     let open = start
     while open < raw.len() && raw.byte(open) == 92 { open += 1 }
-    let stop = open
-    if open < raw.len() && is_quote(raw.byte(open)) {
-        // A quote inside the value carries more backslashes than the quotes around it.
-        let depth = open - start
-        let run: u64 = 0
-        stop += 1
-        while stop < raw.len() {
-            if raw.byte(stop) == raw.byte(open) && (run < depth || run % (2 * (depth + 1)) == depth) { return stop + 1 }
-            run = if raw.byte(stop) == 92 { run + 1 } else { 0 }
-            stop += 1
-        }
-        return stop
+    if open == raw.len() || !is_quote(raw.byte(open)) { return start }
+    let depth = open - start
+    let run: u64 = 0
+    for i in open + 1..raw.len() {
+        if raw.byte(i) == raw.byte(open) && (run < depth || run % (2 * (depth + 1)) == depth) { return i + 1 }
+        run = if raw.byte(i) == 92 { run + 1 } else { 0 }
     }
-    if open < raw.len() && (raw.byte(open) == 91 || raw.byte(open) == 123) { return raw.len() }
-    while stop < raw.len() && (if line { raw.byte(stop) != 10 } else { raw.byte(stop) > 32 && (word || (raw.byte(stop) != 44 && raw.byte(stop) != 125)) }) { stop += 1 }
-    stop
+    raw.len()
+}
+
+/// The end of a shell word: quoted parts and escaped characters belong to it.
+priv fn word_end(raw: str, start: u64) -> u64 {
+    let i = start
+    while i < raw.len() && raw.byte(i) > 32 {
+        let after = quoted_end(raw, i)
+        i = if after > i { after } else if raw.byte(i) == 92 && i + 1 < raw.len() { i + 2 } else { i + 1 }
+    }
+    i
+}
+
+/// The end of a field's value. An unquoted `line` value fills its line. A list, an object or a YAML
+/// block can hold anything, so nothing after its start is kept.
+priv fn field_end(raw: str, start: u64, line: bool) -> u64 {
+    let after = quoted_end(raw, start)
+    if after > start { return after }
+    let first = raw.byte(start)
+    if line && (first == 124 || first == 62) { return raw.len() }
+    if line && first == 10 { return if start + 1 < raw.len() && (is_gap(raw.byte(start + 1)) || raw.byte(start + 1) == 45) { raw.len() } else { start } }
+    for i in start..raw.len() {
+        let b = raw.byte(i)
+        if b == 91 || b == 123 || b == 40 || b == 60 { return raw.len() }
+        if b == 10 || (!line && (b <= 32 || b == 44 || b == 125)) { return i }
+    }
+    raw.len()
 }
