@@ -46,24 +46,31 @@ priv fn notices(ctx: sympp.Context, changes: Vec<std.json.Value>) -> Vec<Notice>
 pub fn owner_notices(ctx: sympp.Context, changes: Vec<std.json.Value>) needs { sympp.Runtime } fails { sympp.Error } {
     let pending = notices(ctx,changes)?
     if pending.is_empty() || refresh()?.is_null() { return }
-    let lines: Map<str,Vec<str>> = Map.new()
+    let groups: Map<str,Vec<Notice>> = Map.new()
     for notice in pending {
         let target = sympp.text(owner(ctx,notice.id)?,"terminal_key")
-        if target == "" || !open_phase(ctx,notice.id)? { continue }
-        if notice.unresolved {
-            if sympp.requests.phase(ctx,notice.id)? != "unresolved" { continue }
-            if ctx.db.exec("UPDATE sympp_work_requests SET unresolved_woken=1 WHERE id=? AND NOT unresolved_woken",[sympp.s(notice.id)])? == 0 {
-                continue
-            }
-        }
-        let batch = lines.remove(target) ?? []
-        let line = "${notice.id} ${notice.message}"
-        if !batch.contains(line) { batch.push(line) }
-        lines.insert(target,batch)
+        if target == "" { continue }
+        let group = groups.remove(target) ?? []
+        group.push(notice.clone())
+        groups.insert(target,group)
     }
-    for target in lines.keys_view() {
-        let batch = lines.get(target) ?? []
-        batch.sort()
-        let _ = deliver(target,"<sympp> ${std.text.join(batch," | ")}</sympp>")?
+    for target in groups.keys_view() {
+        let lines: Vec<str> = []
+        let group = groups.get(target) ?? []
+        for notice in group {
+            if !open_phase(ctx,notice.id)? { continue }
+            if notice.unresolved {
+                if sympp.requests.phase(ctx,notice.id)? != "unresolved" { continue }
+                if ctx.db.exec("UPDATE sympp_work_requests SET unresolved_woken=1 WHERE id=? AND NOT unresolved_woken",[sympp.s(notice.id)])? == 0 {
+                    continue
+                }
+            }
+            let line = "${notice.id} ${notice.message}"
+            if !lines.contains(line) { lines.push(line) }
+        }
+        if !lines.is_empty() {
+            lines.sort()
+            let _ = deliver(target,"<sympp> ${std.text.join(lines," | ")}</sympp>")?
+        }
     }
 }

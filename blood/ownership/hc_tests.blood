@@ -63,3 +63,26 @@ esac
         }
     }
 }
+
+test "an expired last-good roster and identical recovery each invalidate the board once" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sympp.db.Sqlite, sympp.domain.Pcre } {
+        provide { std.sys.Clock.Test, std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH","")
+            let db = start()?
+            defer db.close()
+            let sample = r#"{"core_id":"a","terminals":{"t":{"state":"live"}}}"#
+            let _ = db.exec("INSERT INTO roster VALUES (1,0,0,?)",[sympp.s(sample)])?
+            let live = revision()?
+            std.sys.Clock.Test.advance(std.time.millis(119999))
+            assert view("a/t",false)? == "live"
+            assert revision()? == live
+            std.sys.Clock.Test.advance(std.time.millis(1))
+            assert revision()? == live+1
+            assert view("a/t",false)? == "unknown"
+            assert revision()? == live+1
+            let _ = db.exec("UPDATE roster SET good=120000,sampled=120000,snapshot=?",[sympp.s(sample)])?
+            assert revision()? == live+2
+            assert view("a/t",false)? == "live"
+        }
+    }
+}
