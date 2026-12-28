@@ -112,7 +112,7 @@ priv fn without_named(s: str) -> str {
         while i < s.len() && in_name(s.byte(i)) { i += 1 }
         let name = std.text.ascii_lower_str(cut(s, from, i))
         let record = name == "value" && label > 0 && from - label < 2048
-        let start = named_value(s, from, i, record)
+        let start = if name == "value" && credential_name_follows(s, i) { i + 1 } else { named_value(s, from, i, record) }
         if start == 0 {
             if names_credential(name) {
                 if record_margin(s, from) is .Some(left) {
@@ -133,6 +133,18 @@ priv fn without_named(s: str) -> str {
     }
     out.push(cut(s, at, s.len()))
     out
+}
+
+/// A logfmt pair may put its value first, as in value="..." name=SMTP_PASS.
+priv fn credential_name_follows(s: str, end: u64) -> bool {
+    if end >= s.len() || s.byte(end) != 61 { return false }
+    let next = gap_end(s, word_end(s, end + 1), false)
+    if std.text.ascii_lower_str(cut(s, next, next + 5)) != "name=" { return false }
+    let start = next + 5
+    if start < s.len() && is_quote(s.byte(start)) { start += 1 }
+    let stop = start
+    while stop < s.len() && in_name(s.byte(stop)) { stop += 1 }
+    names_credential(cut(s, start, stop))
 }
 
 /// The place of the : or = behind a name that ends at `end`, if that is what stands there.
