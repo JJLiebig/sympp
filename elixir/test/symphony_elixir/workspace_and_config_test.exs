@@ -1,6 +1,8 @@
 defmodule SymphonyElixir.WorkspaceAndConfigTest do
   use SymphonyElixir.TestSupport
 
+  import ExUnit.CaptureLog
+
   test "workspace rejects symlink escapes under the configured root" do
     if symlink_supported?() do
       test_root = unique_tmp_path("symphony-elixir-workspace-symlink")
@@ -175,6 +177,69 @@ defmodule SymphonyElixir.WorkspaceAndConfigTest do
       assert after_create_call_count(counter) == 2
     after
       File.rm_rf(test_root)
+    end
+  end
+
+  test "failed hook output keeps diagnostics without repeating credentials" do
+    workspace_root = unique_tmp_path("symphony-elixir-hook-output")
+    env = %{"HOOK_TEST_TOKEN" => "sentinel-inherited", "HOOK_TEST_DB_PASS" => "s3nt1", "HOOK_TEST_TRACKER" => "sentinel-tracker"}
+    System.put_env(env)
+
+    on_exit(fn ->
+      Enum.each(env, fn {name, _value} -> System.delete_env(name) end)
+      File.rm_rf(workspace_root)
+    end)
+
+    # Every credential contains "sentinel" or "s3nt1"; none has a recognizable token prefix.
+    write_workflow_file!(Workflow.workflow_file_path(),
+      workspace_root: workspace_root,
+      tracker_api_key: "$HOOK_TEST_TRACKER",
+      hook_after_create: """
+      cat <<'EOF'
+      fetching dependencies
+      DATABASE_DSN=sentinel one two
+      declare -x SETTINGS="first
+      sentinel second"
+      + MODE=ci DEPLOY_KEY='first
+      sentinel' ./deploy
+      {"apiKey": "sentinel", "n": 1}
+      db_password: sentinel
+      > Authorization: Basic sentinel
+      > Cookie: session=sentinel
+      + docker login --username ci --password sentinel registry.example.test
+      + MODE=ci login --password 'first
+      sentinel' registry.example.test
+      fatal: unable to access 'https://user:sentinel+A=@example.test/repo.git/'
+      -----BEGIN PRIVATE KEY-----
+      sentinel
+      -----END PRIVATE KEY-----
+      EOF
+      echo "received $HOOK_TEST_TOKEN $HOOK_TEST_TRACKER user:$HOOK_TEST_DB_PASS"
+      echo "error: lockfile is out of date (é)"
+      head -c 9000 /dev/zero | tr '\\0' .
+      exit 17
+      """
+    )
+
+    issue = %Issue{id: "issue-hook-output", identifier: "MT-HOOK-OUTPUT", title: "Hook output", state: "Todo"}
+
+    log =
+      capture_log(fn ->
+        error = assert_raise RuntimeError, fn -> SymphonyElixir.AgentRunner.run(issue) end
+        send(self(), {:message, error.message})
+      end)
+
+    assert_received {:message, message}
+
+    for text <- [log, message] do
+      refute text =~ ~r/sentinel|s3nt1/
+      assert text =~ "after_create"
+      assert text =~ "17"
+      assert text =~ "fetching dependencies"
+      assert text =~ "DATABASE_DSN=[REDACTED]"
+      assert text =~ "@example.test/repo.git/"
+      assert text =~ "error: lockfile is out of date (é)"
+      assert text =~ "(truncated)"
     end
   end
 

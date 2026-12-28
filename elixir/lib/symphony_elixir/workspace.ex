@@ -5,9 +5,13 @@ defmodule SymphonyElixir.Workspace do
 
   require Logger
   alias SymphonyElixir.{Config, PathSafety, Shell, SSH}
+  alias SymphonyElixir.SymphonyPlusPlus.Planning.Redactor
 
   @remote_workspace_marker "__SYMPHONY_WORKSPACE__"
   @after_create_marker_prefix ".symphony-after-create"
+
+  @max_hook_output_bytes 2_048
+  @credential_words "token|secret|passw|passphrase|_pass\\b|api[_-]?key|access[_-]?key|private[_-]?key|credential|authorization|cookie"
 
   @type worker_host :: String.t() | nil
 
@@ -406,9 +410,9 @@ defmodule SymphonyElixir.Workspace do
   end
 
   defp handle_hook_command_result({output, status}, workspace, issue_context, hook_name) do
-    sanitized_output = sanitize_hook_output_for_log(output)
+    output = sanitize_hook_output(output)
 
-    Logger.warning("Workspace hook failed hook=#{hook_name} #{issue_log_context(issue_context)} workspace=#{workspace} status=#{status} output=#{inspect(sanitized_output)}")
+    Logger.warning("Workspace hook failed hook=#{hook_name} #{issue_log_context(issue_context)} workspace=#{workspace} status=#{status} output=#{inspect(output)}")
 
     {:error, {:workspace_hook_failed, hook_name, status, output}}
   end
@@ -478,17 +482,47 @@ defmodule SymphonyElixir.Workspace do
     Shell.find_posix_shell(["sh", "bash"])
   end
 
-  defp sanitize_hook_output_for_log(output, max_bytes \\ 2_048) do
-    binary_output = IO.iodata_to_binary(output)
-
-    case byte_size(binary_output) <= max_bytes do
-      true ->
-        binary_output
-
-      false ->
-        binary_part(binary_output, 0, max_bytes) <> "... (truncated)"
-    end
+  # Failed hook output reaches logs, exceptions and retry errors. Named values go last because they
+  # consume whole lines, and truncation follows so a cut cannot leave part of a credential.
+  defp sanitize_hook_output(output) do
+    output
+    |> IO.iodata_to_binary()
+    |> redact_known_secrets()
+    |> String.replace(~r/-----BEGIN [^\n]*PRIVATE KEY.*?(?:-----END [^\n]*|\z)/s, "[REDACTED]")
+    |> String.replace(~r{(://)[^\s/]*@}, "\\1[REDACTED]@")
+    |> Redactor.redact_text()
+    |> String.replace(named_value_pattern(), "\\1[REDACTED]")
+    |> truncate_hook_output()
+    |> String.replace_invalid()
   end
+
+  defp redact_known_secrets(output) do
+    inherited = for {name, value} <- System.get_env(), name =~ ~r/#{@credential_words}/i, do: value
+
+    [Config.settings!().tracker.api_key | inherited]
+    |> Enum.reject(&(&1 in [nil, ""]))
+    |> Enum.sort_by(&byte_size/1, :desc)
+    |> Enum.reduce(output, &String.replace(&2, known_secret_pattern(&1), "[REDACTED]"))
+  end
+
+  # A short value such as `true` also occurs inside ordinary words.
+  defp known_secret_pattern(secret) when byte_size(secret) < 8, do: ~r/(?<!\w)#{Regex.escape(secret)}(?!\w)/
+  defp known_secret_pattern(secret), do: secret
+
+  # Matches an uppercase shell assignment, a credential name before `=`, `:` or `=>`, or a credential
+  # flag before a space. The value runs to the end of its line, because `env` prints values unquoted,
+  # and past line breaks inside quoted values.
+  defp named_value_pattern do
+    name = ~S/(?<!\w)[A-Z_][A-Z0-9_]*+=/
+    credential = "(?i:#{@credential_words})" <> ~S/[\w.-]*+["'\\]*+[ \t]*+(?:=>|[:=])[ \t]*+/
+    flag = ~S/(?<![\w-])--[\w-]*?/ <> "(?i:#{@credential_words})" <> ~S/[\w-]*+[ \t]++/
+    quoted = ~S/(?:\$?"(?:[^"\\]++|\\.)*+"|\$?'[^']*+')?/
+
+    ~r/(#{name}|#{credential}|#{flag})#{quoted}(?:[= \t]#{quoted}|[^\n= \t]++)*+/s
+  end
+
+  defp truncate_hook_output(output) when byte_size(output) <= @max_hook_output_bytes, do: output
+  defp truncate_hook_output(output), do: binary_part(output, 0, @max_hook_output_bytes) <> "... (truncated)"
 
   defp validate_workspace_path(workspace, nil) when is_binary(workspace) do
     expanded_workspace = Path.expand(workspace)
