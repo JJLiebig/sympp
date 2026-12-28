@@ -17,13 +17,12 @@ priv fn remove_ledger(database: str) needs { std.sys.Fs } fails { Raise } {
         if kind_at(path).is_none() { continue }
         // The filesystem would also remove an empty directory.
         if kind == .Dir { fail refuse("Failed to seed sympp demo ledger: :eperm") }
-        std.sys.Fs.remove(path) catch {
-            // SQLite removes these itself when its last connection closes.
-            std.sys.IoError { kind: .NotFound, .. } => (),
-            std.sys.IoError { kind: reason, .. } => {
-                let name = match reason { .NotPermitted => ":eperm", .Denied => ":eacces", _ => "$reason" }
-                fail refuse("Failed to seed sympp demo ledger: $name")
-            },
+        let removed = try std.sys.Fs.remove(path)
+        if removed is .Err(e) {
+            // SQLite removes a sidecar itself when its last connection closes.
+            if e.kind == .NotFound { continue }
+            let name = match e.kind { .NotPermitted => ":eperm", .Denied => ":eacces", _ => "${e.kind}" }
+            fail refuse("Failed to seed sympp demo ledger: $name")
         }
     }
 }
