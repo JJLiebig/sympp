@@ -29,29 +29,44 @@ defmodule SymphonyElixir.SymphonyPlusPlus.OfflineSandbox do
   defp marked?(nil), do: false
 
   defp marked?(database) do
-    path = Repo.sqlite_file_uri_path(database) || database
+    case Sqlite3.open(probe_path(database), mode: :readonly) do
+      {:ok, connection} -> check_marker(connection)
+      {:error, :database_open_failed} -> check_missing_file(Repo.sqlite_file_uri_path(database) || database)
+    end
+  end
 
-    if Repo.memory_database?(database) or not File.regular?(path) do
-      false
-    else
-      {:ok, connection} = Sqlite3.open(path, mode: :readonly)
+  # SQLite can resolve missing/.. even through a symlink. Keep the URI intact
+  # for SQLite to resolve, dropping disk options such as mode=rwc that conflict
+  # with read-only access. Named memory databases need their mode=memory.
+  defp probe_path("file:" <> _ = uri) do
+    if Repo.memory_database?(uri), do: uri, else: hd(String.split(uri, "?", parts: 2))
+  end
+
+  defp probe_path(path), do: path
+
+  defp check_missing_file(path) do
+    case File.stat(path) do
+      {:error, :enoent} -> false
+      _ -> raise "Cannot verify offline snapshot protection: database could not be opened"
+    end
+  end
+
+  defp check_marker(connection) do
+    try do
+      {:ok, statement} =
+        Sqlite3.prepare(connection, "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sympp_offline_sandbox'")
 
       try do
-        {:ok, statement} =
-          Sqlite3.prepare(connection, "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sympp_offline_sandbox'")
-
-        try do
-          case Sqlite3.step(connection, statement) do
-            {:row, [1]} -> true
-            :done -> false
-            {:error, reason} -> raise "Cannot verify offline snapshot protection: #{inspect(reason)}"
-          end
-        after
-          Sqlite3.release(connection, statement)
+        case Sqlite3.step(connection, statement) do
+          {:row, [1]} -> true
+          :done -> false
+          {:error, reason} -> raise "Cannot verify offline snapshot protection: #{inspect(reason)}"
         end
       after
-        Sqlite3.close(connection)
+        Sqlite3.release(connection, statement)
       end
+    after
+      Sqlite3.close(connection)
     end
   end
 end
