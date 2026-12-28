@@ -10,27 +10,54 @@ priv fn existing(dir: str, file: str, path: str) -> bool needs { std.sys.Fs } {
     source == expected
 }
 
+// Match the public File error without exposing the path or process diagnostics.
+priv fn write_error(cause: str) -> sympp.Error {
+    sympp.err("{:assignment_write_failed, :$cause}")
+}
+
+priv fn io_error(kind: std.sys.IoKind) -> sympp.Error {
+    let cause = match kind {
+        .NotFound => "enoent",
+        .Denied => "eacces",
+        .Exists => "eexist",
+        .NotDir => "enotdir",
+        .IsDir => "eisdir",
+        .Invalid => "einval",
+        .NotEmpty => "enotempty",
+        .TimedOut => "etimedout",
+        .BrokenPipe => "epipe",
+        .WouldBlock => "eagain",
+        .NotPermitted => "eperm",
+        .UnexpectedEof => "eio",
+        .Other(code) => {
+            let name = std.os.Errno { code }.name()
+            if name.is_empty() { "errno_$code" } else { std.text.ascii_lower_str(name) }
+        },
+    }
+    write_error(cause)
+}
+
 priv fn replace_file(file: str, content: str) needs { sympp.Runtime } fails { sympp.Error } {
     let tmp = "$file.${sympp.id("tmp")?}"
-    let fd = std.sys.Fs.open(tmp, .CreateNew) ?? fail sympp.err("assignment_write_failed")
+    let fd = std.sys.Fs.open(tmp, .CreateNew) catch { std.sys.IoError { kind, .. } => fail io_error(kind) }
     errdefer { std.sys.Fs.remove(tmp) ?? () }
     std.sys.Fs.write_all(fd, std.bytes.of_str(content)) catch {
-        std.sys.IoError { .. } => {
+        std.sys.IoError { kind, .. } => {
             std.sys.Fs.close(move fd) ?? ()
-            fail sympp.err("assignment_write_failed")
+            fail io_error(kind)
         }
     }
-    std.sys.Fs.close(move fd) ?? fail sympp.err("assignment_write_failed")
-    std.sys.Fs.rename(tmp, file) ?? fail sympp.err("assignment_write_failed")
+    std.sys.Fs.close(move fd) catch { std.sys.IoError { kind, .. } => fail io_error(kind) }
+    std.sys.Fs.rename(tmp, file) catch { std.sys.IoError { kind, .. } => fail io_error(kind) }
 }
 
 // Publish under the ledger writer lock. A WorkRequest edit may have changed
 // the assignment even when the package revision has stayed the same.
 priv fn publish(ctx: sympp.Context, pkg: std.json.Value, original: std.json.Value, branch: str) -> str needs { sympp.Runtime } fails { sympp.Error } {
     let path = sympp.text(pkg, "worktree_path")
-    let result = sympp.process.run("git",["-C",path.clone(),"rev-parse","--absolute-git-dir"],"",[],"",0) ?? fail sympp.err("assignment_write_failed")
+    let result = sympp.process.run("git", ["-C", path.clone(), "rev-parse", "--absolute-git-dir"], "", [], "", 0) ?? fail write_error("git_not_found")
     let dir = result.stdout.trim()
-    if result.status != 0 || dir.is_empty() { fail sympp.err("assignment_write_failed") }
+    if result.status != 0 || dir.is_empty() { fail write_error("git_dir_unavailable") }
     let file = "$dir/sympp-assignment.md"
     ctx.db.script("BEGIN IMMEDIATE")?
     errdefer { sympp.rollback(ctx.db) }

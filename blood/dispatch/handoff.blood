@@ -17,8 +17,7 @@ priv fn audit(ctx: sympp.Context, pid: str, worktree: std.json.Value) needs { sy
     ctx.db.script("COMMIT")?
 }
 
-priv fn prepare(ctx: sympp.Context, pkg: std.json.Value, root: str) -> (std.json.Value, str) needs { sympp.Runtime } fails { sympp.Error } {
-    let worktree = sympp.worktree.prepare(ctx, pkg, root)?
+priv fn record_audit(ctx: sympp.Context, pkg: std.json.Value, worktree: std.json.Value) needs { sympp.Runtime } fails { sympp.Error } {
     audit(ctx, sympp.text(pkg, "id"), worktree) catch {
         sympp.Error { code, data, .. } => {
             let detail = if data == .Null { sympp.obj([]) } else { data }
@@ -26,14 +25,28 @@ priv fn prepare(ctx: sympp.Context, pkg: std.json.Value, root: str) -> (std.json
             fail sympp.detail(code, detail)
         }
     }
+}
+
+priv fn prepare(ctx: sympp.Context, pkg: std.json.Value, root: str) -> (std.json.Value, str) needs { sympp.Runtime } fails { sympp.Error } {
+    let worktree = sympp.worktree.prepare(ctx, pkg, root)?
+    record_audit(ctx, pkg, worktree)?
     let file = publish(ctx, sympp.get(worktree, "work_package"), pkg, sympp.text(worktree, "branch"))?
     (worktree, file)
 }
 
 priv fn failed(receipt: std.json.Value, error: sympp.Error, mode: str) -> std.json.Value {
     let result = receipt.clone()
-    let reason = fields(error.data, ["tool"], false)
-    sympp.put(mut reason, "reason", sympp.s(error.code))
+    let storage: Vec<str> = ["database_busy", "database_error", "storage_failed", "migration_failed"]
+    let reason = if storage.contains(error.code) {
+        let public = fields(error.data, ["stage"], true)
+        sympp.put(mut public, "resource", sympp.s("dispatch_work_package"))
+        sympp.put(mut public, "reason", sympp.s("ledger_unavailable"))
+        public
+    } else {
+        let public = fields(error.data, ["tool"], false)
+        sympp.put(mut public, "reason", sympp.s(error.code))
+        public
+    }
     sympp.put(mut result, "error", move reason)
     let next = if error.code == "stale_dispatch" { "read_work_request" } else {
         "Fix the error, then call dispatch_work_package again with review_mode $mode. Keep the same arguments, including any machine override, to reuse this dispatch."
