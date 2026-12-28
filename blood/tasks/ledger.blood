@@ -18,7 +18,10 @@ pub fn failed(path: str, e: std.sys.IoError) -> Raise { refuse("Cannot use $path
 pub fn expanded(path: str) -> str needs { std.sys.Fs, std.sys.Env } fails { Raise } {
     let full = path.clone()
     if path == "~" || path.starts_with("~/") {
-        full = "${std.sys.Env.var("HOME") ?? ""}${path[1..].clone()}"
+        let .Some(home) = std.sys.Env.var_non_empty("HOME") else {
+            fail refuse("could not find the user home, please set the HOME environment variable")
+        }
+        full = "$home${path[1..]}"
     }
     if !full.starts_with("/") {
         let here = std.sys.Fs.resolve(".") catch { e => fail failed(".", e) }
@@ -41,13 +44,18 @@ pub fn kind_at(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } {
     .Some(st.kind)
 }
 
-priv fn uri_end(database: str) -> u64 { database.find("#") ?? database.len() }
+priv fn decoded(text: str) -> str {
+    let out = ""
+    std.enc.push_percent_decode_lossy(mut out, text)
+    // SQLite ignores what follows an encoded NUL.
+    out[0..out.find("\x00") ?? out.len()].clone()
+}
 
 // The file SQLite opens for a `file:` URI, or "" for an in-memory database.
 priv fn file_of(database: str) -> str {
     if database == ":memory:" { return "" }
     if !database.starts_with("file:") { return database.clone() }
-    let uri = database[5..uri_end(database)].clone()
+    let uri = database[5..database.find("#") ?? database.len()].clone()
     // SQLite drops an empty or localhost authority and refuses any other.
     if uri.starts_with("//") {
         let rest = uri[2..].clone()
@@ -57,17 +65,17 @@ priv fn file_of(database: str) -> str {
     let query = if at < uri.len() { uri[at + 1..].clone() } else { "" }
     let mode = ""
     for pair in query.split("&") {
-        let part = ""
-        std.enc.push_percent_decode_form_lossy(mut part, pair)
-        if part.starts_with("mode=") { mode = std.text.lower(part[5..].clone()) }
+        let eq = pair.find("=") ?? pair.len()
+        if eq < pair.len() && decoded(pair[0..eq]) == "mode" { mode = decoded(pair[eq + 1..]) }
     }
-    let path = ""
-    std.enc.push_percent_decode_lossy(mut path, uri[0..at].clone())
+    let path = decoded(uri[0..at])
     if path == ":memory:" || mode == "memory" { "" } else { path }
 }
 
 priv fn is_marked(database: str) -> bool needs { std.sys.Fs, sympp.db.Sqlite } fails { Raise } {
     let path = file_of(database)
+    // SQLite folds `missing/..` away, which the system call refuses.
+    if !path.is_empty() && kind_at(path).is_none() { path = std.path.normalize(path) }
     if path.is_empty() || (kind_at(path) ?? .Other) != .File { return false }
     try {
         let db = sympp.db.open_readonly(path)?
@@ -75,7 +83,7 @@ priv fn is_marked(database: str) -> bool needs { std.sys.Fs, sympp.db.Sqlite } f
         let row = db.one("SELECT 1 AS found FROM sqlite_master WHERE type = 'table' AND name = 'sympp_offline_sandbox'", [])?
         !row.is_null()
     } catch {
-        sympp.Error { code, .. } => fail refuse("Cannot verify offline snapshot protection: $code"),
+        sympp.Error { internal, .. } => fail refuse("Cannot verify offline snapshot protection: ${quoted(internal)}"),
     }
 }
 

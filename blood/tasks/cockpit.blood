@@ -101,10 +101,10 @@ pub fn open_url(url: str) -> str needs { std.sys.Process } {
 }
 
 /// Reports the listening cockpit and opens the board. The flag beats the
-/// environment, which beats `setting`. An offline copy never opens a browser.
-pub fn cockpit_started(options: Cockpit, port: u64, setting: bool) needs { std.sys.Process, std.sys.Env, std.sys.Stdio } {
-    let opens = !offline() && (options.open_dashboard ?? setting)
-    let deferred = (std.sys.Env.var("SYMPP_DEFER_DASHBOARD_OPEN") ?? "") == "1"
+/// environment, which beats `setting`. An offline copy never opens a browser,
+/// and `deferred` leaves opening to the first MCP client.
+pub fn cockpit_started(options: Cockpit, port: u64, setting: bool, is_offline: bool, deferred: bool) needs { std.sys.Process, std.sys.Stdio } {
+    let opens = !is_offline && (options.open_dashboard ?? setting)
     let url = board_url(options, port)
     info("sympp local operator dashboard: $url")
     info("sympp API bridge: ${api_url(options, port)}")

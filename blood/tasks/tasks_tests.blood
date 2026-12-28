@@ -55,7 +55,7 @@ test "a ledger opens only in the mode its offline marker allows" {
                 verify_snapshot(allowed)?
                 verify_snapshot("file:$allowed?mode=rw")?
                 assert (try verify_snapshot(refused)).is_err()
-                for uri in ["file:$refused?mode=rw", "file://$refused", "file://localhost$refused#part"] {
+                for uri in ["file:$refused?mode=rw", "file://$refused", "file://localhost$refused#part", "file:${tmp.path()}/missing/..${refused[tmp.path().len()..]}", "file:$refused?mode%3Dmemory"] {
                     assert (try verify_snapshot(uri)).is_err()
                 }
             }
