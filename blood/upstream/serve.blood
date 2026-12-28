@@ -206,11 +206,12 @@ priv fn run(s: Settings, port: Option<i64>) needs { sympp.Runtime, std.sys.Tty, 
         let view: Option<Snap> = .None
         loop {
             if (std.sys.Signals.try_recv(signals) ?? .None) is .Some(_) {
+                let deadline = std.sys.Clock.now() + DRAIN_NS
                 stop_all(jobs)
-                wait_drained(news)
+                wait_drained(news, deadline)
                 let _ = std.sync.Channel.try_send(frames, offline_frame())
                 std.sync.Channel.close(frames)
-                wait_painted(news)
+                wait_painted(news, deadline)
                 std.sys.Process.exit(0)
             }
             if view is .Some(snap) { draw(mut board, snap, frames) }
@@ -323,16 +324,15 @@ priv fn stop_all(jobs: std.sync.Channel<Job>) needs { Daemon } {
 }
 
 /// Gives stopped workers and the loop a moment to end their hooks and Codex processes.
-priv fn wait_drained(news: std.sync.Channel<News>) needs { std.sys.Clock } {
+priv fn wait_drained(news: std.sync.Channel<News>, deadline: u64) needs { std.sys.Clock } {
     let left: u64 = 2
-    let deadline = std.sys.Clock.now() + DRAIN_NS
     while left > 0 && std.sys.Clock.now() < deadline {
         if std.sync.Channel.recv_timeout(news, deadline - std.sys.Clock.now()) is .Ok(.Drained) { left -= 1 }
     }
 }
 
-priv fn wait_painted(news: std.sync.Channel<News>) needs { std.sys.Clock } {
-    let deadline = std.sys.Clock.now() + PAINT_NS
+priv fn wait_painted(news: std.sync.Channel<News>, last: u64) needs { std.sys.Clock } {
+    let deadline = std.num.min(last, std.sys.Clock.now() + PAINT_NS)
     while std.sys.Clock.now() < deadline {
         if std.sync.Channel.recv_timeout(news, deadline - std.sys.Clock.now()) is .Ok(.Painted) { return }
     }

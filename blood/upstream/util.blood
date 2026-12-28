@@ -167,24 +167,38 @@ priv fn scrub_known(s: str) -> str {
     out
 }
 
-/// `s` without credentials, those assigned to a variable such as `API_TOKEN=…` included. For logs,
-/// errors and the state API.
+/// `s` without credentials, those assigned as in `API_TOKEN=…` or held by a JSON field included. For
+/// logs, errors and the state API.
 pub fn scrub(s: str) -> str {
     let raw = scrub_known(s)
     let out = ""
     let at: u64 = 0
-    loop {
-        let eq = raw.find_from("=", at) catch { std.NotFound {} => break }
-        let from = eq
-        while from > at && (std.text.is_ascii_alnum(raw.byte(from - 1)) || raw.byte(from - 1) == 95) { from -= 1 }
-        out.push(cut(raw, at, eq + 1))
-        at = eq + 1
-        if from == eq || !sympp.domain.sensitive_key(cut(raw, from, eq)) || at == raw.len() { continue }
-        let quote = raw.byte(at)
-        if quote == 34 || quote == 39 { at += 1 } else { quote = 0 }
-        while at < raw.len() && (if quote > 0 { raw.byte(at) != quote } else { raw.byte(at) > 32 }) { at += 1 }
-        if quote > 0 && at < raw.len() { at += 1 }
+    let i: u64 = 0
+    while i < raw.len() {
+        let mark = raw.byte(i)
+        i += 1
+        if mark != 61 && mark != 58 { continue }
+        let end = i - 1
+        while end > at && (raw.byte(end - 1) == 34 || raw.byte(end - 1) == 92 || (mark == 58 && raw.byte(end - 1) == 32)) { end -= 1 }
+        // A colon ends a name only after a quote, so prose keeps its words.
+        if mark == 58 && !cut(raw, end, i).contains("\"") { continue }
+        let from = end
+        while from > at && (std.text.is_ascii_alnum(raw.byte(from - 1)) || raw.byte(from - 1) == 95 || raw.byte(from - 1) == 45) { from -= 1 }
+        if from == end || !sympp.domain.sensitive_key(cut(raw, from, end)) { continue }
+        let start = i
+        while start < raw.len() && (raw.byte(start) == 92 || (mark == 58 && raw.byte(start) == 32)) { start += 1 }
+        if start == raw.len() { break }
+        let quote = raw.byte(start)
+        let quoted = quote == 34 || quote == 39
+        // Text quoted once more ends its values with an escaped quote, other text does not.
+        let escaped = start > i && raw.byte(start - 1) == 92
+        let stop = if quoted { start + 1 } else { start }
+        while stop < raw.len() && (if quoted { raw.byte(stop) != quote || (raw.byte(stop - 1) == 92) != escaped } else { raw.byte(stop) > 32 && (mark == 61 || (raw.byte(stop) != 44 && raw.byte(stop) != 125)) }) { stop += 1 }
+        if quoted && stop < raw.len() { stop += 1 }
+        out.push(cut(raw, at, i))
         out.push("[REDACTED]")
+        at = stop
+        i = stop
     }
     out.push(cut(raw, at, raw.len()))
     out

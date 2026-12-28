@@ -263,14 +263,17 @@ priv fn halted(h: Halt, hook: str, timeout_ms: i64) -> Fault {
 
 /// Runs one hook in `workspace`, here or on `host`.
 pub fn run_hook(command: str, workspace: str, issue: IssueRef, hook: str, host: str, run: u64) needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs, Daemon } fails { Fault } {
-    let limit = settings()?.hook_timeout_ms
+    let s = settings()?
+    let limit = s.hook_timeout_ms
+    // An earlier hook may have replaced the directory. before_remove also serves checkouts outside the root.
+    if host.is_empty() && hook != "before_remove" { check_workspace(workspace, s.root)? }
     let place = if host.is_empty() { "local" } else { host.clone() }
     info("Running workspace hook hook=$hook ${issue_log(issue)} workspace=$workspace worker_host=$place")
     let ran = try {
         if host.is_empty() {
             let shell = match find_program("sh") { .Some(p) => p, .None => fail Halt.Failed(":shell_not_found") }
             exec([shell, "-lc", command.clone()], workspace, limit, run)?
-        } else { exec_remote(host, "cd ${shell_quote(workspace)} && $command", limit, run)? }
+        } else { exec_remote(host, "${remote_assign("root", s.root)}\n${remote_assign("workspace", workspace)}\n$REMOTE_ENTER\n$command", limit, run)? }
     } catch {
         h => {
             if h is .Timeout && host.is_empty() { warn("Workspace hook timed out hook=$hook ${issue_log(issue)} workspace=$workspace worker_host=local timeout_ms=$limit") }
@@ -292,8 +295,8 @@ pub fn remote_assign(name: str, path: str) -> str {
     "$name=${shell_quote(path)}\ncase \"$$$name\" in\n  '~') $name=\"$$HOME\" ;;\n  '~/'*) $name=\"$$HOME/$${$name#??}\" ;;\nesac"
 }
 
-/// Shell that fails unless `$workspace` really lies under `$root`.
-pub const REMOTE_INSIDE: str = "case \"$$(cd \"$$workspace\" && pwd -P)\" in\n  \"$$(cd \"$$root\" && pwd -P)\"/*) ;;\n  *) echo 'workspace is outside its root' >&2; exit 1 ;;\nesac"
+/// Shell that enters `$workspace`, and exits unless that really lies under `$root`.
+pub const REMOTE_ENTER: str = "root=$$(cd \"$$root\" && pwd -P) || exit 1\ncd \"$$workspace\" || exit 1\ncase \"$$(pwd -P)\" in\n  \"$$root\"/*) ;;\n  *) echo 'workspace is outside its root' >&2; exit 1 ;;\nesac"
 
 priv fn prepare_remote(workspace: str, issue: IssueRef, host: str, run: u64, s: Settings) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs, Daemon } fails { Fault } {
     if workspace.trim().is_empty() { fail fault("{:workspace_path_unreadable, ${inspect_str(workspace)}, :empty}") }
@@ -302,8 +305,7 @@ priv fn prepare_remote(workspace: str, issue: IssueRef, host: str, run: u64, s: 
         "set -eu", remote_assign("root", s.root), remote_assign("workspace", workspace),
         "if [ -d \"$$workspace\" ]; then", "  created=0",
         "elif [ -e \"$$workspace\" ]; then", "  rm -rf \"$$workspace\"", "  mkdir -p \"$$workspace\"", "  created=1",
-        "else", "  mkdir -p \"$$workspace\"", "  created=1", "fi", REMOTE_INSIDE,
-        "cd \"$$workspace\"",
+        "else", "  mkdir -p \"$$workspace\"", "  created=1", "fi", REMOTE_ENTER,
         "printf '%s\\t%s\\t%s\\n' '__SYMPHONY_WORKSPACE__' \"$$created\" \"$$(pwd -P)\"",
     ], "\n")
     let ran = exec_remote(host, script, s.hook_timeout_ms, run) catch { h => fail halted(h, "remote_command", s.hook_timeout_ms) }
@@ -328,7 +330,7 @@ pub fn run_before_remove(workspace: str, host: str) needs { std.sys.Process, std
         if dir_at(workspace) { run_hook(command, workspace, who, "before_remove", "", 0) ?? () }
         return ()
     }
-    let script = "${remote_assign("root", s.root)}\n${remote_assign("workspace", workspace)}\nif [ -d \"$$workspace\" ]; then\n$REMOTE_INSIDE\n  cd \"$$workspace\"\n  $command\nfi"
+    let script = "${remote_assign("root", s.root)}\n${remote_assign("workspace", workspace)}\nif [ -d \"$$workspace\" ]; then\n$REMOTE_ENTER\n  $command\nfi"
     let ran = exec_remote(host, script, s.hook_timeout_ms, 0) catch { Halt.Timeout | Halt.Stopped | Halt.Failed { .. } => return () }
     check_hook(ran, workspace, who, "before_remove") ?? ()
 }
