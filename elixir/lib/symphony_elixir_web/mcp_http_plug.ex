@@ -175,8 +175,9 @@ defmodule SymphonyElixirWeb.MCPHTTPPlug do
   end
 
   defp handle_with_live_repo(payload, client_key, state_key, local_daemon_trusted?) do
-    case Runtime.with_dashboard_repo(fn repo ->
-           HTTPTransport.handle(mcp_config(repo, local_daemon_trusted?), payload, client_key: client_key, state_key: state_key)
+    case Runtime.with_dashboard_repo_and_path(fn repo, database_path ->
+           config = mcp_config(repo, local_daemon_trusted?, database_path)
+           HTTPTransport.handle(config, payload, client_key: client_key, state_key: state_key)
          end) do
       {:ok, result} -> result
       {:error, _reason} -> {:error, :ledger_unavailable, payload}
@@ -387,8 +388,8 @@ defmodule SymphonyElixirWeb.MCPHTTPPlug do
     end
   end
 
-  defp mcp_config(repo, local_daemon_trusted?) do
-    database = configured_database(repo)
+  defp mcp_config(repo, local_daemon_trusted?, selected_path \\ nil) do
+    database = selected_path || configured_database(repo)
 
     Config.default(
       mode: :http,
@@ -410,7 +411,7 @@ defmodule SymphonyElixirWeb.MCPHTTPPlug do
       custom_repo?(repo) and not is_nil(repo_database) -> repo_database
       not is_nil(sympp_repo_database) -> sympp_repo_database
       not is_nil(repo_database) -> repo_database
-      repo == Repo -> Repo.database_path_without_side_effects()
+      repo == Repo -> Repo.default_session_database_path()
       true -> nil
     end
   end
