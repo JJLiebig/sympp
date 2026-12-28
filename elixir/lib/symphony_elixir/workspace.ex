@@ -522,7 +522,7 @@ defmodule SymphonyElixir.Workspace do
     |> String.replace(~r/-----BEGIN [^\n]*PRIVATE KEY.*?(?:-----END [^\n]*|\z)/s, "[REDACTED]")
     |> String.replace(~r{(://)[^\s/]*@}, "\\1[REDACTED]@")
     |> String.replace(~r/bearer\s+[\w.~+\/=-]{8,}/i, "[REDACTED]")
-    |> String.replace(credential_pattern(), "\\1\\4[REDACTED]")
+    |> String.replace(credential_pattern(), "\\1\\4\\5[REDACTED]")
     |> Redactor.redact_text()
     |> truncate_hook_output()
     |> String.replace_invalid()
@@ -551,9 +551,10 @@ defmodule SymphonyElixir.Workspace do
     string = ~S/"(?:[^"\\]++|\\.)*+"|'[^']*+'/
     quoted = "(?:\\$?(?:#{string}))?"
 
-    # A list or object up to its own closing bracket, nested four deep. An unclosed one ends with its line.
+    # A list or object up to its own closing bracket, nested four deep. An unclosed one ends with its line. A
+    # quoted label at the end of a line goes on with the indented line below.
     object = Enum.reduce(1..4, "(?!)", fn _depth, inner -> ~S/[{\[](?:[^{}\[\]"']++|/ <> "#{string}|#{inner})*+[}\\]]" end)
-    value = "#{quoted}(?:#{object}|[= \\t]#{quoted}|[^\\n= \\t{\\[]++|[{\\[])*+"
+    value = "#{quoted}(?:#{object}|[= \\t]#{quoted}|[^\\n= \\t{\\[]++|[{\\[]|(?<=[\"']:|[\"']: |[\"']:\\r)\\n(?=[ \\t]))*+"
 
     # A YAML or JSON field with its value in the deeper lines or list items below. The field itself is empty or
     # opens a block, so the stack trace of a `TokenError: text` stays. Behind a `- ` a field starts two columns
@@ -561,14 +562,16 @@ defmodule SymphonyElixir.Workspace do
     block_field = ~S/((?:^([ \t]*)(- +)?|[{,][ \t]*+)["'\\]*+/ <> "(?:[Vv]alue|#{name})#{mark})"
     block = "(?:(?=[|>&!{#]|\\[(?!REDACTED\\]))(?!#{object})#{value})?" <> ~S/(?:\s*\n(?(2)\2)(?(3)[ ]{2})(?:[ \t]|- )[ \t]*+/ <> "#{value})+"
 
-    # The `value` field of a name/value record is an assignment whatever its name. Behind other words it counts
-    # only next to a credential name, as in `name=DB_PASS value=text`, so `invalid value: text` stays.
+    # The `value` field of a name/value record is an assignment whatever its name. Behind other words only
+    # `value=` counts, so `invalid value: text` stays. It ends at a space, so `value=3 err=text` keeps its error,
+    # unless a credential name stands before it.
     record = ~S/(?:^|[{,])[ \t]*+(?:- +)?["'\\]*+[Vv]alue/ <> mark
     assignment = ~S/(?<!\w)[A-Z_][A-Z0-9_]*+=/
     flag = ~S/(?<![\w.-])(?=-)/ <> name <> ~S/[ \t]++/
-    field = "(?i:#{@credential_words})" <> ~S/[\w.-]*+(*SKIP)(?:["']?[ \t]++value=|/ <> mark <> ")"
+    field = "(?i:#{@credential_words})" <> ~S/[\w.-]*+(*SKIP)(?:["']?[ \t]++[Vv]alue=|/ <> mark <> ")"
+    inline = "([ \\t][Vv]alue=)(?:#{object}|#{string}|[^\\s\"'{\\[]++|[\"'{\\[][^\\n]*+)*+"
 
-    ~r/#{block_field}#{block}|(#{record}|#{assignment}|#{flag}|#{field})#{value}/ms
+    ~r/#{block_field}#{block}|(#{record}|#{assignment}|#{flag}|#{field})#{value}|#{inline}/ms
   end
 
   defp truncate_hook_output(output) when byte_size(output) <= @max_hook_output_bytes, do: output

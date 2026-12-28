@@ -373,6 +373,8 @@ defmodule SymphonyElixir.WorkspaceAndConfigTest do
         "account": "sentinel"}}
       {"token": "sentinel", "credentials": {"user": "sentinel",
         "account": "sentinel"}}
+      {"token": "sentinel", "credentials":
+        {"user": "sentinel"}}
       {"credentials": {"user": "sentinel"}}
         dependency missing
       raw_secret_key: |
@@ -380,6 +382,9 @@ defmodule SymphonyElixir.WorkspaceAndConfigTest do
       > Authorization: Bearer
         sentinel-folded
       level=debug name=SMTP_PASS value=sentinel
+      level=debug value=sentinel name=SMTP_PASS
+      Name=SMTP_PASS Value=sentinel
+      level=debug Value="sentinel sentinel" name=DATABASE_DSN
       level=error value=3 err="connection refused"
       api_key: |
         sentinel
