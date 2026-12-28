@@ -52,21 +52,19 @@ defmodule SymphonyElixir.SymphonyPlusPlus.OfflineSandbox do
   end
 
   defp check_marker(connection) do
-    try do
-      {:ok, statement} =
-        Sqlite3.prepare(connection, "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sympp_offline_sandbox'")
+    {:ok, statement} =
+      Sqlite3.prepare(connection, "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sympp_offline_sandbox'")
 
-      try do
-        case Sqlite3.step(connection, statement) do
-          {:row, [1]} -> true
-          :done -> false
-          {:error, reason} -> raise "Cannot verify offline snapshot protection: #{inspect(reason)}"
-        end
-      after
-        Sqlite3.release(connection, statement)
+    try do
+      case Sqlite3.step(connection, statement) do
+        {:row, [1]} -> true
+        :done -> false
+        {:error, reason} -> raise "Cannot verify offline snapshot protection: #{inspect(reason)}"
       end
     after
-      Sqlite3.close(connection)
+      Sqlite3.release(connection, statement)
     end
+  after
+    Sqlite3.close(connection)
   end
 end
