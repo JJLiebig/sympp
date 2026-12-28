@@ -6,6 +6,7 @@ defmodule SymphonyElixir.WorkflowStore do
   use GenServer
   require Logger
 
+  alias SymphonyElixir.Config.Schema
   alias SymphonyElixir.Workflow
 
   @poll_interval_ms 1_000
@@ -121,10 +122,10 @@ defmodule SymphonyElixir.WorkflowStore do
   end
 
   defp reload_path(path, state) do
-    case load_state(path, state.file_ops) do
-      {:ok, new_state} ->
-        {:ok, %{new_state | poll_interval_ms: state.poll_interval_ms, file_ops: state.file_ops}}
-
+    with {:ok, new_state} <- load_state(path, state.file_ops),
+         {:ok, _settings} <- Schema.parse(new_state.workflow.config) do
+      {:ok, %{new_state | poll_interval_ms: state.poll_interval_ms, file_ops: state.file_ops}}
+    else
       {:error, reason} ->
         log_reload_error(path, reason)
         {:error, reason, state}

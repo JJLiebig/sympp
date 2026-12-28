@@ -118,6 +118,12 @@ test('upstream reload keeps the last valid workflow and applies new prompts with
   p.issues.push(issue('RELOAD-2'));
   const second = await u.worker('RELOAD-2');
   expect(second.turns[0].params.input[0].text).toContain('Work RELOAD-2');
+  await u.configure({ polling: { interval_ms: 'invalid' } }, 'Rejected {{ issue.identifier }}');
+  await expect.poll(() => u.runtimeLog()).toContain('polling.interval_ms');
+  p.issues[1].state.name = 'Review';
+  p.issues.push(issue('RELOAD-TYPED'));
+  const retained = await u.worker('RELOAD-TYPED');
+  expect(retained.turns[0].params.input[0].text).toContain('Work RELOAD-TYPED');
   await u.configure({ agent: { max_concurrent_agents: 2 } }, 'Changed {{ issue.identifier }}');
   p.issues.push(issue('RELOAD-3'));
   const third = await u.worker('RELOAD-3');
