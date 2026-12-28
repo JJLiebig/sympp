@@ -22,6 +22,7 @@ pub linear struct Session {
     scanned: u64
     pid: str
     run: u64
+    patience_ms: i64
     thread: str
     workspace: str
     approval: std.json.Value
@@ -70,7 +71,7 @@ pub fn start_session(workspace: str, host: str, run: u64) -> Session needs { sym
     let child = std.sys.spawn_io(cmd, opts) catch { std.sys.IoError { kind, .. } => fail fault(":${posix(kind)}") }
     let pid = "${child.pid()}"
     let sandbox = if s.turn_sandbox_policy.is_object() { s.turn_sandbox_policy.clone() } else { default_sandbox(cwd) }
-    let session = Session { child, buf: std.bytes.Bytes.new(), scanned: 0, pid, run, thread: "", workspace: cwd, approval: s.approval_policy.clone(), sandbox }
+    let session = Session { child, buf: std.bytes.Bytes.new(), scanned: 0, pid, run, patience_ms: s.read_timeout_ms, thread: "", workspace: cwd, approval: s.approval_policy.clone(), sandbox }
     let opened = try { open_thread(mut session, s)? } catch { Fault { text } => {
         end_session(move session)
         fail fault(text)
@@ -102,22 +103,22 @@ priv fn open_thread(mut session: Session, s: Settings) -> str needs { sympp.Runt
     fail fault("{:invalid_thread_payload, ${inspect(thread)}}")
 }
 
-/// Closes stdin and gives Codex a moment to finish before ending it.
-pub fn end_session(move session: Session) needs { std.sys.Process } {
-    let Session { child, .. } = session
+/// Closes stdin and, unless its run was stopped, gives Codex a moment to finish before ending it.
+pub fn end_session(move session: Session) needs { std.sys.Process, Daemon } {
+    let Session { child, run, .. } = session
     child.close_stdin()
-    let _ = child.wait_within(2000000000) ?? .None
+    if !Daemon.stopped(run) { let _ = child.wait_within(2000000000) ?? .None }
     child.abort()
 }
 
 /// A process that has gone is reported when its output is read, so a failed write is ignored here.
 priv fn send(mut session: Session, message: std.json.Value) needs { sympp.Runtime, Daemon } {
     let line = "${message.encode()}\n"
-    let (pid, run) = (session.pid.clone(), session.run)
+    let (pid, limit) = (session.pid.clone(), session.patience_ms)
     let done = std.sync.Channel.unbounded<bool>()
     scope {
         // Codex may have stopped reading, which would block the write for good.
-        let guard = fork { provide { std.sys.Env.Snapshot, std.tasks.PoolTasks } { end_when_stopped(pid, run, done) } }
+        let guard = fork { provide { std.sys.Env.Snapshot, std.tasks.PoolTasks } { end_when_late(pid, limit, done) } }
         session.child.write_all(std.bytes.of_str(line).view_of()) ?? ()
         let _ = std.sync.Channel.send(done, true)
         std.tasks.Task.join_ok(move guard)
@@ -125,11 +126,19 @@ priv fn send(mut session: Session, message: std.json.Value) needs { sympp.Runtim
     std.sync.Channel.release(move done)
 }
 
-/// Kills process group `pid` if `run` is stopped before `done` arrives.
-priv fn end_when_stopped(pid: str, run: u64, done: std.sync.Channel<bool>) needs { sympp.Runtime, Daemon } {
+priv fn kill_group(pid: str) needs { sympp.Runtime, Daemon } {
+    let _ = exec(["/bin/sh", "-c", "kill -9 -$pid"], "/", 5000, 0) catch { Halt.Timeout | Halt.Stopped | Halt.Failed { .. } => return }
+}
+
+priv fn end_when_late(pid: str, limit_ms: i64, done: std.sync.Channel<bool>) needs { sympp.Runtime, Daemon } {
+    if std.sync.Channel.recv_timeout(done, limit_ms.to_u64() * 1000000) is .Err(_) { kill_group(pid) }
+}
+
+/// Kills process group `pid` as soon as `run` is stopped, whatever its worker waits for. Ends when `done` arrives.
+pub fn end_when_stopped(pid: str, run: u64, done: std.sync.Channel<bool>) needs { sympp.Runtime, Daemon } {
     while std.sync.Channel.recv_timeout(done, WINDOW_NS) is .Err(_) {
         if Daemon.stopped(run) {
-            let _ = exec(["/bin/sh", "-c", "kill -9 -$pid"], "/", 5000, 0) catch { Halt.Timeout | Halt.Stopped | Halt.Failed { .. } => return }
+            kill_group(pid)
             return
         }
     }
@@ -189,7 +198,7 @@ priv fn response(mut session: Session, id: i64, timeout_ms: i64) -> std.json.Val
 priv fn log_stream(line: str, label: str) needs { Daemon } {
     let text = ""
     let n: u64 = 0
-    for c in line.trim().chars() {
+    for c in scrub(line).trim().chars() {
         if n == 1000 { break }
         text.push_char(c)
         n += 1

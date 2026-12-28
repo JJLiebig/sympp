@@ -4,12 +4,14 @@ test "a reload that parses but breaks a rule keeps the last good workflow" {
     provide { std.sys.Host } {
         let path = "${temp_dir()}/sympp-reload-${std.sys.Process.pid()}-${std.sys.Clock.now()}.md"
         defer { std.sys.Fs.remove(path) ?? () }
-        std.sys.Fs.write(path, std.text.into_bytes("---\nagent:\n  max_concurrent_agents: 3\n---\nGood\n").into_vec())?
+        std.sys.Fs.write(path, std.text.into_bytes("---\ntracker: {kind: linear, project_slug: p}\nagent:\n  max_concurrent_agents: 3\n---\nGood\n").into_vec())?
         provide { Daemon.Live(path, "", load_workflow(path)?) } {
             assert(settings()?.max_agents == 3)
-            std.sys.Fs.write(path, std.text.into_bytes("---\nagent:\n  max_concurrent_agents: 0\n---\nBad\n").into_vec())?
-            assert(settings()?.max_agents == 3)
-            assert(Daemon.workflow()?.prompt.trim() == "Good")
+            for bad in ["tracker: {kind: linear, project_slug: p}\nagent: {max_concurrent_agents: 0}", "tracker: {kind: linear}\nagent: {max_concurrent_agents: 5}"] {
+                std.sys.Fs.write(path, std.text.into_bytes("---\n$bad\n---\nBad\n").into_vec())?
+                assert(settings()?.max_agents == 3)
+                assert(Daemon.workflow()?.prompt.trim() == "Good")
+            }
         }
     }
 }

@@ -1,5 +1,10 @@
 namespace sympp.upstream
 
+test "credentials in Codex or hook output are not repeated" {
+    let said = scrub("curl -H 'Authorization: lin_api_Abc-1_2' -H 'Authorization: Bearer abcdef0123456789'")
+    assert(!said.contains("Abc-1_2") && !said.contains("abcdef0123456789") && said.starts_with("curl"))
+}
+
 test "terminal escapes and control bytes from Codex never reach the operator's terminal" {
     let said = humanize("other_message", js("cmd: \u{1b}[31mRED\u{1b}[0m\0 after\nline"))
     assert(said == "cmd: RED after line")

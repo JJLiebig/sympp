@@ -77,8 +77,12 @@ priv fn refresh(path: str, mut s: WorkflowState) -> str needs { std.sys.Fs, std.
     if content != s.content {
         let next = try {
             let parsed = parse_workflow(content)?
-            // Variables change what a setting holds, never whether it is allowed.
-            provide { std.sys.Env.Empty } { let _ = read_settings(parsed.config)? }
+            if parsed.config.encode() != s.workflow.config.encode() {
+                // The API key may come from the environment, so its absence is left to the poll.
+                let next = provide { std.sys.Env.Empty } { read_settings(parsed.config)? }
+                if next.api_key is .None { next.api_key = .Some("") }
+                check_settings(next)?
+            }
             parsed
         } catch { Fault { text } => return text }
         s.workflow = next
@@ -102,7 +106,7 @@ priv fn log_line(level: str, message: str) -> str needs { std.sys.Clock } {
     let base = cut(stamp, 0, 19)
     let part = if stamp.len() > 20 { cut(stamp, 20, stamp.len() - 1) } else { "" }
     while part.len() < 6 { part.push("0") }
-    let flat = message.replace("\r\n", ", ").replace("\n", ", ")
+    let flat = scrub(message).replace("\r\n", ", ").replace("\n", ", ")
     "$base.$part+00:00 $level: $flat\n"
 }
 

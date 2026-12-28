@@ -5,7 +5,8 @@ priv const CONTINUE_MS: i64 = 1000
 priv const RETRY_BASE_MS: i64 = 10000
 priv const NO_SLOTS: str = "no available orchestrator slots"
 
-/// Times are monotonic milliseconds. `due` is absent from a tick until its poll ends.
+/// Times are monotonic milliseconds. `due` is absent from a tick until its poll ends. `ending` holds
+/// the run and issue of stopped workers that may still be in their workspace.
 pub struct Core {
     interval: i64
     max_agents: i64
@@ -14,6 +15,7 @@ pub struct Core {
     running: Vec<Entry>
     claimed: Set<str>
     retries: Vec<Retry>
+    ending: Vec<(u64, str)>
     totals: Totals
     limits: std.json.Value
     last_run: u64
@@ -23,7 +25,7 @@ pub fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1000000 }
 pub fn wall_us() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1000 }
 
 pub fn new_core(s: Settings) -> Core needs { std.sys.Clock } {
-    Core { interval: s.interval_ms, max_agents: s.max_agents, due: .Some(now_ms()), cycle: .None, running: [], claimed: Set.new(), retries: [], totals: Totals {}, limits: .Null, last_run: 0 }
+    Core { interval: s.interval_ms, max_agents: s.max_agents, due: .Some(now_ms()), cycle: .None, running: [], claimed: Set.new(), retries: [], ending: [], totals: Totals {}, limits: .Null, last_run: 0 }
 }
 
 priv fn about(i: Issue) -> str { "issue_id=${i.id} issue_identifier=${i.identifier}" }
@@ -63,7 +65,7 @@ pub fn step(mut c: Core, jobs: std.sync.Channel<Job>) needs { sympp.Runtime, Dae
         }
     }
     let ready: Vec<Retry> = []
-    for r in c.retries { if r.due <= now_ms() { ready.push(r.clone()) } }
+    for r in c.retries { if r.due <= now_ms() && !leaving(c, r.id) { ready.push(r.clone()) } }
     for r in ready { retry(mut c, r, jobs) }
 }
 
@@ -72,7 +74,7 @@ pub fn idle_ms(c: Core) -> u64 needs { std.sys.Clock } {
     let next = now_ms() + 1000
     if c.due is .Some(at) { if at < next { next = at } }
     if c.cycle is .Some(at) { if at < next { next = at } }
-    for r in c.retries { if r.due < next { next = r.due } }
+    for r in c.retries { if r.due < next && !leaving(c, r.id) { next = r.due } }
     let now = now_ms()
     if next > now { next - now } else { 0 }
 }
@@ -102,7 +104,7 @@ priv fn poll(mut c: Core, jobs: std.sync.Channel<Job>) needs { sympp.Runtime, Da
     if free_slots(c) == 0 { return }
     issues.sort_by({ a, b => dispatch_order(a, b) })
     for i in issues {
-        if !wanted(i, s) || c.claimed.contains(i.id) || (running_at(c, i.id) is .Some(_)) { continue }
+        if !wanted(i, s) || c.claimed.contains(i.id) || leaving(c, i.id) || (running_at(c, i.id) is .Some(_)) { continue }
         if free_slots(c) == 0 || !state_has_room(c, s, i.state) || (pick_host(c, s, "") is .None) { continue }
         let fresh = match look_again(i, s) { .Some(x) => x, .None => continue }
         // The issue may have moved to a state that is already full.
@@ -210,11 +212,18 @@ priv fn take(mut c: Core, id: str) -> Option<Entry> needs { std.sys.Clock } {
     .Some(e)
 }
 
+priv fn end_run(mut c: Core, e: Entry) needs { Daemon } {
+    Daemon.stop(e.run)
+    c.ending.push((e.run, e.issue.id.clone()))
+}
+
+priv fn leaving(c: Core, id: str) -> bool { c.ending.any({ x => x.1 == id }) }
+
 /// Stops the worker of `id` and forgets the issue.
 priv fn stop_worker(mut c: Core, id: str, cleanup: bool) needs { sympp.Runtime, Daemon } {
     if take(mut c, id) is .Some(e) {
         if cleanup { remove_workspaces(e.issue.identifier, e.host) }
-        Daemon.stop(e.run)
+        end_run(mut c, e)
         c.retries.retain({ r => r.id != id })
     }
     let _ = c.claimed.remove(id)
@@ -230,7 +239,7 @@ priv fn stop_stalled(mut c: Core, s: Settings) needs { sympp.Runtime, Daemon } {
     for x in stalled {
         if take(mut c, x.0) is .Some(e) {
             warn("Issue stalled: ${about(e.issue)} session_id=${e.session ?? "n/a"} elapsed_ms=${x.1}; restarting with backoff")
-            Daemon.stop(e.run)
+            end_run(mut c, e)
             c.retries.retain({ r => r.id != x.0 })
             schedule(mut c, next_try(e), 0, Retry { id: x.0.clone(), identifier: e.issue.identifier.clone(), attempt: 0, due: 0, error: "stalled for ${x.1}ms without codex activity", host: "", workspace: "" })
         }
@@ -347,6 +356,7 @@ pub fn on_update(mut c: Core, run: u64, event: str, at: i64, data: std.json.Valu
 }
 
 pub fn on_exit(mut c: Core, run: u64, issue: str, failure: Option<str>) needs { sympp.Runtime, Daemon } {
+    c.ending.retain({ x => x.0 != run })
     let at = match running_at(c, issue) { .Some(n) => n, .None => return }
     if c.running[at].run != run { return }
     let e = match take(mut c, issue) { .Some(e) => e, .None => return }

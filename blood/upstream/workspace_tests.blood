@@ -11,7 +11,7 @@ priv fn failure_of(workspace: str, root: str) -> str needs { std.sys.Env, std.sy
 }
 
 test "a workspace never resolves to its root or outside it" {
-    provide { std.sys.Host, std.tasks.PoolTasks, sympp.db.Sqlite } {
+    provide { std.sys.Host, std.tasks.PoolTasks, sympp.db.Sqlite, sympp.domain.Pcre } {
         let dir = scratch("escape")?
         defer { std.sys.Fs.remove_tree(dir) ?? () }
         let root = "$dir/workspaces"
@@ -61,7 +61,7 @@ test "only the shipped before_remove command is replaced" {
 test "children can be ended although this program holds back its own signals" {
     provide { std.sys.Host, Daemon.Live("none.md", "", Workflow { config: .Null, prompt: "" }) } {
         let signals = std.sys.Signals.open([.Term, .Int])?
-        let ran = exec(["/bin/sh", "-c", "while read -r name mask; do case $$name in SigBlk:) echo $$mask;; esac; done < /proc/self/status"], "/", 5000, 0) catch { _ => Ran { status: 1, output: "" } }
+        let ran = exec(["/bin/sh", "-c", "while read -r name mask; do case $$name in SigBlk:) echo $$mask;; esac; done < /proc/self/status"], "/", 5000, 0) catch { Halt.Timeout | Halt.Stopped | Halt.Failed { .. } => Ran { status: 1, output: "" } }
         std.sys.Signals.close(move signals) ?? ()
         assert(ran.output.trim() == "0000000000000000")
     }

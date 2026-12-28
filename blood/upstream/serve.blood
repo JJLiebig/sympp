@@ -70,7 +70,10 @@ layer Routes(asks: std.sync.Sink<Msg>, answers: std.sync.Channel<Answer>, ticket
                 _ => reply(200, jobj([("generated_at", js(second_text(now))), ("error", jobj([("code", js("snapshot_timeout")), ("message", js("Snapshot timed out"))]))]))
             }
         }
-        let root = try { settings()?.root } catch { Fault { .. } => "" }
+        let root = try { settings()?.root } catch { Fault { text } => {
+            oops("Invalid WORKFLOW.md config: $text")
+            return refuse(500, "invalid_workflow", "Workflow configuration is invalid")
+        } }
         let view: Option<std.json.Value> = match got { .Some(.Snap { snap, .. }) => issue_view(snap, path[2], root, now), _ => Option.None }
         match view { .Some(v) => reply(200, v), .None => refuse(404, "issue_not_found", "Issue not found") }
     }
@@ -168,14 +171,12 @@ pub fn main(args: Vec<str>) -> u8 needs { sympp.Runtime, std.sys.Tty } {
 /// Listens on `host`, an address or a name.
 priv fn listen(host: str, port: i64) -> std.os.Fd needs { std.sys.Net, std.sys.Dns } fails { Fault } {
     if port > 65535 { fail fault(":einval") }
-    let names: Vec<str> = [host.clone()]
-    if (std.sys.SocketAddr.parse_ip(host, 0) catch { _ => std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0), 1) }).port() == 1 {
-        names = std.sys.Dns.resolve(host) catch { _ => fail fault(":nxdomain") }
-    }
+    let literal = try { let _ = std.sys.SocketAddr.parse_ip(host, 0)?; true } catch { std.Malformed { .. } => false }
+    let names: Vec<str> = if literal { [host.clone()] } else { std.sys.Dns.resolve(host) catch { _ => fail fault(":nxdomain") } }
     let found: Option<str> = .None
     for n in names { if found is .None && !n.contains(":") { found = .Some(n.clone()) } }
     let ip = found ?? (if names.is_empty() { fail fault(":nxdomain") } else { names[0].clone() })
-    let addr = std.sys.SocketAddr.parse_ip(ip, port.to_u16()) catch { _ => fail fault(":einval") }
+    let addr = std.sys.SocketAddr.parse_ip(ip, port.to_u16()) catch { std.Malformed { .. } => fail fault(":einval") }
     std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 1024 }) catch { std.sys.IoError { kind, .. } => fail fault(":${posix(kind)}") }
 }
 

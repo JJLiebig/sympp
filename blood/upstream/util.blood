@@ -150,3 +150,20 @@ pub fn merged(a: std.json.Value, b: std.json.Value) -> std.json.Value {
 }
 
 pub fn put_field(v: std.json.Value, key: str, x: std.json.Value) -> std.json.Value { merged(v, jobj([(key.clone(), x.clone())])) }
+
+/// `s` without credentials, for logs, errors and the state API. Linear keys are sent bare, so they
+/// are found by their prefix.
+pub fn scrub(s: str) -> str {
+    let out = sympp.domain.redact_text(s)
+    for prefix in ["lin_api_", "lin_oauth_"] {
+        let from: u64 = 0
+        loop {
+            let at = out.find_from(prefix, from) catch { std.NotFound {} => break }
+            let end = at + prefix.len()
+            while end < out.len() && (std.text.is_ascii_alnum(out.byte(end)) || out.byte(end) == 95 || out.byte(end) == 45) { end += 1 }
+            out = "${cut(out, 0, at)}[REDACTED]${cut(out, end, out.len())}"
+            from = at + 10
+        }
+    }
+    out
+}
