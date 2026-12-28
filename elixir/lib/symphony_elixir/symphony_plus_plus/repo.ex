@@ -70,7 +70,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Repo do
 
       {:error, :enoent} ->
         parent = Path.dirname(root)
-        parent != root and available_root?(parent, true)
+        parent != root and File.lstat(root) == {:error, :enoent} and available_root?(parent, true)
 
       _unavailable ->
         false

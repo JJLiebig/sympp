@@ -1,5 +1,5 @@
 import { existsSync } from 'node:fs';
-import { unlink, writeFile } from 'node:fs/promises';
+import { symlink, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { expect } from 'e2e';
 import { Client } from '../support/factory.js';
@@ -52,7 +52,7 @@ test('a blocked ledger directory reports storage errors and the same session can
 test('a fallback session cannot cross to the home ledger when it becomes available', async ({ upstream }) => {
   await upstream.start();
   const home = join(upstream.root, 'home', '.agents');
-  await writeFile(home, 'blocked');
+  await symlink(join(upstream.root, 'unmounted'), home, 'dir');
   const fallback = await connect(upstream.endpoint);
   expect((await fallback.call('list_work_requests')).work_requests).toEqual([]);
 

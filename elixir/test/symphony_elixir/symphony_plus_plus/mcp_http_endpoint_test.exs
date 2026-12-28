@@ -577,6 +577,33 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCPHTTPEndpointTest do
            ]) == "local_only"
   end
 
+  test "a session cannot follow a ledger change during migration", %{database_path: original} do
+    [session] = post_json(initialize_request("init")) |> get_resp_header("mcp-session-id")
+    other = WorkPackageFactory.database_path()
+    observer_key = :sympp_migration_lock_wait_observer
+    original_observer = Application.get_env(:symphony_elixir, observer_key)
+
+    on_exit(fn ->
+      restore_sympp_repo_database(original)
+      restore_app_env(observer_key, original_observer)
+      File.rm(other)
+    end)
+
+    Application.put_env(:symphony_elixir, observer_key, self())
+    Application.put_env(:symphony_elixir, :sympp_repo_database, other)
+
+    request =
+      MigrationFileLock.run(other, fn ->
+        task = Task.async(fn -> post_json(tool_call_request("read", "list_work_requests", %{}), [{"mcp-session-id", session}]) end)
+        pid = task.pid
+        assert_receive {:migration_lock_wait, _lock_path, ^pid}, 5_000
+        restore_sympp_repo_database(original)
+        task
+      end)
+
+    assert get_in(json_response(Task.await(request, 30_000), 404), ["error", "data", "reason"]) == "unknown_state_key"
+  end
+
   test "cleanup startup and the first MCP write share the migration file lock" do
     database_path = WorkPackageFactory.database_path()
     original_repo_config = Application.get_env(:symphony_elixir, LazyHTTPRepo)
