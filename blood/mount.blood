@@ -72,7 +72,7 @@ layer Mounted(web: std.sync.Shared<sympp.web.State>, ledger: std.sync.Shared<Led
         // Chosen once, so the ledger a session is checked against is the one the request then uses.
         let path = usable(places)
         let mcp = sympp.web.mcp_path(req.path)
-        let (route, parts): (sympp.web.Route, Vec<str>) = if mcp || !req.path.starts_with("/api/") { (sympp.web.Route.Missing, []) } else { sympp.web.route_of(req) }
+        let (route, parts): (sympp.web.Route, Vec<str>) = if mcp { (sympp.web.Route.Missing, []) } else { sympp.web.route_of(req) }
         let use = if mcp { mcp_use(ledger, path, req) } else { route_use(route, parts, req) }
         let closed = ctx.clone()
         // MCP sessions are kept by the ledger's path, so they stay valid once it opens.
@@ -173,7 +173,8 @@ priv enum Use {
 /// Only a tool call within a session of this very ledger may create it.
 priv fn mcp_use(ledger: std.sync.Shared<Ledger>, path: str, req: sympp.transport.Request) -> Use needs { Runtime } {
     let keys = sympp.transport.header_values(req, "mcp-session-id")
-    if req.path == "/mcp" && req.method == "POST" && keys.len() == 1 && sympp.transport.local_error(req, false).is_empty()
+    let call = req.method == "POST" && req.path != "/mcp/readiness" && req.path != "/mcp/client-lease"
+    if call && keys.len() == 1 && sympp.transport.local_error(req, false).is_empty()
         && sympp.mcp.calls_ledger(req.body) && (path.is_empty() || sympp.mcp.holds(path, keys[0])) { return .Create }
     let now = in_use(ledger)
     if now.owned && now.path == path { .Write } else { .None }
@@ -263,5 +264,7 @@ priv fn reading(base: Context, path: str) -> Context needs { Runtime } fails { E
     db.script("PRAGMA busy_timeout=2000")?
     sympp.tasks.verify_connection(db) catch { sympp.tasks.Raise { .. } => fail err("storage_failed") }
     if db.one("SELECT version FROM schema_migrations LIMIT 1", [])?.is_null() { fail err("storage_failed") }
-    bound(base, path, db)
+    let own = bound(base, path, db)
+    own.read_only = true
+    own
 }

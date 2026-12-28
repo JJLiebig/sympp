@@ -48,11 +48,12 @@ test "only a request with the authority to do so creates or migrates the ledger,
             provide { sympp.transport.Live(core), sympp.web.NoOrchestrator } { provide { Mounted(web, ledger, [path.clone()], base) } {
                 let session = session_of(sent(base, "POST", "/mcp", "", INIT))
                 assert !session.is_empty()
-                for path in [DETAIL, HERDR_EVENTS, OPERATOR_EVENTS] {
+                for path in [DETAIL, HERDR_EVENTS, OPERATOR_EVENTS, "/%61pi/v1/sympp/herdr/events", "/$HERDR_EVENTS"] {
                     assert sent(base, "GET", path, "", "").status == 503
                 }
                 assert sent(base, "POST", "/mcp", "unknown", CALL).status == 404
                 assert sent(base, "POST", "/mcp", session, CALL.replace("\"jsonrpc\":\"2.0\",", "")).status == 200
+                assert sent(base, "POST", "/mcp", session, CALL.replace("\"arguments\":{}", "\"arguments\":[]")).body.to_str()?.contains("invalid_tool_arguments")
                 assert sent(base, "POST", "/api/v1/sympp/herdr/work-requests", "", "{").status == 400
                 assert !std.sys.Fs.exists(tmp.join(".agents")?)?
 

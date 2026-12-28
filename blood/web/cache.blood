@@ -339,6 +339,8 @@ priv fn watch(state: State, ctx: sympp.Context) needs { sympp.Runtime, sympp.tra
             if sympp.transport.Hub.subscribers(watches[i].topic) > 0 { open = true } else { watches[i].revision = "" }
         }
         if !open { continue }
+        // Open boards read again when the ledger is another one, and may wait for news without having read.
+        std.sync.Mutex.with(state.cells) { mut c => turn_to(mut c, ctx.database) }
         let known = revisions(ctx) ?? []
         if known.is_empty() { continue }
         if board {

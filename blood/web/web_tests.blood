@@ -244,9 +244,9 @@ priv fn background(path: str, name: str) needs { sympp.Runtime, sympp.transport.
 }
 
 priv fn board_round_trip(ctx: sympp.Context, heard: std.sync.Shared<Heard>) -> (u64, u64, bool, str) needs { sympp.transport.App } fails { std.Malformed } {
-    let first = sympp.transport.App.handle(ctx, operator_request("GET", "dashboard/hydrated", ""))
-    // Both watched views are built once the watcher starts.
+    // Both watched views are built once the watcher starts, also for a board that has not read yet.
     let _ = next_board_event(heard) && next_board_event(heard)
+    let first = sympp.transport.App.handle(ctx, operator_request("GET", "dashboard/hydrated", ""))
     let body = "{\"title\":\"Visible to every open board\",\"repo\":\"example/repo\",\"base_branch\":\"main\",\"human_description\":\"Show it\"}"
     let created = sympp.transport.App.handle(ctx, operator_request("POST", "work-requests", body))
     let news = next_board_event(heard)
