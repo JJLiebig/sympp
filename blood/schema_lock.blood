@@ -2,11 +2,11 @@ namespace sympp.schema
 
 // Share the Elixir lock protocol during mixed-version launches. SQLite's
 // write transaction also serializes callers that use different path aliases.
-pub fn migrate(db: sympp.db.Db) needs { sympp.Runtime } fails { sympp.Error } {
+pub fn migrate(db: sympp.db.Db) needs { sympp.db.Sqlite, std.sys.Clock, std.sys.Random, std.sys.Fs, std.tasks.Tasks } fails { sympp.Error } {
     migrate_at(db, "")?
 }
 
-pub fn migrate_at(db: sympp.db.Db, configured: str) needs { sympp.Runtime } fails { sympp.Error } {
+pub fn migrate_at(db: sympp.db.Db, configured: str) needs { sympp.db.Sqlite, std.sys.Clock, std.sys.Random, std.sys.Fs, std.tasks.Tasks } fails { sympp.Error } {
     let database = sympp.text(db.one("SELECT file FROM pragma_database_list WHERE name = 'main'", [])?, "file")
     if database.is_empty() { return apply_pending(db)? }
     // The Elixir dashboard locks the configured name. MCP uses SQLite's
@@ -20,7 +20,7 @@ pub fn migrate_at(db: sympp.db.Db, configured: str) needs { sympp.Runtime } fail
     locked(db, "$database.migration.lock", alias)?
 }
 
-priv fn locked(db: sympp.db.Db, path: str, alias: str) needs { sympp.Runtime } fails { sympp.Error } {
+priv fn locked(db: sympp.db.Db, path: str, alias: str) needs { sympp.db.Sqlite, std.sys.Clock, std.sys.Random, std.sys.Fs, std.tasks.Tasks } fails { sympp.Error } {
     let token = sympp.id("migration")?
     let fd = acquire(path, token)?
     defer { std.sys.Fs.close_quiet(move fd) }

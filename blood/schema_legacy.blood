@@ -23,20 +23,22 @@ priv fn timestamp(raw: str, fallback: str) -> str {
     "${out[0..end]}Z"
 }
 
-priv fn move_asks(db: sympp.db.Db) needs { sympp.Runtime } fails { sympp.Error } {
+priv fn move_asks(db: sympp.db.Db) needs { sympp.db.Sqlite, std.sys.Clock, std.sys.Random } fails { sympp.Error } {
     let now = sympp.now()
     for row in db.rows("SELECT id, json_extract(report, '$$.pending_ask.question') question, json_extract(report, '$$.pending_ask.raised_at') raised FROM sympp_work_requests WHERE json_extract(report, '$$.pending_ask') IS NOT NULL", [])? {
         let question = sympp.text(row, "question").trim()
         let id = sympp.get(row, "id")
         if !question.is_empty() {
-            let asked = timestamp(sympp.text(row, "raised"), now)
+            // This migration passed a DateTime directly to repo().query!.
+            // Its SQLite text omits the timezone suffix of a typed Ecto write.
+            let asked = timestamp(sympp.text(row, "raised"), now).replace("Z","")
             db.exec("INSERT INTO sympp_asks (id,work_request_id,question,state,inserted_at,updated_at) VALUES (?1,?2,?3,'open',?4,?4)", [.Str(sympp.id("ask")?), id.clone(), .Str(question), .Str(asked)])?
         }
         db.exec("UPDATE sympp_work_requests SET report=json_remove(report,'$$.pending_ask') WHERE id=?", [id])?
     }
 }
 
-priv fn move_blockers(db: sympp.db.Db) needs { sympp.Runtime } fails { sympp.Error } {
+priv fn move_blockers(db: sympp.db.Db) needs { sympp.db.Sqlite } fails { sympp.Error } {
     let targets = db.rows("""
         WITH targets AS (
           SELECT event.work_package_id owner, json_extract(event.payload,'$.blocker_id') blocker,
@@ -69,7 +71,7 @@ priv fn move_blockers(db: sympp.db.Db) needs { sympp.Runtime } fails { sympp.Err
     }
 }
 
-priv fn fold_reports(db: sympp.db.Db) needs { sympp.Runtime } fails { sympp.Error } {
+priv fn fold_reports(db: sympp.db.Db) needs { sympp.db.Sqlite } fails { sympp.Error } {
     for request in db.rows("SELECT id FROM sympp_work_requests", [])? {
         let id = sympp.text(request,"id")
         let digest = sympp.domain.sha256_url(id)

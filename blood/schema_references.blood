@@ -2,7 +2,7 @@ namespace sympp.schema
 
 // Rewrite only structured references that belonged to planned slices.
 // Arbitrary content and unrelated progress payloads remain unchanged.
-priv fn rewrite_references(db: sympp.db.Db) needs { sympp.Runtime } fails { sympp.Error } {
+priv fn rewrite_references(db: sympp.db.Db) needs { sympp.db.Sqlite } fails { sympp.Error } {
     let ids: Map<str,str> = Map.new()
     for pair in db.rows("SELECT old_id,work_package_id FROM sympp_canonical_work_package_map",[])? {
         ids.insert(sympp.text(pair,"old_id"),sympp.text(pair,"work_package_id"))
@@ -79,7 +79,7 @@ priv fn endpoint(mut v: std.json.Value, key: str, ids: Map<str,str>, blocker: bo
     sympp.put(mut v,key,move item)
 }
 
-priv fn rewrite_event(db: sympp.db.Db, row: std.json.Value, ids: Map<str,str>) needs { sympp.Runtime } fails { sympp.Error } {
+priv fn rewrite_event(db: sympp.db.Db, row: std.json.Value, ids: Map<str,str>) needs { sympp.db.Sqlite } fails { sympp.Error } {
     let v = sympp.parse(sympp.text(row,"payload"))
     let kind = sympp.text(v,"type")
     let tool = sympp.text(v,"source_tool")

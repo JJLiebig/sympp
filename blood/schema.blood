@@ -1,6 +1,6 @@
 namespace sympp.schema
 
-priv fn apply_pending(db: sympp.db.Db) needs { sympp.Runtime } fails { sympp.Error } {
+priv fn apply_pending(db: sympp.db.Db) needs { sympp.db.Sqlite, std.sys.Clock, std.sys.Random } fails { sympp.Error } {
     db.script("CREATE TABLE IF NOT EXISTS \"schema_migrations\" (\"version\" INTEGER PRIMARY KEY, \"inserted_at\" TEXT)")?
     let applied: Set<str> = Set.new()
     for row in db.rows("SELECT CAST(version AS TEXT) AS version FROM schema_migrations", [])? {
@@ -13,7 +13,7 @@ priv fn apply_pending(db: sympp.db.Db) needs { sympp.Runtime } fails { sympp.Err
     }
 }
 
-priv fn apply_version(db: sympp.db.Db, version: str, sql: str) needs { sympp.Runtime } fails { sympp.Error } {
+priv fn apply_version(db: sympp.db.Db, version: str, sql: str) needs { sympp.db.Sqlite, std.sys.Clock, std.sys.Random } fails { sympp.Error } {
     let rebuild = version == "20260519120000" || version == "20260716190000" || version == "20261109120000"
     if rebuild { db.script("PRAGMA foreign_keys = OFF")? }
     defer {
@@ -43,7 +43,7 @@ priv fn apply_version(db: sympp.db.Db, version: str, sql: str) needs { sympp.Run
 
 // Commands between batches correspond to row transformations performed by
 // migration callbacks. Never split on semicolons inside SQLite triggers.
-priv fn run_steps(db: sympp.db.Db, sql: str) needs { sympp.Runtime } fails { sympp.Error } {
+priv fn run_steps(db: sympp.db.Db, sql: str) needs { sympp.db.Sqlite, std.sys.Clock, std.sys.Random } fails { sympp.Error } {
     let batch = ""
     for line in sql.lines() {
         if line.starts_with("-- @") {

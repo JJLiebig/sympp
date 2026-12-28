@@ -2,7 +2,7 @@ namespace sympp.schema
 
 // Walking up from each package handles both group membership and paths.
 // A broken chain or cycle stops at its last distinct ancestor.
-priv fn expand_groups(db: sympp.db.Db) needs { sympp.Runtime } fails { sympp.Error } {
+priv fn expand_groups(db: sympp.db.Db) needs { sympp.db.Sqlite, std.sys.Clock } fails { sympp.Error } {
     let nodes: Map<str,std.json.Value> = Map.new()
     for node in db.rows("SELECT id,parent_id,title FROM sympp_product_tree_nodes",[])? {
         nodes.insert(sympp.text(node,"id"),node.clone())
@@ -65,7 +65,7 @@ priv fn endpoints(edge: std.json.Value, side: str, members: Map<str, Vec<str>>) 
     }
 }
 
-priv fn repoint(db: sympp.db.Db, dependent: str, prerequisite: str, edge: std.json.Value, next: str) needs { sympp.Runtime } fails { sympp.Error } {
+priv fn repoint(db: sympp.db.Db, dependent: str, prerequisite: str, edge: std.json.Value, next: str) needs { sympp.db.Sqlite } fails { sympp.Error } {
     let old = sympp.text(edge,"id")
     for row in db.rows("SELECT id,payload FROM sympp_progress_events WHERE work_package_id=? AND instr(payload,?)>0", [sympp.s(dependent),sympp.s(old)])? {
         let payload = sympp.parse(sympp.text(row,"payload"))
