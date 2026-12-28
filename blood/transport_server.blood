@@ -35,6 +35,7 @@ pub struct Core {
     priv stop: std.sync.WaitFlag
     priv running: std.sync.Atomic<u64>
     priv waker: std.sync.Mutex<Option<std.sys.Waker>>
+    priv signals: std.sync.Mutex<Option<std.sys.SignalWatcher>>
 }
 
 priv fn wake(core: Core) {
@@ -47,8 +48,12 @@ priv fn wake(core: Core) {
     }
 }
 
-pub fn core() -> std.sync.Shared<Core> {
+/// Call before anything that may start a task, such as a migration. Only threads started after
+/// the watcher opens leave SIGTERM to it. On any other thread the signal kills the process.
+pub fn core() -> std.sync.Shared<Core> needs { std.sys.Signals } fails { sympp.Error } {
+    let signals = std.sys.Signals.open([.Int, .Term]) catch { _ => fail sympp.err("signals_unavailable") }
     std.sync.Shared.new(Core {
+        signals: std.sync.Mutex.new<Option<std.sys.SignalWatcher>>(.Some(move signals)),
         work: std.sync.Channel.unbounded<Work>(),
         later: std.sync.Channel.unbounded<Later>(),
         state: std.sync.Mutex.new(State { done: [], frames: [], topics: Map.new() }),
@@ -58,13 +63,14 @@ pub fn core() -> std.sync.Shared<Core> {
     })
 }
 
-pub fn release(move core: std.sync.Shared<Core>) {
+pub fn release(move core: std.sync.Shared<Core>) needs { std.sys.Signals } {
     std.sync.Shared.release_with(move core) { move c =>
-        let Core { work, later, state, waker, .. } = move c
+        let Core { work, later, state, waker, signals, .. } = move c
         work.release()
         later.release()
         let _ = std.sync.Mutex.into_inner(move state)
         match std.sync.Mutex.into_inner(move waker) { .Some(w) => w.release(), .None => () }
+        match std.sync.Mutex.into_inner(move signals) { .Some(s) => std.sys.Signals.close(move s) ?? (), .None => () }
     }
 }
 
@@ -534,9 +540,30 @@ priv fn sweep(mut r: Reactor, core: Core) needs { std.sys.Poll, std.sys.Net } {
     }
 }
 
+/// The address each thread opens. A private in-memory ledger would be empty on every connection
+/// but the one that migrated it. The caller keeps one connection open while serving.
+pub fn connection(database: str) -> str {
+    if database == ":memory:" { return "file:sympp-ledger?mode=memory&cache=shared" }
+    let .Ok(uri) = try database.strip_prefix("file:") else { return database.clone() }
+    let (path, query) = match try uri.find("?") {
+        .Ok(at) => (uri[0..at].clone(), uri[at + 1..uri.len()].clone()),
+        .Err(_) => (uri.clone(), ""),
+    }
+    let memory = path == ":memory:"
+    let kept: Vec<str> = []
+    for part in query.split("&") {
+        let lower = std.text.lower(part)
+        if lower == "mode=memory" { memory = true }
+        if part != "" && !lower.starts_with("cache=") { kept.push(part.clone()) }
+    }
+    if !memory { return database.clone() }
+    kept.push("cache=shared")
+    "file:$path?${std.text.join(kept, "&")}"
+}
+
 priv fn context(cfg: Config) -> sympp.Context needs { sympp.db.Sqlite } fails { sympp.Error } {
     let ctx = cfg.context.clone()
-    ctx.db = sympp.db.open(cfg.context.database)?
+    ctx.db = sympp.db.open(connection(cfg.context.database))?
     ctx.http = true
     ctx
 }
@@ -664,7 +691,9 @@ priv fn run(core: Core, cfg: Config, listeners: Vec<std.os.Fd>, ports: Vec<u64>,
     let ctx = context(cfg)?
     let jobs = App.jobs(ctx)
     ctx.db.close()
-    let signals = std.sys.Signals.open([.Int, .Term]) catch { _ => fail sympp.err("signals_unavailable") }
+    let slot: Option<std.sys.SignalWatcher> = .None
+    std.sync.Mutex.with(core.signals) { mut held => std.mem.swap(mut held, mut slot) }
+    let .Some(signals) = move slot else { fail sympp.err("already_served") }
     let result = try with_reactor(core, cfg, listeners, ports, jobs, signals, ready)
     std.sys.Signals.close(move signals) ?? ()
     match result { .Ok(_) => (), .Err(err) => fail err }

@@ -66,3 +66,17 @@ test "MCP refuses a web page from any other origin" {
     let twice = local("localhost:4000", [("origin", "http://localhost:4000"), ("origin", "http://localhost:4000")])
     assert local_error(twice, false) == "origin_not_allowed"
 }
+
+test "every server connection sees one in-memory ledger and files keep their address" {
+    for path in ["/tmp/a.db", "relative.db", "file:/tmp/a.db?mode=rwc&cache=private", ""] { assert connection(path) == path }
+    assert connection("file::memory:") == "file::memory:?cache=shared"
+    assert connection("file:x?cache=private&mode=Memory") == "file:x?mode=Memory&cache=shared"
+    provide { sympp.db.Sqlite } {
+        let first = sympp.db.open(connection(":memory:"))?
+        first.script("CREATE TABLE seen(a)")?
+        let second = sympp.db.open(connection(":memory:"))?
+        assert sympp.get(second.one("SELECT count(*) AS n FROM seen", [])?, "n") == sympp.n(0)
+        second.close()
+        first.close()
+    }
+}
