@@ -57,3 +57,11 @@ pub fn branch_pattern_error(pattern: str) -> str {
     if !pattern.contains("*") { return "" }
     return "must be an exact branch or a {{placeholder}} template; '*' wildcards are not supported"
 }
+
+pub fn canonicalize_attrs(attrs: std.json.Value) -> std.json.Value {
+    let result = attrs.clone()
+    if sympp.get(attrs, "base_branch") is .Str(value) {
+        sympp.put(mut result, "base_branch", .Str(base_branch(value)))
+    }
+    return result
+}

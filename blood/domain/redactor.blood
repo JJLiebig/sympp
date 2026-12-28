@@ -3,22 +3,31 @@ namespace sympp.domain;
 priv const REDACTED: str = "[REDACTED]"
 
 pub fn normalize_sensitive_key(key: str) -> str {
+    let snake = ""
+    let start: u64 = 0
+    for i in 1..key.len() {
+        if !std.text.is_ascii_upper(key.byte(i)) || !std.text.is_ascii_alnum(key.byte(i - 1)) { continue }
+        // fooAPIKey becomes foo_api_key, keeping acronyms together.
+        if !std.text.is_ascii_upper(key.byte(i - 1)) ||
+            (i + 1 < key.len() && std.text.is_ascii_lower(key.byte(i + 1))) {
+            snake.push(key[start..i])
+            snake.push("_")
+            start = i
+        }
+    }
+    snake.push(key[start..key.len()])
+    let lower = std.text.lower(snake)
     let out = ""
     let separator = false
-    for i in 0..key.len() {
-        let c = key.byte(i)
+    for i in 0..lower.len() {
+        let c = lower.byte(i)
         if !std.text.is_ascii_alnum(c) {
             separator = !out.is_empty()
             continue
         }
-        if i > 0 && std.text.is_ascii_upper(c) && std.text.is_ascii_alnum(key.byte(i - 1)) {
-            // fooAPIKey becomes foo_api_key, keeping acronyms together.
-            separator = !std.text.is_ascii_upper(key.byte(i - 1)) ||
-                (i + 1 < key.len() && std.text.is_ascii_lower(key.byte(i + 1)))
-        }
         if separator { out.push("_") }
         separator = false
-        std.text.push_ascii(mut out, std.text.Ascii(std.text.ascii_lower(c)))
+        std.text.push_ascii(mut out, std.text.Ascii(c))
     }
     return out
 }
