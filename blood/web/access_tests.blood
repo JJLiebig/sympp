@@ -4,10 +4,15 @@ const HERE: str = "100.123.207.19"
 const SETTINGS: str = "/api/v1/sympp/operator/settings"
 const HYDRATED: str = "/api/v1/sympp/operator/dashboard/hydrated"
 const SESSION: str = "/api/v1/sympp/board-session"
-const NOW: i64 = 1_800_000_000
+const NOW: i64 = 1_800_000_000_204
 
 priv fn factory() -> Factory {
-    Factory { service: true, token_hash: std.crypto.sha256(std.bytes.of_str("synthetic-token")).to_vec(), hostname: "factory-box" }
+    keyed("synthetic-token")
+}
+
+priv fn keyed(value: str) -> Factory {
+    let hash = std.crypto.sha256(std.bytes.of_str(value)).to_vec()
+    Factory { service: true, board_key: board_key(hash), token_hash: hash, hostname: "factory-box" }
 }
 
 priv fn ask(peer: str, host: str, method: str, path: str, headers: Vec<(str, str)>) -> sympp.transport.Request {
@@ -65,7 +70,7 @@ test "forwarded requests are refused with or without credentials" {
 }
 
 test "a session cookie opens board routes only, from its own origin, until the token changes" {
-    let session = ("cookie", "theme=dark; sympp_board=${sign_session(factory().token_hash, NOW)}")
+    let session = ("cookie", "theme=dark; sympp_board=${sign_session(factory().board_key, NOW)}")
     let origin = ("origin", "http://100.123.207.19:4000")
     assert decide("203.0.113.2", HERE, "POST", SETTINGS, [session.clone(), origin.clone()]) == .Remote
     for path in ["/", "/sympp/board", "/assets/app.js", "/favicon.ico", HYDRATED] {
@@ -80,16 +85,16 @@ test "a session cookie opens board routes only, from its own origin, until the t
     let tampered = ("cookie", "${session.1}x")
     assert decide("203.0.113.2", HERE, "POST", SETTINGS, [tampered, origin.clone()]) == .Refused(401)
 
-    let good = sign_session(factory().token_hash, NOW)
+    let good = sign_session(factory().board_key, NOW)
     assert decide("203.0.113.2", HERE, "GET", "/", [("cookie", "sympp_board=$good; sympp_board=bad")]) == .Remote
     assert decide("203.0.113.2", HERE, "GET", "/", [("cookie", "sympp_board=bad; sympp_board=$good")]) == .Refused(401)
     assert decide("203.0.113.2", HERE, "GET", "/", [("cookie", "sympp_board=bad"), ("cookie", "sympp_board=$good")]) == .Remote
 
-    let rotated = Factory { token_hash: std.crypto.sha256(std.bytes.of_str("rotated")).to_vec(), ..factory() }
+    let rotated = keyed("rotated")
     let write = ask("203.0.113.2", HERE, "POST", SETTINGS, [session.clone(), origin.clone()])
     assert gate(rotated, write, false, NOW) == .Refused(401)
-    assert gate(factory(), write, false, NOW + 2_591_999) == .Remote
-    assert gate(factory(), write, false, NOW + 2_592_000) == .Refused(401)
+    assert gate(factory(), write, false, NOW + 2_591_999_999) == .Remote
+    assert gate(factory(), write, false, NOW + 2_592_000_000) == .Refused(401)
     assert gate(factory(), write, false, NOW - 1) == .Refused(401)
 }
 
@@ -110,9 +115,9 @@ test "sign-in routes and the codes they accept" {
     assert gate(factory(), login, true, NOW) == .SignIn
     assert offered_code(ask("203.0.113.2", HERE, "POST", "/mcp", code)) == ""
     assert offered_code(ask("203.0.113.2", HERE, "GET", SESSION, code)) == ""
-    let cookie = session_cookie(factory().token_hash, false, NOW)
+    let cookie = session_cookie(factory().board_key, false, NOW)
     assert cookie.contains("; path=/; expires=Sun, 14 Feb 2027 08:00:00 GMT; max-age=2592000") && cookie.contains("; HttpOnly") && cookie.contains("; SameSite=Strict")
-    assert !cookie.contains("secure") && session_cookie(factory().token_hash, true, NOW).contains("; secure")
+    assert !cookie.contains("secure") && session_cookie(factory().board_key, true, NOW).contains("; secure")
 }
 
 test "loopback stays open in service mode and other modes never gate" {
@@ -164,4 +169,14 @@ test "native writes come from a local JSON process, never a page" {
     assert !native(local([("content-type", "text/plain")]), false) && !native(local([]), false)
     assert native(local([json.clone(), ("origin", "http://localhost:4000")]), true)
     assert !native(local([]), true)
+}
+
+test "a signed operator cookie matches the Phoenix wire format down to the millisecond" {
+    // Digest of Phoenix.Token.sign(sha256("synthetic-token"), "sympp-board",
+    // "operator", signed_at: 1_800_000_000.204). Keep the signed cookie private.
+    provide { std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.Duration { ns: NOW * 1_000_000 })
+        let signed = sign_session(factory().board_key, unix_millis())
+        assert sympp.domain.sha256(signed) == "ee9c9a92cb6c0cd43a476a0be958ae61a9ef2201902125f11d9ae709bdeef020"
+    }
 }

@@ -19,6 +19,7 @@ pub enum Gate {
 pub struct Factory {
     pub service: bool = false
     pub token_hash: Vec<u8> = []
+    pub board_key: Vec<u8> = []
     pub hostname: str = ""
     pub dashboard_origin: str = ""
 }
@@ -144,7 +145,7 @@ priv fn admitted(req: sympp.transport.Request) -> Gate {
 }
 
 priv fn valid_cookie(factory: Factory, req: sympp.transport.Request, now: i64) -> bool {
-    cookie_path(req.path) && cookie_origin(req) && verify_session(factory.token_hash, cookie(req, COOKIE), now)
+    cookie_path(req.path) && cookie_origin(req) && verify_session(factory.board_key, cookie(req, COOKIE), now)
 }
 
 /// A repeated cookie resolves as in Plug: the first one in a header, the last header.
@@ -163,31 +164,54 @@ priv fn cookie(req: sympp.transport.Request, name: str) -> str {
     found
 }
 
-/// A session is bound to the service token: a new token revokes every session.
-pub fn sign_session(token_hash: Vec<u8>, now: i64) -> str {
-    "$now.${session_mac(token_hash, now)}"
+// Phoenix.Token derives this signing key once per service token.
+// Keep the bearer digest separate from the cookie signing key.
+priv fn board_key(token_hash: Vec<u8>) -> Vec<u8> {
+    if token_hash.len() != 32 { return [] }
+    std.crypto.pbkdf2_hmac_sha256(token_hash, std.bytes.of_str("sympp-board"), 1000, 32) ?? []
 }
 
-priv fn session_mac(token_hash: Vec<u8>, issued: i64) -> str {
-    let tag = std.crypto.hmac_sha256(token_hash, std.bytes.of_str("sympp-board operator $issued"))
-    std.enc.base64_str(tag, .UrlNoPad)
+// Plug.Crypto signs the Erlang external term {"operator", issued_ms, 86400}.
+// Its default age is in the payload. The factory verifies with a 30-day limit.
+// Modern Unix millisecond timestamps occupy six little-endian magnitude bytes.
+priv fn sign_session(key: Vec<u8>, now: i64) -> str {
+    if key.len() != 32 { return "" }
+    let term = std.bytes.Bytes.new()
+    term.push_bytes([131, 104, 3, 109]) // version, three-tuple, binary
+    term.push_u32_be(8)
+    term.push_str("operator")
+    term.push_bytes([110, 6, 0]) // SMALL_BIG_EXT, six bytes, positive
+    let ms = now.to_u64()
+    term.push_u32_le((ms & 0xffff_ffff).to_u32())
+    term.push_u16_le((ms >> 32).to_u16())
+    term.push_byte(98) // INTEGER_EXT
+    term.push_u32_be(86400)
+    let signed = "SFMyNTY.${std.enc.base64_str(term.view_of(), .UrlNoPad)}"
+    let mac = std.crypto.hmac_sha256(key, std.bytes.of_str(signed))
+    "$signed.${std.enc.base64_str(mac, .UrlNoPad)}"
 }
 
-pub fn verify_session(token_hash: Vec<u8>, value: str, now: i64) -> bool {
-    if token_hash.len() != 32 { return false }
-    let .Ok(pair) = try std.text.split_once(value, ".") else { return false }
-    let parsed: Option<i64> = try std.num.parse_i64(pair.before)
-    let .Some(issued) = parsed else { return false }
-    let expected = session_mac(token_hash, issued)
-    std.crypto.ct_eq(std.bytes.of_str(pair.after), std.bytes.of_str(expected))
-        && issued <= now && now - issued < SESSION_SECONDS
+priv fn verify_session(key: Vec<u8>, value: str, now: i64) -> bool {
+    if key.len() != 32 || !value.starts_with("SFMyNTY.") { return false }
+    let parts = value.split(".")
+    if parts.len() != 3 || parts[1].len() != 40 { return false }
+    let term = std.enc.base64_decode_vec(std.bytes.of_str(parts[1]), .UrlNoPad) ?? return false
+    if term.len() != 30 { return false }
+    // Only extract the timestamp. Compare the entire canonical signed cookie
+    // so no other Erlang term, role, algorithm or signature is accepted.
+    let lo = std.bytes.load_u32_le(term, 19).to_u64()
+    let hi = std.bytes.load_u16_le(term, 23).to_u64()
+    let issued = (lo | (hi << 32)).to_i64()
+    let expected = sign_session(key, issued)
+    std.crypto.ct_eq(std.bytes.of_str(value), std.bytes.of_str(expected))
+        && issued <= now && now - issued < SESSION_SECONDS * 1000
 }
 
-pub fn session_cookie(token_hash: Vec<u8>, https: bool, now: i64) -> str {
+priv fn session_cookie(key: Vec<u8>, https: bool, now: i64) -> str {
     let secure = if https { "; secure" } else { "" }
-    let ends = std.time.utc(std.time.Timestamp { ns: (now + SESSION_SECONDS) * 1_000_000_000 })
+    let ends = std.time.utc(std.time.Timestamp { ns: (now + SESSION_SECONDS * 1000) * 1_000_000 })
     let expires = std.time.format_civil(ends, "%a, %d %b %Y %H:%M:%S GMT")
-    "$COOKIE=${sign_session(token_hash, now)}; path=/; expires=$expires; max-age=$SESSION_SECONDS$secure; HttpOnly; SameSite=Strict"
+    "$COOKIE=${sign_session(key, now)}; path=/; expires=$expires; max-age=$SESSION_SECONDS$secure; HttpOnly; SameSite=Strict"
 }
 
 // Per-route guards. The gate and the operator routes read "local" and
