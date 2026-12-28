@@ -68,3 +68,29 @@ test "only an identical manual close can be replayed with another actor or key" 
     sympp.put(mut retry,"no_pr_evidence",.Str("changed"))
     assert !same_delivery(row,retry,true)
 }
+
+
+test "a repeated close can read the committed ending while another writer holds the ledger" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sympp.db.Sqlite, sympp.domain.Pcre } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("ledger.sqlite3")?
+        let db = sympp.db.open(path)?
+        let ctx = sympp.Context { db }
+        defer ctx.db.close()
+        ctx.db.script("""
+            PRAGMA busy_timeout=0;
+            CREATE TABLE sympp_work_package_deliveries(work_package_id TEXT, outcome TEXT, no_pr_evidence TEXT, recorded_by TEXT);
+            INSERT INTO sympp_work_package_deliveries VALUES('wp','completed_no_pr','audit','owner');
+            """)?
+        let writer = sympp.db.open(path)?
+        defer writer.close()
+        writer.script("BEGIN IMMEDIATE")?
+        defer sympp.rollback(writer)
+        let .Err(error) = try ctx.db.script("BEGIN IMMEDIATE") else { assert false; return }
+        assert error.code == "database_busy"
+        let args = sympp.obj([("outcome",.Str("completed_no_pr")),("no_pr_evidence",.Str("audit")),("recorded_by",.Str("chief"))])
+        let result = persist_close(ctx,sympp.obj([("id",.Str("wr"))]),"wp",args)?
+        assert sympp.text(result,"recorded_by") == "owner"
+    }
+}

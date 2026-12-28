@@ -208,7 +208,27 @@ pub fn record(ctx: sympp.Context, id: str, pid: str, attrs: std.json.Value) -> s
     delivery
 }
 
-priv fn close_package(ctx: sympp.Context, request: std.json.Value, pid: str, attrs: std.json.Value) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+priv fn persist_close(ctx: sympp.Context, request: std.json.Value, pid: str, attrs: std.json.Value) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    // An identical committed ending needs no writer. Recheck after a busy
+    // writer or an outcome race, then retry only transient contention.
+    let current = existing_delivery(ctx,pid)?
+    if same_delivery(current,attrs,true) { return current }
+    for attempt in 0..3 {
+        let result = try write_close(ctx,request,pid,attrs)
+        match result {
+            .Ok(row) => return row,
+            .Err(error) => {
+                if error.code!="database_busy" && error.code!="delivery_outcome_conflict" { fail error }
+                let row = existing_delivery(ctx,pid)?
+                if same_delivery(row,attrs,true) { return row }
+                if error.code!="database_busy" || attempt==2 { fail error }
+            },
+        }
+    }
+    fail sympp.err("database_busy")
+}
+
+priv fn write_close(ctx: sympp.Context, request: std.json.Value, pid: str, attrs: std.json.Value) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
     let id = sympp.text(request,"id")
     ctx.db.script("BEGIN IMMEDIATE")?
     errdefer { sympp.rollback(ctx.db) }
@@ -218,6 +238,11 @@ priv fn close_package(ctx: sympp.Context, request: std.json.Value, pid: str, att
         sympp.planning.record_revision(ctx,id,"WorkPackage closed through MCP.",terminal_name(ctx))?
     }
     ctx.db.script("COMMIT")?
+    delivery
+}
+
+priv fn close_package(ctx: sympp.Context, request: std.json.Value, pid: str, attrs: std.json.Value) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    let delivery = persist_close(ctx,request,pid,attrs)?
     sympp.obj([("work_package",pick(package_row(ctx,pid)?,["id","kind","status"])),
         ("work_package_delivery",sympp.reads.work_package_delivery(delivery)),
         ("work_request",sympp.reads.work_request_mutation(request))])
