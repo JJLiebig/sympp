@@ -63,8 +63,14 @@ test "only a request with the authority to do so creates or migrates the ledger,
                 assert sent(base, "POST", "/mcp", session, CALL).status == 503
                 std.sys.Fs.remove(tmp.join(".agents")?)?
 
-                // An older ledger, in the journal mode that opening it for writing would change.
+                // What an interrupted first open leaves behind stays empty.
                 std.sys.Fs.make_dir_all(dir)?
+                std.sys.Fs.write(path, [])?
+                assert sent(base, "POST", "/mcp/client-lease", "", DETACH).status == 200
+                assert std.sys.Fs.read(path)?.is_empty()
+                std.sys.Fs.remove(path)?
+
+                // An older ledger, in the journal mode that opening it for writing would change.
                 let old = sympp.db.open(path)?
                 sympp.schema.migrate(old)?
                 let all = versions(path)?
@@ -99,6 +105,35 @@ test "only a request with the authority to do so creates or migrates the ledger,
                 assert sent(base, "POST", "/mcp/client-lease", "", DETACH.replace("bridge", "other")).status == 200
             } }
             assert text(db.one("SELECT state FROM sympp_worked_on", [])?, "state") == "finished"
+        }
+    }
+}
+
+test "an offline snapshot refuses a bridge's exit and stays unchanged" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, sympp.db.Sqlite, sympp.domain.Pcre } {
+        let tmp = std.test.TempDir.new()?
+        defer tmp.close_quiet()
+        let env = std.sys.EnvMap.from([("HOME", tmp.path()), ("SYMPP_OFFLINE_SANDBOX", "1")])?
+        provide { std.sys.Env.Fixed(move env) } {
+            let core = sympp.transport.core()?
+            defer sympp.transport.release(move core)
+            let web = sympp.web.state(sympp.web.Options {})
+            defer sympp.web.release(move web)
+            let leases = sympp.ownership.start()?
+            defer leases.close()
+            let base = Context { db: sympp.db.open(":memory:")?, database: ":memory:", home: tmp.path(), http: true, mode: "http", offline: true }
+            defer base.db.close()
+            let ledger = new_ledger()
+            defer release_ledger(move ledger)
+            let path = tmp.join("snapshot.sqlite3")?
+            let db = sympp.db.open(path)?
+            db.script("CREATE TABLE sympp_offline_sandbox (id INTEGER); PRAGMA journal_mode=DELETE")?
+            db.close()
+            let before = std.sys.Fs.read(path)?
+            provide { sympp.transport.Live(core), sympp.web.NoOrchestrator } { provide { Mounted(web, ledger, [path.clone()], base) } {
+                assert sent(base, "POST", "/mcp/client-lease", "", DETACH).status == 403
+                assert std.sys.Fs.read(path)? == before
+            } }
         }
     }
 }

@@ -84,14 +84,14 @@ layer Mounted(web: std.sync.Shared<sympp.web.State>, ledger: std.sync.Shared<Led
         if !mcp && route_use(route, parts, req) == .None { return provide { sympp.web.Live(web) } { sympp.transport.App.handle(ctx, req) } }
         // Chosen once, so the ledger a session is checked against is the one the request then uses.
         let path = usable(ledger, places)
-        let use = if mcp { mcp_use(ledger, path, places, req) } else { route_use(route, parts, req) }
+        let use = if mcp { mcp_use(ledger, path, places, req, base.offline) } else { route_use(route, parts, req) }
         for _ in places {
             if use != .Create || path.is_empty() || (try sympp.tasks.prepared(path)).is_ok() { break }
             // Its directory cannot be made after all, as over a quota. The next place may do, but not for an
             // MCP session of this one.
             std.sync.Shared.with(ledger) { l => std.sync.Mutex.with(l.barred) { mut b => if !b.contains(path) { b.push(path.clone()) } } }
             path = usable(ledger, places)
-            if mcp { use = mcp_use(ledger, path, places, req) }
+            if mcp { use = mcp_use(ledger, path, places, req, base.offline) }
         }
         let closed = ctx.clone()
         // MCP sessions are kept by the ledger's path, so they stay valid once it opens.
@@ -196,7 +196,9 @@ priv enum Use {
 }
 
 /// Only a tool call within a session of this very ledger may create it.
-priv fn mcp_use(ledger: std.sync.Shared<Ledger>, path: str, places: Vec<str>, req: sympp.transport.Request) -> Use needs { Runtime } {
+priv fn mcp_use(ledger: std.sync.Shared<Ledger>, path: str, places: Vec<str>, req: sympp.transport.Request, offline: bool) -> Use needs { Runtime } {
+    // The transport refuses these, so a snapshot stays as it is. Readiness is still answered.
+    if offline && req.path != "/mcp/readiness" { return .None }
     let local = req.method == "POST" && req.path != "/mcp/readiness" && sympp.transport.local_error(req, false).is_empty()
     if local && req.path == "/mcp/client-lease" {
         // The last bridge of a terminal ends its ownership, also in a ledger that nothing has used since a restart.
@@ -255,7 +257,8 @@ priv fn opened(ledger: std.sync.Shared<Ledger>, base: Context, path: str, use: U
     }
     if use == .Write {
         let now = in_use(ledger)
-        return existing(base, path, if now.path == path { now.file } else { "" })?
+        if now.owned && now.path == path { return existing(base, path, now.file)? }
+        return attached(base, path, if now.path == path { now.file } else { "" })?
     }
     loop {
         let at = std.sys.Clock.now() / 1000000 + 1
@@ -301,15 +304,21 @@ priv fn bound(base: Context, path: str, file: str, db: sympp.db.Db) -> Context n
 }
 
 /// A ledger that is already there. Does not bring back one that is gone, nor take another file for
-/// `file`. An empty `file` stands for any.
-priv fn existing(base: Context, path: str, file: str) -> Context needs { Runtime } fails { Error } {
+/// `file`. An empty `file` stands for any. Opening it changes nothing, not even its journal mode.
+priv fn attached(base: Context, path: str, file: str) -> Context needs { Runtime } fails { Error } {
     let now = file_id(path)
     if now.is_empty() || (!file.is_empty() && file != now) { fail err("storage_failed") }
     let db = sympp.db.open_existing(path)?
     errdefer db.close()
     sympp.tasks.verify_connection(db) catch { sympp.tasks.Raise { .. } => fail err("storage_failed") }
-    let own = bound(base, path, now, db)?
-    db.configure()?
+    bound(base, path, now, db)?
+}
+
+/// A ledger that this server initialized.
+priv fn existing(base: Context, path: str, file: str) -> Context needs { Runtime } fails { Error } {
+    let own = attached(base, path, file)?
+    errdefer own.db.close()
+    own.db.configure()?
     own
 }
 
