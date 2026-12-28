@@ -7,7 +7,7 @@ pub fn jobs(ctx: Context) -> Vec<str> needs { std.sys.Env } {
     let names: Vec<str> = ["review"]
     let watcher = !ctx.github_api.is_empty()
     if watcher { names.push("watcher") }
-    if enabled("SYMPP_RUNTIME_ARTIFACT") {
+    if ctx.packaged {
         names.push("cleanup")
         if !watcher {
             names.push("sweep")

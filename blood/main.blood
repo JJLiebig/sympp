@@ -60,13 +60,14 @@ priv fn run(argv: Vec<str>) -> u8 needs { Runtime, std.os.Libc, std.sys.Tty, sym
             let port = packaged_port()?
             let database = std.sys.Env.var_non_empty("SYMPP_DATABASE")
             let service: Option<sympp.tasks.Service> = if sympp.tasks.offline() { .None } else { sympp.tasks.service()? }
-            launch(Launch { database, port, service })?
+            launch(Launch { database, port, service, packaged: true })?
         },
         "watcher" => {
             if !args.is_empty() { fail sympp.tasks.refuse(USAGE) }
             let database = std.sys.Env.var_non_empty("SYMPP_DATABASE") ?? fail sympp.tasks.refuse("SYMPP_DATABASE is required")
+            if database.trim().is_empty() { fail sympp.tasks.refuse("SYMPP_DATABASE is required") }
             let github_api = std.sys.Env.var_non_empty("ACCEPTANCE_GITHUB") ?? fail sympp.tasks.refuse("ACCEPTANCE_GITHUB is required")
-            launch(Launch { database: .Some(database), github_api })?
+            launch(Launch { database: .Some(database), github_api, packaged: true })?
         },
         "--help" | "-h" => sympp.tasks.info(USAGE),
         _ => fail sympp.tasks.refuse(USAGE),
@@ -77,6 +78,7 @@ priv fn run(argv: Vec<str>) -> u8 needs { Runtime, std.os.Libc, std.sys.Tty, sym
 priv struct Launch {
     database: Option<str>
     root: str = ""
+    packaged: bool = false
     http: bool = true
     port: u64 = 0
     github_api: str = ""
@@ -126,7 +128,7 @@ priv fn launch(opts: Launch) needs { Runtime, std.os.Libc } fails { Error, sympp
     defer db.close()
     let ctx = Context {
         db: db.clone(), database, root: opts.root.clone(), home: env("HOME"),
-        offline: sympp.tasks.offline(), http: opts.http, explicit_database: opts.database.is_some(),
+        offline: sympp.tasks.offline(), http: opts.http, packaged: opts.packaged, explicit_database: opts.database.is_some(),
         github_api: opts.github_api.clone(), version: "0.1.0", revision: source_revision(root),
         mode: if opts.http { "http" } else { "stdio" },
         profile: if opts.http { "canonical" } else { "full" },
@@ -161,7 +163,10 @@ priv fn serve(ctx: Context, opts: Launch, root: str, core: std.sync.Shared<sympp
         if options.host == "::1" || options.host == "[::1]" { host = "::1" }
         web.dashboard_origin = options.dashboard_origin.clone() ?? ""
         web.open_dashboard = options.open_dashboard
-        opens = get(sympp.operator.settings(ctx)?, "open_dashboard_on_boot") == .Bool(true)
+        if !ctx.offline && options.open_dashboard.is_none() {
+            let settings = sympp.operator.settings(ctx) ?? .Null
+            opens = get(settings, "open_dashboard_on_boot").as_bool() ?? true
+        }
     }
     let binds: Vec<(str, u64)> = [(host, opts.port)]
     if opts.service is .Some(service) {

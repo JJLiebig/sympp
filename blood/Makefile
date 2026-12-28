@@ -17,8 +17,16 @@ check: fetch
 	$(BLOOD) --frozen check
 	$(BLOOD) --frozen lint
 
+# Tests must not inherit an installed ledger, credentials or terminal handles.
 test: fetch
-	$(BLOOD) --frozen test --engine native --release
+	@set -eu; home=$$(mktemp -d); trap 'rm -rf -- "$$home"' EXIT; \
+	compiler=$$(command -v "$(BLOOD)"); \
+	env -i HOME="$$home" XDG_CACHE_HOME="$${XDG_CACHE_HOME:-$$HOME/.cache}" \
+		LANG=C.UTF-8 PATH=/usr/bin:/bin BLOOD_TOOLCHAIN=local \
+		BLOOD_CC="$${BLOOD_CC:-$$(command -v clang)}" \
+		$${BLOOD_DB:+"BLOOD_DB=$$BLOOD_DB"} $${BLOOD_JOBS:+"BLOOD_JOBS=$$BLOOD_JOBS"} \
+		$${CPATH:+"CPATH=$$CPATH"} $${LIBRARY_PATH:+"LIBRARY_PATH=$$LIBRARY_PATH"} \
+		"$$compiler" --frozen test --engine native --release
 
 # A fresh installation needs provenance receipts before --frozen can run.
 fetch:

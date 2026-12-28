@@ -32,3 +32,41 @@ test "an indirect SQLite URI cannot turn an offline snapshot into a live ledger"
         assert read.one("SELECT name FROM sqlite_master WHERE name='schema_migrations'", [])?.is_null()
     }
 }
+
+test "an empty isolation argument cannot open the normal ledger" {
+    provide { std.sys.Host } {
+        assert (try stdio_options(["--database", ""])).is_err()
+        assert (try stdio_options(["--database=  "])).is_err()
+        let .Some(defaults) = stdio_options([])? else { assert false; return }
+        assert !defaults.has("database")
+    }
+}
+
+test "a cockpit inheriting the packaged environment does not run factory work" {
+    provide { std.sys.Host, sympp.db.Sqlite } {
+        let db = sympp.db.open(":memory:")?
+        defer db.close()
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("SYMPP_RUNTIME_ARTIFACT", "1")
+            let ctx = Context { db: db.clone(), http: true }
+            assert jobs(ctx) == ["review"]
+            ctx.packaged = true
+            assert jobs(ctx).contains("cleanup")
+            assert jobs(ctx).contains("sweep")
+            ctx.offline = true
+            assert jobs(ctx).is_empty()
+        }
+    }
+}
+
+test "a local SQLite authority resolves to the filesystem path before directory preparation" {
+    provide { std.sys.Host, sympp.db.Sqlite } {
+        let tmp = std.test.TempDir.new()?
+        defer tmp.close_quiet()
+        let uri = "file://localhost${tmp.path()}/missing%20dir/ledger.db?mode=rwc"
+        assert ledger_path(uri)? == uri
+        let db = sympp.db.open(uri)?
+        defer db.close()
+        assert std.sys.Fs.exists("${tmp.path()}/missing dir/ledger.db")?
+    }
+}

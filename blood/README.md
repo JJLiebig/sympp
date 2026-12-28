@@ -28,7 +28,7 @@ make -C blood check test # Blood checks and tests
 make -C blood release    # binary, assets, and blood/bin/sympp-linux-x86_64.tar.gz
 ```
 
-Extract the relocatable `blood/bin/sympp-linux-x86_64.tar.gz` archive with its directory layout intact.
+The first build fetches the locked Blood dependencies from GitHub. The release target also downloads the board's npm dependencies. Extract `blood/bin/sympp-linux-x86_64.tar.gz` with its directory layout intact. The archive serves the board without Elixir or Node. It needs the SQLite and PCRE2 shared libraries on Linux. Integrations still need their usual tools and configuration.
 
 ## Run locally
 
@@ -55,6 +55,17 @@ Use the same demo ledger for an MCP client over stdio.
 "${demo[@]}" sympp.mcp --database "$tmp/demo.sqlite3"
 ```
 
+To exercise packaged startup instead, use a new, empty ledger. This Bash example works in the checkout after a release build or at the root of the extracted archive.
+
+```bash
+tmp="$(mktemp -d)"
+mkdir -p "$tmp/home" "$tmp/logs"
+env -i HOME="$tmp/home" PATH="" SYMPP_DATABASE="$tmp/test.sqlite3" \
+  SYMPP_RUNTIME_ARTIFACT=1 SYMPP_RUNTIME_ARTIFACT_ACKNOWLEDGED=1 \
+  SYMPP_LOGS_ROOT="$tmp/logs" SYMPP_BACKEND_PORT=0 SYMPP_OPEN_DASHBOARD=0 \
+  blood/bin/sympp start
+```
+
 Keep `start` and `upstream` away from live provider access. Both can launch background work.
 
 ## Shared tests
@@ -64,6 +75,7 @@ From the checkout, run the shared tests against the Blood binary.
 ```bash
 npm ci --ignore-scripts
 export SYMPP_BLOOD_BIN="$PWD/blood/bin/sympp" ACCEPTANCE_CHECKOUT_SHA="$(git rev-parse HEAD)"
+export E2E_OAUTH_CREDENTIALS='{}' E2E_TELEMETRY_DISABLED=1 DO_NOT_TRACK=1
 npm run test:e2e
 node scripts/acceptance/check-report.mjs
 ```

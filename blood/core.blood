@@ -17,6 +17,7 @@ pub struct Context {
     pub terminal: std.json.Value = .Null
     pub session: str = ""
     pub http: bool = false
+    pub packaged: bool = false
     pub launch: bool = false
     pub explicit_database: bool = false
     pub github_api: str = ""
