@@ -13,10 +13,9 @@ pub struct Demo {
 priv fn remove_ledger(database: str) needs { std.sys.Fs } fails { Raise } {
     for suffix in ["", "-shm", "-wal", "-journal"] {
         let path = "$database$suffix"
-        let kind = kind_at(path) ?? .Other
-        if kind_at(path).is_none() { continue }
-        // The filesystem would also remove an empty directory.
-        if kind == .Dir { fail refuse("Failed to seed sympp demo ledger: :eperm") }
+        let found = try std.sys.Fs.lstat(path)
+        // The filesystem would also remove an empty directory. A link to one goes alone.
+        if found is .Ok(st) && st.kind == .Dir { fail refuse("Failed to seed sympp demo ledger: :eperm") }
         let removed = try std.sys.Fs.remove(path)
         if removed is .Err(e) {
             // SQLite removes a sidecar itself when its last connection closes.

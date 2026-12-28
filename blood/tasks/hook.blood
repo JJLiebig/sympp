@@ -63,7 +63,10 @@ pub fn before_remove(args: Vec<str>) needs { std.sys.Process, std.sys.Stdio } fa
         let number = line.trim()
         if number.is_empty() { continue }
         let closed = command("gh", ["pr", "close", number.clone(), "--repo", repo.clone(), "--comment", comment.clone()])
-        let (status, output) = closed ?? (127, "")
+        let .Some((status, output)) = closed else {
+            std.sys.Stdio.eprintln("Failed to close PR #$number for branch $branch: exit enoent")
+            continue
+        }
         if status == 0 {
             info("Closed PR #$number for branch $branch")
         } else {

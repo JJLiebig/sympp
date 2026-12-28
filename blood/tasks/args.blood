@@ -137,10 +137,18 @@ priv fn is_integer(text: str) -> bool {
 }
 
 /// Quotes text the way diagnostics have always shown it, so control
-/// characters in a child's output cannot rewrite the terminal.
+/// characters in a child's output cannot rewrite the terminal. Stops after
+/// 4,096 characters and says so.
 pub fn quoted(text: str) -> str {
     let out = "\""
+    let left: u64 = 4096
+    let end = "\""
     for c in text.chars() {
+        if left == 0 {
+            end = "\" <> ..."
+            break
+        }
+        left -= 1
         if c == 34 { out.push("\\\"") }
         else if c == 92 { out.push("\\\\") }
         else if c == 10 { out.push("\\n") }
@@ -150,7 +158,7 @@ pub fn quoted(text: str) -> str {
         else if c < 32 || c == 127 { out.push("\\x${std.enc.hex_str_in([c.to_u8()], .Upper)}") }
         else { out.push(std.text.from_scalar(c)) }
     }
-    out.push("\"")
+    out.push(end)
     out.replace("#{", "\\#{")
 }
 
