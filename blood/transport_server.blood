@@ -76,6 +76,15 @@ pub fn release(move core: std.sync.Shared<Core>) needs { std.sys.Signals } {
     }
 }
 
+/// Whether the program was told to stop. Until `serve` takes the signals over, this call receives them.
+pub fn stopped(core: std.sync.Shared<Core>) -> bool needs { std.sys.Signals } {
+    std.sync.Shared.with(core) { c =>
+        let told = std.sync.Mutex.with(c.signals) { mut held => match held { .Some(w) => (std.sys.Signals.try_recv(w) ?? .None) is .Some(_), .None => false } }
+        if told { c.stop.notify_all() }
+        c.stop.is_set()
+    }
+}
+
 pub layer Live(core: std.sync.Shared<Core>): Hub {
     fn publish(topic: str, frame: str) -> u64 {
         std.sync.Shared.with(core) { c =>

@@ -17,6 +17,8 @@ priv struct Code { value: str, expires: u64 }
 
 priv struct Cells {
     codes: Vec<Code> = []
+    /// The ledger that every slot belongs to.
+    ledger: str = ""
     slots: Vec<Slot> = []
     version: u64 = 0
 }

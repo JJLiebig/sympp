@@ -29,6 +29,16 @@ priv fn tool_request(v: std.json.Value) -> bool {
     sympp.text(v, "jsonrpc") == "2.0" && sympp.text(v, "method") == "tools/call"
 }
 
+/// Whether `body` is a well-formed call of a known tool that reads the ledger. Only health for a caller
+/// outside Herdr does not.
+pub fn calls_ledger(body: str) -> bool {
+    let v = std.json.Value.parse(body) catch { std.json.Bad { .. } => return false }
+    let params = sympp.get(v, "params")
+    let name = sympp.text(params, "name")
+    tool_request(v) && valid_id(sympp.get(v, "id")) && !spec(name).is_null()
+        && (name != "sympp.health" || sympp.get(params, "_meta").get_view("herdr").is_some())
+}
+
 priv fn valid_id(id: std.json.Value) -> bool {
     id.is_null() || id.is_str() || id.is_number()
 }

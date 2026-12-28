@@ -121,9 +121,9 @@ priv fn run(s: Settings, port: Option<i64>) needs { sympp.Runtime, std.os.Libc, 
     fail fault(failure)
 }
 
-/// Whether the program was told to stop, by the server's word if it owns the signals.
+/// Whether the program was told to stop. With a server, the signals are the server's.
 priv fn stopped(server: Option<std.sync.Shared<sympp.transport.Core>>, signals: Option<std.sys.SignalWatcher>) -> bool needs { std.sys.Signals } {
-    if server is .Some(core) { return provide { sympp.transport.Live(core) } { sympp.transport.Hub.wait(0) } }
+    if server is .Some(core) { return sympp.transport.stopped(core) }
     match signals { .Some(w) => (std.sys.Signals.try_recv(w) ?? .None) is .Some(_), .None => false }
 }
 

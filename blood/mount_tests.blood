@@ -4,8 +4,12 @@ priv const INIT: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",
 priv const CALL: str = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"list_work_requests\",\"arguments\":{}}}"
 priv const DETAIL: str = "/api/v1/sympp/herdr/work-requests/wr_none"
 
+priv const HERDR_EVENTS: str = "/api/v1/sympp/herdr/events"
+priv const OPERATOR_EVENTS: str = "/api/v1/sympp/operator/events"
+
 priv fn sent(ctx: Context, method: str, path: str, session: str, body: str) -> sympp.transport.Reply needs { sympp.transport.App } {
     let headers: Vec<(str, str)> = [("content-type", "application/json")]
+    if path.contains("/operator/") { headers.push(("origin", "http://127.0.0.1:4000")) }
     if !session.is_empty() { headers.push(("mcp-session-id", session.clone())) }
     sympp.transport.App.handle(ctx, sympp.transport.Request {
         method: method.clone(), path: path.clone(), headers, body: body.clone(), peer: "127.0.0.1", host: "127.0.0.1", port: 4000,
@@ -44,8 +48,12 @@ test "only a request with the authority to do so creates or migrates the ledger,
             provide { sympp.transport.Live(core), sympp.web.NoOrchestrator } { provide { Mounted(web, ledger, [path.clone()], base) } {
                 let session = session_of(sent(base, "POST", "/mcp", "", INIT))
                 assert !session.is_empty()
-                assert sent(base, "GET", DETAIL, "", "").status == 503
+                for path in [DETAIL, HERDR_EVENTS, OPERATOR_EVENTS] {
+                    assert sent(base, "GET", path, "", "").status == 503
+                }
                 assert sent(base, "POST", "/mcp", "unknown", CALL).status == 404
+                assert sent(base, "POST", "/mcp", session, CALL.replace("\"jsonrpc\":\"2.0\",", "")).status == 200
+                assert sent(base, "POST", "/api/v1/sympp/herdr/work-requests", "", "{").status == 400
                 assert !std.sys.Fs.exists(tmp.join(".agents")?)?
 
                 // An older ledger, in the journal mode that opening it for writing would change.
@@ -57,11 +65,84 @@ test "only a request with the authority to do so creates or migrates the ledger,
                 old.close()
                 let before = std.sys.Fs.read(path)?
                 assert sent(base, "GET", DETAIL, "", "").status == 404
+                for path in [HERDR_EVENTS, OPERATOR_EVENTS] {
+                    let reply = sent(base, "GET", path, "", "")
+                    assert reply.status == 200 && reply.stream is .Some(_)
+                }
                 assert sent(base, "POST", "/mcp", "unknown", CALL).status == 404
                 assert std.sys.Fs.read(path)? == before && std.sys.Fs.list(dir)?.len() == 1
 
                 assert sent(base, "POST", "/mcp", session, CALL).status == 200
                 assert versions(path)? == all
+            } }
+        }
+    }
+}
+
+priv fn delivering(path: str) -> bool needs { sympp.db.Sqlite } fails { Error } {
+    let db = sympp.db.open_readonly(path)?
+    defer db.close()
+    text(db.one("SELECT undelivered_reason FROM sympp_asks", [])?, "undelivered_reason") == "delivering"
+}
+
+priv fn dashboard(ctx: Context) -> str needs { sympp.transport.App, sympp.transport.Hub } {
+    for _ in 0..500 {
+        let reply = sent(ctx, "GET", "/api/v1/sympp/herdr/dashboard", "", "")
+        if reply.status != 202 { return "${reply.status} ${reply.body.to_str() ?? ""}" }
+        let _ = sympp.transport.Hub.wait(10)
+    }
+    "still building"
+}
+
+test "a Herdr board never shows one ledger's requests as another's when the default place changes" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, sympp.db.Sqlite, sympp.domain.Pcre } {
+        let tmp = std.test.TempDir.new()?
+        defer tmp.close_quiet()
+        let env = std.sys.EnvMap.from([("HOME", tmp.path())])?
+        provide { std.sys.Env.Fixed(move env) } {
+            let core = sympp.transport.core()?
+            defer sympp.transport.release(move core)
+            let web = sympp.web.state(sympp.web.Options {})
+            defer sympp.web.release(move web)
+            let base = Context { db: sympp.db.open(":memory:")?, database: ":memory:", home: tmp.path(), http: true, mode: "http" }
+            defer base.db.close()
+            let places: Vec<str> = [tmp.join("first/ledger.sqlite3")?, tmp.join("second/ledger.sqlite3")?]
+            let api = "/api/v1/sympp/operator/work-requests"
+            for i in 0..places.len() {
+                let ledger = new_ledger()
+                defer release_ledger(move ledger)
+                let body = "{\"title\":\"Board $i\",\"repo\":\"example/repo\",\"base_branch\":\"main\",\"human_description\":\"Show it\"}"
+                provide { sympp.transport.Live(core), sympp.web.NoOrchestrator } { provide { Mounted(web, ledger, [places[i].clone()], base) } {
+                    assert sent(base, "POST", api, "", body).status == 201
+                } }
+            }
+            let ledger = new_ledger()
+            defer release_ledger(move ledger)
+            let away = tmp.join("away")?
+            let first = tmp.join("first")?
+            std.sys.Fs.rename(first, away)?
+            std.sys.Fs.write(first, [0])?
+            provide { sympp.transport.Live(core), sympp.web.NoOrchestrator } { provide { Mounted(web, ledger, places, base) } {
+                let (before, after) = scope {
+                    let job = fork { sympp.transport.App.job(base, "web:build") }
+                    let before = dashboard(base)
+                    std.sys.Fs.remove(first) ?? ()
+                    std.sys.Fs.rename(away, first) ?? ()
+                    let after = dashboard(base)
+                    sympp.transport.Hub.stop()
+                    std.tasks.Task.join_ok(move job)
+                    (before, after)
+                }
+                assert before.starts_with("200") && before.contains("Board 1") && !before.contains("Board 0")
+                // An answer still on its way when the place changed is settled where it was given.
+                for place in places {
+                    let db = sympp.db.open(place)?
+                    let _ = db.exec("INSERT INTO sympp_asks(id,work_request_id,question,state,undelivered_reason,inserted_at,updated_at) SELECT 'ask_1',id,'Which?','answered','delivering',inserted_at,updated_at FROM sympp_work_requests", [])?
+                    db.close()
+                }
+                sympp.transport.App.after(base, obj([("ledger", s(places[1])), ("work", obj([("kind", s("ask")), ("id", s("ask_1"))]))]))
+                assert !delivering(places[1])? && delivering(places[0])?
+                assert after.starts_with("200") && after.contains("Board 0") && !after.contains("Board 1")
             } }
         }
     }

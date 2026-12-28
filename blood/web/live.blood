@@ -83,7 +83,7 @@ priv fn limit(state: State, req: sympp.transport.Request) -> u64 needs { std.sys
     if mcp_path(req.path) { sympp.transport.mcp_body_limit() } else { 8_000_000 }
 }
 
-priv fn mcp_path(path: str) -> bool {
+pub fn mcp_path(path: str) -> bool {
     let parts = segments(path)
     parts == ["mcp"] || parts == ["mcp", "readiness"] || parts == ["mcp", "client-lease"]
 }
@@ -117,8 +117,7 @@ priv fn routed(state: State, ctx: sympp.Context, req: sympp.transport.Request, r
     if static_file(state.options.static_dir, req) is .Some(reply) { return reply }
     let .Ok(input) = try params(req) else { return plain_error(if req.body_state == 1 { 413 } else { 400 }) }
     let .Ok(parts) = try decode_path(req.path) else { return plain_error(400) }
-    let known = if parts.len() > 4 && (parts[3] == "operator" || parts[3] == "herdr") { sympp.operator.route_method(parts[3..].to_vec()) } else { "" }
-    let route = match_route(req.method, parts, sympp.text(input, "surface") == "archived", known)
+    let route = route_to(req.method, parts, input)
     let reply = dispatch(state, ctx, req, route, parts, input, remote)
     if !secured(route, parts) { return reply }
     for h in [("referrer-policy", "strict-origin-when-cross-origin"), ("content-security-policy", "base-uri 'self'; frame-ancestors 'self';"),
@@ -127,6 +126,18 @@ priv fn routed(state: State, ctx: sympp.Context, req: sympp.transport.Request, r
         for h in cors(state.factory, req) { reply.headers.push(h.clone()) }
     }
     reply
+}
+
+priv fn route_to(method: str, parts: Vec<str>, input: std.json.Value) -> Route {
+    let known = if parts.len() > 4 && (parts[3] == "operator" || parts[3] == "herdr") { sympp.operator.route_method(parts[3..].to_vec()) } else { "" }
+    match_route(method, parts, sympp.text(input, "surface") == "archived", known)
+}
+
+/// The route and decoded path that `routed` will take. `.Missing` for a malformed request, which it refuses.
+pub fn route_of(req: sympp.transport.Request) -> (Route, Vec<str>) {
+    let .Ok(input) = try params(req) else { return (.Missing, []) }
+    let .Ok(parts) = try decode_path(req.path) else { return (.Missing, []) }
+    (route_to(req.method, parts, input), parts)
 }
 
 /// The router's page and dashboard routes send browser security headers. Its fallbacks do not.

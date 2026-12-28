@@ -100,7 +100,7 @@ priv fn revisions(ctx: sympp.Context) -> Vec<str> needs { sympp.Runtime } fails 
     let out: Vec<str> = []
     for name in ["priority", "archived", "live", "native", "deferred", "detail"] {
         let .Some(value) = row.get_view(name) else { fail sympp.err("storage_failed") }
-        out.push("${value.encode()} ${ctx.database}")
+        out.push(value.encode())
     }
     out
 }
@@ -189,23 +189,33 @@ priv fn offer(slot: Slot, held: Vec<str>) -> Answer {
     slot.pending()
 }
 
+/// The views of one ledger only. A reader of another ledger starts them afresh.
+priv fn turn_to(mut cells: Cells, ledger: str) {
+    if cells.ledger == ledger { return }
+    cells.ledger = ledger.clone()
+    for i in 0..cells.slots.len() { cells.slots[i] = Slot {} }
+}
+
 /// Reads a view, waiting up to two seconds for a build before offering the last one.
 /// `held` lists the client's ETags.
 priv fn read_view(state: State, ctx: sympp.Context, index: u64, held: Vec<str>) -> Answer needs { sympp.Runtime, sympp.transport.Hub } {
+    std.sync.Mutex.with(state.cells) { mut c => turn_to(mut c, ctx.database) }
     let known = revisions(ctx) catch { e => {
         // Without revisions no build starts, so only a busy ledger is worth asking again.
-        let last = std.sync.Mutex.with(state.cells) { mut c => offer(c.slots[index], held) }
+        let last = std.sync.Mutex.with(state.cells) { mut c => if c.ledger == ctx.database { offer(c.slots[index], held) } else { Answer.Building } }
         return if last is .Building && e.code != "database_busy" { Answer.Failed { code: "storage_failed" } } else { last }
     } }
     let generation = known[index].clone()
     if view_current(state, ctx, index, generation) {
         return std.sync.Mutex.with(state.cells) { mut c =>
+            if c.ledger != ctx.database { return Answer.Building }
             match offer(c.slots[index], held) { .Stale { body, etag } => Answer.Fresh { body, etag }, other => other }
         }
     }
     let now = std.sys.Clock.now()
     // Claiming the build and reading the serial together means a quick build cannot be missed.
     let (started, before, refused): (bool, u64, Option<Answer>) = std.sync.Mutex.with(state.cells) { mut c =>
+        if c.ledger != ctx.database { return (false, 0, Option.Some(Answer.Building)) }
         let claimed = c.slots[index].start(generation, now)
         let failed = c.slots[index].entry is .None && !c.slots[index].error.is_empty()
         let wait = !failed && c.slots[index].joinable(generation, now)
@@ -215,6 +225,7 @@ priv fn read_view(state: State, ctx: sympp.Context, index: u64, held: Vec<str>) 
     match move refused { .Some(answer) => return answer, .None => () }
     loop {
         let done: Option<Answer> = std.sync.Mutex.with(state.cells) { mut c =>
+            if c.ledger != ctx.database { return Option.Some(Answer.Building) }
             let slot = c.slots[index]
             if slot.serial == before && slot.joinable(generation, std.sys.Clock.now()) { return Option.None }
             match offer(slot, held) {
@@ -231,16 +242,16 @@ priv fn read_view(state: State, ctx: sympp.Context, index: u64, held: Vec<str>) 
 priv fn view_current(state: State, ctx: sympp.Context, index: u64, generation: str) -> bool needs { sympp.Runtime } {
     let now = now_us()
     let inputs: Option<std.json.Value> = std.sync.Mutex.with(state.cells) { mut c =>
-        if !c.slots[index].fresh(generation, now) { return Option.None }
+        if c.ledger != ctx.database || !c.slots[index].fresh(generation, now) { return Option.None }
         match c.slots[index].entry { .Some(entry) => Option.Some(entry.inputs.clone()), .None => Option.None }
     }
     let .Some(values) = inputs else { return false }
     sympp.board.inputs_current(ctx, values) ?? false
 }
 
-priv fn request_build(state: State, index: u64, generation: str) needs { std.sys.Clock } {
+priv fn request_build(state: State, ledger: str, index: u64, generation: str) needs { std.sys.Clock } {
     let now = std.sys.Clock.now()
-    let started = std.sync.Mutex.with(state.cells) { mut c => c.slots[index].start(generation, now) }
+    let started = std.sync.Mutex.with(state.cells) { mut c => c.ledger == ledger && c.slots[index].start(generation, now) }
     if started { let _ = state.builds.send(index) }
 }
 
@@ -248,8 +259,13 @@ priv fn request_build(state: State, index: u64, generation: str) needs { std.sys
 priv fn builder(state: State, ctx: sympp.Context) needs { sympp.Runtime, sympp.transport.Hub } {
     while !sympp.transport.Hub.wait(0) {
         if state.builds.recv_timeout(500_000_000) is .Ok(index) {
-            // Another builder takes over when this one's ledger is no longer the current one.
-            if sympp.transport.Hub.wait(0) { let _ = state.builds.send(index); return }
+            // A builder of the ledger that the readers have moved to takes over.
+            let elsewhere = std.sync.Mutex.with(state.cells) { mut c => c.ledger != ctx.database }
+            if elsewhere {
+                let _ = state.builds.send(index)
+                let _ = sympp.transport.Hub.wait(10)
+                continue
+            }
             build(state, ctx, index)
             // A build frees far more than it keeps, and the allocator would hold on to it.
             let _ = std.mem.trim_heap()
@@ -261,13 +277,15 @@ priv fn builder(state: State, ctx: sympp.Context) needs { sympp.Runtime, sympp.t
 
 priv fn build(state: State, ctx: sympp.Context, index: u64) needs { sympp.Runtime, sympp.transport.Hub } {
     let surface = SURFACES[index]
-    let generation = std.sync.Mutex.with(state.cells) { mut c =>
-        match c.slots[index].build { .Some(b) => b.generation.clone(), .None => "" }
+    let claimed: Option<str> = std.sync.Mutex.with(state.cells) { mut c =>
+        if c.ledger != ctx.database { return Option.None }
+        match c.slots[index].build { .Some(b) => Option.Some(b.generation.clone()), .None => Option.None }
     }
+    let .Some(generation) = claimed else { return }
     let news = match try build_view(ctx, surface) {
         .Ok(built) => {
             let entry = entry_of(surface, generation, built)
-            let changed = std.sync.Mutex.with(state.cells) { mut c => c.slots[index].succeed(entry) }
+            let changed = std.sync.Mutex.with(state.cells) { mut c => c.ledger == ctx.database && c.slots[index].succeed(entry) }
             if changed { publish_invalidated() }
             changed
         },
@@ -275,7 +293,7 @@ priv fn build(state: State, ctx: sympp.Context, index: u64) needs { sympp.Runtim
             std.sys.Stdio.eprintln("board_refresh_failed surface=$surface")
             let code = if e.code == "database_busy" { "database_busy" } else { "storage_failed" }
             let now = std.sys.Clock.now()
-            std.sync.Mutex.with(state.cells) { mut c => c.slots[index].fail_build(code, now) }
+            std.sync.Mutex.with(state.cells) { mut c => c.ledger == ctx.database && c.slots[index].fail_build(code, now) }
         },
     }
     if news && (surface == "archived" || surface == "hydrated") { publish_board(state) }
@@ -325,7 +343,7 @@ priv fn watch(state: State, ctx: sympp.Context) needs { sympp.Runtime, sympp.tra
         if known.is_empty() { continue }
         if board {
             for index in [1u64, 2] {
-                if !view_current(state, ctx, index, known[index]) { request_build(state, index, known[index]) }
+                if !view_current(state, ctx, index, known[index]) { request_build(state, ctx.database, index, known[index]) }
             }
         }
         let config = sympp.board.config_revision(ctx)
