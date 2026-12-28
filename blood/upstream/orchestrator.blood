@@ -43,7 +43,7 @@ pub fn startup_cleanup() needs { sympp.Runtime, Daemon } {
         warn("Skipping startup terminal workspace cleanup; failed to fetch terminal issues: $text")
         return
     } }
-    for i in found { if !i.identifier.is_empty() { remove_workspaces(i.identifier, "") } }
+    for i in found { if !i.identifier.is_empty() && !Daemon.stopped(EVERY) { remove_workspaces(i.identifier, "") } }
 }
 
 /// Runs every timer that is due. Each accepted issue goes to `jobs` at once.

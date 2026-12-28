@@ -22,7 +22,7 @@ pub fn new_board() -> Board { Board { on: false, refresh: 1000, render: 16, samp
 priv fn paint(s: str, color: str) -> str { "$color$s\u{1b}[0m" }
 
 /// Shows `snap` when it changed since the last frame and that frame is old enough.
-pub fn draw(mut b: Board, snap: Snap) needs { sympp.Runtime, std.sys.Tty, Daemon } {
+pub fn draw(mut b: Board, snap: Snap, frames: std.sync.Channel<str>) needs { sympp.Runtime, std.sys.Tty, Daemon } {
     let s = settings() catch { Fault { .. } => return () }
     b.on = s.dashboard_enabled
     if !b.on { return () }
@@ -44,7 +44,10 @@ pub fn draw(mut b: Board, snap: Snap) needs { sympp.Runtime, std.sys.Tty, Daemon
     }
     b.waiting = b.shown_at > 0 && now < b.shown_at + b.render
     if b.waiting { return () }
-    show(frame)
+    if std.sync.Channel.try_send(frames, frame.clone()) is .Err(_) {
+        b.waiting = true
+        return ()
+    }
     b.shown = frame
     b.shown_at = now
 }
@@ -56,10 +59,17 @@ pub fn frame_ms(b: Board, idle: u64) -> u64 {
     if most < idle { most } else { idle }
 }
 
-priv fn show(frame: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("\u{1b}[H\u{1b}[2J$frame\n") ?? () }
+/// Writes frames until `frames` is closed. A terminal that stops reading holds up only this task.
+pub fn paint_frames(frames: std.sync.Channel<str>, tell: std.sync.Sink<News>) needs { std.sys.Stdio } {
+    loop {
+        let frame = std.sync.Channel.recv(frames) catch { std.sync.ChannelClosed {} => break }
+        std.sys.Stdio.write_out("\u{1b}[H\u{1b}[2J$frame\n") ?? ()
+    }
+    let _ = tell.send(.Painted)
+}
 
-pub fn show_offline() needs { std.sys.Stdio } {
-    show("${paint("╭─ SYMPHONY STATUS", BOLD)}\n${paint("│ app_status=offline", RED)}\n╰─")
+pub fn offline_frame() -> str {
+    "${paint("╭─ SYMPHONY STATUS", BOLD)}\n${paint("│ app_status=offline", RED)}\n╰─"
 }
 
 priv fn columns() -> u64 needs { std.sys.Tty, std.sys.Env } {

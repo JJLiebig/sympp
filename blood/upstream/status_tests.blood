@@ -3,12 +3,12 @@ namespace sympp.upstream
 test "credentials in Codex or hook output are not repeated" {
     let said = scrub("curl -H 'Authorization: lin_api_Abc-1_2' -H 'Authorization: Bearer abcdef0123456789'")
     assert(!said.contains("Abc-1_2") && !said.contains("abcdef0123456789") && said.starts_with("curl"))
-    assert(scrub_output("+ MCP_AUTH_TOKEN='opaque value' LEVEL=3\nDB_PASSWORD=xyz\ndone") == "+ MCP_AUTH_TOKEN=[REDACTED] LEVEL=3\nDB_PASSWORD=[REDACTED]\ndone")
+    assert(scrub("+ MCP_AUTH_TOKEN='opaque value' LEVEL=3\nDB_PASSWORD=xyz\ndone") == "+ MCP_AUTH_TOKEN=[REDACTED] LEVEL=3\nDB_PASSWORD=[REDACTED]\ndone")
 }
 
 test "terminal escapes and control bytes from Codex never reach the operator's terminal" {
     let said = humanize("other_message", js("cmd: \u{1b}[31mRED\u{1b}[0m\0 after\nline"))
     assert(said == "cmd: RED after line")
-    let output = jobj([("payload", jobj([("method", js("item/commandExecution/outputDelta")), ("params", jobj([("outputDelta", js("ok\u{1b}[2J\u{1b}[H gone"))]))]))])
-    assert(humanize("notification", output) == "command output streaming: ok gone")
+    let output = jobj([("payload", jobj([("method", js("item/commandExecution/outputDelta")), ("params", jobj([("outputDelta", js("MCP_AUTH_TOKEN=opaque ok\u{1b}[2J\u{1b}[H gone"))]))]))])
+    assert(humanize("notification", output) == "command output streaming: MCP_AUTH_TOKEN=[REDACTED] ok gone")
 }

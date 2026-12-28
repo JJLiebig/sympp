@@ -74,3 +74,10 @@ test "a remote workspace that links outside its root is refused" {
         assert(ran.output == "yes\nno\nno\n")
     }
 }
+
+test "a remote path under the home directory is found there" {
+    provide { std.sys.Host, Daemon.Live("none.md", "", Workflow { config: .Null, prompt: "" }, std.sys.EnvMap.empty()) } {
+        let ran = exec(["bash", "-c", "HOME=/h; ${remote_assign("root", "~/work")}\necho \"$$root\""], "/", 5000, NEVER) catch { Halt.Timeout | Halt.Stopped | Halt.Failed { .. } => Ran { status: 1, output: "" } }
+        assert(ran.output == "/h/work\n")
+    }
+}

@@ -151,9 +151,8 @@ pub fn merged(a: std.json.Value, b: std.json.Value) -> std.json.Value {
 
 pub fn put_field(v: std.json.Value, key: str, x: std.json.Value) -> std.json.Value { merged(v, jobj([(key.clone(), x.clone())])) }
 
-/// `s` without credentials, for logs, errors and the state API. Linear keys are sent bare, so they
-/// are found by their prefix.
-pub fn scrub(s: str) -> str {
+/// Linear keys are sent bare, so they are found by their prefix.
+priv fn scrub_known(s: str) -> str {
     let out = sympp.domain.redact_text(s)
     for prefix in ["lin_api_", "lin_oauth_"] {
         let from: u64 = 0
@@ -168,9 +167,10 @@ pub fn scrub(s: str) -> str {
     out
 }
 
-/// Command output without credentials, those assigned to a variable such as `API_TOKEN=…` included.
-pub fn scrub_output(s: str) -> str {
-    let raw = scrub(s)
+/// `s` without credentials, those assigned to a variable such as `API_TOKEN=…` included. For logs,
+/// errors and the state API.
+pub fn scrub(s: str) -> str {
+    let raw = scrub_known(s)
     let out = ""
     let at: u64 = 0
     loop {

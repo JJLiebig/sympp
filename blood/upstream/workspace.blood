@@ -282,18 +282,18 @@ pub fn run_hook(command: str, workspace: str, issue: IssueRef, hook: str, host: 
 
 priv fn check_hook(ran: Ran, workspace: str, issue: IssueRef, hook: str) needs { Daemon } fails { Fault } {
     if ran.status == 0 { return () }
-    let output = scrub_output(ran.output)
+    let output = scrub(ran.output)
     let shown = if output.len() <= 2048 { output.clone() } else { "${cut(output, 0, output.floor_char_boundary(2048))}... (truncated)" }
     warn("Workspace hook failed hook=$hook ${issue_log(issue)} workspace=$workspace status=${ran.status} output=${inspect_str(shown)}")
     fail fault("{:workspace_hook_failed, ${inspect_str(hook)}, ${ran.status}, ${inspect_str(output)}}")
 }
 
-priv fn remote_assign(name: str, path: str) -> str {
-    "$name=${shell_quote(path)}\ncase \"$$$name\" in\n  '~') $name=\"$$HOME\" ;;\n  '~/'*) $name=\"$$HOME/$${$name#~/}\" ;;\nesac"
+pub fn remote_assign(name: str, path: str) -> str {
+    "$name=${shell_quote(path)}\ncase \"$$$name\" in\n  '~') $name=\"$$HOME\" ;;\n  '~/'*) $name=\"$$HOME/$${$name#??}\" ;;\nesac"
 }
 
 /// Shell that fails unless `$workspace` really lies under `$root`.
-priv const REMOTE_INSIDE: str = "case \"$$(cd \"$$workspace\" && pwd -P)\" in\n  \"$$(cd \"$$root\" && pwd -P)\"/*) ;;\n  *) echo 'workspace is outside its root' >&2; exit 1 ;;\nesac"
+pub const REMOTE_INSIDE: str = "case \"$$(cd \"$$workspace\" && pwd -P)\" in\n  \"$$(cd \"$$root\" && pwd -P)\"/*) ;;\n  *) echo 'workspace is outside its root' >&2; exit 1 ;;\nesac"
 
 priv fn prepare_remote(workspace: str, issue: IssueRef, host: str, run: u64, s: Settings) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs, Daemon } fails { Fault } {
     if workspace.trim().is_empty() { fail fault("{:workspace_path_unreadable, ${inspect_str(workspace)}, :empty}") }
@@ -307,7 +307,7 @@ priv fn prepare_remote(workspace: str, issue: IssueRef, host: str, run: u64, s: 
         "printf '%s\\t%s\\t%s\\n' '__SYMPHONY_WORKSPACE__' \"$$created\" \"$$(pwd -P)\"",
     ], "\n")
     let ran = exec_remote(host, script, s.hook_timeout_ms, run) catch { h => fail halted(h, "remote_command", s.hook_timeout_ms) }
-    if ran.status != 0 { fail fault("{:workspace_prepare_failed, ${inspect_str(host)}, ${ran.status}, ${inspect_str(scrub_output(ran.output))}}") }
+    if ran.status != 0 { fail fault("{:workspace_prepare_failed, ${inspect_str(host)}, ${ran.status}, ${inspect_str(scrub(ran.output))}}") }
     for line in ran.output.split("\n") {
         let parts = line.splitn("\t", 3)
         if parts.len() != 3 || parts[0] != "__SYMPHONY_WORKSPACE__" || parts[2].is_empty() { continue }
@@ -316,7 +316,7 @@ priv fn prepare_remote(workspace: str, issue: IssueRef, host: str, run: u64, s: 
         if parts[1] == "1" { if s.after_create is .Some(command) { run_hook(command, path, issue, "after_create", host, run)? } }
         return path
     }
-    fail fault("{:workspace_prepare_failed, :invalid_output, ${inspect_str(scrub_output(ran.output))}}")
+    fail fault("{:workspace_prepare_failed, :invalid_output, ${inspect_str(scrub(ran.output))}}")
 }
 
 /// Runs the before_remove hook if there is one; its failure never keeps a workspace.
@@ -354,6 +354,7 @@ pub fn remove_workspaces(identifier: str, host: str) needs { std.sys.Process, st
         return ()
     }
     for h in hosts {
+        if Daemon.stopped(EVERY) { return () }
         let workspace = workspace_for(identifier, h, s) catch { Fault { .. } => continue }
         run_before_remove(workspace, h)
         let _ = exec_remote(h, "${remote_assign("workspace", workspace)}\nrm -rf \"$$workspace\"", s.hook_timeout_ms, 0) catch { Halt.Timeout | Halt.Stopped | Halt.Failed { .. } => continue }

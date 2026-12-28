@@ -10,13 +10,14 @@ pub enum Msg {
     Refresh { ticket: u64 }
 }
 
-/// What the main thread hears. `Ready` follows the startup cleanup, `Drained` the end of all workers.
+/// What the main thread hears. `Ready` follows the startup cleanup, `Drained` comes once when all workers have ended and once when the loop has.
 pub enum News {
     Ready
     View { snap: Snap }
     Listening { port: i64 }
     WebFailed { reason: str }
     Drained
+    Painted
 }
 
 priv const NO_OPERATOR: str = "This is a non-interactive session. Operator input is unavailable."
@@ -57,6 +58,11 @@ priv fn session_cwd(workspace: str, host: str, root: str) -> str needs { std.sys
     canonical_path(workspace)?
 }
 
+/// Hooks have run since the workspace was prepared, so where it leads is checked again in the shell that starts Codex.
+priv fn remote_launch(cwd: str, s: Settings) -> str {
+    "${remote_assign("root", s.root)}\n${remote_assign("workspace", cwd)}\n$REMOTE_INSIDE\ncd \"$$workspace\" && exec ${s.command}"
+}
+
 /// Starts Codex in `workspace` and opens a thread.
 pub fn start_session(workspace: str, host: str, run: u64) -> Session needs { sympp.Runtime, Daemon } fails { Fault } {
     let s = settings()?
@@ -68,7 +74,7 @@ pub fn start_session(workspace: str, host: str, run: u64) -> Session needs { sym
     } else {
         let ssh = match find_program("ssh") { .Some(p) => p, .None => fail fault(":ssh_not_found") }
         argv = [ssh]
-        for a in ssh_args(host, "cd ${shell_quote(cwd)} && exec ${s.command}") { argv.push(a.clone()) }
+        for a in ssh_args(host, remote_launch(cwd, s)) { argv.push(a.clone()) }
     }
     let cmd = std.sys.argv_command(argv)
     if host.is_empty() { cmd.cwd = cwd.clone() }

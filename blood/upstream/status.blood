@@ -154,7 +154,7 @@ priv fn shorten(s: str, max: u64) -> str {
 
 priv fn inline(s: str) -> str {
     let words = s.replace("\n", " ").replace("\t", " ").replace("\r", " ").split(" ").filter({ w => !w.is_empty() })
-    shorten(std.text.join(words, " "), 80)
+    shorten(scrub(std.text.join(words, " ")), 80)
 }
 
 /// Drops terminal escapes and control bytes.
