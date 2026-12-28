@@ -209,6 +209,24 @@ defmodule SymphonyElixir.WorkspaceAndConfigTest do
       + docker login --username ci --password sentinel registry.example.test
       + MODE=ci login --password 'first
       sentinel' registry.example.test
+      + migrate --db-pass sentinel
+      - name: SMTP_PASS
+        optional: false
+        value: sentinel
+      - {"value": "sentinel", "name": "SMTP_PASS"}
+      api_key: |
+        sentinel
+
+        sentinel
+      port: 5432
+      smtp_password: # rotated weekly
+          sentinel
+      "credentials": {
+        "user": "sentinel"
+      }
+      secret:
+      - sentinel
+      zone: east
       fatal: unable to access 'https://user:sentinel+A=@example.test/repo.git/'
       -----BEGIN PRIVATE KEY-----
       sentinel
@@ -237,9 +255,37 @@ defmodule SymphonyElixir.WorkspaceAndConfigTest do
       assert text =~ "17"
       assert text =~ "fetching dependencies"
       assert text =~ "DATABASE_DSN=[REDACTED]"
+      assert text =~ "port: 5432"
+      assert text =~ "zone: east"
       assert text =~ "@example.test/repo.git/"
       assert text =~ "error: lockfile is out of date (é)"
       assert text =~ "(truncated)"
+    end
+  end
+
+  test "failed SSH workspace preparation keeps diagnostics without repeating credentials" do
+    if not match?({:win32, _}, :os.type()) do
+      bin = unique_tmp_path("symphony-elixir-fake-ssh")
+      path = System.get_env("PATH")
+      File.mkdir_p!(bin)
+
+      on_exit(fn ->
+        System.put_env("PATH", path)
+        File.rm_rf(bin)
+      end)
+
+      System.put_env("PATH", bin <> ":" <> path)
+
+      # The second peer exits cleanly without the workspace line that preparation expects.
+      for status <- [17, 0] do
+        File.write!(Path.join(bin, "ssh"), "#!/bin/sh\nprintf 'disk full\\nsecret:\\n  sentinel\\n'\nexit #{status}\n")
+        File.chmod!(Path.join(bin, "ssh"), 0o755)
+
+        assert {:error, reason} = Workspace.create_for_issue("MT-SSH-PREPARE", "build.example.test")
+        assert elem(reason, 0) == :workspace_prepare_failed
+        assert inspect(reason) =~ "disk full"
+        refute inspect(reason) =~ "sentinel"
+      end
     end
   end
 
