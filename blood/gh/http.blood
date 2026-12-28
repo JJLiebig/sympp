@@ -22,10 +22,11 @@ priv fn redirect_url(base: str, location: str) -> str fails { sympp.Error } {
 
 // Repository renames redirect the old name to GitHub's canonical resource.
 // The general HTTP layer does not forward credentials through redirects.
-priv fn repository_get(base: str, path: str, token: str) -> sympp.process.Response needs { sympp.Runtime } fails { sympp.Error } {
+priv fn repository_get(base: str, path: str, token: str, deadline_ns: u64) -> sympp.process.Response needs { sympp.Runtime } fails { sympp.Error } {
     let url = "$base/$path"
     for _ in 0..=10 {
-        let response = sympp.process.request("GET", url, headers(token), "", 5000) catch {
+        let timeout = std.num.min(5000, remaining_ms(deadline_ns)?)
+        let response = sympp.process.request("GET", url, headers(token), "", timeout) catch {
             sympp.Error { .. } => fail sympp.err("request_failed"),
         }
         match response.status {
@@ -36,8 +37,8 @@ priv fn repository_get(base: str, path: str, token: str) -> sympp.process.Respon
     fail sympp.err("request_failed")
 }
 
-priv fn default_get(ctx: sympp.Context, path: str, token: str, partial: bool) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
-    let response = repository_get(api_base(ctx)?, path, token)?
+priv fn default_get(ctx: sympp.Context, path: str, token: str, partial: bool, deadline_ns: u64) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    let response = repository_get(api_base(ctx)?, path, token, deadline_ns)?
     if !partial {
         let result = sympp.parse(response.body)
         if response.status != 200 || !result.is_object() { fail sympp.err("request_failed") }
@@ -50,11 +51,22 @@ priv fn default_get(ctx: sympp.Context, path: str, token: str, partial: bool) ->
 }
 
 pub fn get_json(ctx: sympp.Context, path: str) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    get_json_until(ctx, path, 0)?
+}
+
+// One deployment observation can require several calls. The deadline follows
+// the entire observation through each CLI invocation and redirect hop.
+pub fn get_json_until(ctx: sympp.Context, path: str, deadline_ns: u64) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
     if ctx.offline { fail sympp.err("offline_sandbox") }
     if !path.starts_with("repos/") { fail sympp.err("request_failed") }
     let token = env_token()
-    if token != "" { return default_get(ctx, path, token, false)? }
-    decode(cli(["api", "--hostname", "github.com", "--method", "GET", path.clone()])?)?
+    let body = if token != "" {
+        default_get(ctx, path, token, false, deadline_ns)?
+    } else {
+        decode(cli_until(["api", "--hostname", "github.com", "--method", "GET", path.clone()], deadline_ns)?)?
+    }
+    let _ = remaining_ms(deadline_ns)?
+    body
 }
 
 pub fn fetch_with_fallback(ctx: sympp.Context, pr_ref: std.json.Value) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
@@ -65,7 +77,7 @@ pub fn fetch_with_fallback(ctx: sympp.Context, pr_ref: std.json.Value) -> std.js
             if ctx.offline || error.code == "invalid_pr_reference" || token == "" { fail error }
             let repo = text(pr_ref, "repository")
             let number = field(pr_ref, "number").encode()
-            default_get(ctx, "repos/$repo/pulls/$number", token, true)?
+            default_get(ctx, "repos/$repo/pulls/$number", token, true, 0)?
         },
     }
 }

@@ -15,7 +15,13 @@ priv fn cli_error(raw: str) -> str {
 }
 
 priv fn cli(args: Vec<str>) -> str needs { Api } fails { sympp.Error } {
-    let output = sympp.process.run("gh", args, "", [], "", 5000) catch {
+    cli_until(args, 0)?
+}
+
+priv fn cli_until(args: Vec<str>, deadline_ns: u64) -> str needs { Api } fails { sympp.Error } {
+    let timeout = std.num.min(5000, remaining_ms(deadline_ns)?)
+    let output = sympp.process.run("gh", args, "", [], "", timeout) catch {
+        sympp.Error { code, .. } if deadline_ns != 0 && code == "process_timeout" => fail sympp.err("request_failed"),
         sympp.Error { .. } => fail sympp.err("gh_unavailable"),
     }
     if output.status != 0 { fail sympp.err(cli_error("${output.stdout}\n${output.stderr}")) }
