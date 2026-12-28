@@ -156,7 +156,7 @@ priv fn record_margin(s: str, from: u64) -> Option<u64> {
         line -= 1
     }
     let column = gap_end(s, line, false)
-    let left = if column - line < 2 { 0 } else { column - line - 1 }
+    let left: u64 = 0
     while is_item(s, column) {
         left = if is_entry(s, column) { column - line + 1 } else { 0 }
         column = gap_end(s, column + 1, false)
@@ -169,8 +169,8 @@ priv fn is_next_entry(s: str, row: u64, margin: u64) -> bool {
     margin > 0 && gap_end(s, row, false) == row + margin - 1 && is_entry(s, row + margin - 1)
 }
 
-/// Whether "- key" starts at `at`. A line that a diff removes has more space behind its dash.
-priv fn is_entry(s: str, at: u64) -> bool { is_item(s, at) && at + 2 < s.len() && s.byte(at + 2) > 32 }
+/// Whether "- key" starts at `at`, with one space. A line that a diff removes has a tab or more spaces there.
+priv fn is_entry(s: str, at: u64) -> bool { at + 2 < s.len() && s.byte(at) == 45 && s.byte(at + 1) == 32 && s.byte(at + 2) > 32 }
 
 /// Whether the value at `from..end` surely is the one that the name before `label` stands for: on the same
 /// line, in no nested object or comment, and either a quoted field or gone with its line.
