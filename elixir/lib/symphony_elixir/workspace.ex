@@ -207,7 +207,7 @@ defmodule SymphonyElixir.Workspace do
   def check_containment(workspace, worker_host) when is_binary(worker_host) do
     case run_remote_command(worker_host, remote_enter_script(workspace), Config.settings!().hooks.timeout_ms) do
       {:ok, {_output, 0}} -> :ok
-      {:ok, {output, status}} -> {:error, {:workspace_check_failed, worker_host, status, output}}
+      {:ok, {output, status}} -> {:error, {:workspace_check_failed, worker_host, status, sanitize_hook_output(output)}}
       {:error, reason} -> {:error, reason}
     end
   end

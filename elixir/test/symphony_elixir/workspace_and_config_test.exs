@@ -421,8 +421,8 @@ defmodule SymphonyElixir.WorkspaceAndConfigTest do
     end
   end
 
-  test "failed SSH workspace preparation keeps diagnostics without repeating credentials" do
-    if not match?({:win32, _}, :os.type()) do
+  test "failed SSH workspace preparation and checks keep diagnostics without repeating credentials" do
+    if posix?() do
       bin = unique_tmp_path("symphony-elixir-fake-ssh")
       path = System.get_env("PATH")
       File.mkdir_p!(bin)
@@ -443,6 +443,14 @@ defmodule SymphonyElixir.WorkspaceAndConfigTest do
         assert elem(reason, 0) == :workspace_prepare_failed
         assert inspect(reason) =~ "disk full"
         refute inspect(reason) =~ "sentinel"
+
+        if status == 17 do
+          assert {:error, {:workspace_check_failed, "build.example.test", 17, output}} =
+                   Workspace.check_containment("/workspaces/MT-SSH-PREPARE", "build.example.test")
+
+          assert output =~ "disk full"
+          refute output =~ "sentinel"
+        end
       end
     end
   end
