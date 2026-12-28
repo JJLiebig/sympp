@@ -167,45 +167,33 @@ priv fn scrub_known(s: str) -> str {
     out
 }
 
-/// `s` without credentials, whichever way a dump names them: `API_TOKEN=…`, a JSON, Python or Elixir
-/// field, a YAML line or a header. What cannot be delimited safely is dropped too. For logs, errors and
-/// the state API.
+/// `s` without credentials, whichever way a dump names them: shell, JSON, YAML, header, flag, XML or
+/// inspected data. A value goes up to where it surely ends, else with its line or all that follows.
+/// For logs, errors and the state API.
 pub fn scrub(s: str) -> str {
     let raw = scrub_known(s)
     let out = ""
     let at: u64 = 0
     let i: u64 = 0
+    let last: u64 = 0
+    let last_end: u64 = 0
     while i < raw.len() {
-        let mark = raw.byte(i)
-        i += 1
-        if mark != 61 && mark != 58 && mark != 44 { continue }
-        let end = i - 1
-        while end > at && (is_quote(raw.byte(end - 1)) || raw.byte(end - 1) == 92 || is_gap(raw.byte(end - 1))) { end -= 1 }
-        let from = end
-        while from > at && (std.text.is_ascii_alnum(raw.byte(from - 1)) || raw.byte(from - 1) == 95 || raw.byte(from - 1) == 45) { from -= 1 }
-        // After an escaped line break, as in "\\npassword", the break's letter is not part of the name.
-        if from < end && from > at && raw.byte(from - 1) == 92 && is_break(raw.byte(from)) { from += 1 }
-        let name = cut(raw, from, end)
-        if name.is_empty() || !sympp.domain.sensitive_key(name) { continue }
-        let gap = cut(raw, end, i)
-        let field = gap.contains("\"") || gap.contains("'")
-        // A comma joins a name and its value only in pairs such as {"token", "x"}.
-        if mark == 44 && !field { continue }
-        // A parser's complaint is not a credential.
-        if mark == 58 && !field && std.text.ascii_lower_str(cut(raw, at, from)).ends_with("unexpected ") { continue }
-        let arrow = mark == 61 && i < raw.len() && raw.byte(i) == 62
-        let start = if arrow { i + 1 } else { i }
-        start = gap_end(raw, start, field)
-        if start == raw.len() { break }
-        if cut(raw, start, raw.len()).starts_with("[REDACTED]") { continue }
-        let spaced = gap.starts_with(" ") || gap.starts_with("\t")
-        let stop = if mark == 61 && !arrow && !spaced { word_end(raw, start) } else { field_end(raw, start, !field && !arrow) }
-        // {"name": "TOKEN", "value": "x"} pairs a name with a field.
-        if mark == 44 && stop < raw.len() && raw.byte(stop) == 58 {
-            let value = gap_end(raw, stop + 1, true)
-            stop = if value < raw.len() { field_end(raw, value, false) } else { value }
+        if !in_name(raw.byte(i)) {
+            i += 1
+            continue
         }
-        if stop == start { continue }
+        // After an escaped line break, as in "\\npassword", the break's letter is not part of the word.
+        let from = if i > 0 && raw.byte(i - 1) == 92 && is_break(raw.byte(i)) { i + 1 } else { i }
+        while i < raw.len() && in_name(raw.byte(i)) { i += 1 }
+        let two = if last_end > at && from - last_end < 3 && cut(raw, last_end, from).trim().is_empty() { last } else { from }
+        last = from
+        last_end = i
+        let .Some(found) = secret_after(raw, from, i, true) else { continue }
+        let (start, stop) = found
+        if !sympp.domain.sensitive_key(cut(raw, from, i)) && !sympp.domain.sensitive_key(cut(raw, two, i)) { continue }
+        if stop <= start || cut(raw, start, raw.len()).starts_with("[REDACTED]") { continue }
+        // A parser's complaint is not a credential.
+        if raw.byte(i) == 58 && std.text.ascii_lower_str(cut(raw, at, from)).ends_with("unexpected ") { continue }
         out.push(cut(raw, at, start))
         out.push("[REDACTED]")
         at = stop
@@ -215,11 +203,52 @@ pub fn scrub(s: str) -> str {
     out
 }
 
+priv fn in_name(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == 95 || b == 45 || b == 46 }
+
 priv fn is_quote(b: u8) -> bool { b == 34 || b == 39 }
 
 priv fn is_gap(b: u8) -> bool { b == 32 || b == 9 }
 
 priv fn is_break(b: u8) -> bool { b == 110 || b == 114 || b == 116 }
+
+/// Where the value of the name at `from..end` starts and stops, if it has one.
+priv fn secret_after(raw: str, from: u64, end: u64, name: bool) -> Option<(u64, u64)> {
+    let p = end
+    let quoted = false
+    while p < raw.len() && (is_quote(raw.byte(p)) || is_gap(raw.byte(p)) || raw.byte(p) == 92) {
+        if is_quote(raw.byte(p)) { quoted = true }
+        p += 1
+    }
+    if p == raw.len() { return .None }
+    let mark = raw.byte(p)
+    // --token 'x'
+    if raw.byte(from) == 45 && is_gap(raw.byte(end)) && mark != 61 && mark != 58 {
+        let start = gap_end(raw, end, false)
+        return .Some((start, word_end(raw, start)))
+    }
+    let next: u8 = if p + 1 < raw.len() { raw.byte(p + 1) } else { 0 }
+    if mark == 61 && next == 62 { return value_from(raw, from, gap_end(raw, p + 2, true)) }
+    if mark == 61 && p == end {
+        let start = gap_end(raw, p + 1, false)
+        return .Some((start, word_end(raw, start)))
+    }
+    if mark == 61 { return value_from(raw, from, gap_end(raw, p + 1, false)) }
+    if mark == 58 { return value_from(raw, from, gap_end(raw, if next == 61 { p + 2 } else { p + 1 }, quoted)) }
+    if mark == 62 && p == end && from > 0 && raw.byte(from - 1) == 60 {
+        let stop = p + 1
+        while stop < raw.len() && raw.byte(stop) != 60 { stop += 1 }
+        return .Some((p + 1, stop))
+    }
+    if !name { return .None }
+    // {"name": "TOKEN", "value": "x"} and its like, before pairs such as {"token", "x"}.
+    let v = end
+    while v < raw.len() && v < end + 40 && (!in_name(raw.byte(v)) || (raw.byte(v - 1) == 92 && is_break(raw.byte(v)))) { v += 1 }
+    if v + 5 < raw.len() && std.text.ascii_lower_str(cut(raw, v, v + 5)) == "value" && !in_name(raw.byte(v + 5)) { return secret_after(raw, v, v + 5, false) }
+    if mark == 44 && quoted { return value_from(raw, from, gap_end(raw, p + 1, true)) }
+    .None
+}
+
+priv fn value_from(raw: str, from: u64, start: u64) -> Option<(u64, u64)> { .Some((start, value_end(raw, from, start))) }
 
 /// Where the space at `at` ends. `lines` takes line breaks along, also escaped ones.
 priv fn gap_end(raw: str, at: u64, lines: bool) -> u64 {
@@ -238,16 +267,21 @@ priv fn gap_end(raw: str, at: u64, lines: bool) -> u64 {
 }
 
 /// The end of the quoted text at `start`, or `start` if none begins there. A quote inside it carries
-/// more backslashes than the quotes around it.
+/// more backslashes than the quotes around it, or is doubled.
 priv fn quoted_end(raw: str, start: u64) -> u64 {
     let open = start
     while open < raw.len() && raw.byte(open) == 92 { open += 1 }
     if open == raw.len() || !is_quote(raw.byte(open)) { return start }
     let depth = open - start
     let run: u64 = 0
-    for i in open + 1..raw.len() {
-        if raw.byte(i) == raw.byte(open) && (run < depth || run % (2 * (depth + 1)) == depth) { return i + 1 }
+    let i = open + 1
+    while i < raw.len() {
+        if raw.byte(i) == raw.byte(open) && (run < depth || run % (2 * (depth + 1)) == depth) {
+            if depth > 0 || i == open + 1 || i + 1 == raw.len() || raw.byte(i + 1) != raw.byte(open) { return i + 1 }
+            i += 1
+        }
         run = if raw.byte(i) == 92 { run + 1 } else { 0 }
+        i += 1
     }
     raw.len()
 }
@@ -262,18 +296,41 @@ priv fn word_end(raw: str, start: u64) -> u64 {
     i
 }
 
-/// The end of a field's value. An unquoted `line` value fills its line. A list, an object or a YAML
-/// block can hold anything, so nothing after its start is kept.
-priv fn field_end(raw: str, start: u64, line: bool) -> u64 {
+/// The end of a field's value. Quoted text and plain scalars have one. Other text fills its line and the
+/// deeper ones below. A list, an object or a YAML block can hold anything, so nothing after it is kept.
+priv fn value_end(raw: str, from: u64, start: u64) -> u64 {
+    if start >= raw.len() { return start }
     let after = quoted_end(raw, start)
     if after > start { return after }
-    let first = raw.byte(start)
-    if line && (first == 124 || first == 62) { return raw.len() }
-    if line && first == 10 { return if start + 1 < raw.len() && (is_gap(raw.byte(start + 1)) || raw.byte(start + 1) == 45) { raw.len() } else { start } }
-    for i in start..raw.len() {
-        let b = raw.byte(i)
-        if b == 91 || b == 123 || b == 40 || b == 60 { return raw.len() }
-        if b == 10 || (!line && (b <= 32 || b == 44 || b == 125)) { return i }
+    let i = start
+    while i < raw.len() && in_name(raw.byte(i)) { i += 1 }
+    let closed = i == raw.len() || raw.byte(i) == 10 || raw.byte(i) == 44 || raw.byte(i) == 125 || raw.byte(i) == 93 || raw.byte(i) == 41
+    if closed && is_scalar(cut(raw, start, i)) { return i }
+    if raw.byte(start) == 124 || raw.byte(start) == 62 { return raw.len() }
+    while i < raw.len() && raw.byte(i) > 32 {
+        if raw.byte(i) == 91 || raw.byte(i) == 123 || raw.byte(i) == 40 || raw.byte(i) == 60 { return raw.len() }
+        i += 1
     }
-    raw.len()
+    let line = from
+    while line > 0 && raw.byte(line - 1) != 10 { line -= 1 }
+    let depth = gap_end(raw, line, false) - line
+    let empty = start == i
+    loop {
+        while i < raw.len() && raw.byte(i) != 10 { i += 1 }
+        if i == raw.len() { return i }
+        let below = gap_end(raw, i + 1, false)
+        let item = empty && below < raw.len() && raw.byte(below) == 45
+        if below - i - 1 <= depth && !(item && below - i - 1 == depth) { return if empty { start } else { i } }
+        empty = false
+        i = below
+    }
+}
+
+priv fn is_scalar(s: str) -> bool {
+    match std.text.ascii_lower_str(s) {
+        "true" | "false" | "null" | "nil" | "none" => return true,
+        _ => ()
+    }
+    for i in 0..s.len() { if !(48 <= s.byte(i) && s.byte(i) <= 57) && s.byte(i) != 45 && s.byte(i) != 46 { return false } }
+    !s.is_empty()
 }
