@@ -47,7 +47,7 @@ defmodule SymphonyElixir.PathSafety do
       {:ok, %File.Stat{type: :symlink}} ->
         resolve_symlink(root, resolved_segments, candidate_path, rest, links_left)
 
-      {:ok, %File.Stat{type: :regular}} when rest != [] ->
+      {:ok, %File.Stat{type: type}} when type != :directory and rest != [] ->
         {:error, :enotdir}
 
       {:ok, _stat} ->
