@@ -176,17 +176,24 @@ priv fn Db.collect(db: Db, stmt: u64, params: Vec<std.json.Value>, limit: u64) -
         db.check(bind(stmt, (i + 1).to_i32(), params[i])?)?
     }
     let rows: Vec<std.json.Value> = []
+    let names: Vec<str> = []
     loop {
         let rc = Sqlite.step(stmt)
         if rc == 101 { break }
         if rc != 100 { db.check(rc)? }
         if limit != 0 {
-            let row = std.json.object()
-            for j in 0..Sqlite.columns(stmt).to_u64() {
-                let i = j.to_i32()
-                row.push(c_text(Sqlite.name(stmt, i))?, column(stmt, i)?)
+            // The first step can reprepare the statement. Read its final column
+            // names once for the whole result, including queries with aliases.
+            if names.is_empty() {
+                for j in 0..Sqlite.columns(stmt).to_u64() {
+                    names.push(c_text(Sqlite.name(stmt, j.to_i32()))?)
+                }
             }
-            rows.push(row.finish())
+            let values: Vec<std.json.Value> = Vec.with_capacity(names.len())
+            for j in 0..names.len() {
+                values.push(column(stmt, j.to_i32())?)
+            }
+            rows.push(.Object { keys: names.items.clone(), values: values.items })
             if rows.len() == limit { break }
         }
     }
