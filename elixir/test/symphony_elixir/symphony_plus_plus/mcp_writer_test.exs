@@ -22,7 +22,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCPWriterTest do
     {:ok, request: request}
   end
 
-  test "a waiting edit leaves the spare connection available for reads and preserves the concurrent change", %{request: request} do
+  test "waiting edits and reports leave a connection for reads and preserve the concurrent change", %{request: request} do
     claim(request)
     unowned = create_work_request!(Repo, %{title: "First edit"})
     MCPHarness.observe_lock_requests()
@@ -31,6 +31,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCPWriterTest do
              Repository.write(Repo, fn ->
                Repo.update!(Ecto.Changeset.change(request, title: "Committed"))
                edits = for target <- [request, unowned], do: Task.async(fn -> edit_description(target.id) end)
+               edits = [Task.async(fn -> call("set_report", request.id, %{"brief" => "Published"}) end) | edits]
                Enum.each(edits, &MCPHarness.assert_lock_requested/1)
 
                read = Task.async(fn -> call("read_work_request", request.id, %{"view" => "request"}) end)
@@ -40,11 +41,17 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCPWriterTest do
 
     for edit <- edits, do: assert(%{"result" => %{"isError" => false}} = Task.await(edit))
     assert %{human_description: "Updated"} = Repo.reload!(unowned)
-    assert %{title: "Committed", human_description: "Updated"} = Repo.reload!(request)
+    assert %{title: "Committed", human_description: "Updated", report: %{"brief" => %{"text" => "Published"}}} = Repo.reload!(request)
   end
 
-  test "a writer outside the queue returns a retryable busy error with no edit", %{request: request} do
+  test "a writer outside the queue returns a retryable busy error without applying the requested change", %{request: request} do
     claim(request)
+    {:ok, package} = Requests.add_work_package(Repo, request.id, %{title: "Publish", goal: "Publish"})
+    other = create_work_request!(Repo, %{title: "Dependency"})
+    target = %{"kind" => "work_request", "id" => other.id}
+    id = request.id
+    ask = %{"work_request_id" => id, "question" => "Which target?"}
+    assert %{"result" => %{"structuredContent" => %{"ask" => %{"id" => ask_id}}}} = chief("ask", ask)
     parent = self()
 
     writer =
@@ -59,10 +66,27 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCPWriterTest do
       end)
 
     assert_receive :locked, 5_000
-    assert %{"error" => %{"code" => -32_000, "data" => %{"code" => "database_busy", "next_action" => "retry"}}} = edit_description(request.id)
+    assert_busy(edit_description(id))
+    assert_busy(call("set_report", id, %{"brief" => "Updated"}))
+    assert_busy(call("set_blocker", %{"work_package_id" => package.id, "active" => true, "summary" => "Wait", "blocked_step" => "deliver", "target" => target}))
+    assert_busy(chief("ask", Map.put(ask, "question", "Another?")))
+    assert_busy(chief("resolve_ask", %{"ask_id" => ask_id, "to" => "withdrawn"}))
+    assert_busy(chief("release_work_request", %{"work_request_id" => id}))
     send(writer.pid, :release)
     Task.await(writer)
     assert Repo.reload!(request).human_description == request.human_description
+    assert Repo.reload!(request).report == request.report
+    assert {:ok, _, :held} = Ownership.acquire(Repo, id, test_terminal("owner"))
+    assert %{"result" => %{"isError" => false}} = call("set_report", id, %{"brief" => "Retried"})
+  end
+
+  defp assert_busy(response) do
+    assert %{"error" => %{"code" => -32_000, "data" => %{"code" => "database_busy", "next_action" => "retry"}}} = response
+  end
+
+  defp chief(name, args) do
+    params = %{"name" => name, "arguments" => args}
+    MCPHarness.request(%{"jsonrpc" => "2.0", "id" => 1, "method" => "tools/call", "params" => params}, repo: Repo, terminal: "chief", labels: %{"sympp.role" => "chief"})
   end
 
   test "recording a revision with a live worker does not call Herdr inside a transaction", %{request: request} do

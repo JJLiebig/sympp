@@ -24,10 +24,11 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.Repository do
     HTTPStateStore.with_ledger_writer(repo, fun)
   rescue
     error in Exqlite.Error ->
-      if String.downcase(error.message) in ["database is locked", "database table is locked", "database is busy"],
-        do: {:error, :database_busy},
-        else: reraise(error, __STACKTRACE__)
+      if busy?(error), do: {:error, :database_busy}, else: reraise(error, __STACKTRACE__)
   end
+
+  @spec busy?(Exqlite.Error.t()) :: boolean()
+  def busy?(%Exqlite.Error{message: message}), do: String.downcase(message) in ["database is locked", "database table is locked", "database is busy"]
 
   @spec ensure_migrated(module()) :: :ok | {:error, error()}
   def ensure_migrated(repo) when is_atom(repo) do
