@@ -12,6 +12,8 @@ priv struct Active {
 
 priv struct Ledger {
     active: std.sync.Mutex<Active>
+    /// Places whose directory looked possible to make, but was not.
+    barred: std.sync.Mutex<Vec<str>>
     /// Set once a ledger can be read, and when the server stops.
     opened: std.sync.WaitFlag
 }
@@ -54,13 +56,14 @@ pub fn host(bind: (str, u64), workers: u64, core: std.sync.Shared<sympp.transpor
 }
 
 priv fn new_ledger() -> std.sync.Shared<Ledger> {
-    std.sync.Shared.new(Ledger { active: std.sync.Mutex.new(Active { path: "", owned: false }), opened: std.sync.WaitFlag.new() })
+    std.sync.Shared.new(Ledger { active: std.sync.Mutex.new(Active { path: "", owned: false }), barred: std.sync.Mutex.new<Vec<str>>([]), opened: std.sync.WaitFlag.new() })
 }
 
 priv fn release_ledger(move ledger: std.sync.Shared<Ledger>) {
     std.sync.Shared.release_with(move ledger) { move l =>
-        let Ledger { active: a, .. } = move l
+        let Ledger { active: a, barred: b, .. } = move l
         let _ = std.sync.Mutex.into_inner(move a)
+        let _ = std.sync.Mutex.into_inner(move b)
     }
 }
 
@@ -69,11 +72,19 @@ layer Mounted(web: std.sync.Shared<sympp.web.State>, ledger: std.sync.Shared<Led
         provide { sympp.web.Live(web) } { sympp.transport.App.body_limit(req) }
     }
     fn handle(ctx: Context, req: sympp.transport.Request) -> sympp.transport.Reply {
-        // Chosen once, so the ledger a session is checked against is the one the request then uses.
-        let path = usable(places)
         let mcp = sympp.web.mcp_path(req.path)
         let (route, parts): (sympp.web.Route, Vec<str>) = if mcp { (sympp.web.Route.Missing, []) } else { sympp.web.route_of(req) }
+        // Chosen once, so the ledger a session is checked against is the one the request then uses.
+        let path = usable(ledger, places)
         let use = if mcp { mcp_use(ledger, path, req) } else { route_use(route, parts, req) }
+        for _ in places {
+            if use != .Create || path.is_empty() || (try sympp.tasks.prepared(path)).is_ok() { break }
+            // Its directory cannot be made after all, as over a quota. The next place may do, but not for an
+            // MCP session of this one.
+            std.sync.Shared.with(ledger) { l => std.sync.Mutex.with(l.barred) { mut b => if !b.contains(path) { b.push(path.clone()) } } }
+            path = usable(ledger, places)
+            if mcp { use = mcp_use(ledger, path, req) }
+        }
         let closed = ctx.clone()
         // MCP sessions are kept by the ledger's path, so they stay valid once it opens.
         if mcp { closed.database = if path.is_empty() { places[0].clone() } else { path.clone() } }
@@ -151,10 +162,16 @@ priv fn in_use(ledger: std.sync.Shared<Ledger>) -> Active {
     std.sync.Shared.with(ledger) { l => std.sync.Mutex.with(l.active) { mut now => now.clone() } }
 }
 
-/// The first place where the ledger is or could be made, or "". Makes nothing.
-priv fn usable(places: Vec<str>) -> str needs { std.sys.Fs, std.os.Libc } {
-    for path in places { if sympp.tasks.can_prepare(path) { return path.clone() } }
-    ""
+/// Where the ledger is or could be made, or "". Makes nothing. The ledger in use stays until the directory of a
+/// better place exists, because only making that would show whether it can be made.
+priv fn usable(ledger: std.sync.Shared<Ledger>, places: Vec<str>) -> str needs { std.sys.Fs, std.os.Libc } {
+    let now = in_use(ledger).path
+    let barred = std.sync.Shared.with(ledger) { l => std.sync.Mutex.with(l.barred) { mut b => b.clone() } }
+    let there = places.filter({ path => sympp.tasks.kind_at(std.path.parent(path) ?? "/") is .Some(.Dir) })
+    if !there.is_empty() && there[0] == now { return now }
+    let possible = places.filter({ path => sympp.tasks.can_prepare(path) })
+    for path in possible { if there.contains(path) || !barred.contains(path) { return path.clone() } }
+    if possible.is_empty() { "" } else { possible[0].clone() }
 }
 
 /// What a request may do with the ledger.

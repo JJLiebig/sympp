@@ -148,3 +148,39 @@ test "a Herdr board never shows one ledger's requests as another's when the defa
         }
     }
 }
+
+test "a place whose directory cannot be made after all gives way to the next one" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, sympp.db.Sqlite, sympp.domain.Pcre } {
+        let tmp = std.test.TempDir.new()?
+        defer tmp.close_quiet()
+        let env = std.sys.EnvMap.from([("HOME", tmp.path())])?
+        provide { std.sys.Env.Fixed(move env) } {
+            let core = sympp.transport.core()?
+            defer sympp.transport.release(move core)
+            let web = sympp.web.state(sympp.web.Options {})
+            defer sympp.web.release(move web)
+            let sessions = sympp.mcp.start()?
+            defer sessions.close()
+            let base = Context { db: sympp.db.open(":memory:")?, database: ":memory:", home: tmp.path(), http: true, mode: "http" }
+            defer base.db.close()
+            let ledger = new_ledger()
+            defer release_ledger(move ledger)
+            // A removed directory that is still open looks writable and refuses new entries, as one over quota does.
+            let gone = tmp.join("gone")?
+            std.sys.Fs.make_dir_all(gone)?
+            let handle = std.os.DirFd.open_dir(gone)?
+            defer std.os.DirFd.close_quiet(move handle)
+            std.sys.Fs.remove_tree(gone)?
+            let places: Vec<str> = ["/proc/self/fd/${handle.borrow_dir().raw_fd()}/new/ledger.sqlite3", tmp.join("next/ledger.sqlite3")?]
+            assert sympp.tasks.can_prepare(places[0])
+            provide { sympp.transport.Live(core), sympp.web.NoOrchestrator } { provide { Mounted(web, ledger, places, base) } {
+                let first = session_of(sent(base, "POST", "/mcp", "", INIT))
+                assert sent(base, "POST", "/mcp", first, CALL).status == 404
+                assert !std.sys.Fs.exists(tmp.join("next")?)?
+                let second = session_of(sent(base, "POST", "/mcp", "", INIT))
+                assert sent(base, "POST", "/mcp", second, CALL).status == 200
+                assert std.sys.Fs.exists(places[1])?
+            } }
+        }
+    }
+}
