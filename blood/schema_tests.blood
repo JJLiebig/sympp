@@ -73,10 +73,36 @@ test "an exiting migrator leaves a replacement owner's lock intact" {
         let path = dir.join("ledger.migration.lock")?
         let fd = acquire(path,"first")?
         defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.set_times_fd(fd,.Omit,.At(std.time.Timestamp { ns: 0 }))?
+        assert !reclaim(path)
+        let stale = std.sys.Fs.stat_fd(fd)?
         std.sys.Fs.remove(path)?
         let other = acquire(path,"second")?
         defer std.sys.Fs.close_quiet(move other)
+        assert !remove_stale(path,stale)
         release(path,"first")
         assert std.sys.Fs.read_text(path)? == "second\n"
+    }
+}
+
+test "filename aliases coordinate with both configured and SQLite migration locks" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sympp.db.Sqlite } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("ledger")?
+        let link = dir.join("alias")?
+        let db = sympp.db.open(path)?
+        defer db.close()
+        std.sys.Fs.symlink(path,link)?
+        for name in [link.clone(),path.clone()] {
+            let lock = "$name.migration.lock"
+            std.sys.write_text(lock,"stale")?
+            std.sys.Fs.set_times(lock,.Omit,.At(std.time.Timestamp {ns: 0}))?
+        }
+        let peer = sympp.db.open(link)?
+        defer peer.close()
+        migrate_at(peer,link)?
+        assert !std.sys.Fs.exists("$path.migration.lock")?
+        assert !std.sys.Fs.exists("$link.migration.lock")?
     }
 }
