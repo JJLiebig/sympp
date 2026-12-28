@@ -148,6 +148,16 @@ host: ftp
   zone: east
 - name: MODE
   value: ci
+- name: IMAP_PASS # set by CI
+  # name: IMAP_USER
+  source:
+    name: vault
+    value: opaque
+  value: opaque
+- metric: latency
+  value: 42
+{"name":
+  "LDAP_PASS", "source": {"name": "vault", "value": "opaque"}, "value": "opaque", "code": "E17"}
 GET https://store.example.test/box?part=1&sig=opaque
 > Authorization: token opaque
 "credentials": {
@@ -190,7 +200,7 @@ test "failed hook output shows no credentials in the log or the error, also wher
             said.push(std.sys.Fs.read_text("$dir/log.1")?)
             for text in said {
                 assert(!text.contains("opaque") && !text.contains("0paq1") && !text.contains("b3BhcXVl"))
-                for kept in ["before_run", "17", "fetching dependencies", "DATABASE_DSN=[REDACTED]", "port: 5432", "host: ftp", "north", "connection refused", "status: failed", "state: absent", "zone: east", "value: ci", "@example.test/repo.git/", "error: lockfile is out of date (é)", "(truncated)"] { assert(text.contains(kept)) }
+                for kept in ["before_run", "17", "fetching dependencies", "DATABASE_DSN=[REDACTED]", "port: 5432", "host: ftp", "north", "connection refused", "status: failed", "state: absent", "zone: east", "value: ci", "value: 42", "E17", "@example.test/repo.git/", "error: lockfile is out of date (é)", "(truncated)"] { assert(text.contains(kept)) }
             }
             let prepared = try { prepare_workspace(who, "build.test", NEVER)? } catch { Fault { text } => text }
             assert(prepared.contains("workspace_prepare_failed") && !prepared.contains("opaque"))
