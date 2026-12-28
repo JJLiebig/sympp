@@ -58,7 +58,7 @@ priv fn run(argv: Vec<str>) -> u8 needs { Runtime, std.os.Libc, std.sys.Tty, sym
         "start" => {
             if !args.is_empty() { fail sympp.tasks.refuse(USAGE) }
             let port = packaged_port()?
-            let database = std.sys.Env.var_non_empty("SYMPP_DATABASE")
+            let database = packaged_database()
             let service: Option<sympp.tasks.Service> = if sympp.tasks.offline() { .None } else { sympp.tasks.service()? }
             launch(Launch { database, port, service, packaged: true })?
         },

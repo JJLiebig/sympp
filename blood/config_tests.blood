@@ -70,3 +70,14 @@ test "a local SQLite authority resolves to the filesystem path before directory 
         assert std.sys.Fs.exists("${tmp.path()}/missing dir/ledger.db")?
     }
 }
+
+test "packaged configuration trims the ledger path, while stdio keeps literal filenames" {
+    provide { std.sys.SystemStdio, std.sys.Env.Test } {
+        std.sys.Env.Test.set("SYMPP_DATABASE", "  ledger name.db \n")
+        assert packaged_database() == .Some("ledger name.db")
+        std.sys.Env.Test.set("SYMPP_DATABASE", " \n")
+        assert packaged_database().is_none()
+        let .Some(explicit) = stdio_options(["--database", "ledger name.db "])? else { assert false; return }
+        assert explicit.text("database") == .Some("ledger name.db ")
+    }
+}

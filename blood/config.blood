@@ -26,6 +26,12 @@ priv fn stdio_options(args: Vec<str>) -> Option<sympp.tasks.Options> needs { std
     .Some(opts)
 }
 
+// The packaged environment trims configuration values. CLI paths are literal.
+priv fn packaged_database() -> Option<str> needs { std.sys.Env } {
+    let database = env("SYMPP_DATABASE").trim()
+    if database.is_empty() { .None } else { .Some(database.clone()) }
+}
+
 priv fn packaged_port() -> u64 needs { std.sys.Env, std.sys.Fs } fails { sympp.tasks.Raise } {
     if !enabled("SYMPP_RUNTIME_ARTIFACT") {
         fail sympp.tasks.refuse("SYMPP_RUNTIME_ARTIFACT is required for packaged runtime startup")
