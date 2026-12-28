@@ -110,10 +110,38 @@ priv fn work_phase(g: Graph) -> str {
 
 pub fn summary(ctx: sympp.Context, id: str) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
     let row = request(ctx,id)?
+    if !sympp.get(row,"operator_completed_at").is_null() { return summarize(row,Graph { rows: [], successors: Map.new() }) }
+    summarize(row,graph(ctx,id)?)
+}
+
+pub fn derive(row: std.json.Value, packages: Vec<std.json.Value>, deliveries: std.json.Value, successors: std.json.Value) -> std.json.Value {
+    let g = Graph { rows: [], successors: Map.new() }
+    for pkg in packages {
+        let id = sympp.text(pkg,"id")
+        let d = sympp.get(deliveries,id)
+        let ended = sympp.get(d,"recorded_at")
+        if ended.is_null() { ended = sympp.get(pkg,"updated_at") }
+        g.rows.push(sympp.obj([("id",sympp.s(id)),("status",sympp.get(pkg,"status")),("ended_at",ended),
+            ("outcome",sympp.get(d,"outcome")),("legacy_status",sympp.get(d,"legacy_status")),
+            ("successor_work_package_id",sympp.get(d,"successor_work_package_id"))]))
+        let ids = Vec.new<str>()
+        if sympp.text(d,"outcome") == "superseded" && !sympp.text(d,"successor_work_package_id").is_empty() {
+            ids.push(sympp.text(d,"successor_work_package_id"))
+        }
+        for next in sympp.items(sympp.get(successors,id)) {
+            if next is .Str(value) {
+                if !ids.contains(value) { ids.push(value.clone()) }
+            }
+        }
+        if !ids.is_empty() { g.successors.insert(id,ids) }
+    }
+    summarize(row,g)
+}
+
+priv fn summarize(row: std.json.Value, g: Graph) -> std.json.Value {
     let completed = sympp.get(row,"operator_completed_at")
     let name = "done"
     if completed is .Null {
-        let g = graph(ctx,id)?
         name = work_phase(g)
         if name == "done" {
             let latest = ""
