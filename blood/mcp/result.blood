@@ -1,0 +1,145 @@
+namespace sympp.mcp
+
+priv fn take(v: std.json.Value, names: Vec<str>) -> std.json.Value {
+    let out = sympp.obj([])
+    for key in names {
+        let item = sympp.get(v, key)
+        if !item.is_null() { sympp.put(mut out, key, move item) }
+    }
+    out
+}
+
+priv fn omit(v: std.json.Value, names: Vec<str>) -> std.json.Value {
+    let out = sympp.obj([])
+    for key in fields(v) {
+        if !names.contains(key) { sympp.put(mut out, key, sympp.get(v, key)) }
+    }
+    out
+}
+
+priv fn compact(v: std.json.Value) -> std.json.Value {
+    if v.is_array() {
+        let values: Vec<std.json.Value> = []
+        for item in sympp.items(v) { values.push(compact(item)) }
+        return sympp.arr(move values)
+    }
+    if !v.is_object() { return v.clone() }
+    let out = sympp.obj([])
+    for key in fields(v) {
+        if key == "product_tree" { continue }
+        let value = sympp.get(v, key)
+        let keep: Vec<str> = match key {
+            "work_request" => ["id", "status", "updated_at"]
+            "work_package" => [
+                "id", "work_request_id", "kind", "status", "repo", "base_branch",
+                "phase_id", "parent_id", "title", "branch_pattern", "worktree_path",
+                "dispatched_at", "inserted_at", "updated_at"
+            ]
+            "progress_event" => ["id", "status", "summary", "idempotency_key"]
+            "audit_event" => ["id", "status", "summary", "idempotency_key"]
+            "decision_log_entry" => [
+                "id", "sequence", "source_type", "source_id", "decision", "created_by", "flagged", "review_state"
+            ]
+            "work_package_delivery" => [
+                "id", "work_request_id", "work_package_id", "outcome", "recorded_by", "pr_url", "successor_work_package_id"
+            ]
+            "delivery_board" => ["counts"]
+            _ => []
+        }
+        let field = if keep.is_empty() { compact(value) } else if value.is_object() { take(value, keep) } else { value.clone() }
+        sympp.put(mut out, key, move field)
+    }
+    out
+}
+
+priv fn next_action(v: std.json.Value) -> std.json.Value {
+    let status = sympp.get(v, "status")
+    if status.is_object() {
+        for key in ["current_status", "work_package_status"] {
+            let s = sympp.get(status, key)
+            if !s.is_null() && s != .Str("") { return s }
+        }
+        return sympp.s("inspect_status")
+    }
+    let outcome = sympp.get(sympp.get(v, "work_package_delivery"), "outcome")
+    if outcome.is_str() { return outcome }
+    for key in ["work_package", "work_request"] {
+        let s = sympp.get(sympp.get(v, key), "status")
+        if s.is_str() { return s }
+    }
+    sympp.s("done")
+}
+
+priv fn short_value(v: std.json.Value) -> std.json.Value {
+    if v.is_array() { return sympp.s("${v.len()} items in structuredContent") }
+    if v.is_object() {
+        let selected = take(v, [
+            "action", "id", "outcome", "reachable", "status", "summary", "title",
+            "uri", "work_package_id", "work_request_id"
+        ])
+        if selected.len() > 0 { return selected }
+    } else if (v.as_str() ?? "").len() <= 160 { return v.clone() }
+    sympp.s("available in structuredContent")
+}
+
+priv fn short_result(v: std.json.Value) -> std.json.Value {
+    let priority: Vec<str> = ["action", "next_action", "status", "uri"]
+    let remaining: Vec<str> = []
+    for key in fields(v) {
+        if !priority.contains(key) && key != "product_tree" && key != "text" { remaining.push(key.clone()) }
+    }
+    if remaining.len() == 1 {
+        let item = sympp.get(v, remaining[0])
+        if item.is_object() {
+            let out = take(item, ["status", "summary"])
+            sympp.put(mut out, "result", sympp.s(remaining[0]))
+            if v.get_view("next_action").is_some() { sympp.put(mut out, "next_action", sympp.get(v, "next_action")) }
+            return out
+        }
+    }
+    let out = sympp.obj([])
+    for key in priority {
+        if v.get_view(key).is_some() { sympp.put(mut out, key, short_value(sympp.get(v, key))) }
+    }
+    for key in remaining {
+        if out.len() == 4 { break }
+        sympp.put(mut out, key, short_value(sympp.get(v, key)))
+    }
+    out
+}
+
+priv fn success(ctx: sympp.Context, name: str, raw: std.json.Value) -> std.json.Value {
+    let receipts: Vec<str> = [
+        "list_work_requests", "read_work_request", "edit_plan", "record_decision",
+        "dispatch_work_package", "approve_review", "set_report", "complete_work_request", "release_work_request"
+    ]
+    let full = receipts.contains(name)
+    let payload = if full { omit(raw, ["_meta"]) } else { compact(raw) }
+    if !full && payload.get_view("next_action").is_none() {
+        let action = next_action(payload)
+        sympp.put(mut payload, "next_action", move action)
+    }
+    let text = if name == "read_work_request" {
+        toon(sympp.reads.board_text(payload))
+    } else if !full && ctx.http {
+        encode(short_result(payload))
+    } else {
+        encode(payload)
+    }
+    if (name == "create_work_request" || (owner_gated(name) && name != "move_work_request")) &&
+        sympp.ownership.role(ctx.terminal) == "chief" {
+        let note = "Orchestrators own WorkRequests. This write ran without taking ownership."
+        sympp.put(mut payload, "note", sympp.s(note))
+        text.push("\n")
+        text.push(encode(sympp.obj([("note", sympp.s(note))])))
+    }
+    let block = sympp.obj([("type", sympp.s("text")), ("text", sympp.s(text))])
+    let result = sympp.obj([
+        ("content", sympp.arr([move block])), ("structuredContent", move payload), ("isError", .Bool(false))
+    ])
+    let meta = sympp.get(raw, "_meta")
+    if ctx.launch && (name == "read_work_request" || name == "dispatch_work_package") && meta.is_object() {
+        sympp.put(mut result, "_meta", move meta)
+    }
+    result
+}
