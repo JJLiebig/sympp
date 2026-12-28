@@ -1,0 +1,150 @@
+namespace sympp.cards
+
+pub fn open_card(ctx: sympp.Context, key: str) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    ctx.db.one("SELECT * FROM sympp_cards WHERE terminal_key=? AND state IN ('working','review_ci')", [sympp.s(key)])?
+}
+
+pub fn for_terminal(ctx: sympp.Context, key: str) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    let card = ctx.db.one("SELECT id,state,branch FROM sympp_cards WHERE terminal_key=?", [sympp.s(key)])?
+    if card.is_null() { return .Null }
+    let asks: Vec<std.json.Value> = []
+    for ask in sympp.asks.recent_by_card(ctx, sympp.text(card, "id"))? {
+        asks.push(sympp.asks.public_ask(ask)?)
+    }
+    sympp.put(mut card, "asks", sympp.arr(asks))
+    card
+}
+
+// Board IDs follow the branch even when a terminal switches checkouts.
+priv fn board_id(card: std.json.Value) -> str {
+    let repo = std.text.lower(sympp.text(card, "repository"))
+    let branch = sympp.text(card, "branch")
+    if repo == "" || branch == "" { return sympp.text(card, "id") }
+    let encoded = sympp.domain.base64url(sympp.arr([.Str(repo), .Str(branch)]).encode())
+    "branch_$encoded"
+}
+
+priv fn rank(card: std.json.Value) -> u64 {
+    match sympp.text(card, "state") {
+        "review_ci" => 0,
+        "working" => 1,
+        "dismissed" => 3,
+        _ => 2,
+    }
+}
+
+priv fn same_head(pr: std.json.Value, other: std.json.Value) -> bool {
+    let number = sympp.get(pr, "number")
+    let sha = sympp.get(pr, "head_sha")
+    number.as_i64().is_some() && number == sympp.get(other, "number") &&
+        sha.is_str() && sha == sympp.get(other, "head_sha") &&
+        sympp.get(pr, "repository").is_str() && sympp.get(other, "repository").is_str() &&
+        std.text.lower(sympp.text(pr, "repository")) == std.text.lower(sympp.text(other, "repository"))
+}
+
+priv fn public_card(ctx: sympp.Context, id: str, members: Vec<std.json.Value>, workers: Map<str, std.json.Value>, open: std.json.Value) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    // Members arrive newest first. Prefer active work and PR evidence.
+    let card = members[0].clone()
+    let worker: std.json.Value = .Null
+    let asks: Vec<std.json.Value> = []
+    for member in members {
+        if rank(member) < rank(card) { card = member.clone() }
+        let mid = sympp.text(member, "id")
+        if workers.get_view(mid) is .Some(row) {
+            if worker.is_null() || newest(row, worker, "started_at") is .Less { worker = row.to_owned() }
+        }
+        for ask in sympp.items(sympp.get(open, mid)) { asks.push(ask.clone()) }
+    }
+    asks.sort_by { a, b => newest(a, b, "inserted_at") }
+    for ask in mut asks {
+        ask = sympp.asks.public_ask(ask)?
+        sympp.put(mut ask, "card_id", sympp.s(id))
+    }
+
+    let out = sympp.obj([("id", sympp.s(id)), ("asks", sympp.arr(asks))])
+    for key in ["state", "title", "repository", "base_branch", "branch"] {
+        let value = sympp.get(card, key)
+        if !value.is_null() { sympp.put(mut out, key, value) }
+    }
+    for key in ["inserted_at", "updated_at", "ended_at"] {
+        let value = sympp.text(card, key)
+        let field = if key == "inserted_at" { "since" } else { key.clone() }
+        if value != "" { sympp.put(mut out, field, .Str(sympp.board.iso(value))) }
+    }
+    if !worker.is_null() { sympp.put(mut out, "worked_on", sympp.ownership.public_owner(ctx, worker)?) }
+    let pr = sympp.parse(sympp.text(card, "pr"))
+    if pr.is_object() {
+        sympp.put(mut out, "pr", pick(pr, ["repository", "number", "url", "state", "draft", "head_sha", "ci", "github_review"]))
+    }
+    // A helper may have the latest PR observation but no review cycle.
+    let source = card.clone()
+    for member in members {
+        if sympp.text(member, "state") == sympp.text(card, "state") && sympp.get(member, "review_id").is_str() &&
+            same_head(pr, sympp.parse(sympp.text(member, "pr"))) {
+            source = member.clone()
+            break
+        }
+    }
+    let stale: Vec<std.json.Value> = []
+    for value in sympp.items(sympp.parse(sympp.text(card, "stale"))) {
+        if value != sympp.s("review") { stale.push(value.clone()) }
+    }
+    let unavailable = sympp.items(sympp.parse(sympp.text(source, "stale"))).contains(sympp.s("review"))
+    if unavailable { stale.push(.Str("review")) }
+    sympp.put(mut out, "stale", sympp.arr(stale))
+    let cycle = sympp.get(source, "review_id")
+    if cycle.is_str() {
+        let review = sympp.parse(sympp.text(source, "review"))
+        let status = sympp.get(review, "status")
+        let state = if review.is_null() {
+            if unavailable { "unknown" } else { "pending" }
+        } else if status == sympp.s("not_started") { "pending" }
+        else { sympp.observer.review_state(review, sympp.text(pr, "head_sha")) }
+        let summary = sympp.obj([("id", cycle), ("state", sympp.s(state))])
+        if !status.is_null() { sympp.put(mut summary, "status", status) }
+        sympp.put(mut out, "review", summary)
+    }
+    out
+}
+
+priv fn newest(a: std.json.Value, b: std.json.Value, field: str) -> Ordering {
+    let time = std.text.cmp(sympp.text(b, field), sympp.text(a, field))
+    if time is .Equal { std.text.cmp(sympp.text(b, "id"), sympp.text(a, "id")) } else { time }
+}
+
+priv fn board_order(a: std.json.Value, b: std.json.Value) -> Ordering {
+    let open = active(sympp.text(a, "state"))
+    if open != active(sympp.text(b, "state")) { return if open { .Less } else { .Greater } }
+    let time = std.text.cmp(sympp.text(b, "updated_at"), sympp.text(a, "updated_at"))
+    if time is .Equal { std.text.cmp(sympp.text(a, "id"), sympp.text(b, "id")) } else { time }
+}
+
+priv fn cutoff(now: str, days: u64) -> str {
+    sympp.datetime(sympp.timestamp(now) - days.to_i64() * 86400000000)
+}
+
+pub fn list(ctx: sympp.Context, days: u64) -> Vec<std.json.Value> needs { sympp.Runtime } fails { sympp.Error } {
+    let cards = ctx.db.rows("SELECT * FROM sympp_cards WHERE state IN ('working','review_ci') OR ended_at>? ORDER BY updated_at DESC,id",
+        [sympp.s(cutoff(sympp.now(), days))])?
+    if cards.is_empty() { return [] }
+    let groups: Map<str, Vec<std.json.Value>> = Map.new()
+    let ids: Vec<str> = []
+    for card in cards {
+        let id = board_id(card)
+        let group = groups.remove(id) ?? []
+        group.push(card.clone())
+        groups.insert(id, group)
+        ids.push(sympp.text(card, "id"))
+    }
+    let open = sympp.asks.open_by_card(ctx, ids)?
+    let workers: Map<str, std.json.Value> = Map.new()
+    for row in ctx.db.rows("SELECT * FROM sympp_worked_on WHERE subject_kind='card' AND state='live'", [])? {
+        if sympp.ownership.liveness(ctx, row)? == "live" { workers.insert(sympp.text(row, "subject_id"), row.clone()) }
+    }
+    let out: Vec<std.json.Value> = []
+    for id in groups.keys_view() {
+        if groups.get_view(id) is .Some(group) { out.push(public_card(ctx, id, group, workers, open)?) }
+    }
+    out.sort_by(board_order)
+    out
+}
