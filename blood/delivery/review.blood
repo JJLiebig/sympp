@@ -1,0 +1,134 @@
+namespace sympp.delivery
+
+
+priv fn pick(row: std.json.Value, keys: Vec<str>) -> std.json.Value {
+    let result = sympp.obj([])
+    for key in keys {
+        if row.get_view(key).is_some() { sympp.put(mut result, key, sympp.get(row,key)) }
+    }
+    result
+}
+
+priv fn receipt(decision: str, review: str, head: str, reason: std.json.Value) -> std.json.Value {
+    let item = sympp.obj([("decision",sympp.s(decision)),("review",sympp.s(review)),("head",sympp.s(head))])
+    if decision == "EXCEPTION" && reason.is_str() {
+        let digest = std.crypto.sha256(reason.as_str() ?? "")
+        sympp.put(mut item, "reason_hash", sympp.s(std.enc.hex_str_in(digest,.Upper)))
+    }
+    item
+}
+
+// Never carry a provider's reason into the ledger. Legacy CONTINUE decisions
+// identify the original dispatch review and did not report a historical head.
+priv fn normalize(item: std.json.Value, chain: Vec<str>) -> std.json.Value {
+    let decision = sympp.text(item,"decision")
+    if item.len() == 2 && decision == "CONTINUE" && sympp.text(item,"reason") == "budget_exhausted" && !chain.is_empty() {
+        return sympp.obj([("decision",sympp.s(decision)),("review",sympp.s(chain[chain.len()-1]))])
+    }
+    let review = sympp.text(item,"review")
+    let head = sympp.text(item,"head")
+    if !chain.contains(review) || head.len() != 40 || !std.enc.is_lower_hex(head) { return .Null }
+    receipt(decision,review,head,sympp.get(item,"reason"))
+}
+
+priv fn consistent(data: std.json.Value, decisions: Vec<std.json.Value>) -> bool {
+    let used = sympp.get(data,"continue_used")
+    let exception = sympp.get(data,"exception_used")
+    if decisions.is_empty() && used.is_null() && exception.is_null() { return true }
+    if used != .Bool(!decisions.is_empty()) || exception != .Bool(decisions.len()==2) { return false }
+    if !decisions.is_empty() && sympp.text(decisions[0],"decision") != "CONTINUE" { return false }
+    decisions.len() < 2 || sympp.text(decisions[1],"decision") == "EXCEPTION"
+}
+
+pub fn convergence(data: std.json.Value, chain: Vec<str>) -> std.json.Value {
+    if !data.is_object() { return .Null }
+    let result = pick(data,["accepted_findings_heads","recommendations","paused_head"])
+    let raw = data.get("decisions") ?? sympp.arr([])
+    let decisions = Vec.new<std.json.Value>()
+    let normalized = sympp.s("invalid")
+    if raw.is_array() && raw.len() <= 2 {
+        for item in sympp.items(raw) { decisions.push(normalize(item,chain)) }
+        if consistent(data,decisions) { normalized = sympp.arr(decisions) }
+    }
+    sympp.put(mut result,"decisions",move normalized)
+    result
+}
+
+pub fn evidence(ctx: sympp.Context, pid: str) -> Vec<std.json.Value> needs { sympp.Runtime } fails { sympp.Error } {
+    let result = Vec.new<std.json.Value>()
+    for row in ctx.db.rows("SELECT payload FROM sympp_progress_events WHERE work_package_id=? AND status='review_approved' ORDER BY sequence",[sympp.s(pid)])? {
+        result.push(sympp.parse(sympp.text(row,"payload")))
+    }
+    result
+}
+
+priv fn approvals(ctx: sympp.Context, pid: str) -> Vec<std.json.Value> needs { sympp.Runtime } fails { sympp.Error } {
+    let result = Vec.new<std.json.Value>()
+    for event in evidence(ctx,pid)? {
+        result.push(pick(sympp.get(event,"receipt"),["decision","review","head","reason_hash"]))
+    }
+    result
+}
+
+priv fn verified(review: std.json.Value, approved: Vec<std.json.Value>) -> std.json.Value {
+    let raw = sympp.get(sympp.get(review,"convergence"),"decisions")
+    let used = sympp.items(raw)
+    let done = sympp.get(review,"done") == .Bool(true)
+    if (raw.is_array() || raw.is_null()) && used.len() <= approved.len() && (!done || used.len() == approved.len()) && approved.slice(0,used.len()) == used {
+        return review.clone()
+    }
+    let confirm = approved.is_empty() && used.len()==1 && sympp.text(used[0],"decision") == "CONTINUE"
+    let result = review.clone()
+    sympp.put(mut result,"status",sympp.s("unauthorized_review_decision"))
+    sympp.put(mut result,"done",.Bool(false))
+    sympp.put(mut result,"next_action",sympp.s(if confirm { "approve_review" } else { "split_or_redesign" }))
+    result
+}
+
+pub fn verify(ctx: sympp.Context, pid: str, review: std.json.Value) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    if !review.is_object() { return review.clone() }
+    verified(review,approvals(ctx,pid)?)
+}
+
+pub fn review_route(route: str, worker: std.json.Value, core: std.json.Value) -> str {
+    let id = sympp.text(core,"core_id")
+    let key = sympp.text(worker,"terminal_key")
+    if !id.is_empty() && key.starts_with("$id/") && key.len() > id.len()+1 { return "" }
+    route.clone()
+}
+
+priv fn read_review(ctx: sympp.Context, pkg: std.json.Value) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    let mode = sympp.text(pkg,"review_mode")
+    let id = sympp.text(pkg,"review_id")
+    if (mode != "fast" && mode != "deep" && mode != "normal") || id.is_empty() { return .Str("none") }
+    if ctx.offline { return .Str("unknown") }
+    let worker = sympp.ownership.worker(ctx,sympp.text(pkg,"id"))?
+    let route = review_route(sympp.text(pkg,"launch_machine"),worker,sympp.ownership.current()?)
+    sympp.observer.read_review(id,route)?
+}
+
+priv fn replacing(pkg: std.json.Value, mode: str, machine: str) -> bool {
+    sympp.text(pkg,"review_mode") != mode || sympp.text(pkg,"launch_machine") != machine
+}
+
+priv fn conflict(pkg: std.json.Value) -> sympp.Error {
+    sympp.detail("review_in_progress",pick(pkg,["review_mode","launch_machine"]))
+}
+
+pub fn replay(ctx: sympp.Context, pkg: std.json.Value, mode: str, machine: str) needs { sympp.Runtime } fails { sympp.Error } {
+    if sympp.text(pkg,"status") == "ended" || sympp.get(pkg,"review_id").is_null() || !replacing(pkg,mode,machine) { return }
+    let review = read_review(ctx,pkg)?
+    if review == .Str("not_started") { return }
+    if review.is_object() && sympp.text(review,"status") != "convergence_pause" {
+        let state = sympp.get(review,"convergence")
+        if state.is_null() || (sympp.get(state,"accepted_findings_heads")==sympp.n(0) && sympp.get(state,"decisions")==sympp.arr([])) { return }
+    }
+    fail conflict(pkg)
+}
+
+pub fn require_current(ctx: sympp.Context, pkg: std.json.Value, checked: std.json.Value, mode: str, machine: str) needs { sympp.Runtime } fails { sympp.Error } {
+    if replacing(pkg,mode,machine) {
+        let fields: Vec<str> = ["review_id","launch_machine"]
+        if pick(pkg,fields) != pick(checked,fields) || !evidence(ctx,sympp.text(pkg,"id"))?.is_empty() { fail conflict(pkg) }
+    }
+}

@@ -1,0 +1,85 @@
+namespace sympp.delivery
+
+priv fn audit(ctx: sympp.Context, pid: str, summary: str, status: str, key: str, payload: std.json.Value, watcher: bool) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    let attrs = sympp.obj([("summary",sympp.s(summary)),("status",sympp.s(status)),("idempotency_key",sympp.s(key)),("payload",payload.clone())])
+    if watcher {
+        sympp.put(mut attrs,"actor_id",.Str("observer"))
+        sympp.put(mut attrs,"actor_type",.Str("system"))
+        sympp.put(mut attrs,"idempotency_scope",.Str("system:observer"))
+    }
+    sympp.planning.append_event(ctx,pid,attrs)?
+}
+
+priv fn authorize(ctx: sympp.Context, pkg: std.json.Value, choice: str) needs { sympp.Runtime } fails { sympp.Error } {
+    let role = sympp.ownership.role(ctx.terminal)
+    if choice == "EXCEPTION" {
+        if role != "chief" { fail sympp.err("chief_only") }
+        return
+    }
+    if choice == "CONTINUE" && role == "orchestrator" {
+        let result = try sympp.ownership.require_owner(ctx,sympp.text(pkg,"work_request_id"))
+        if result.is_ok() { return }
+    }
+    fail sympp.err("review_owner_required")
+}
+
+priv fn approval(review: std.json.Value, choice: str, reason: str) -> (std.json.Value,std.json.Value) fails { sympp.Error } {
+    let state = sympp.get(review,"convergence")
+    let expected = sympp.get(state,"decisions")
+    let used = sympp.items(expected)
+    let continued = used.len() == 1 && sympp.text(used[0],"decision") == "CONTINUE"
+    if choice == "CONTINUE" && continued { return (sympp.s("consumed"),used[0].clone()) }
+    let head = sympp.text(state,"paused_head")
+    let next = (choice == "CONTINUE" && used.is_empty()) || (choice == "EXCEPTION" && continued)
+    if !next || !expected.is_array() || head.is_empty() || sympp.text(review,"status") != "convergence_pause" ||
+        sympp.get(state,"recommendations") != sympp.arr([sympp.s(choice)]) {
+        fail sympp.err("review_changed")
+    }
+    if choice=="EXCEPTION" && sympp.domain.redact_text(reason) != reason { fail sympp.err("sensitive_reason") }
+    (move expected,receipt(choice,sympp.text(review,"evidence_id"),head,sympp.s(reason)))
+}
+
+priv fn persist_approval(ctx: sympp.Context, pkg: std.json.Value, expected: std.json.Value, item: std.json.Value, evidence_data: std.json.Value) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    let pid = sympp.text(pkg,"id")
+    let choice = sympp.text(item,"decision")
+    let consumed = expected == .Str("consumed")
+    ctx.db.script("BEGIN IMMEDIATE")?
+    errdefer { sympp.rollback(ctx.db) }
+    if !in_flight(pkg) || package_row(ctx,pid)? != pkg { fail sympp.err("review_changed") }
+    authorize(ctx,pkg,choice)?
+    let approved = approvals(ctx,pid)?
+    let used = sympp.items(expected)
+    let result = pick(item,["review","head","decision"])
+    if choice == "EXCEPTION" { sympp.put(mut result,"reason",sympp.get(evidence_data,"reason")) }
+    if approved == used {
+        let summary = if consumed { "Confirmed consumed review CONTINUE" } else { "Approved review $choice" }
+        let payload = evidence_data.clone()
+        sympp.put(mut payload,"receipt",item.clone())
+        sympp.put(mut payload,"already_consumed",.Bool(consumed))
+        let event = audit(ctx,pid,summary,"review_approved","review_approved:$choice",payload,false)?
+        if consumed {
+            sympp.put(mut result,"already_consumed",.Bool(true))
+            sympp.put(mut result,"reason",sympp.get(evidence_data,"reason"))
+            sympp.put(mut result,"actor_id",sympp.get(event,"actor_id"))
+            sympp.put(mut result,"next_action",.Str("sync_pr"))
+        }
+    } else {
+        used.push(item.clone())
+        if consumed || approved != used { fail sympp.err("review_changed") }
+    }
+    ctx.db.script("COMMIT")?
+    result
+}
+
+priv fn approve(ctx: sympp.Context, args: std.json.Value) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    let pkg = ctx.db.one("SELECT * FROM sympp_work_packages WHERE id=?",[sympp.get(args,"work_package_id")])?
+    if pkg.is_null() { fail sympp.err("review_changed") }
+    let choice = sympp.text(args,"decision")
+    authorize(ctx,pkg,choice)?
+    let reason = sympp.text(args,"reason").trim()
+    let (expected,item) = approval(read_review(ctx,pkg)?,choice,reason)?
+    let data = pick(args,["approved_outcome","consequence"])
+    sympp.put(mut data,"reason",sympp.s(reason))
+    let result = persist_approval(ctx,pkg,expected,item,sympp.domain.redact_output(data))?
+    sympp.dispatch.refresh_assignment(ctx,pkg,result)?
+}
