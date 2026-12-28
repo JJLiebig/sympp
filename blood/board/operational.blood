@@ -288,12 +288,11 @@ priv fn is_promoted(key: str) -> bool {
 }
 
 /// The state a request shows for one of its packages.
-/// context comes from package_contexts and row from the delivery board; either may be Null.
-pub fn shown_state(package: std.json.Value, context: std.json.Value, row: std.json.Value) -> std.json.Value {
+/// seen comes from package_state and row from the delivery board; either may be Null.
+pub fn shown_state(package: std.json.Value, seen: std.json.Value, row: std.json.Value) -> std.json.Value {
     let raw = sympp.get(package, "status")
     let status = sympp.text(package, "status")
     let id = sympp.text(package, "id")
-    let seen = sympp.get(sympp.get(context, "card"), "operational_state")
     let attention = or_empty(sympp.get(seen, "attention_items"))
     let out = if is_promoted(sympp.text(seen, "key")) {
         let label = sympp.text(seen, "label")
@@ -302,7 +301,7 @@ pub fn shown_state(package: std.json.Value, context: std.json.Value, row: std.js
         shown
     } else if status == "planned" {
         state("planned", "Planned", "neutral", "WorkPackage is planned and has not been dispatched.", raw, attention)
-    } else if context.is_null() {
+    } else if seen.is_null() {
         let key: str = if raw.is_null() { "unknown" } else { status }
         state(key, status_label(key), "neutral", "WorkPackage status is $key.", .Str(key.clone()), attention)
     } else {
