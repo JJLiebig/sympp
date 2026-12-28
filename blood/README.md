@@ -9,6 +9,8 @@ No Elixir runtime is required. On Ubuntu, install these tools.
 - `clang` >= 16, `make`, `libsqlite3-dev`, `libpcre2-dev`, `git`, `/usr/bin/curl` >= 7.83, and Python 3
 - Node from `elixir/mise.toml` (`npm`)
 
+Installing Ubuntu's optional `lld` package alongside `clang` enables ThinLTO for `make -C blood release`. This takes longer to build and speeds up cold board reads. Development builds stay unchanged.
+
 Install Blood `v0.0.26` into a dedicated directory, keeping the compiler and `std-store` together.
 
 ```bash

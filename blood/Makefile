@@ -2,6 +2,9 @@ SHELL := /bin/bash
 BLOOD ?= blood
 ASSETS := ../elixir/assets
 ARCHIVE := bin/sympp-linux-x86_64.tar.gz
+# Match LLD to the selected Clang. Ordinary builds need only the system linker.
+RELEASE_LTO = $(shell cc=$$(command -v "$${BLOOD_CC:-clang}") && \
+	[[ $$(uname -s) == Linux && -x "$$(dirname "$$(readlink -f "$$cc")")/ld.lld" ]] && echo --lto thin)
 
 .PHONY: build dev check test fetch assets release
 
@@ -38,8 +41,9 @@ assets:
 
 # Keep the same paths as a checkout. Source identity survives relocation
 # without running Git in the working directory of a client.
-release: build assets
+release: fetch assets
 	mkdir -p bin/metadata/blood
+	$(BLOOD) --frozen build sympp.main --release $(RELEASE_LTO) -o bin/sympp
 	git rev-parse --verify HEAD >bin/metadata/blood/SOURCE_REVISION
 	tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$$(git log -1 --format=%ct)" \
 		-czf $(ARCHIVE) -C .. blood/bin/sympp elixir/priv/static \
