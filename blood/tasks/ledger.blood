@@ -47,8 +47,7 @@ pub fn kind_at(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } {
 priv fn decoded(text: str) -> str {
     let out = ""
     std.enc.push_percent_decode_lossy(mut out, text)
-    // SQLite ignores what follows an encoded NUL.
-    out[0..out.find("\x00") ?? out.len()].clone()
+    out
 }
 
 // The file SQLite opens for a `file:` URI, or "" for an in-memory database.
@@ -72,31 +71,47 @@ priv fn file_of(database: str) -> str {
     if path == ":memory:" || mode == "memory" { "" } else { path }
 }
 
-priv fn is_marked(database: str) -> bool needs { std.sys.Fs, sympp.db.Sqlite } fails { Raise } {
-    let path = file_of(database)
-    // SQLite folds `missing/..` away, which the system call refuses.
-    if !path.is_empty() && kind_at(path).is_none() { path = std.path.normalize(path) }
-    if path.is_empty() || (kind_at(path) ?? .Other) != .File { return false }
-    try {
-        let db = sympp.db.open_readonly(path)?
-        defer db.close()
-        let row = db.one("SELECT 1 AS found FROM sqlite_master WHERE type = 'table' AND name = 'sympp_offline_sandbox'", [])?
-        !row.is_null()
-    } catch {
-        sympp.Error { internal, .. } => fail refuse("Cannot verify offline snapshot protection: ${quoted(internal)}"),
-    }
+priv fn has_marker(db: sympp.db.Db) -> bool needs { sympp.db.Sqlite } fails { sympp.Error } {
+    let row = db.one("SELECT 1 AS found FROM sqlite_master WHERE type = 'table' AND name = 'sympp_offline_sandbox'", [])?
+    !row.is_null()
 }
 
-/// An offline snapshot must never run as a live ledger, nor a live ledger
-/// offline. Call before every ledger open.
-pub fn verify_snapshot(database: str) needs { std.sys.Fs, std.sys.Env, sympp.db.Sqlite } fails { Raise } {
-    let marked = is_marked(database)?
+priv fn unverified(e: sympp.Error) -> Raise {
+    refuse("Cannot verify offline snapshot protection: ${quoted(e.internal)}")
+}
+
+priv fn check_mode(marked: bool) needs { std.sys.Env } fails { Raise } {
     if marked && !offline() {
         fail refuse("This ledger is an offline snapshot. Start it with the installed sympp-offline.ps1 -Action View.")
     }
     if offline() && !marked {
         fail refuse("Offline mode requires a marked snapshot. Run the installed sympp-offline.ps1 -Action Snapshot first.")
     }
+}
+
+/// An offline snapshot must never run as a live ledger, nor a live ledger
+/// offline. Refuses before the open creates or changes a file.
+pub fn verify_snapshot(database: str) needs { std.sys.Fs, std.sys.Env, sympp.db.Sqlite } fails { Raise } {
+    let path = file_of(database)
+    if path.is_empty() || (kind_at(path) ?? .Other) != .File {
+        check_mode(false)?
+        return
+    }
+    let marked = try {
+        let db = sympp.db.open_readonly(path)?
+        defer db.close()
+        has_marker(db)?
+    } catch {
+        e => fail unverified(e),
+    }
+    check_mode(marked)?
+}
+
+/// The same rule for the file SQLite really opened, whatever spelling named
+/// it. Call after opening a ledger and before migrating it.
+pub fn verify_connection(db: sympp.db.Db) needs { std.sys.Env, sympp.db.Sqlite } fails { Raise } {
+    let marked = has_marker(db) catch { e => fail unverified(e) }
+    check_mode(marked)?
 }
 
 /// Checks the arguments and the snapshot. The caller opens and migrates the returned path.

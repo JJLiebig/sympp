@@ -54,8 +54,13 @@ test "a ledger opens only in the mode its offline marker allows" {
             provide { std.sys.Env.Fixed(move env) } {
                 verify_snapshot(allowed)?
                 verify_snapshot("file:$allowed?mode=rw")?
+                for (path, accepted) in [(allowed.clone(), true), (refused.clone(), false)] {
+                    let db = sympp.db.open(path)?
+                    defer db.close()
+                    assert (try verify_connection(db)).is_ok() == accepted
+                }
                 assert (try verify_snapshot(refused)).is_err()
-                for uri in ["file:$refused?mode=rw", "file://$refused", "file://localhost$refused#part", "file:${tmp.path()}/missing/..${refused[tmp.path().len()..]}", "file:$refused?mode%3Dmemory"] {
+                for uri in ["file:$refused?mode=rw", "file://$refused", "file://localhost$refused#part", "file:$refused?mode%3Dmemory"] {
                     assert (try verify_snapshot(uri)).is_err()
                 }
             }
