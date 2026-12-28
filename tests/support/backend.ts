@@ -1,4 +1,4 @@
-import { accessSync, constants, mkdirSync, statSync, symlinkSync } from 'node:fs';
+import { accessSync, constants, mkdirSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { delimiter, isAbsolute, join } from 'node:path';
 
 export const blood = process.env.SYMPP_BLOOD_BIN;
@@ -18,6 +18,10 @@ export function childPath(root: string, fixtures?: string) {
     path = join(root, 'system-tools');
     if (mkdirSync(path, { recursive: true })) {
       symlinkSync(process.execPath, join(path, 'node'));
+      // The HTTP adapter can reach the loopback peers, even when the host has
+      // network access. Send accidental external requests to a closed port.
+      writeFileSync(join(path, 'curl'), '#!/bin/sh\nexec /usr/bin/curl --proxy http://127.0.0.1:1 --noproxy 127.0.0.1 "$@"\n',
+        { mode: 0o700 });
       for (const tool of ['bash', 'env', 'git', 'git-receive-pack', 'git-upload-pack', 'python3', 'sh', 'which']) {
         symlinkSync(join('/usr/bin', tool), join(path, tool));
       }

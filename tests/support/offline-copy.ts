@@ -22,7 +22,7 @@ export class OfflineCopy {
 
   async prepare() {
     await mkdir(this.bin);
-    for (const name of ['git', 'gh', 'hc', 'codex', 'claude', 'herdr', 'review-suite']) {
+    for (const name of ['git', 'gh', 'codex', 'claude', 'herdr', 'review-suite']) {
       const file = join(this.bin, name);
       // Source identity performs this one local Git read. Keep its real answer;
       // trap every provider/agent/worktree operation instead of injecting a SHA.
