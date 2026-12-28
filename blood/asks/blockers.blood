@@ -1,0 +1,164 @@
+namespace sympp.asks
+
+pub fn blockers(events: Vec<std.json.Value>) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    sympp.arr(sympp.board.blockers(sympp.board.events(events)))
+}
+
+priv fn current(ctx: sympp.Context, pid: str, bid: str) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    let rows = ctx.db.rows("SELECT * FROM sympp_progress_events WHERE work_package_id=?", [sympp.s(pid)])?
+    for blocker in sympp.board.blockers(sympp.board.events(rows)) {
+        if sympp.text(blocker, "id") == bid { return blocker.clone() }
+    }
+    .Null
+}
+
+priv fn write_event(ctx: sympp.Context, pid: str, blocker: std.json.Value, state: str, observer: bool) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    let id = sympp.text(blocker, "id")
+    let active = state != "cleared"
+    let status = if active { "blocked" } else { "resolved" }
+    let payload = sympp.obj([("type", .Str("blocker")), ("source_tool", .Str("set_blocker")),
+        ("blocker_id", sympp.s(id)), ("active", .Bool(active)), ("state", sympp.s(state)), ("target", sympp.get(blocker, "target"))])
+    let event_id = sympp.id("evt")?
+    let attrs = sympp.obj([("summary", sympp.get(blocker, "summary")), ("status", sympp.s(status)),
+        ("idempotency_key", .Str("set_blocker:$id:$event_id")), ("payload", payload)])
+    if observer {
+        sympp.put(mut attrs, "actor_id", .Str("observer"))
+        sympp.put(mut attrs, "actor_type", .Str("system"))
+    }
+    let event = sympp.planning.append_event(ctx, pid, attrs)?
+    let projected = sympp.board.blockers(sympp.board.events([event]))
+    if projected.is_empty() { fail sympp.err("invalid_blocker_event") }
+    projected[0].clone()
+}
+
+pub fn append(ctx: sympp.Context, package_id: str, blocker: std.json.Value, state: str) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    write_event(ctx, package_id, blocker, state, false)?
+}
+
+priv fn observe_current(ctx: sympp.Context, package_id: str, blocker: std.json.Value, state: str) -> bool needs { sympp.Runtime } fails { sympp.Error } {
+    let pkg = ctx.db.one("SELECT * FROM sympp_work_packages WHERE id=?", [sympp.s(package_id)])?
+    if pkg is .Null || sympp.text(pkg, "status") == "ended" { return false }
+    sympp.requests.writable(ctx, sympp.text(pkg, "work_request_id"))?
+    let latest = current(ctx, package_id, sympp.text(blocker, "id"))?
+    if latest is .Null || sympp.get(latest, "event_id") != sympp.get(blocker, "event_id") { return false }
+    write_event(ctx, package_id, blocker, state, true)?
+    true
+}
+
+priv fn package_request(ctx: sympp.Context, pid: str) -> str needs { sympp.Runtime } fails { sympp.Error } {
+    let pkg = ctx.db.one("SELECT status,work_request_id FROM sympp_work_packages WHERE id=?", [sympp.s(pid)])?
+    if pkg is .Null { fail sympp.err("not_found") }
+    if sympp.text(pkg, "status") == "ended" {
+        fail precondition("work_package_ended", "ended", "The package has ended; its blockers were cleared.")
+    }
+    let id = sympp.text(pkg, "work_request_id")
+    sympp.requests.writable(ctx, id)?
+    id
+}
+
+priv fn clear(ctx: sympp.Context, pid: str, bid: str, summary: str) -> (std.json.Value, bool) needs { sympp.Runtime } fails { sympp.Error } {
+    let row = current(ctx, pid, bid)?
+    if row is .Null {
+        fail precondition("blocker_not_found", "none", "No blocker names this target on the package.")
+    }
+    if sympp.get(row, "active") == std.json.Value.Bool(false) { return (row, false) }
+    let previous = sympp.text(row, "summary")
+    let reset = if previous.is_empty() { bid.clone() } else { previous }
+    let note = if summary.is_empty() { "Cleared blocker: $reset" } else { summary.clone() }
+    sympp.put(mut row, "summary", sympp.s(note))
+    (append(ctx, pid, row, "cleared")?, true)
+}
+
+pub fn clear_blocker(ctx: sympp.Context, pid: str, bid: str, summary: str) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    package_request(ctx, pid)?
+    let (row, _) = clear(ctx, pid, bid, sympp.domain.redact_text(sympp.domain.trim(summary)))?
+    row
+}
+
+priv fn package_edge(ctx: sympp.Context, pid: str, request_id: str, blocker: std.json.Value, active: bool) -> (std.json.Value, bool) needs { sympp.Runtime } fails { sympp.Error } {
+    let target = sympp.get(blocker, "target")
+    let prerequisite = sympp.text(target, "id")
+    if pid == prerequisite { fail sympp.err("blocker_cycle") }
+    let actor = sympp.text(sympp.ownership.terminal(ctx.terminal), "display_address")
+    let changed = sympp.planning.change_edge(ctx, request_id, pid, prerequisite, active, sympp.text(blocker, "summary"), actor)?
+    let graph = sympp.signals.graph(ctx, request_id)?
+    let edge: std.json.Value = .Null
+    for candidate in sympp.items(sympp.get(graph, "effective_edges")) {
+        if sympp.text(candidate, "dependent_work_package_id") == pid && sympp.text(candidate, "prerequisite_work_package_id") == prerequisite {
+            edge = candidate.clone()
+            break
+        }
+    }
+    if active {
+        if sympp.signals.blocker_cycle(graph, edge) { fail sympp.err("blocker_cycle") }
+        sympp.requests.require_acyclic(ctx, "work_package", pid, [target.clone()], false)?
+    }
+    let state = sympp.requests.dependency_state(sympp.items(sympp.get(edge, "waiting_for")))
+    let result = sympp.requests.present(target, state, sympp.get(blocker, "summary"))
+    sympp.put(mut result, "id", sympp.get(blocker, "id"))
+    sympp.put(mut result, "active", .Bool(state != "cleared"))
+    (result, changed)
+}
+
+priv fn apply_blocker(ctx: sympp.Context, pid: str, blocker: std.json.Value, active: bool, snapshots: std.json.Value) -> (std.json.Value, bool) needs { sympp.Runtime } fails { sympp.Error } {
+    let request_id = package_request(ctx, pid)?
+    let target = sympp.get(blocker, "target")
+    let bid = sympp.text(blocker, "id")
+    if sympp.text(target, "kind") == "work_package" {
+        return package_edge(ctx, pid, request_id, blocker, active)?
+    }
+    if !active { return clear(ctx, pid, bid, sympp.text(blocker, "summary"))? }
+    let state = sympp.requests.state(ctx, target, snapshots)?
+    if sympp.text(target, "kind") == "pr" && sympp.requests.attached_pr_id(ctx, pid)? == sympp.text(target, "id") {
+        fail sympp.err("blocker_cycle")
+    }
+    let dependency = target.clone()
+    sympp.put(mut dependency, "state", sympp.s(state))
+    sympp.requests.require_acyclic(ctx, "work_package", pid, [dependency], false)?
+    let row = current(ctx, pid, bid)?
+    let previous = if sympp.get(row, "unknown") == std.json.Value.Bool(true) { "unknown" } else { sympp.text(row, "state") }
+    if sympp.get(row, "target") == target && sympp.get(row, "summary") == sympp.get(blocker, "summary") && previous == state {
+        return (row, false)
+    }
+    (append(ctx, pid, blocker, state)?, true)
+}
+
+priv fn set_blocker(ctx: sympp.Context, args: std.json.Value) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    let .Bool(active) = sympp.get(args, "active") else { fail sympp.err("invalid_active") }
+    let summary: std.json.Value = .Null
+    if active {
+        let missing = required(args, "summary", "missing_summary")?
+        let step = required(args, "blocked_step", "missing_blocked_step")?
+        summary = .Str("$step requires $missing")
+    } else if sympp.get(args, "summary") != std.json.Value.Null {
+        summary = .Str(required(args, "summary", "invalid_summary")?)
+    }
+    let target: std.json.Value = .Null
+    let id = ""
+    if !active && sympp.get(args, "blocker_id") is .Str(_) {
+        id = required(args, "blocker_id", "invalid_blocker_id")?
+    } else if !active && sympp.get(args, "target") is .Str(_) {
+        id = required(args, "target", "invalid_blocker_id")?
+    } else {
+        target = sympp.requests.normalize_target(sympp.get(args, "target"))?
+        id = sympp.requests.target_id(target)
+    }
+    // Observe remote PRs before taking the ledger lock.
+    let snapshots = if active { sympp.requests.initial_snapshot(ctx, [target.clone()])? } else { sympp.obj([]) }
+    let blocker = sympp.obj([("id", sympp.s(id)), ("target", target), ("summary", summary)])
+    ctx.db.script("BEGIN IMMEDIATE")?
+    errdefer { sympp.rollback(ctx.db) }
+    let (result, changed) = apply_blocker(ctx, sympp.text(args, "work_package_id"), blocker, active, snapshots)?
+    ctx.db.script("COMMIT")?
+    let receipt = select_fields(result, ["id", "target", "active", "summary", "state", "unknown", "next_action"], false)
+    put_present(mut receipt, "updated_at", sympp.get(result, "updated_at"))
+    sympp.obj([("blocker", receipt), ("changed", .Bool(changed))])
+}
+
+pub fn observe(ctx: sympp.Context, package_id: str, blocker: std.json.Value, state: str) -> bool needs { sympp.Runtime } fails { sympp.Error } {
+    ctx.db.script("BEGIN IMMEDIATE")?
+    errdefer { sympp.rollback(ctx.db) }
+    let changed = observe_current(ctx, package_id, blocker, state)?
+    ctx.db.script("COMMIT")?
+    changed
+}

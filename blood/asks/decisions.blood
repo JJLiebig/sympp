@@ -1,0 +1,137 @@
+namespace sympp.asks
+
+priv fn redacted(row: std.json.Value, key: str) -> std.json.Value {
+    let .Str(value) = sympp.get(row, key) else { return .Null }
+    .Str(sympp.domain.redact_text(value))
+}
+
+priv fn field_value(row: std.json.Value, key: str, fallback: std.json.Value) -> std.json.Value fails { sympp.Error } {
+    let value = sympp.get(row, key)
+    if value is .Null { return fallback.clone() }
+    let .Str(text) = value else { fail sympp.err("invalid_$key") }
+    if sympp.domain.trim(text).is_empty() { fallback.clone() } else { .Str(sympp.domain.trim(text)) }
+}
+
+priv fn record_tool(ctx: sympp.Context, args: std.json.Value) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    let terminal = sympp.ownership.terminal(ctx.terminal)
+    let attrs = sympp.obj([])
+    for key in ["work_request_id", "decision", "rationale", "scope_impact"] {
+        let value = sympp.domain.trim(sympp.text(args, key))
+        if value.is_empty() { fail sympp.err("missing_$key") }
+        sympp.put(mut attrs, key, .Str(value))
+    }
+    let address = sympp.get(terminal, "display_address")
+    sympp.put(mut attrs, "created_by", field_value(args, "created_by", address)?)
+    sympp.put(mut attrs, "source_id", field_value(args, "source_id", .Null)?)
+    sympp.put(mut attrs, "source_type", sympp.get(terminal, "role"))
+    sympp.put(mut attrs, "recorded_by_terminal", sympp.get(terminal, "key"))
+    sympp.put(mut attrs, "recorded_by_address", move address)
+    let flag = false
+    if args.get_view("flag").is_some() {
+        let .Bool(value) = sympp.get(args, "flag") else { fail sympp.err("invalid_flag") }
+        flag = value
+    }
+    if flag {
+        if std.text.grapheme_count(sympp.text(attrs, "decision")) > 160 ||
+            std.text.grapheme_count(sympp.text(attrs, "rationale")) > 240 {
+            fail sympp.err("flagged_decision_too_long")
+        }
+        sympp.put(mut attrs, "flagged", .Bool(true))
+        sympp.put(mut attrs, "review_state", .Str("recorded"))
+    }
+    let row = record(ctx, sympp.text(attrs, "work_request_id"), attrs)?
+    let receipt = select_fields(row, ["id", "sequence", "review_state"], true)
+    sympp.put(mut receipt, "flagged", .Bool(flag))
+    sympp.obj([("decision_log_entry", receipt)])
+}
+
+pub fn record(ctx: sympp.Context, id: str, attrs: std.json.Value) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    sympp.requests.writable(ctx, id)?
+    let errors: Vec<std.json.Value> = []
+    for key in ["source_type", "decision", "rationale", "scope_impact", "created_by"] {
+        if sympp.domain.trim(sympp.text(attrs, key)).is_empty() {
+            let value = sympp.get(attrs, key)
+            let missing = value is .Null || value is .Str(_)
+            let reason = if missing { "required" } else { "cast" }
+            let message = if missing { "can't be blank" } else { "is invalid" }
+            errors.push(sympp.obj([("field", sympp.s(key)), ("message", sympp.s(message)), ("reason", sympp.s(reason))]))
+        }
+    }
+    if !errors.is_empty() { fail sympp.detail("invalid_decision", sympp.obj([("validation_errors", sympp.arr(errors))])) }
+    let role = sympp.text(attrs, "source_type")
+    if role != "chief" && role != "orchestrator" { fail sympp.err("invalid_decision") }
+    let now = sympp.s(sympp.now())
+    let flag = sympp.get(attrs, "flagged") is .Bool(true)
+    let decision_id = sympp.id("wrd")?
+    ctx.db.exec("""
+        INSERT INTO sympp_work_request_decision_logs
+        (id,work_request_id,sequence,source_type,source_id,decision,rationale,scope_impact,created_by,
+         created_at,inserted_at,updated_at,flagged,review_state,recorded_by_terminal,recorded_by_address)
+        SELECT ?,?,COALESCE(MAX(sequence),0)+1,?,?,?,?,?,?,?,?,?,?,?,?,?
+        FROM sympp_work_request_decision_logs WHERE work_request_id=?
+    """, [
+        sympp.s(decision_id), sympp.s(id), sympp.s(role), redacted(attrs, "source_id"), redacted(attrs, "decision"),
+        redacted(attrs, "rationale"), redacted(attrs, "scope_impact"), redacted(attrs, "created_by"),
+        now.clone(), now.clone(), now, .Bool(flag), sympp.get(attrs, "review_state"),
+        sympp.get(attrs, "recorded_by_terminal"), sympp.get(attrs, "recorded_by_address"), sympp.s(id)
+    ])?
+    decision_row(ctx, decision_id)?
+}
+
+priv fn decision_row(ctx: sympp.Context, id: str) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    let row = ctx.db.one("SELECT * FROM sympp_work_request_decision_logs WHERE id=?", [sympp.s(id)])?
+    if row is .Null { fail sympp.err("not_found") }
+    row
+}
+
+priv fn flagged(row: std.json.Value) -> bool {
+    let value = sympp.get(row, "flagged")
+    value is .Bool(true) || value == sympp.n(1)
+}
+
+pub fn public_decision(row: std.json.Value) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    let result = select_fields(row, ["id", "work_request_id", "sequence"], false)
+    for key in ["source_type", "source_id", "decision", "rationale", "scope_impact", "created_by"] {
+        sympp.put(mut result, key, redacted(row, key))
+    }
+    for key in ["created_at", "inserted_at", "updated_at"] {
+        sympp.put(mut result, key, sympp.board.timestamp(sympp.get(row, key)))
+    }
+    if flagged(row) {
+        sympp.put(mut result, "flagged", .Bool(true))
+        put_present(mut result, "review_state", sympp.get(row, "review_state"))
+        put_present(mut result, "feedback", redacted(row, "feedback"))
+        put_present(mut result, "undelivered_reason", delivery_reason(row, "reviewed_at"))
+    }
+    result
+}
+
+priv fn review_state(row: std.json.Value) -> str {
+    let state = sympp.text(row, "review_state")
+    if flagged(row) && !state.is_empty() { state } else { "not_flagged" }
+}
+
+priv fn next_action(row: std.json.Value) -> str needs { sympp.Runtime } {
+    match review_state(row) {
+        "recorded" => "ack or feedback"
+        "feedback" => match delivery_reason(row, "reviewed_at") {
+            .Null => "none"
+            .Str("delivering") => "wait: the feedback is being typed"
+            _ => "dismiss"
+        }
+        "not_flagged" => "none: only flagged decisions are reviewed"
+        _ => "none"
+    }
+}
+
+pub fn review(row: std.json.Value) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    let result = select_fields(row, ["id", "work_request_id", "review_state"], false)
+    for key in ["decision", "rationale", "scope_impact", "feedback"] {
+        sympp.put(mut result, key, redacted(row, key))
+    }
+    sympp.put(mut result, "recorded_by", sympp.get(row, "recorded_by_address"))
+    sympp.put(mut result, "created_at", sympp.board.timestamp(sympp.get(row, "created_at")))
+    sympp.put(mut result, "undelivered_reason", delivery_reason(row, "reviewed_at"))
+    sympp.put(mut result, "next_action", .Str(next_action(row)))
+    result
+}
