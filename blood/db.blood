@@ -23,10 +23,12 @@ pub extern service Sqlite {
     fn text(stmt: u64, i: i32) -> u64 = "sqlite3_column_text"
     fn bytes(stmt: u64, i: i32) -> i32 = "sqlite3_column_bytes"
     fn changes(db: u64) -> i64 = "sqlite3_changes64"
+    fn total(db: u64) -> i64 = "sqlite3_total_changes64"
     fn length(p: u64) -> u64 = "strlen"
     fn copy(@ptr mut out: [u8], src: u64, n: u64) -> u64 = "memcpy"
 }
 
+/// Close once after the last use. Clones share the open connection.
 pub struct Db { priv raw: u64 }
 
 priv fn error(msg: str) -> sympp.Error {
@@ -91,8 +93,11 @@ priv fn bind(stmt: u64, i: i32, value: std.json.Value) -> i32 needs { Sqlite } f
     match value {
         .Null => Sqlite.bind_null(stmt, i),
         .Bool(b) => Sqlite.bind_int(stmt, i, if b { 1 } else { 0 }),
-        .Number(_) => {
+        .Number(number) => {
             if value.as_i64() is .Some(n) { return Sqlite.bind_int(stmt, i, n) }
+            if !number.text.contains(".") && !number.text.contains("E") && !number.text.contains("e") {
+                fail error("integer outside SQLite range")
+            }
             let .Some(f) = value.as_f64() else { fail error("invalid number") }
             Sqlite.bind_real(stmt, i, f)
         },
@@ -156,6 +161,9 @@ pub fn Db.one(db: Db, sql: str, params: Vec<std.json.Value>) -> std.json.Value n
 }
 
 pub fn Db.exec(db: Db, sql: str, params: Vec<std.json.Value>) -> u64 needs { Sqlite } fails { sympp.Error } {
+    // sqlite3_changes retains the last DML count across DDL and transaction statements.
+    let before = Sqlite.total(db.raw)
     let _ = db.query(sql, params, 0)?
+    if Sqlite.total(db.raw) == before { return 0 }
     Sqlite.changes(db.raw).to_u64()
 }
