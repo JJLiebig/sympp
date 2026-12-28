@@ -197,9 +197,9 @@ priv fn named_value(s: str, from: u64, end: u64, record: bool) -> u64 {
 
 /// Whether "name: text" is a program's message about a file or a word, not a field.
 priv fn is_complaint(s: str, from: u64, name: str, start: u64) -> bool {
+    if name.lower() == "token" && follows_unexpected(s, from, 0) { return true }
     let line = cut(s, start, s.find_from("\n", start) ?? s.len()).trim()
     if ["No such file or directory", "Permission denied", "Is a directory"].any({ x => line == x }) { return true }
-    if name.lower() == "token" { return std.text.ascii_lower_str(cut(s, s.floor_char_boundary(from - std.num.min(from, 11)), from)) == "unexpected " }
     // src/token.ts:12:5
     let digits: u64 = 0
     while digits < line.len() && std.text.is_ascii_digit(line.byte(digits)) { digits += 1 }
