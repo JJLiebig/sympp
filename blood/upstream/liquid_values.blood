@@ -42,12 +42,40 @@ priv fn flat(v: std.json.Value) -> Vec<std.json.Value> {
     out
 }
 
+/// Solid converts a float to its shortest decimal before rounding. Keep
+/// the digits and decimal point separate so exponent notation works too.
+priv fn decimal_parts(x: f64) -> (str, i64) {
+    let s = ""
+    s.push_f64_shortest(std.f64.abs(x))
+    let e = s.find("e") ?? s.len()
+    let exponent = if e < s.len() { leading_int(cut(s, e + 1, s.len())) ?? 0 } else { 0 }
+    let mantissa = cut(s, 0, e)
+    let point = mantissa.find(".") ?? mantissa.len()
+    (mantissa.replace(".", ""), point.to_i64() + exponent)
+}
+
 /// A float in plain decimal notation, as `Decimal.to_string(:xsd)` writes it.
 priv fn plain_float(x: f64) -> str {
-    let s = ""
-    s.push_f64_shortest(x)
-    if s.contains("e") { s = std.text.fmt_f64_fixed(x, if x < 1.0 && x > -1.0 { 18 } else { 1 }) }
-    if s.contains(".") { s } else { "$s.0" }
+    let (digits, point) = decimal_parts(x)
+    let sign = if x < 0.0 { "-" } else { "" }
+    if point <= 0 { return "${sign}0.${"0".repeat((0 - point).to_u64())}$digits" }
+    let i = point.to_u64()
+    if i >= digits.len() { return "$sign$digits${"0".repeat(i - digits.len())}.0" }
+    "$sign${cut(digits, 0, i)}.${cut(digits, i, digits.len())}"
+}
+
+priv fn rounded_decimal(x: f64, places: i64) -> f64 {
+    let (digits, point) = decimal_parts(x)
+    if places >= digits.len().to_i64() - point { return x }
+    if places < 0 - point { return 0.0 }
+    let keep = (point + places).to_u64()
+    // A shortest f64 has at most 17 significant digits. Round the magnitude
+    // up at a tie, then restore its sign and scale in a single conversion.
+    let coefficient = cut(digits, 0, keep).parse_u64() ?? 0
+    if digits.byte(keep) >= '5' { coefficient += 1 }
+    if coefficient == 0 { return 0.0 }
+    let result = parse_float("${coefficient}e${0 - places}")
+    if x < 0.0 { 0.0 - result } else { result }
 }
 
 /// Text as a template prints it: lists are flattened and joined, objects are inspected.
@@ -389,9 +417,11 @@ pub fn lq_filter(name: str, v: Lq, args: Vec<Lq>, named: Vec<(str, Lq)>, now_us:
         if name == "round" {
             let places = lq_int(a0) ?? 0
             let (x, real) = num(v)
-            if !real { return if j.is_number() || j.is_str() { number(x, false) } else { .Done(Lq.J(ji(0))) } }
-            if places <= 0 { return number(std.f64.round(x), false) }
-            return .Done(Lq.J(std.json.Value.from_f64(parse_float(std.text.fmt_f64_fixed(x, places.to_u64())))))
+            if j.as_i64() is .Some(_) { return .Done(v.clone()) }
+            if !real && (!j.is_str() || places >= 0) { return number(x, false) }
+            let result = rounded_decimal(x, places)
+            if places == 0 || (places < 0 && j.is_str()) { return number(result, false) }
+            return .Done(Lq.J(std.json.Value.from_f64(result)))
         }
         if name == "sum" {
             let total: f64 = 0.0
