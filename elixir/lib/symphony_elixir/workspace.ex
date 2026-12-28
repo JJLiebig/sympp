@@ -196,6 +196,18 @@ defmodule SymphonyElixir.Workspace do
     end
   end
 
+  @doc "Checks, on the worker host, that a workspace still resolves to a directory below the configured root."
+  @spec check_containment(Path.t(), worker_host()) :: :ok | {:error, term()}
+  def check_containment(workspace, nil), do: validate_workspace_path(workspace, nil)
+
+  def check_containment(workspace, worker_host) when is_binary(worker_host) do
+    case run_remote_command(worker_host, remote_enter_script(workspace), Config.settings!().hooks.timeout_ms) do
+      {:ok, {_output, 0}} -> :ok
+      {:ok, {output, status}} -> {:error, {:workspace_check_failed, worker_host, status, output}}
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
   defp workspace_path_for_issue(safe_id, nil) when is_binary(safe_id) do
     Config.settings!().workspace.root
     |> Path.join(safe_id)

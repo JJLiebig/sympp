@@ -115,7 +115,8 @@ defmodule SymphonyElixir.AgentRunner do
   defp do_run_codex_turns(app_session, workspace, issue, codex_update_recipient, opts, issue_state_fetcher, turn_number, max_turns) do
     prompt = build_turn_prompt(issue, opts, turn_number, max_turns)
 
-    with {:ok, turn_session} <-
+    with :ok <- check_workspace_before_turn(turn_number, workspace, app_session.worker_host),
+         {:ok, turn_session} <-
            AppServer.run_turn(
              app_session,
              prompt,
@@ -152,6 +153,11 @@ defmodule SymphonyElixir.AgentRunner do
       end
     end
   end
+
+  # Every turn names the workspace as its working directory, and the previous turn may have replaced it.
+  # The launch has just checked it for the first turn.
+  defp check_workspace_before_turn(1, _workspace, _worker_host), do: :ok
+  defp check_workspace_before_turn(_turn_number, workspace, worker_host), do: Workspace.check_containment(workspace, worker_host)
 
   defp build_turn_prompt(issue, opts, 1, _max_turns), do: PromptBuilder.build_prompt(issue, opts)
 

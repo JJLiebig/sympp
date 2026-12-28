@@ -173,6 +173,50 @@ defmodule SymphonyElixir.WorkspaceAndConfigTest do
     end
   end
 
+  test "an agent that replaces its workspace with a link outside the root gets no further turn" do
+    if posix?() do
+      home = unique_tmp_path("symphony-elixir-ssh-home")
+      File.mkdir_p!(home)
+      on_exit(fn -> File.rm_rf(home) end)
+      install_local_ssh_peer!(home)
+
+      for worker_host <- [nil, "worker"] do
+        %{root: root, outside: outside, base: base} = containment_fixture!()
+        turns = Path.join(base, "turns")
+        peer = Path.join(base, "agent.sh")
+
+        # Stands in for the agent: answers the protocol and swaps its directory during a turn.
+        File.write!(peer, """
+        while read -r request; do
+          case "$request" in
+            *'"initialize"'*) echo '{"id":1,"result":{}}' ;;
+            *thread/start*) echo '{"id":2,"result":{"thread":{"id":"thread"}}}' ;;
+            *turn/start*)
+              echo turn >> '#{turns}'
+              #{replace_with_link(outside)}
+              echo '{"id":3,"result":{"turn":{"id":"turn"}}}'
+              echo '{"method":"turn/completed","params":{"turn":{"status":"completed"}}}'
+              ;;
+          esac
+        done
+        """)
+
+        write_workflow_file!(Workflow.workflow_file_path(), workspace_root: root, codex_command: "sh '#{peer}'")
+        issue = %Issue{id: "issue", identifier: "MT-TURN", title: "Continue", state: "In Progress"}
+
+        assert_raise RuntimeError, ~r/workspace_symlink_escape|outside its root/, fn ->
+          SymphonyElixir.AgentRunner.run(issue, nil,
+            worker_host: worker_host,
+            max_turns: 2,
+            issue_state_fetcher: fn _ids -> {:ok, [issue]} end
+          )
+        end
+
+        assert File.read!(turns) == "turn\n"
+      end
+    end
+  end
+
   test "workspace does not rerun after_create hook while one is in flight" do
     test_root =
       Path.join(
