@@ -1,0 +1,26 @@
+namespace sympp.dispatch
+
+test "dispatch honors the ledger writer deadline and restores the connection for reuse" {
+    provide { std.sys.Host, sympp.db.Sqlite } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("ledger.db")?
+        let ledger = sympp.db.open(path)?
+        defer ledger.close()
+        let other = sympp.db.open(path)?
+        defer other.close()
+        ledger.script("PRAGMA busy_timeout=17")?
+        other.script("BEGIN IMMEDIATE")?
+        provide { std.sys.Clock.Test } {
+            let .Err(problem) = try begin_write(ledger) else { assert false; return }
+            assert problem.code == "database_busy"
+            assert std.sys.Clock.TestControl.reading() == 17_000_000
+        }
+        assert sympp.get(ledger.one("PRAGMA busy_timeout", [])?, "timeout") == sympp.n(17)
+        other.script("COMMIT")?
+        begin_write(ledger)?
+        ledger.script("CREATE TABLE receipt (id TEXT); COMMIT")?
+        assert sympp.get(ledger.one("PRAGMA busy_timeout", [])?, "timeout") == sympp.n(17)
+        assert other.rows("SELECT * FROM receipt", [])?.is_empty()
+    }
+}

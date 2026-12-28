@@ -98,7 +98,7 @@ priv fn commit_dispatch(ctx: sympp.Context, args: std.json.Value, reuse: bool, l
     let machine = if sympp.get(args, "machine") == .Null { local.clone() } else { sympp.text(args, "machine") }
     let (initial, host) = options(checked, mode, machine, reuse)?
     sympp.delivery.replay(ctx, checked, initial, host)?
-    ctx.db.script("BEGIN IMMEDIATE")?
+    begin_write(ctx.db)?
     errdefer { sympp.rollback(ctx.db) }
     if sympp.ownership.role(ctx.terminal) != "chief" { sympp.ownership.require_owner(ctx, id)? }
     sympp.requests.writable(ctx, id)?
