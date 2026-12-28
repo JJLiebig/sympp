@@ -1,0 +1,80 @@
+namespace sympp.web
+
+const SECOND: u64 = 1_000_000_000
+
+priv fn entry(generation: str, etag: str) -> Entry {
+    Entry { generation: generation.clone(), body: "{\"v\":\"$etag\"}", etag: etag.clone() }
+}
+
+test "one build runs at a time and readers join only the build they need" {
+    let slot = Slot {}
+    assert slot.pending() == .Building
+    assert slot.start("1", 0)
+    assert !slot.start("1", 0) && !slot.start("2", 0)
+    assert slot.joinable("1", 2 * SECOND - 1)
+    assert !slot.joinable("1", 2 * SECOND) && !slot.joinable("2", 0)
+    assert slot.succeed(entry("1", "a"))
+    assert slot.fresh("1", 5) && !slot.fresh("2", 5)
+    assert slot.start("2", 0)
+    assert slot.pending() == .Stale { body: "{\"v\":\"a\"}", etag: "a" }
+    assert !slot.succeed(entry("2", "a"))
+    assert slot.start("3", 0) && slot.succeed(entry("3", "b"))
+}
+
+test "a view expires by time alone" {
+    let slot = Slot {}
+    let timed = entry("1", "a")
+    timed.expires_us = 100
+    assert slot.start("1", 0) && slot.succeed(timed)
+    assert slot.fresh("1", 99) && !slot.fresh("1", 100)
+}
+
+test "failures keep the last view, are announced once and back off to thirty seconds" {
+    let slot = Slot {}
+    let now: u64 = 0
+    for wait in [2u64, 4, 8, 16, 30, 30] {
+        assert slot.start("1", now)
+        assert slot.fail_build("storage_failed", now) == (now == 0)
+        assert slot.pending() == .Failed { code: "storage_failed" }
+        assert !slot.start("1", now + wait * SECOND - 1)
+        now += wait * SECOND
+    }
+    assert slot.start("1", now) && slot.succeed(entry("1", "a"))
+    assert slot.start("2", now) && !slot.fail_build("database_busy", now)
+    assert slot.pending() == .Stale { body: "{\"v\":\"a\"}", etag: "a" }
+    assert !slot.start("2", now + 2 * SECOND - 1) && slot.start("2", now + 2 * SECOND)
+}
+
+priv fn deployed(generated: str, observed: str) -> str {
+    identity(sympp.parse("{\"generated_at\":\"$generated\",\"work_requests\":{\"work_requests\":[{\"id\":\"wr_1\",\"deployments\":{\"repo\":{\"prod\":{\"status\":\"ok\",\"observed_at\":$observed}}}}]}}")).encode()
+}
+
+test "read times leave a board's identity alone and a first deployment observation changes it" {
+    let first = deployed("1", "\"10:00\"")
+    assert deployed("2", "\"10:05\"") == first && deployed("2", "null") != first
+    assert first.contains("wr_1")
+}
+
+priv fn reading(etag: str) -> sympp.transport.Request {
+    sympp.transport.Request { headers: [("if-none-match", etag.clone())] }
+}
+
+priv fn value(reply: sympp.transport.Reply, name: str) -> str {
+    for h in reply.headers { if h.0 == name { return h.1.clone() } }
+    ""
+}
+
+test "board replies validate by etag and say when a refresh is pending" {
+    let fresh: Answer = .Fresh { body: "{\"a\":1}", etag: "\"e\"" }
+    let stale: Answer = .Stale { body: "{\"a\":1}", etag: "\"e\"" }
+    let full = view_reply(fresh.clone(), "hydrated", reading(""))
+    assert full.status == 200 && full.body.to_str()? == "{\"a\":1}" && value(full, "etag") == "\"e\""
+    assert value(full, "cache-control") == "private, no-cache" && value(full, "retry-after") == ""
+    assert view_reply(fresh.clone(), "hydrated", reading("\"e\"")).status == 304
+    let old = view_reply(stale.clone(), "hydrated", reading("\"e\""))
+    assert old.status == 304 && value(old, "x-sympp-board-refresh") == "pending" && value(old, "retry-after") == "1"
+    assert view_reply(stale.clone(), "herdr", reading("")).body.to_str()? == "{\"refresh_pending\":true,\"a\":1}"
+    assert view_reply(stale.clone(), "herdr", reading("\"e\"")).status == 202
+    assert view_reply(.Building, "priority", reading("")).status == 202
+    assert view_reply(.Failed { code: "database_busy" }, "priority", reading("")).status == 503
+}

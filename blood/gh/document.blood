@@ -1,0 +1,97 @@
+namespace sympp.gh;
+
+priv fn fragment() -> str {
+    """
+    fragment pr on PullRequest {
+      number url state isDraft merged mergedAt mergeable mergeStateStatus headRefOid headRefName baseRefName baseRefOid
+      baseRef { target { oid } }
+      mergeCommit { oid }
+      headRepositoryOwner { login }
+      commits(last: 1) { totalCount nodes { commit { oid statusCheckRollup { state contexts(first: 1) {
+        checkRunCountsByState { state count } statusContextCountsByState { state count } } } } } }
+      reviews(last: 20) { nodes { author { login } state commit { oid } submittedAt } }
+    }
+    """
+}
+
+priv fn commit_fields(after: str) -> str {
+    "headRefOid baseRefOid baseRef { target { oid } } commits(first: 100$after) { totalCount pageInfo { hasNextPage endCursor } nodes { commit { oid } } }"
+}
+
+priv fn document(entries: Vec<std.json.Value>, lists: bool) -> (str, std.json.Value) {
+    let declarations: Vec<str> = []
+    let selections: Vec<str> = []
+    let variables = sympp.obj([])
+    let dollar = "$"
+    for i in 0..entries.len() {
+        let entry = entries[i]
+        declarations.push("${dollar}o$i: String!")
+        declarations.push("${dollar}r$i: String!")
+        sympp.put(mut variables, "o$i", field(entry, "owner"))
+        sympp.put(mut variables, "r$i", field(entry, "repo"))
+        let selection = "e$i: repository(owner: ${dollar}o$i, name: ${dollar}r$i) { "
+        if lists || field(entry, "number").as_u64().is_some() {
+            declarations.push("${dollar}n$i: Int!")
+            sympp.put(mut variables, "n$i", field(entry, "number"))
+            let fields = if lists { commit_fields("") } else { "...pr" }
+            selection.push("pullRequest(number: ${dollar}n$i) { $fields } }")
+        } else {
+            declarations.push("${dollar}b$i: String!")
+            sympp.put(mut variables, "b$i", field(entry, "branch"))
+            selection.push("pullRequests(headRefName: ${dollar}b$i, ")
+            if field(entry, "base").is_str() {
+                declarations.push("${dollar}t$i: String!")
+                sympp.put(mut variables, "t$i", field(entry, "base"))
+                selection.push("baseRefName: ${dollar}t$i, ")
+            }
+            selection.push("first: 5, orderBy: {field: CREATED_AT, direction: DESC}) { nodes { ...pr } } }")
+        }
+        selections.push(move selection)
+    }
+    let args = std.text.join(declarations, ", ")
+    let body = std.text.join(selections, "\n")
+    let query = "query($args) {\n$body\n}\n"
+    if !lists { query.push(fragment()) }
+    (query, variables)
+}
+
+priv fn next_page(ctx: sympp.Context, entry: std.json.Value, cursor: std.json.Value) -> std.json.Value needs { Api } fails { sympp.Error } {
+    let query = r"query($o: String!, $r: String!, $n: Int!, $c: String!) { repository(owner: $o, name: $r) { pullRequest(number: $n) { "
+    query.push(commit_fields(r", after: $c"))
+    query.push(" } } }")
+    let variables = sympp.obj([("o", field(entry, "owner")), ("r", field(entry, "repo")), ("n", field(entry, "number")), ("c", cursor.clone())])
+    field(field(graphql(ctx, query, variables)?, "repository"), "pullRequest")
+}
+
+priv fn read_commits(ctx: sympp.Context, entry: std.json.Value, initial: std.json.Value) -> std.json.Value needs { Api } fails { sympp.Error } {
+    let head = field(initial, "headRefOid")
+    let base = field(initial, "baseRefOid")
+    let base_tip = tip(initial)
+    if !head.is_str() { fail sympp.err("request_failed") }
+    let ids: Vec<std.json.Value> = []
+    let seen: Vec<std.json.Value> = []
+    let node = initial.clone()
+    loop {
+        let page = field(node, "commits")
+        let nodes = field(page, "nodes")
+        let count = field(page, "totalCount").as_u64() ?? 251
+        if !nodes.is_array() || count > 250 { fail sympp.err("request_failed") }
+        for value in sympp.items(nodes) {
+            let oid = field(field(value, "commit"), "oid")
+            if oid.is_str() { ids.push(move oid) }
+        }
+        let info = field(page, "pageInfo")
+        if field(info, "hasNextPage") != .Bool(true) {
+            if ids.len() != count { fail sympp.err("request_failed") }
+            break
+        }
+        let cursor = field(info, "endCursor")
+        if !cursor.is_str() || seen.contains(cursor) || ids.len() >= count || nodes.len() == 0 { fail sympp.err("request_failed") }
+        seen.push(cursor.clone())
+        node = next_page(ctx, entry, cursor) catch { sympp.Error { .. } => fail sympp.err("request_failed") }
+        if field(node, "headRefOid") != head || field(node, "baseRefOid") != base || tip(node) != base_tip {
+            fail sympp.err("request_failed")
+        }
+    }
+    sympp.obj([("head_sha", head), ("base_sha", base), ("base_tip_sha", base_tip), ("commits", sympp.arr(ids))])
+}

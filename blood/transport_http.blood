@@ -1,0 +1,98 @@
+/// Request heads in, response heads out. Pure, so framing rules are tested without sockets.
+namespace sympp.transport
+
+/// The request without its body, or None for a head the server must refuse with 400.
+priv fn read_head(rx: std.bytes.Bytes, head: http.RequestHead, peer: str) -> Option<Request> {
+    let raw = rx.view_of()
+    let headers: Vec<(str, str)> = Vec.with_capacity(head.header_count.to_u64())
+    let at = head.headers.off.to_u64()
+    let end = at + head.headers.len.to_u64()
+    let hosts: u64 = 0
+    let authority = ""
+    while at < end {
+        let stop = http.line_end_of(raw, at, end)
+        let colon = std.bytes.find_byte(raw, at, stop, ':')
+        if colon < stop {
+            let name = std.text.ascii_lower_str(std.text.from_utf8_lossy(raw[at..colon]))
+            let value = std.text.from_utf8_lossy(raw[colon + 1..stop]).trim()
+            if name == "host" {
+                hosts += 1
+                authority = value.clone()
+            }
+            headers.push((name, value))
+        }
+        at = stop + 2
+    }
+    if hosts != 1 { return .None }
+    let (host, port) = split_authority(authority)
+    .Some(Request {
+        method: http.method_name(head.method).clone(),
+        target: http.target(raw, head).clone(),
+        path: http.path(raw, head).clone(),
+        query: http.query_text(raw, head).clone(),
+        headers,
+        peer: peer.clone(),
+        host,
+        port,
+    })
+}
+
+/// Splits a Host header value. The brackets of an IPv6 literal are dropped.
+priv fn split_authority(value: str) -> (str, u64) {
+    let digits = value
+    let host = value.clone()
+    if value.starts_with("[") {
+        let close = value.find("]") ?? return (value.clone(), 80)
+        host = value[1..close].clone()
+        digits = value[close + 1..]
+        if !digits.starts_with(":") { return (host, 80) }
+        digits = digits[1..]
+    } else {
+        let colon = value.find(":") ?? return (host, 80)
+        host = value[0..colon].clone()
+        digits = value[colon + 1..]
+    }
+    (host, std.num.parse_u64(digits) ?? 80)
+}
+
+/// Whether a status may carry a body and therefore a content-length.
+priv fn has_body(status: u64) -> bool { status >= 200 && status != 204 && status != 304 }
+
+priv fn safe(value: str) -> bool { !value.contains("\r") && !value.contains("\n") }
+
+priv fn write_head(mut tx: std.bytes.Bytes, status: u64, headers: Vec<(str, str)>, length: u64, close: bool, minor: u8, streaming: bool, date: [u8]) {
+    tx.reserve(256)
+    tx.push_str("HTTP/1.1 ")
+    tx.push_u64(status)
+    tx.push_str(" ")
+    tx.push_str(http.reason(status.to_u16()))
+    tx.push_str("\r\n")
+    tx.push_bytes(date)
+    let cached = false
+    for i in 0..headers.len() {
+        let (name, value) = headers[i]
+        // The server owns framing. A line break in a value would let it add headers or a body.
+        if name == "content-length" || name == "connection" || name == "transfer-encoding" || name == "date" { continue }
+        if !safe(name) || !safe(value) { continue }
+        if name == "cache-control" { cached = true }
+        tx.push_str(name)
+        tx.push_str(": ")
+        tx.push_str(value)
+        tx.push_str("\r\n")
+    }
+    if streaming {
+        tx.push_str("content-type: text/event-stream\r\ncache-control: no-cache\r\nx-accel-buffering: no\r\n")
+        if minor > 0 { tx.push_str("transfer-encoding: chunked\r\nconnection: keep-alive\r\n\r\n") }
+        else { tx.push_str("connection: close\r\n\r\n") }
+        return
+    }
+    if !cached { tx.push_str("cache-control: max-age=0, private, must-revalidate\r\n") }
+    if has_body(status) {
+        tx.push_str("content-length: ")
+        tx.push_u64(length)
+        tx.push_str("\r\n")
+    }
+    if close { tx.push_str("connection: close\r\n") }
+    else if minor == 0 { tx.push_str("connection: keep-alive\r\n") }
+    tx.push_str("\r\n")
+}

@@ -1,0 +1,54 @@
+namespace sympp.ownership
+
+priv fn audit_release(ctx: sympp.Context, id: str) needs { sympp.Runtime } fails { sympp.Error } {
+    let at = sympp.now()
+    let safe = sympp.domain.redact_text(id)
+    let actor = sympp.domain.redact_text(key(ctx.terminal))
+    let _ = ctx.db.exec("INSERT INTO sympp_operator_audit_events (id,actor_id,actor_role,actor_source,action,target_type,target_id,target_work_request_id,decision,reason,request_metadata,tool_metadata,created_at,inserted_at,updated_at) VALUES (?,?,'chief','mcp','dangerous_override','work_request',?,?,'not_applicable','chief_ownership_released','{\"method\":\"tools/call\"}','{\"name\":\"release_work_request\"}',?,?,?)",
+        [.Str(sympp.id("opa")?),sympp.s(actor),sympp.s(safe),sympp.s(safe),sympp.s(at),sympp.s(at),sympp.s(at)])?
+}
+
+priv fn release_as(ctx: sympp.Context, id: str, chief: bool) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    ctx.db.script("BEGIN IMMEDIATE")?
+    errdefer sympp.rollback(ctx.db)
+    let released = release_locked(ctx,id,chief)?
+    ctx.db.script("COMMIT")?
+    released
+}
+
+pub fn release_in_transaction(ctx: sympp.Context, id: str) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    release_locked(ctx,id,false)?
+}
+
+priv fn release_locked(ctx: sympp.Context, id: str, chief: bool) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    if ctx.db.one("SELECT id FROM sympp_work_requests WHERE id=?", [sympp.s(id)])?.is_null() {
+        fail sympp.err("not_found")
+    }
+    let row = owner(ctx,id)?
+    if row.is_null() {
+        fail sympp.detail("not_owned",sympp.obj([
+            ("message",.Str("This WorkRequest has no live owner.")),("next_action",.Str("read_work_request"))
+        ]))
+    }
+    if chief { audit_release(ctx,id)? }
+    finish(ctx,row,if chief { "chief_ownership_released" } else { "released_by_operator" })?
+    ctx.db.one("SELECT * FROM sympp_worked_on WHERE id=?", [sympp.get(row,"id")])?
+}
+
+pub fn release(ctx: sympp.Context, id: str) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    release_as(ctx,id,false)?
+}
+
+pub fn call(ctx: sympp.Context, name: str, args: std.json.Value) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    if name != "release_work_request" { fail sympp.err("unknown_tool") }
+    if role(ctx.terminal) != "chief" {
+        fail sympp.detail("chief_only",sympp.obj([("next_action",.Str("Ask a chief to release this WorkRequest."))]))
+    }
+    let id = sympp.text(args,"work_request_id").trim()
+    let released = release_as(ctx,id,true)?
+    sympp.obj([
+        ("work_request_id",sympp.s(id)),
+        ("released",public_owner(ctx,released)?),
+        ("finish_reason",sympp.get(released,"finish_reason"))
+    ])
+}

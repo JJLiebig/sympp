@@ -1,0 +1,172 @@
+namespace sympp.delivery
+
+priv fn terminal_name(ctx: sympp.Context) -> str {
+    sympp.text(sympp.ownership.terminal(ctx.terminal),"display_address")
+}
+
+priv fn optional(args: std.json.Value, key: str) -> str fails { sympp.Error } {
+    let raw = sympp.get(args,key)
+    if raw.is_null() { return "" }
+    if !raw.is_str() { fail sympp.err("invalid_$key") }
+    sympp.text(args,key).trim()
+}
+
+priv fn sync_facts(ctx: sympp.Context, pkg: std.json.Value, metadata: std.json.Value, payload: std.json.Value) -> (std.json.Value,std.json.Value) needs { sympp.Runtime } fails { sympp.Error } {
+    let merged = sympp.gh.merged(payload)
+    let state = std.text.lower(sympp.text(metadata,"state").trim())
+    let head = sympp.text(payload,"head_sha")
+    let review = if merged { sympp.s("deferred") } else { verify(ctx,sympp.text(pkg,"id"),read_review(ctx,pkg)?)? }
+    let progress = if merged || review == .Str("none") { "none" } else { sympp.observer.review_state(review,head) }
+    let action = if sympp.text(review,"status") == "unauthorized_review_decision" { sympp.get(review,"next_action") } else { std.json.Value.Null }
+    let stacked = if !merged && state=="open" { sympp.observer.stacking(ctx,pkg,metadata,payload)? } else { sympp.arr([]) }
+    let facts = sympp.obj([
+        ("pr_state",sympp.s(state)),("pr_draft",sympp.get(metadata,"draft")),
+        ("ci_status",sympp.get(sympp.get(payload,"check_summary"),"status")),
+        ("review",sympp.s(progress)),("review_action",move action),
+        ("head_sha",sympp.s(head)),("stacked_on",move stacked)])
+    (move review,move facts)
+}
+
+priv fn sync_action(pkg: std.json.Value, facts: std.json.Value, result: std.json.Value) -> str {
+    let action = sympp.text(facts,"review_action")
+    if action == "approve_review" { return "Owner: confirm the consumed CONTINUE with approve_review, then sync_pr." }
+    if action == "split_or_redesign" { return "Unauthorized review decision. Split or redesign." }
+    let stacked = sympp.get(facts,"stacked_on")
+    if !sympp.items(stacked).is_empty() { return sympp.observer.next_action(stacked) }
+    if sympp.text(facts,"review") == "unknown" {
+        let machine = sympp.text(pkg,"launch_machine")
+        if machine.is_empty() { return "review state unknown: check the worker's machine" }
+        return "review state unknown: check $machine"
+    }
+    let ci = sympp.text(facts,"ci_status")
+    let failures = sympp.items(sympp.get(result,"reasons"))
+    if (ci == "pending" || ci == "unknown") && (failures.contains(.Str("ci_unknown")) || failures.contains(.Str("ci_not_green"))) {
+        return "wait for CI, or sync_pr with ci_override: \"<why CI can be skipped for this head>\""
+    }
+    ""
+}
+
+
+priv fn require_handoff(ctx: sympp.Context, pkg: std.json.Value, payload: std.json.Value) needs { sympp.Runtime } fails { sympp.Error } {
+    let pid = sympp.text(pkg,"id")
+    let history = events(ctx,pid)?
+    if sympp.gh.merged(payload) {
+        if sympp.text(pkg,"status") == "planned" { fail sympp.err("invalid_work_package_status") }
+        let existing = try sympp.gh.current_pr_state(history,false)
+        match existing {
+            .Ok(state) => {
+                if !sympp.gh.same_pr(payload,sympp.get(state,"ref")) { fail sympp.err("pr_reference_mismatch") }
+            },
+            .Err(error) => { if error.code != "missing_attached_pr" { fail error } },
+        }
+    } else {
+        if !ctx.db.one("SELECT id FROM sympp_agent_runs WHERE work_package_id=? AND status IN ('starting','running','retrying') LIMIT 1",[sympp.s(pid)])?.is_null() {
+            fail sympp.err("active_runtime")
+        }
+        if !in_flight(pkg) { fail sympp.err("invalid_work_package_status") }
+        if sympp.gh.newer_manual_snapshot(history,payload) { fail retry_sync("stale_pr_snapshot") }
+    }
+}
+
+priv fn retry_sync(reason: str) -> sympp.Error {
+    sympp.detail(reason,sympp.obj([("next_action",.Str("sync_pr"))]))
+}
+
+priv fn persist_sync(ctx: sympp.Context, checked: std.json.Value, payload: std.json.Value, review: std.json.Value, facts: std.json.Value, reason: str) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    let pid = sympp.text(checked,"id")
+    let head = sympp.text(payload,"head_sha")
+    let merged = sympp.gh.merged(payload)
+    let inputs = facts.clone()
+    ctx.db.script("BEGIN IMMEDIATE")?
+    errdefer { sympp.rollback(ctx.db) }
+    let current = package_row(ctx,pid)?
+    if sympp.get(current,"contract_revision") != sympp.get(checked,"contract_revision") { fail sympp.err("stale_contract_revision") }
+    if !merged && !sympp.dispatch.same_review(current,checked) { fail retry_sync("review_changed") }
+    require_handoff(ctx,current,payload)?
+    let previous = candidate_head(ctx,current)?
+    record_pr(ctx,current,payload,review)?
+    if !merged && !reason.is_empty() {
+        let override_ci = sympp.obj([("reason",sympp.s(reason)),("by",sympp.s(terminal_name(ctx))),("head",sympp.s(head))])
+        let _ = ctx.db.exec("UPDATE sympp_work_packages SET ci_override=?, updated_at=? WHERE id=?",[sympp.s(override_ci.encode()),sympp.s(sympp.now()),sympp.s(pid)])?
+        current = package_row(ctx,pid)?
+    }
+    if sympp.text(facts,"ci_status") == "unknown" && sympp.get(payload,"repository").is_str() {
+        sympp.put(mut inputs,"no_ci",.Bool(!repository_has_ci(ctx,sympp.text(payload,"repository"))?))
+    }
+    let result = if merged { outcome("hold",[]) } else { decide(ctx,current,inputs,previous)? }
+    let updated = apply_decision(ctx,current,result,head)?
+    ctx.db.script("COMMIT")?
+    let response = sympp.obj([("status",sympp.get(updated,"status")),("head_sha",sympp.s(head)),("readiness_reasons",sympp.get(result,"reasons"))])
+    let action = sync_action(updated,facts,result)
+    if !action.is_empty() { sympp.put(mut response,"next_action",sympp.s(action)) }
+    response
+}
+
+
+priv fn sync(ctx: sympp.Context, pkg: std.json.Value, args: std.json.Value) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    let pid = sympp.text(pkg,"id")
+    let input = args.clone()
+    if args.get_view("url").is_none() && args.get_view("number").is_none() {
+        if args.get_view("head_sha").is_none() && args.get_view("ci_override").is_none() {
+            return sympp.gh.reconcile_work_package(ctx,pid,.Null,.Null)?
+        }
+        let attached = sympp.gh.current_pr_state(events(ctx,pid)?,false)?
+        sympp.put(mut input,"url",sympp.get(sympp.get(attached,"ref"),"url"))
+    }
+    let expected = optional(input,"head_sha")?
+    let override_ci = optional(input,"ci_override")?
+    if !sympp.get(args,"ci_override").is_null() && override_ci.is_empty() { fail sympp.err("blank_ci_override") }
+    let repo = sympp.text(pkg,"repo")
+    let reference = sympp.gh.parse(input,repo)?
+    let metadata = sympp.gh.fetch_pull_request(ctx,reference)?
+    let payload = sympp.gh.provider_snapshot(metadata,reference,expected) catch {
+        error => {
+            if error.code != "provider_head_mismatch" { fail error }
+            fail sympp.detail("provider_head_mismatch",sympp.obj([
+                ("expected_head_sha",sympp.get(error.data,"expected")),
+                ("actual_head_sha",sympp.get(error.data,"actual"))]))
+        },
+    }
+    if !sympp.gh.scope_match(ctx,repo,sympp.text(payload,"repository"))? { fail sympp.err("repository_mismatch") }
+    if sympp.domain.base_branch(sympp.text(pkg,"base_branch")) != sympp.domain.base_branch(sympp.text(payload,"base_branch")) { fail sympp.err("base_branch_mismatch") }
+    if !expected.is_empty() && expected != sympp.text(payload,"head_sha") { fail sympp.err("provider_head_mismatch") }
+    let merged = sympp.gh.merged(payload)
+    if merged { sympp.gh.validate_merge_evidence(payload)? }
+    let (review,facts) = sync_facts(ctx,pkg,metadata,payload)?
+    let failing = sympp.text(facts,"ci_status") == "failing" && sympp.text(facts,"pr_state") == "open"
+    // A refusal to override a failed check must preserve the failing snapshot.
+    let response = persist_sync(ctx,pkg,payload,review,facts,if failing { "" } else { override_ci.clone() })?
+    if failing && !override_ci.is_empty() {
+        fail sympp.detail("ci_failing",sympp.obj([("next_action",.Str("fix the failing checks, then sync_pr"))]))
+    }
+    if merged { return sympp.gh.reconcile_work_package(ctx,pid,payload,payload)? }
+    response
+}
+
+
+priv fn sync_result(ctx: sympp.Context, pkg: std.json.Value, request: std.json.Value, result: std.json.Value) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    let status = sympp.text(result,"status")
+    if status != "merged" && status != "already_merged" && status != "dispatched" && status != "ready" {
+        let reason = sympp.text(result,"reason")
+        let data = pick(result,["expected_repository","actual_repository","expected_base_branch","actual_base_branch","expected_head_sha","actual_head_sha","delivery_error"])
+        fail sympp.detail(if reason.is_empty() { "terminal_pr_sync_failed" } else { reason },move data)
+    }
+    let updated = package_row(ctx,sympp.text(pkg,"id"))?
+    let response = sympp.obj([("work_package",pick(updated,["id","kind","status"])),("scope",sympp.reads.redacted_work_request_scope(request))])
+    let summary = result.clone()
+    if in_flight(updated) {
+        let row = ctx.db.one("SELECT * FROM sympp_work_package_observations WHERE work_package_id=?",[sympp.get(pkg,"id")])?
+        let hold = sympp.observer.github_hold(row)
+        if !hold.is_null() {
+            let failures: Vec<std.json.Value> = [.Str("observation_stale")]
+            for item in sympp.items(sympp.get(result,"readiness_reasons")) { failures.push(item.clone()) }
+            sympp.put(mut summary,"github_hold",move hold)
+            sympp.put(mut summary,"readiness_reasons",sympp.arr(move failures))
+            let action = result.get("next_action") ?? .Str("wait")
+            sympp.put(mut summary,"next_action",action.clone())
+            sympp.put(mut response,"next_action",move action)
+        }
+    }
+    sympp.put(mut response,"pr_sync",move summary)
+    response
+}

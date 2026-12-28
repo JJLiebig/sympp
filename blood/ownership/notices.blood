@@ -1,0 +1,76 @@
+namespace sympp.ownership
+
+priv struct Notice {
+    id: str
+    message: str
+    unresolved: bool = false
+}
+
+priv fn notices(ctx: sympp.Context, changes: Vec<std.json.Value>) -> Vec<Notice> needs { sympp.Runtime } fails { sympp.Error } {
+    let pending: Vec<Notice> = []
+    // PR and cleared-blocker interruptions are disabled in the factory.
+    for change in changes {
+        if sympp.text(change,"state") == "impossible" {
+            let target = sympp.text(sympp.get(change,"target"),"id")
+            pending.push(Notice {
+                id: sympp.text(change,"work_request_id"),
+                message: "$target impossible. Replan."
+            })
+        }
+    }
+
+    let candidates = ctx.db.rows("""
+        SELECT r.id,r.unresolved_woken FROM sympp_work_requests r
+        WHERE r.unresolved_woken OR (
+            r.archived_at IS NULL AND r.operator_completed_at IS NULL
+            AND EXISTS (SELECT 1 FROM sympp_work_packages p WHERE p.work_request_id=r.id)
+            AND NOT EXISTS (SELECT 1 FROM sympp_work_packages p WHERE p.work_request_id=r.id AND p.status!='ended')
+        )
+        """,[])?
+    for request in candidates {
+        let id = sympp.text(request,"id")
+        let marked = stamp(request,"unresolved_woken") == 1
+        if sympp.requests.phase(ctx,id)? == "unresolved" {
+            if !marked {
+                pending.push(Notice { id, message: "Unresolved. Complete or replan.", unresolved: true })
+            }
+        } else if marked {
+            let _ = ctx.db.exec("UPDATE sympp_work_requests SET unresolved_woken=0 WHERE id=?",[sympp.s(id)])?
+        }
+    }
+    pending
+}
+
+// Mark immediately before submission. A send timeout can still mean the
+// terminal accepted the line, so repeating it would interrupt the owner.
+pub fn owner_notices(ctx: sympp.Context, changes: Vec<std.json.Value>) needs { sympp.Runtime } fails { sympp.Error } {
+    let pending = notices(ctx,changes)?
+    if pending.is_empty() || refresh()?.is_null() { return }
+    let groups: Map<str,Vec<Notice>> = Map.new()
+    for notice in pending {
+        let target = sympp.text(owner(ctx,notice.id)?,"terminal_key")
+        if target == "" { continue }
+        let group = groups.remove(target) ?? []
+        group.push(notice.clone())
+        groups.insert(target,group)
+    }
+    for target in groups.keys_view() {
+        let lines: Vec<str> = []
+        let group = groups.get(target) ?? []
+        for notice in group {
+            if !open_phase(ctx,notice.id)? { continue }
+            if notice.unresolved {
+                if sympp.requests.phase(ctx,notice.id)? != "unresolved" { continue }
+                if ctx.db.exec("UPDATE sympp_work_requests SET unresolved_woken=1 WHERE id=? AND NOT unresolved_woken",[sympp.s(notice.id)])? == 0 {
+                    continue
+                }
+            }
+            let line = "${notice.id} ${notice.message}"
+            if !lines.contains(line) { lines.push(line) }
+        }
+        if !lines.is_empty() {
+            lines.sort()
+            let _ = deliver(target,"<sympp> ${std.text.join(lines," | ")}</sympp>")?
+        }
+    }
+}

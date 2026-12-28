@@ -1,0 +1,125 @@
+namespace sympp.gh;
+
+priv fn merge_key(pid: str, payload: std.json.Value) -> str {
+    let head = string(first(payload, ["head_sha", "url"]))
+    "operator_github_merge:${pid}:$head"
+}
+
+priv fn verify_event(event: std.json.Value, payload: std.json.Value) fails { sympp.Error } {
+    let recorded = event_payload(event)
+    if text(event, "status") != "github_pr_merged" || text(recorded, "source_tool") != "operator_sync_prs" ||
+        field(recorded, "repository") != field(payload, "repository") || field(recorded, "number") != field(payload, "number") {
+        fail sympp.err("merge_evidence_conflict")
+    }
+    for key in ["head_sha", "merged_at", "merge_commit_sha"] {
+        if clean(field(recorded, key)) != clean(field(payload, key)) { fail sympp.err("merge_evidence_conflict") }
+    }
+}
+
+priv fn sync_snapshot(ctx: sympp.Context, pid: str, payload: std.json.Value, events: Vec<std.json.Value>) -> bool needs { sympp.Runtime } fails { sympp.Error } {
+    let key = snapshot_key(pid, payload)
+    let changed = true
+    for event in events {
+        if text(event, "idempotency_key") == key { changed = false }
+    }
+    let recorded = payload.clone()
+    sympp.put(mut recorded, "operator_source_tool", sympp.s("operator_sync_prs"))
+    let attrs = sympp.obj([("summary", sympp.s("GitHub PR synced by local operator")), ("status", sympp.s("pr_synced")),
+        ("idempotency_scope", sympp.s("direct")), ("idempotency_key", sympp.s(key)), ("payload", recorded)])
+    let _ = sympp.planning.append_event(ctx, pid, attrs)?
+    sympp.delivery.note_repository_ci(ctx, payload)?
+    changed
+}
+
+priv fn transition(ctx: sympp.Context, package: std.json.Value, payload: std.json.Value) needs { sympp.Runtime } fails { sympp.Error } {
+    let pid = text(package, "id")
+    let evidence = sympp.obj([("type", sympp.s("github_pr_merge_reconciliation")), ("source_tool", sympp.s("operator_sync_prs")),
+        ("before_status", field(package, "status")), ("merged", .Bool(true))])
+    for key in ["url", "repository", "number", "head_sha", "merged_at", "merge_commit_sha"] {
+        sympp.put(mut evidence, key, field(payload, key))
+    }
+    let attrs = sympp.obj([("summary", sympp.s("GitHub PR merge reconciled")),
+        ("body", sympp.s("Local operator reconciled the WorkPackage status from fetched GitHub PR merge state.")),
+        ("status", sympp.s("github_pr_merged")), ("idempotency_scope", sympp.s("direct")), ("idempotency_key", sympp.s(merge_key(pid, payload))),
+        ("payload", evidence)])
+    verify_event(sympp.planning.append_event(ctx, pid, attrs)?, payload)?
+    let _ = sympp.delivery.reconcile_work_package(ctx, pid, "")?
+    let matched = ctx.db.one("""
+        SELECT p.id FROM sympp_work_packages p JOIN sympp_work_package_deliveries d ON d.work_package_id=p.id
+        WHERE p.id=? AND p.status='ended' AND d.outcome='pr_merged' AND d.pr_url=? AND d.merge_commit_sha=?
+        """, [sympp.s(pid), field(payload, "url"), field(payload, "merge_commit_sha")])?
+    if matched.is_null() { fail sympp.err("stale_status") }
+}
+
+priv fn mark_changed(mut out: std.json.Value, changed: bool) {
+    if changed { sympp.put(mut out, "dashboard_changed", .Bool(true)) }
+}
+
+priv fn complete(ctx: sympp.Context, package: std.json.Value, payload: std.json.Value, already: bool) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    let pid = text(package, "id")
+    let out = if already { result(package, payload, "already_merged", "github_pr_merge_already_recorded") }
+        else { result(package, payload, "merged", "github_pr_merged") }
+    sympp.put(mut out, "after_status", sympp.s("ended"))
+    sympp.put(mut out, "merged_at", field(payload, "merged_at"))
+    sympp.put(mut out, "merge_commit_sha", field(payload, "merge_commit_sha"))
+    ctx.db.script("SAVEPOINT final_delivery")?
+    match try sympp.delivery.reconcile_work_package(ctx, pid, "operator_sync_prs") {
+        .Ok(delivery) => {
+            mark_changed(mut out, !already || (field(delivery, "applied_count").as_u64() ?? 0) > 0)
+            sympp.put(mut out, "delivery_reconciliation", move delivery)
+        },
+        .Err(error) => {
+            ctx.db.script("ROLLBACK TO final_delivery")?
+            sympp.put(mut out, "status", sympp.s("error"))
+            sympp.put(mut out, "reason", sympp.s("delivery_reconciliation_failed"))
+            sympp.put(mut out, "delivery_error", sympp.s(error.code))
+            mark_changed(mut out, !already)
+        },
+    }
+    ctx.db.script("RELEASE final_delivery")?
+    out
+}
+
+priv fn persist(ctx: sympp.Context, observed: std.json.Value, supplied: std.json.Value, payload: std.json.Value) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    let pid = text(observed, "id")
+    let package = package_row(ctx, pid)?
+    if !candidate(ctx, package)? { return result(observed, payload, "error", "not_merge_ready") }
+    let events = history(ctx, pid)?
+    let pr = context_ref(events, supplied)?
+    if !same_pr(payload, pr) || field(package, "repo") != field(observed, "repo") || field(package, "base_branch") != field(observed, "base_branch") {
+        return result(observed, payload, "error", "not_merge_ready")
+    }
+    if text(package, "status") == "ended" {
+        let key = merge_key(pid, payload)
+        for event in events {
+            if text(event, "idempotency_key") == key {
+                verify_event(event, payload) catch { sympp.Error { code, .. } => return result(package, payload, "error", code) }
+                return complete(ctx, package, payload, true)?
+            }
+        }
+        return result(package, payload, "error", "missing_merge_evidence")
+    }
+    let written = sync_snapshot(ctx, pid, payload, events) catch {
+        sympp.Error { code, .. } => return result(package, payload, "error", code),
+    }
+    let updated = artifact(ctx, pid, payload, true) catch {
+        sympp.Error { code, .. } => {
+            let failure = result(package, payload, "error", code)
+            mark_changed(mut failure, written)
+            return failure
+        },
+    }
+    // Preserve the fetched snapshot and artifact even if the merge loses a
+    // race. Merge evidence and its matching delivery must succeed together.
+    ctx.db.script("SAVEPOINT merge_transition")?
+    transition(ctx, package, payload) catch {
+        sympp.Error { code, .. } => {
+            ctx.db.script("ROLLBACK TO merge_transition; RELEASE merge_transition")?
+            let out = result(package, payload, if code == "stale_status" { "skipped" } else { "error" }, code)
+            mark_changed(mut out, written || updated)
+            return out
+        },
+    }
+    ctx.db.script("RELEASE merge_transition")?
+    complete(ctx, package, payload, false)?
+}
