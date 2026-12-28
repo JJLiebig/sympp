@@ -27,6 +27,8 @@ pub struct State {
     priv factory: Factory
     priv cells: std.sync.Mutex<Cells>
     priv builds: std.sync.Channel<u64>
+    /// Holds at most one wake for the watcher, so any number of writes asks for one more look.
+    priv wakes: std.sync.Channel<bool>
     /// The bound port, for the browser opener. 0 until the server listens.
     priv port: std.sync.Atomic<u64>
 }
@@ -45,6 +47,7 @@ pub fn state(options: Options) -> std.sync.Shared<State> needs { std.sys.Env } {
         factory,
         cells: std.sync.Mutex.new(Cells { slots }),
         builds: std.sync.Channel.unbounded<u64>(),
+        wakes: std.sync.Channel.new<bool>(1),
         port: std.sync.Atomic.new(0),
     })
 }
@@ -56,8 +59,9 @@ pub fn listening(state: std.sync.Shared<State>, port: u64) {
 
 pub fn release(move state: std.sync.Shared<State>) {
     std.sync.Shared.release_with(move state) { move s =>
-        let State { builds, cells, .. } = move s
+        let State { builds, wakes, cells, .. } = move s
         builds.release()
+        wakes.release()
         let _ = std.sync.Mutex.into_inner(move cells)
     }
 }

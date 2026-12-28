@@ -9,7 +9,13 @@ pub layer Live(state: std.sync.Shared<State>): sympp.transport.App needs { sympp
         std.sync.Shared.with(state) { s => limit(s, req) }
     }
     fn handle(ctx: sympp.Context, req: sympp.transport.Request) -> sympp.transport.Reply {
-        std.sync.Shared.with(state) { s => respond(s, ctx, req) }
+        std.sync.Shared.with(state) { s =>
+            if req.method != "POST" { return respond(s, ctx, req) }
+            let before = changes(ctx)
+            let reply = respond(s, ctx, req)
+            if changes(ctx) != before { wake(s) }
+            reply
+        }
     }
     fn after(ctx: sympp.Context, work: std.json.Value) {
         std.sync.Shared.with(state) { s => finish_work(s, ctx, work) }
