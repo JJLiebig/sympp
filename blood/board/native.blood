@@ -84,6 +84,12 @@ priv fn native_decision(decision: std.json.Value) -> std.json.Value {
 }
 
 priv fn native_detail(detail: std.json.Value) -> std.json.Value {
+    let packages: Vec<std.json.Value> = []
+    if detail.get_view("work_packages") is .Some(list) {
+        if list is .List { items } {
+            for i in 0..items.len() { packages.push(native_package(items.get(i))) }
+        }
+    }
     let asks: Vec<std.json.Value> = []
     for ask in sympp.items(sympp.get(detail, "asks")) {
         if str_is(ask, "state", "open") && filled(sympp.get(ask, "question")) { asks.push(native_ask(ask)) }
@@ -96,7 +102,7 @@ priv fn native_detail(detail: std.json.Value) -> std.json.Value {
             "inserted_at", "completed_at", "archived_at", "operator_report", "blockers", "worked_on", "owner_status",
             "dispatched_by", "deployments",
         ])),
-        ("work_packages", sympp.arr([native_package(p) for p in sympp.items(sympp.get(detail, "work_packages"))])),
+        ("work_packages", sympp.arr(move packages)),
         ("product_tree", sympp.obj([("execution_graph", sympp.obj([("effective_edges", sympp.arr(move edges))]))])),
         ("asks", sympp.arr(move asks)),
         ("decisions_to_review", sympp.arr([native_decision(d) for d in sympp.items(sympp.get(detail, "decisions_to_review"))])),

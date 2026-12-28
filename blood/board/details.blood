@@ -3,26 +3,23 @@ namespace sympp.board
 /// Requests projected through the delivery board.
 priv struct Projected {
     loaded: Loaded
+    plans: Plans
     contexts: Map<str, PackageContext>
     boards: Map<str, std.json.Value>
 }
 
 /// Successors outside these requests, so a superseded row can show where its
 /// work went. They must share a request's repository and base branch.
-priv fn outside_successors(ctx: sympp.Context, loaded: Loaded, requests: Vec<std.json.Value>) -> Vec<std.json.Value> needs { sympp.Runtime } fails { sympp.Error } {
-    let ids: Vec<str> = []
-    for request in requests {
-        for package in rows_of(loaded.packages, sympp.text(request, "id")) {
-            if loaded.deliveries.get_view(sympp.text(package, "id")) is .Some(row) {
-                let next = sympp.text(row, "successor_work_package_id")
-                if next.trim().len() > 0 && !ids.contains(next) { ids.push(next) }
-            }
+priv fn outside_successors(ctx: sympp.Context, loaded: Loaded, requests: Vec<std.json.Value>, visible: Vec<str>) -> Vec<std.json.Value> needs { sympp.Runtime } fails { sympp.Error } {
+    let known: Set<str> = Set.new()
+    for id in visible { let _ = known.insert(id.clone()) }
+    let missing: Vec<str> = []
+    for id in visible {
+        if loaded.deliveries.get_view(id) is .Some(row) {
+            let next = sympp.text(row, "successor_work_package_id")
+            if next.trim().len() > 0 && known.insert(next.clone()) { missing.push(next) }
         }
     }
-    let known: Set<str> = Set.new()
-    for request in requests { for package in rows_of(loaded.packages, sympp.text(request, "id")) { let _ = known.insert(sympp.text(package, "id")) } }
-    let missing: Vec<str> = []
-    for id in ids { if !known.contains(id) { missing.push(id.clone()) } }
     if missing.is_empty() { return [] }
     let out: Vec<std.json.Value> = []
     for package in ctx.db.rows("SELECT * FROM sympp_work_packages WHERE id IN (SELECT value FROM json_each(?))", [id_param(missing)])? {
@@ -45,9 +42,12 @@ priv fn in_scope(ctx: sympp.Context, package: std.json.Value, request: std.json.
 priv fn repos_of(loaded: Loaded) -> Vec<str> {
     let out: Vec<str> = []
     let seen: Set<str> = Set.new()
-    for package in all_packages(loaded) {
-        let repo = sympp.text(package, "repo")
-        if seen.insert(repo.clone()) { out.push(repo) }
+    for request in loaded.requests {
+        let .Some(packages) = loaded.packages.get_view(sympp.text(request, "id")) else { continue }
+        for package in packages {
+            let repo = sympp.text(package, "repo")
+            if seen.insert(repo.clone()) { out.push(repo) }
+        }
     }
     out
 }
@@ -55,12 +55,11 @@ priv fn repos_of(loaded: Loaded) -> Vec<str> {
 /// Projects requests that share a repository and base branch together.
 priv fn project(ctx: sympp.Context, move loaded: Loaded, live: bool) -> Projected needs { sympp.Runtime } fails { sympp.Error } {
     let contexts = package_contexts(ctx, all_packages(loaded), loaded.lineage)?
+    let plans = load_plans(ctx, ids_in(loaded.requests))?
     let scopes: Map<str, Vec<std.json.Value>> = Map.new()
     for request in loaded.requests {
         let scope = "${sympp.text(request, "repo")}\n${sympp.text(request, "base_branch")}"
-        let list = scopes.remove(scope) ?? []
-        list.push(request.clone())
-        scopes.insert(scope, list)
+        scopes.push_entry(scope, request.clone())
     }
     // Read once for the whole board: scopes often share a repository.
     let repos: std.json.Value = if live { sympp.worktree.repo_signals(repos_of(loaded))? } else { .Null }
@@ -68,14 +67,26 @@ priv fn project(ctx: sympp.Context, move loaded: Loaded, live: bool) -> Projecte
     for requests in scopes.values() {
         let visible: Vec<str> = []
         let shown = std.json.object()
+        let deliveries: Vec<std.json.Value> = []
+        let successors = std.json.object()
         for request in requests {
-            for package in rows_of(loaded.packages, sympp.text(request, "id")) {
+            let rid = sympp.text(request, "id")
+            let .Some(packages) = loaded.packages.get_view(rid) else { continue }
+            for package in packages {
                 let id = sympp.text(package, "id")
                 if contexts.get_view(id) is .Some(context) { shown.push(id, board_context(context)) }
-                visible.push(id)
+                visible.push(id.clone())
+                // Match the request ownership check in the delivery board's SQL join.
+                if loaded.deliveries.get_view(id) is .Some(row) {
+                    if sympp.text(row, "work_request_id") == rid { deliveries.push(row.to_owned()) }
+                }
+                if str_is(package, "status", "ended") {
+                    let next = successors_of(loaded.lineage, package)
+                    if !next.is_empty() { successors.push(id, strs(next)) }
+                }
             }
         }
-        let outside = outside_successors(ctx, loaded, requests)?
+        let outside = outside_successors(ctx, loaded, requests, visible)?
         if !outside.is_empty() {
             let links = read_lineage(ctx, ids_in(outside))?
             let more = package_contexts(ctx, outside, links)?
@@ -84,15 +95,16 @@ priv fn project(ctx: sympp.Context, move loaded: Loaded, live: bool) -> Projecte
                 shown.push(id, board_context(context))
             }
         }
-        let projected = sympp.signals.project_many(ctx, requests, packages_value(requests, loaded.packages), sympp.signals.Options {
-            include_graph: true, live_signals: live, visible: .Some(visible), contexts: shown.finish(), repos: repos.clone()
+        let projected = sympp.signals.project_many(ctx, requests, rows_by_request(requests, loaded.packages), sympp.signals.Options {
+            include_graph: true, live_signals: live, visible: .Some(visible), contexts: shown.finish(), repos: repos.clone(),
+            edges: rows_by_request(requests, plans.edges), deliveries: sympp.arr(move deliveries), lineage: successors.finish()
         })?
         for request in requests {
             let id = sympp.text(request, "id")
             boards.insert(id.clone(), sympp.get(projected, id))
         }
     }
-    Projected { loaded, contexts, boards }
+    Projected { loaded, contexts, boards, plans }
 }
 
 pub fn ask(row: std.json.Value) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
@@ -185,7 +197,7 @@ priv fn compact_evidence(v: std.json.Value) -> std.json.Value {
 const SIGNALS: [str; 9] = ["blockers", "dependency_signal", "repo_signal", "pr_signal", "review_signal", "ci_override", "worker_signal", "activity_signal", "board_state"]
 
 /// A package as the delivery board sees it, with its signals.
-priv fn board_package(package: std.json.Value, context: Option<PackageContext>, row: std.json.Value, compact: bool) -> std.json.Value {
+priv fn board_package(package: std.json.Value, move status: std.json.Value, state: std.json.Value, row: std.json.Value, compact: bool) -> std.json.Value {
     let out = package_payload(package, compact)
     sympp.put(mut out, "attention_reason_codes", or_empty(sympp.get(row, "attention_reason_codes")))
     let delivery = redacted_json(sympp.get(row, "delivery"))
@@ -193,14 +205,8 @@ priv fn board_package(package: std.json.Value, context: Option<PackageContext>, 
     sympp.put(mut out, "successor", redacted_json(sympp.get(row, "successor")))
     sympp.put(mut out, "work_package_id", sympp.get(package, "id"))
     sympp.put(mut out, "dispatched_at", timestamp(sympp.get(package, "dispatched_at")))
-    let seen: std.json.Value = .Null
-    let status: std.json.Value = .Null
-    if context is .Some(known) {
-        seen = known.state.clone()
-        status = sympp.get(known.package, "status")
-    }
     sympp.put(mut out, "work_package_status", status)
-    sympp.put(mut out, "operational_state", without(shown_state(package, seen, row), "activity_signal"))
+    sympp.put(mut out, "operational_state", without(state, "activity_signal"))
     let summary = sympp.get(row, "work_package")
     for key in SIGNALS {
         let v = sympp.get(summary, key)
@@ -329,14 +335,28 @@ priv struct Shown {
 }
 
 priv fn shown_of(all: Projected, id: str, compact: bool) -> Shown {
-    let board = board_rows(all.boards.get(id) ?? .Null)
+    let board = if all.boards.get_view(id) is .Some(value) { board_rows(value) } else { Map.new() }
     let rows = shown_packages(rows_of(all.loaded.packages, id), board)
     let payloads: Vec<std.json.Value> = []
+    let states: Vec<std.json.Value> = []
     for package in rows {
         let pid = sympp.text(package, "id")
-        payloads.push(board_package(package, all.contexts.get_cloned(pid), board.get(pid) ?? .Null, compact))
+        let row = board.remove(pid) ?? .Null
+        let status: std.json.Value = .Null
+        let seen: std.json.Value = .Null
+        if all.contexts.get_view(pid) is .Some(known) {
+            status = sympp.get(known.package, "status")
+            seen = known.state.clone()
+        }
+        let state = shown_state(package, seen, row)
+        payloads.push(board_package(package, status, state, row, compact))
+        states.push(state)
     }
-    Shown { states: states(rows, all.contexts, board), rows, payloads }
+    Shown { states, rows, payloads }
+}
+
+priv fn board_field(all: Projected, id: str, key: str) -> std.json.Value {
+    if all.boards.get_view(id) is .Some(board) { sympp.get(board, key) } else { .Null }
 }
 
 priv fn request_payload(request: std.json.Value, all: Projected, shown: Shown, catalog: std.json.Value) -> std.json.Value {
@@ -346,7 +366,7 @@ priv fn request_payload(request: std.json.Value, all: Projected, shown: Shown, c
     put_repo(mut out, catalog, sympp.text(request, "repo"))
     merge(mut out, phase_fields(request, summary))
     sympp.put(mut out, "operator_report", sympp.requests.public_report(column(request, "report")))
-    sympp.put(mut out, "blockers", or_empty(sympp.get(all.boards.get(id) ?? .Null, "blockers")))
+    sympp.put(mut out, "blockers", or_empty(board_field(all, id, "blockers")))
     sympp.put(mut out, "operational_state", without(request_state(request, shown.states, sympp.text(summary, "phase")), "activity_signal"))
     out
 }
@@ -358,11 +378,10 @@ priv fn open_count(asks: Vec<std.json.Value>) -> std.json.Value {
 }
 
 /// Requests as the boards show them, in the order given.
-priv fn board_details(ctx: sympp.Context, all: Projected, catalog: std.json.Value) -> Vec<std.json.Value> needs { sympp.Runtime } fails { sympp.Error } {
+priv fn board_details(ctx: sympp.Context, all: Projected, catalog: std.json.Value, config: std.json.Value, owners: Map<str, std.json.Value>) -> Vec<std.json.Value> needs { sympp.Runtime } fails { sympp.Error } {
     let ids = ids_in(all.loaded.requests)
     let asks = asks_by_request(ctx, ids)?
     let reviews = decisions_to_review(ctx, ids)?
-    let plans = load_plans(ctx, ids)?
     let out: Vec<std.json.Value> = []
     for request in all.loaded.requests {
         let id = sympp.text(request, "id")
@@ -374,13 +393,16 @@ priv fn board_details(ctx: sympp.Context, all: Projected, catalog: std.json.Valu
         for row in rows_of(reviews, id) { review_payloads.push(sympp.asks.review(row)?) }
         let summary = package_counts(shown.rows)
         sympp.put(mut summary, "open_ask_count", open_count(own_asks))
-        let graph = sympp.get(all.boards.get(id) ?? .Null, "execution_graph")
+        let graph = board_field(all, id, "execution_graph")
+        let payload = without(request_payload(request, all, shown, catalog), "creator")
+        put_labels(mut payload, config, owners)
+        put_locations(mut shown.payloads, all.contexts, config)
         out.push(sympp.obj([
-            ("work_request", without(request_payload(request, all, shown, catalog), "creator")),
+            ("work_request", payload),
             ("asks", sympp.arr(move ask_payloads)),
             ("decisions_to_review", sympp.arr(move review_payloads)),
-            ("product_tree", product_tree(plans, id, graph, shown.payloads)),
-            ("work_packages", sympp.arr(shown.payloads.clone())),
+            ("product_tree", product_tree(all.plans, id, graph, shown.payloads)),
+            ("work_packages", sympp.arr(std.mem.replace(mut shown.payloads, []))),
             ("summary", summary),
         ]))
     }
@@ -402,7 +424,7 @@ priv fn request_decisions(ctx: sympp.Context, id: str) -> Vec<std.json.Value> ne
 pub fn work_request(ctx: sympp.Context, id: str, live: bool, catalog: std.json.Value) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
     let request = request_row(ctx, id)?
     let names = if catalog.is_null() { sympp.domain.repo_catalog([sympp.text(request, "repo")], [], .Null) } else { catalog.clone() }
-    let all = project(ctx, load(ctx, [request.clone()])?, live)?
+    let all = project(ctx, load(ctx, [request.clone()], false)?, live)?
     let shown = shown_of(all, id, false)
     let asks = rows_of(asks_by_request(ctx, [id.clone()])?, id)
     let ask_payloads: Vec<std.json.Value> = []
@@ -420,8 +442,8 @@ pub fn work_request(ctx: sympp.Context, id: str, live: bool, catalog: std.json.V
         ("work_request", payload),
         ("asks", sympp.arr(move ask_payloads)),
         ("decision_logs", sympp.arr(move decision_payloads)),
-        ("product_tree", product_tree(load_plans(ctx, [id.clone()])?, id, sympp.get(board, "execution_graph"), shown.payloads)),
-        ("work_packages", sympp.arr(shown.payloads.clone())),
+        ("product_tree", product_tree(all.plans, id, sympp.get(board, "execution_graph"), shown.payloads)),
+        ("work_packages", sympp.arr(std.mem.replace(mut shown.payloads, []))),
         ("delivery_board", redacted_json(without(board, "execution_graph"))),
         ("summary", summary),
     ])
