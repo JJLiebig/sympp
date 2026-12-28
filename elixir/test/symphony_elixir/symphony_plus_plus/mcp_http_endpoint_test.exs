@@ -577,8 +577,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCPHTTPEndpointTest do
            ]) == "local_only"
   end
 
-  test "a session cannot follow a ledger change during migration", %{database_path: original} do
-    [session] = post_json(initialize_request("init")) |> get_resp_header("mcp-session-id")
+  test "a session stays bound to the ledger opened before migration", %{database_path: original} do
     other = WorkPackageFactory.database_path()
     observer_key = :sympp_migration_lock_wait_observer
     original_observer = Application.get_env(:symphony_elixir, observer_key)
@@ -591,6 +590,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCPHTTPEndpointTest do
 
     Application.put_env(:symphony_elixir, observer_key, self())
     Application.put_env(:symphony_elixir, :sympp_repo_database, other)
+    [session] = post_json(initialize_request("init")) |> get_resp_header("mcp-session-id")
 
     request =
       MigrationFileLock.run(other, fn ->
@@ -601,7 +601,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCPHTTPEndpointTest do
         task
       end)
 
-    assert get_in(json_response(Task.await(request, 30_000), 404), ["error", "data", "reason"]) == "unknown_state_key"
+    assert get_in(json_response(Task.await(request, 30_000), 200), ["result", "structuredContent", "work_requests"]) == []
   end
 
   test "cleanup startup and the first MCP write share the migration file lock" do

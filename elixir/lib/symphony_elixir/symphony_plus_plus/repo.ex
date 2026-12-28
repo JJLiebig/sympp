@@ -60,7 +60,16 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Repo do
 
   defp session_database_root do
     [preferred | _] = roots = candidate_database_roots(System.user_home(), System.tmp_dir())
-    Enum.find(roots, preferred, &available_root?/1)
+
+    # A quota can prevent mkdir even when the parent looks writable. On a
+    # reconnect, trust a running ledger until a higher-priority root exists.
+    existing = Enum.find(roots, &File.dir?/1)
+
+    if existing && is_pid(:global.whereis_name(process_key(Path.join(existing, @default_database_file)))) do
+      existing
+    else
+      Enum.find(roots, preferred, &available_root?/1)
+    end
   end
 
   defp available_root?(root, creating? \\ false) do

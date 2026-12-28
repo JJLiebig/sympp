@@ -1,5 +1,5 @@
 import { existsSync } from 'node:fs';
-import { symlink, unlink, writeFile } from 'node:fs/promises';
+import { mkdir, symlink, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { expect } from 'e2e';
 import { Client } from '../support/factory.js';
@@ -57,10 +57,16 @@ test('a fallback session cannot cross to the home ledger when it becomes availab
   expect((await fallback.call('list_work_requests')).work_requests).toEqual([]);
 
   await unlink(home);
+  // A writable-looking parent alone does not prove that mkdir will succeed.
+  const reconnected = await connect(upstream.endpoint);
+  expect((await reconnected.call('sympp.health')).ledger.reachable).toBe(true);
+  const directory = join(home, 'splusplus');
+  await mkdir(directory, { recursive: true });
   const call = { jsonrpc: '2.0', id: 2, method: 'tools/call', params: fallback.toolParams('list_work_requests', {}) };
   expect(await fallback.raw(call)).toMatchObject({
     status: 404, body: { error: { data: { reason: 'unknown_state_key' } } },
   });
+  expect(existsSync(join(directory, 'symphony_plus_plus.sqlite3'))).toBe(false);
   const current = await connect(upstream.endpoint);
   expect((await current.call('list_work_requests')).work_requests).toEqual([]);
 });
