@@ -37,7 +37,7 @@ priv struct View {
     /// What each repository's factory checkout shows, keyed by repository.
     repos: std.json.Value
     hidden: Set<str>
-    graphs: Map<str, std.json.Value>
+    eligibility: Map<str, std.json.Value>
     incoming: Map<str, Vec<std.json.Value>>
     unmet: Map<str, Vec<str>>
     now_ns: i64
@@ -172,11 +172,14 @@ priv fn given_metadata(context: std.json.Value) -> std.json.Value {
 priv fn load_view(ctx: sympp.Context, packages: Vec<std.json.Value>, deliveries: Map<str, std.json.Value>, graphs: Map<str, std.json.Value>, opts: Options) -> View needs { sympp.Runtime } fails { sympp.Error } {
     let view = View {
         packages: Map.new(), deliveries: deliveries.clone(), events: Map.new(), activity: Map.new(), metadata: Map.new(),
-        observations: Map.new(), workers: Map.new(), repos: .Null, hidden: Set.new(), graphs: graphs.clone(), incoming: Map.new(), unmet: Map.new(),
+        observations: Map.new(), workers: Map.new(), repos: .Null, hidden: Set.new(), eligibility: Map.new(), incoming: Map.new(), unmet: Map.new(),
         now_ns: std.time.wall_ns()
     }
     for request in graphs.keys() {
-        let graph = found_in(graphs, request)
+        let .Some(graph) = graphs.get_view(request) else { continue }
+        for row in move sympp.items(sympp.get(graph, "merge_eligibility")) {
+            view.eligibility.insert(sympp.text(row, "work_package_id"), row)
+        }
         for edge in sympp.items(sympp.get(graph, "effective_edges")) { view.incoming.push_entry(sympp.text(edge, "dependent_work_package_id"), edge.clone()) }
         for row in sympp.items(sympp.get(graph, "unmet_dependencies")) { view.unmet.insert(sympp.text(row, "work_package_id"), texts(row, "prerequisite_work_package_ids")) }
     }
@@ -514,10 +517,7 @@ priv fn withhold(mut eligibility: std.json.Value, reason: str, action: str) {
 
 priv fn merge_eligibility(view: View, package: std.json.Value, key: str, blockers: Vec<std.json.Value>, pr: std.json.Value) -> std.json.Value {
     let id = sympp.text(package, "id")
-    let out = sympp.obj([("eligible", .Bool(false)), ("reason_codes", strings(["dependencies_unavailable"]))])
-    if view.graphs.get_view(sympp.text(package, "work_request_id")) is .Some(graph) {
-        for row in sympp.items(sympp.get(graph, "merge_eligibility")) { if sympp.text(row, "work_package_id") == id { out = row.clone() } }
-    }
+    let out = view.eligibility.lookup(id) ?? sympp.obj([("eligible", .Bool(false)), ("reason_codes", strings(["dependencies_unavailable"]))])
     let action = blocker_action(blockers)
     let held = if view.activity.get_view(id) is .Some(activity) { flag(sympp.get(activity, "blocker_state"), "active?") } else { false }
     if key == "pr_closed" { withhold(mut out, "pr_closed", "close_work_package") }
@@ -651,7 +651,7 @@ pub fn project_many(ctx: sympp.Context, requests: Vec<std.json.Value>, packages:
             ("counts", counts_of(rows)),
             ("work_packages", sympp.arr(rows)),
         ])
-        if opts.include_graph { sympp.put(mut board, "execution_graph", found_in(view.graphs, id)) }
+        if opts.include_graph { sympp.put(mut board, "execution_graph", found_in(graphs, id)) }
         out.push(id, board)
     }
     out.finish()
@@ -687,17 +687,20 @@ pub fn live(ctx: sympp.Context, request: std.json.Value) -> Vec<std.json.Value> 
         let full = found_in(known, sympp.text(packages[i], "id"))
         if !full.is_null() { packages[i] = full }
     }
-    let board = project(ctx, request, Options {
+    let opts = Options {
         visible: .Some(row_ids_of(packages))
         row_ids: .Some(open)
         contexts: ended.finish()
-        packages: sympp.arr(packages.clone())
-    })?
+    }
+    let deliveries = keyed(load_deliveries(ctx, row_ids_of(packages))?, "work_package_id")
+    let graphs = build_graphs(ctx, [request.clone()], packages, deliveries, opts)?
+    let view = load_view(ctx, packages, deliveries, graphs, opts)?
     let out: Vec<std.json.Value> = []
-    for row in sympp.items(sympp.get(board, "work_packages")) {
-        let full = row.clone()
-        sympp.put(mut full, "package", found_in(known, sympp.text(row, "id")))
-        out.push(full)
+    for package in move packages {
+        if sympp.text(package, "status") == "ended" { continue }
+        let row = project_row(view, package, known, opts)
+        sympp.put(mut row, "package", package)
+        out.push(row)
     }
     out
 }
