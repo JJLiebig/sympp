@@ -513,14 +513,15 @@ defmodule SymphonyElixir.Workspace do
   end
 
   # Output of a failed hook or SSH preparation reaches logs, exceptions and retry errors. Named values go
-  # behind URL logins because they consume whole lines, and before token shapes because those can occur in a
-  # name. Truncation follows so a cut cannot leave part of a credential.
+  # behind URL logins and bearer tokens on a folded line because they consume whole lines, and before other
+  # token shapes because those can occur in a name. Truncation follows so a cut cannot leave part of a credential.
   defp sanitize_hook_output(output) do
     output
     |> IO.iodata_to_binary()
     |> redact_known_secrets()
     |> String.replace(~r/-----BEGIN [^\n]*PRIVATE KEY.*?(?:-----END [^\n]*|\z)/s, "[REDACTED]")
     |> String.replace(~r{(://)[^\s/]*@}, "\\1[REDACTED]@")
+    |> String.replace(~r/bearer\s+[\w.~+\/=-]{8,}/i, "[REDACTED]")
     |> String.replace(credential_pattern(), "\\1\\4[REDACTED]")
     |> Redactor.redact_text()
     |> truncate_hook_output()
@@ -547,21 +548,25 @@ defmodule SymphonyElixir.Workspace do
   defp credential_pattern do
     name = ~S/(?>[\w.-]*?/ <> "(?i:#{@credential_words}))" <> ~S/[\w.-]*+/
     mark = ~S/["'\\]*+[ \t]*+(?:=>|[:=])[ \t]*+/
-    quoted = ~S/(?:\$?"(?:[^"\\]++|\\.)*+"|\$?'[^']*+')?/
-    value = "#{quoted}(?:[= \\t]#{quoted}|[^\\n= \\t]++)*+"
+    string = ~S/"(?:[^"\\]++|\\.)*+"|'[^']*+'/
+    quoted = "(?:\\$?(?:#{string}))?"
+
+    # A list or object up to its own closing bracket, nested four deep. An unclosed one ends with its line.
+    object = Enum.reduce(1..4, "(?!)", fn _depth, inner -> ~S/[{\[](?:[^{}\[\]"']++|/ <> "#{string}|#{inner})*+[}\\]]" end)
+    value = "#{quoted}(?:#{object}|[= \\t]#{quoted}|[^\\n= \\t{\\[]++|[{\\[])*+"
 
     # A YAML or JSON field with its value in the deeper lines or list items below. The field itself is empty or
     # opens a block, so the stack trace of a `TokenError: text` stays. Behind a `- ` a field starts two columns
     # further in, so its siblings stay as well. Behind a `{` or `,` every indented line below counts as deeper.
     block_field = ~S/((?:^([ \t]*)(- +)?|[{,][ \t]*+)["'\\]*+/ <> "(?:[Vv]alue|#{name})#{mark})"
-    block = "(?:(?=[|>&!{#]|\\[(?!REDACTED\\]))#{value})?" <> ~S/(?:\s*\n(?(2)\2)(?(3)[ ]{2})(?:[ \t]|- )[ \t]*+/ <> "#{value})+"
+    block = "(?:(?=[|>&!{#]|\\[(?!REDACTED\\]))(?!#{object})#{value})?" <> ~S/(?:\s*\n(?(2)\2)(?(3)[ ]{2})(?:[ \t]|- )[ \t]*+/ <> "#{value})+"
 
-    # The `value` field of a name/value record is an assignment whatever its name. Behind other words only
-    # `value=` counts, so `invalid value: text` stays.
-    record = ~S/(?:^|[{,])[ \t]*+(?:- +)?["'\\]*+[Vv]alue/ <> mark <> ~S/|[ \t][Vv]alue=/
+    # The `value` field of a name/value record is an assignment whatever its name. Behind other words it counts
+    # only next to a credential name, as in `name=DB_PASS value=text`, so `invalid value: text` stays.
+    record = ~S/(?:^|[{,])[ \t]*+(?:- +)?["'\\]*+[Vv]alue/ <> mark
     assignment = ~S/(?<!\w)[A-Z_][A-Z0-9_]*+=/
     flag = ~S/(?<![\w.-])(?=-)/ <> name <> ~S/[ \t]++/
-    field = "(?i:#{@credential_words})" <> ~S/[\w.-]*+(*SKIP)/ <> mark
+    field = "(?i:#{@credential_words})" <> ~S/[\w.-]*+(*SKIP)(?:["']?[ \t]++value=|/ <> mark <> ")"
 
     ~r/#{block_field}#{block}|(#{record}|#{assignment}|#{flag}|#{field})#{value}/ms
   end

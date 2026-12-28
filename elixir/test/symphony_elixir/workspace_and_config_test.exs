@@ -371,9 +371,16 @@ defmodule SymphonyElixir.WorkspaceAndConfigTest do
       - {"value": "sentinel", "name": "SMTP_PASS"}
       {"region": "north", "credentials": {"user": "sentinel",
         "account": "sentinel"}}
+      {"token": "sentinel", "credentials": {"user": "sentinel",
+        "account": "sentinel"}}
+      {"credentials": {"user": "sentinel"}}
+        dependency missing
       raw_secret_key: |
         sentinel
+      > Authorization: Bearer
+        sentinel-folded
       level=debug name=SMTP_PASS value=sentinel
+      level=error value=3 err="connection refused"
       api_key: |
         sentinel
 
@@ -419,7 +426,9 @@ defmodule SymphonyElixir.WorkspaceAndConfigTest do
       assert text =~ "fetching dependencies"
       assert text =~ "DATABASE_DSN=[REDACTED]"
       assert text =~ "north"
+      assert text =~ "connection refused"
       assert text =~ "lockfile missing"
+      assert text =~ "dependency missing"
       assert text =~ "port: 5432"
       assert text =~ "zone: east"
       assert text =~ "@example.test/repo.git/"
