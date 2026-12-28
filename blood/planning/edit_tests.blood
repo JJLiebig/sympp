@@ -84,7 +84,7 @@ test "a secondary repository requires its own base and nested review credentials
     sympp.put(mut op, "repo", .Str("secondary"))
     sympp.put(mut op, "review", sympp.parse(r#"{"type":"unit","args":{"nested":{"password":"private"}}}"#))
     provide { std.sys.Host } {
-        let result = try validated(new_contract(request, op)?, op)
+        let result = try validated(new_contract(request, op)?, op, .Null)
         let .Err(e) = result else { assert false; return }
         let errors = sympp.items(sympp.get(e.data, "validation_errors"))
         assert errors.len() == 2
@@ -106,6 +106,15 @@ test "legacy long titles do not block regrouping and nested progress follows cal
         let moved = ctx.db.one("SELECT * FROM sympp_work_packages", [])?
         assert sympp.text(moved, "title") == previous
         assert sympp.text(moved, "group") == "Moved"
+
+        let echoed = sympp.obj([("title", sympp.s(previous)), ("goal", .Str("Updated"))])
+        assert update_package(ctx, moved, 2, echoed)? == 3
+        let _ = ctx.db.exec("UPDATE sympp_work_requests SET title=?", [sympp.s(previous)])?
+        let edit_request = sympp.obj([("title", sympp.s(previous)), ("description", .Str("Revised request"))])
+        update_request(ctx, "request", edit_request)?
+        let request = ctx.db.one("SELECT * FROM sympp_work_requests", [])?
+        assert sympp.text(request, "human_description") == "Revised request"
+        assert sympp.text(request, "title") == previous
 
         ctx.db.script("BEGIN IMMEDIATE")?
         let attrs = sympp.obj([("work_package_id", sympp.s(pid)), ("title", .Str("Task")), ("summary", .Str("Started"))])

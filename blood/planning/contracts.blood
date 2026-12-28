@@ -37,7 +37,7 @@ priv fn patched_contract(row: std.json.Value, patch: std.json.Value) -> std.json
     contract
 }
 
-priv fn validated(contract: std.json.Value, changes: std.json.Value) -> std.json.Value fails { sympp.Error } {
+priv fn validated(contract: std.json.Value, changes: std.json.Value, previous: std.json.Value) -> std.json.Value fails { sympp.Error } {
     complete(contract)?
     let kinds: Vec<str> = ["standard_pr", "quick_fix", "hotfix", "docs", "investigation", "adapter", "mcp", "skill", "hooks"]
     let kind = sympp.text(contract, "kind")
@@ -49,7 +49,7 @@ priv fn validated(contract: std.json.Value, changes: std.json.Value) -> std.json
         sympp.put(mut data, "base_branch", sympp.s(sympp.domain.base_branch(sympp.text(contract, "base_branch"))))
     }
     let errors: Vec<std.json.Value> = []
-    if changes.get_view("title").is_some() {
+    if sympp.get(contract, "title") != sympp.get(previous, "title") {
         sympp.put(mut data, "title", title(sympp.get(contract, "title"), "goal", mut errors))
     }
     sympp.put(mut data, "group", normalize_group(sympp.get(contract, "group"), mut errors))
@@ -97,7 +97,7 @@ priv fn columns(data: std.json.Value, fields: Vec<str>) -> Vec<std.json.Value> {
 
 priv fn add_package(ctx: sympp.Context, id: str, op: std.json.Value) -> str needs { sympp.Runtime } fails { sympp.Error } {
     let request = ctx.db.one("SELECT * FROM sympp_work_requests WHERE id=?", [sympp.s(id)])?
-    let data = validated(new_contract(request, op)?, op)?
+    let data = validated(new_contract(request, op)?, op, .Null)?
     let pid = sympp.text(data, "id")
     if !ctx.db.one("SELECT id FROM sympp_work_packages WHERE id=?", [sympp.s(pid)])?.is_null() {
         reject_errors([validation("id", "nil", "has already been taken")], "invalid_work_package")?
@@ -139,7 +139,7 @@ priv fn update_package(ctx: sympp.Context, row: std.json.Value, expected: u64, p
     if status == "ready" {
         fail revision_error("contract_frozen", status, revision, "A ready package's contract is frozen. Add a successor with edit_plan add_package, then end this one with close_work_package outcome: superseded.")
     }
-    let data = validated(patched_contract(row, patch), patch)?
+    let data = validated(patched_contract(row, patch), patch, row)?
     // Only interpolate known column names. A patch must preserve unrelated
     // fields even when an older ledger used different defaults.
     let fields: Vec<str> = []
@@ -169,7 +169,9 @@ priv fn update_package(ctx: sympp.Context, row: std.json.Value, expected: u64, p
 priv fn update_request(ctx: sympp.Context, id: str, op: std.json.Value) needs { sympp.Runtime } fails { sympp.Error } {
     let row = ctx.db.one("SELECT * FROM sympp_work_requests WHERE id=?", [sympp.s(id)])?
     let errors: Vec<std.json.Value> = []
-    let name = if op.get_view("title").is_some() { title(sympp.get(op, "title"), "description", mut errors) }
+    let name = if op.get_view("title").is_some() && sympp.get(op, "title") != sympp.get(row, "title") {
+        title(sympp.get(op, "title"), "description", mut errors)
+    }
         else { sympp.get(row, "title") }
     let description = check_text(op.get("description") ?? sympp.get(row, "human_description"), "description", true, mut errors)
     let constraints = op.get("constraints") ?? sympp.parse(sympp.text(row, "constraints"))
