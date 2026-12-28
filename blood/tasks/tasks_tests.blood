@@ -1,0 +1,71 @@
+namespace sympp.tasks
+
+priv fn env_of(home: str, service: str) -> std.sys.EnvMap fails { std.Malformed } {
+    std.sys.EnvMap.from([
+        ("SYMPP_HOME", home.clone()), ("SYMPP_SERVICE_MODE", service.clone()),
+        ("SYMPP_RUNTIME_ARTIFACT", "1"), ("SYMPP_SERVICE_HOST", "192.0.2.10"),
+    ])?
+}
+
+test "a service token is private, kept across starts and never empty" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("sympp-token")?
+        defer tmp.close_quiet()
+        let home = tmp.path()
+        let path = std.path.join(home, "remote-token")
+        let off = env_of(home, "0")?
+        provide { std.sys.Env.Fixed(move off) } { assert service()?.is_none() }
+        assert !std.sys.Fs.exists(path)?
+        let on = env_of(home, "1")?
+        provide { std.sys.Env.Fixed(move on) } {
+            let .Some(first) = service()? else { assert false; return }
+            let token = std.sys.Fs.read_text(path)?
+            assert token.trim().len() == 43
+            assert first.token_hash == std.crypto.sha256(token.trim()).to_vec()
+            assert std.sys.Fs.list(home)?.len() == 1
+
+            std.sys.write_text(path, "chosen-by-operator\n")?
+            let fd = std.sys.Fs.open(path, .Read)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.os.fchmod(fd.borrow().raw_fd(), 420)?
+            let .Some(second) = service()? else { assert false; return }
+            assert second.token_hash == std.crypto.sha256("chosen-by-operator").to_vec()
+            assert std.sys.Fs.stat(path)?.mode & 511 == 384
+
+            std.sys.write_text(path, "\n")?
+            assert (try service()).is_err()
+        }
+    }
+}
+
+test "a ledger opens only in the mode its offline marker allows" {
+    provide { std.sys.Host, sympp.db.Sqlite } {
+        let tmp = std.r#test.TempDir.with_prefix("sympp-offline")?
+        defer tmp.close_quiet()
+        let live = std.path.join(tmp.path(), "live.sqlite3")
+        let snapshot = std.path.join(tmp.path(), "snapshot.sqlite3")
+        for (path, table) in [(live.clone(), "work"), (snapshot.clone(), "sympp_offline_sandbox")] {
+            let db = sympp.db.open(path)?
+            db.script("CREATE TABLE $table(k INTEGER)")?
+            db.close()
+        }
+        for (mode, allowed, refused) in [("0", live.clone(), snapshot.clone()), ("1", snapshot.clone(), live.clone())] {
+            let env = std.sys.EnvMap.from([("SYMPP_OFFLINE_SANDBOX", mode.clone())])?
+            provide { std.sys.Env.Fixed(move env) } {
+                verify_snapshot(allowed)?
+                verify_snapshot("file:$allowed?mode=rw")?
+                assert (try verify_snapshot(refused)).is_err()
+                assert (try verify_snapshot("file:$refused?mode=rw")).is_err()
+            }
+        }
+    }
+}
+
+test "only loopback http origins reach the cockpit" {
+    for origin in ["http://localhost:5174", " HTTP://127.0.0.1/ ", "http://[::1]:80", "http://app.localhost", "http://user@localhost:1"] {
+        assert is_local_origin(origin)
+    }
+    for origin in ["https://localhost", "localhost:5174", "http://localhost.example.com", "http://localhost@example.com", "http://127.0.0.1.example.com", "http://[::1", "http://"] {
+        assert !is_local_origin(origin)
+    }
+}

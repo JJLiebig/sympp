@@ -1,0 +1,95 @@
+namespace sympp.tasks
+
+pub fn offline() -> bool needs { std.sys.Env } {
+    (std.sys.Env.var("SYMPP_OFFLINE_SANDBOX") ?? "") == "1"
+}
+
+pub fn truthy(value: str) -> bool {
+    let word = std.text.lower(value.trim())
+    word == "1" || word == "true" || word == "yes" || word == "on"
+}
+
+// SQLite also accepts `:memory:` and `file:` URIs, which name no plain path.
+pub fn is_plain_path(database: str) -> bool { database != ":memory:" && !database.starts_with("file:") }
+
+pub fn failed(path: str, e: std.sys.IoError) -> Raise { refuse("Cannot use $path: $e") }
+
+/// An absolute path with `~`, `.` and `..` folded.
+pub fn expanded(path: str) -> str needs { std.sys.Fs, std.sys.Env } fails { Raise } {
+    let full = path.clone()
+    if path == "~" || path.starts_with("~/") {
+        full = "${std.sys.Env.var("HOME") ?? ""}${path[1..].clone()}"
+    }
+    if !full.starts_with("/") {
+        let here = std.sys.Fs.resolve(".") catch { e => fail failed(".", e) }
+        full = std.path.join(here, full)
+    }
+    std.path.normalize(full)
+}
+
+/// The ledger path as the backend opens it, with its directory in place.
+pub fn prepared(database: str) -> str needs { std.sys.Fs, std.sys.Env } fails { Raise } {
+    if !is_plain_path(database) { return database.clone() }
+    let path = expanded(database)?
+    let dir = std.path.parent(path) ?? "/"
+    std.sys.Fs.make_dir_all(dir) catch { e => fail failed(dir, e) }
+    path
+}
+
+pub fn kind_at(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { std.sys.IoError { .. } => return .None }
+    .Some(st.kind)
+}
+
+// The file behind a `file:` URI, or "" for an in-memory database.
+priv fn file_of(database: str) -> str {
+    if database == ":memory:" { return "" }
+    if !database.starts_with("file:") { return database.clone() }
+    let uri = database[5..].clone()
+    let at = uri.find("?") ?? uri.len()
+    let query = if at < uri.len() { uri[at + 1..].clone() } else { "" }
+    let mode = ""
+    for pair in query.split("&") {
+        let part = ""
+        std.enc.push_percent_decode_form_lossy(mut part, pair)
+        if part.starts_with("mode=") { mode = std.text.lower(part[5..].clone()) }
+    }
+    let path = ""
+    std.enc.push_percent_decode_lossy(mut path, uri[0..at].clone())
+    if path == ":memory:" || mode == "memory" { "" } else { path }
+}
+
+priv fn is_marked(database: str) -> bool needs { std.sys.Fs, sympp.db.Sqlite } fails { Raise } {
+    let path = file_of(database)
+    if path.is_empty() || (kind_at(path) ?? .Other) != .File { return false }
+    try {
+        let db = sympp.db.open_readonly(path)?
+        defer db.close()
+        let row = db.one("SELECT 1 AS found FROM sqlite_master WHERE type = 'table' AND name = 'sympp_offline_sandbox'", [])?
+        !row.is_null()
+    } catch {
+        sympp.Error { code, .. } => fail refuse("Cannot verify offline snapshot protection: $code"),
+    }
+}
+
+/// An offline snapshot must never run as a live ledger, nor a live ledger
+/// offline. Call before every ledger open.
+pub fn verify_snapshot(database: str) needs { std.sys.Fs, std.sys.Env, sympp.db.Sqlite } fails { Raise } {
+    let marked = is_marked(database)?
+    if marked && !offline() {
+        fail refuse("This ledger is an offline snapshot. Start it with the installed sympp-offline.ps1 -Action View.")
+    }
+    if offline() && !marked {
+        fail refuse("Offline mode requires a marked snapshot. Run the installed sympp-offline.ps1 -Action Snapshot first.")
+    }
+}
+
+/// Checks the arguments and the snapshot. The caller opens and migrates the returned path.
+pub fn offline_migrate(args: Vec<str>) -> str needs { std.sys.Fs, std.sys.Env, sympp.db.Sqlite } fails { Raise } {
+    if args.len() != 2 || args[0] != "--database" {
+        fail refuse("Usage: mix sympp.offline_migrate --database <staged-snapshot>")
+    }
+    verify_snapshot(args[1])?
+    if !offline() { fail refuse("Offline snapshot migration requires SYMPP_OFFLINE_SANDBOX=1.") }
+    args[1].clone()
+}
