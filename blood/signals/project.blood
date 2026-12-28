@@ -219,7 +219,9 @@ priv fn load_view(ctx: sympp.Context, packages: Vec<std.json.Value>, deliveries:
     }
     if opts.live_signals { load_workers(ctx, mut view, ids)? }
     if opts.live_signals && !opts.operational {
-        view.repos = if opts.repos.is_object() { opts.repos.clone() } else { sympp.worktree.repo_signals(repos_of(view, packages, opts.row_ids))? }
+        view.repos = if opts.repos.is_object() { opts.repos.clone() } else {
+            sympp.worktree.repo_signals(repos_of(view, packages, opts.row_ids)) catch { sympp.Error { .. } => .Null }
+        }
     }
     view
 }
@@ -314,11 +316,14 @@ priv fn metadata_of(view: View, id: str, events: Vec<std.json.Value>) -> std.jso
     ])
 }
 
-priv fn worker_terminal(row: std.json.Value) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+priv fn worker_terminal(row: std.json.Value) -> std.json.Value needs { sympp.Runtime } {
     if row.is_null() { return .Null }
     let state = sympp.get(row, "state")
     let seen: std.json.Value = if sympp.text(row, "state") == "live" {
-        sympp.ownership.board_worker(sympp.text(row, "terminal_key"))?
+        // Display state only, so an unreadable core must not fail the board.
+        sympp.ownership.board_worker(sympp.text(row, "terminal_key")) catch {
+            sympp.Error { .. } => sympp.obj([("status_state", .Str("unknown"))]),
+        }
     } else { sympp.obj([("status_state", state.clone())]) }
     sympp.obj([
         ("address", sympp.get(row, "display_address")),
@@ -379,7 +384,7 @@ priv fn blockers_of(view: View, package: std.json.Value, events: Vec<std.json.Va
 }
 
 /// What the ledger and the Observer say about a package. Null when hidden.
-priv fn summarize(view: View, id: str, delivery: std.json.Value, opts: Options) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+priv fn summarize(view: View, id: str, delivery: std.json.Value, opts: Options) -> std.json.Value needs { sympp.Runtime } {
     let package = found_in(view.packages, id)
     if package.is_null() { return .Null }
     let events = view.events.lookup(id) ?? []
@@ -398,7 +403,7 @@ priv fn summarize(view: View, id: str, delivery: std.json.Value, opts: Options) 
         ("pr_signal", pr_signal(metadata, ending, if full { observed_object(view, id, "pr") } else { .Null })),
         ("dependency_signal", dependency_signal(view, id)),
         ("worker_signal", sympp.get(activity, "worker_signal")),
-        ("worker_terminal", worker_terminal(found_in(view.workers, id))?),
+        ("worker_terminal", worker_terminal(found_in(view.workers, id))),
         ("observation_stale", observed_list(view, id, "stale")),
         ("github_hold", hold),
         ("stacked_on", observed_list(view, id, "stacked_on")),
@@ -558,12 +563,12 @@ priv fn successor_of(view: View, delivery: std.json.Value, siblings: Map<str, st
     sympp.obj([("work_package_id", visible_id(view, id)), ("work_package", summary)])
 }
 
-priv fn project_row(view: View, package: std.json.Value, siblings: Map<str, std.json.Value>, opts: Options) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+priv fn project_row(view: View, package: std.json.Value, siblings: Map<str, std.json.Value>, opts: Options) -> std.json.Value needs { sympp.Runtime } {
     let id = sympp.text(package, "id")
     let delivery = found_in(view.deliveries, id)
     let events = view.events.lookup(id) ?? []
     let hidden = view.hidden.contains(id)
-    let summary = summarize(view, id, delivery, opts)?
+    let summary = summarize(view, id, delivery, opts)
     let blockers = blockers_of(view, package, events)
     if !summary.is_null() { sympp.put(mut summary, "blockers", sympp.arr(blockers.clone())) }
     let state = operational_state(package, delivery, summary, hidden)
@@ -637,7 +642,7 @@ pub fn project_many(ctx: sympp.Context, requests: Vec<std.json.Value>, packages:
         let rows: Vec<std.json.Value> = []
         for package in sympp.items(sympp.get(packages, id)) {
             let wanted = if opts.row_ids is .Some(ids) { ids.contains(sympp.text(package, "id")) } else { true }
-            if wanted { rows.push(project_row(view, package, known, opts)?) }
+            if wanted { rows.push(project_row(view, package, known, opts)) }
         }
         let board = sympp.obj([
             ("work_request_id", sympp.s(id)),
