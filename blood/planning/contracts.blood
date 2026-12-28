@@ -1,0 +1,192 @@
+namespace sympp.planning
+
+priv fn default_field(mut value: std.json.Value, field: str, fallback: std.json.Value) {
+    let current = sympp.get(value, field)
+    if current.is_null() || current.as_str() == .Some("") { sympp.put(mut value, field, fallback.clone()) }
+}
+
+priv fn new_contract(request: std.json.Value, op: std.json.Value) -> std.json.Value needs { std.sys.Random } fails { sympp.Error } {
+    let contract = op.clone()
+    default_field(mut contract, "id", sympp.s(sympp.id("wp")?))
+    default_field(mut contract, "repo", sympp.get(request, "repo"))
+    if sympp.get(contract, "repo") == sympp.get(request, "repo") {
+        default_field(mut contract, "base_branch", sympp.get(request, "base_branch"))
+    }
+    default_field(mut contract, "kind", sympp.s("standard_pr"))
+    let kind = sympp.get(contract, "kind")
+    default_field(mut contract, "policy_template", kind)
+    default_field(mut contract, "product_description", sympp.get(request, "human_description"))
+    default_field(mut contract, "engineering_scope", sympp.get(op, "goal"))
+    for field in ["allowed_file_globs", "forbidden_file_globs"] {
+        default_field(mut contract, field, sympp.arr([]))
+    }
+    contract
+}
+
+priv fn patched_contract(row: std.json.Value, patch: std.json.Value) -> std.json.Value {
+    let contract = row.clone()
+    for field in ["acceptance_criteria", "allowed_file_globs", "forbidden_file_globs", "validation_steps", "stop_conditions", "review_requirement"] {
+        sympp.put(mut contract, field, sympp.parse(sympp.text(row, field)))
+    }
+    for field in ["group", "kind", "title", "goal", "repo", "base_branch", "branch_pattern", "allowed_file_globs",
+                  "forbidden_file_globs", "acceptance_criteria", "validation_steps", "review_requirement", "stop_conditions"] {
+        if patch.get_view(field).is_some() { sympp.put(mut contract, field, sympp.get(patch, field)) }
+    }
+    if patch.get_view("kind").is_some() { sympp.put(mut contract, "policy_template", sympp.get(patch, "kind")) }
+    if patch.get_view("goal").is_some() { sympp.put(mut contract, "engineering_scope", sympp.get(patch, "goal")) }
+    contract
+}
+
+priv fn validated(contract: std.json.Value, changes: std.json.Value, previous: std.json.Value) -> std.json.Value fails { sympp.Error } {
+    complete(contract)?
+    let kinds: Vec<str> = ["standard_pr", "quick_fix", "hotfix", "docs", "investigation", "adapter", "mcp", "skill", "hooks"]
+    let kind = sympp.text(contract, "kind")
+    if !kinds.contains(kind) {
+        fail sympp.detail("invalid_work_package", sympp.obj([("allowed_kinds", strings(kinds)), ("next_action", sympp.s("Use an executable package kind."))]))
+    }
+    let data = contract.clone()
+    if sympp.get(contract, "base_branch").is_str() {
+        sympp.put(mut data, "base_branch", sympp.s(sympp.domain.base_branch(sympp.text(contract, "base_branch"))))
+    }
+    let errors: Vec<std.json.Value> = []
+    if sympp.get(contract, "title") != sympp.get(previous, "title") {
+        sympp.put(mut data, "title", title(sympp.get(contract, "title"), "goal", mut errors))
+    }
+    sympp.put(mut data, "group", normalize_group(sympp.get(contract, "group"), mut errors))
+    for field in ["id", "repo", "base_branch", "branch_pattern", "product_description", "engineering_scope", "worktree_path",
+                  "worktree_target_repo_root", "worktree_cleanup_proof", "parent_id", "phase_id", "owner_id", "policy_template"] {
+        let value = sympp.get(data, field)
+        let mandatory = field == "repo" || field == "base_branch" || field == "id"
+        sympp.put(mut data, field, check_text(value, field, mandatory, mut errors))
+    }
+    for field in ["allowed_file_globs", "forbidden_file_globs"] {
+        if !valid_list(sympp.get(data, field), false) { errors.push(validation(field, "cast", "is invalid")) }
+    }
+    let pattern_error = sympp.domain.branch_pattern_error(sympp.text(data, "branch_pattern"))
+    if changes.get_view("branch_pattern").is_some() && !pattern_error.is_empty() { errors.push(validation("branch_pattern", "branch_pattern", pattern_error)) }
+    let policy = sympp.text(data, "policy_template")
+    if !policy.is_empty() && policy != kind && !(kind == "mcp" && policy == "mcp_current_pr_state") {
+        errors.push(validation("policy_template", "policy_template", "is invalid"))
+    }
+    if changes.get_view("review_requirement").is_none() && !sympp.get(changes, "review").is_null() {
+        sympp.put(mut data, "review_requirement", sympp.get(changes, "review"))
+    }
+    let review = sympp.get(data, "review_requirement")
+    if !review.is_null() && (changes.get_view("review_requirement").is_some() || !sympp.get(changes,"review").is_null()) {
+        if !review.is_object() { errors.push(validation("review_requirement", "cast", "is invalid")) }
+        else {
+            let message = review_error(review)
+            if !message.is_empty() { errors.push(validation("review_requirement", "nil", message)) }
+        }
+    }
+    reject_errors(errors, "invalid_work_package")?
+    data
+}
+
+// Bind string and JSON columns separately. SQLite JSON extraction truncates
+// embedded NUL bytes in text and can reformat nested JSON.
+priv fn columns(data: std.json.Value, fields: Vec<str>) -> Vec<std.json.Value> {
+    let values: Vec<std.json.Value> = []
+    for field in fields {
+        let value = sympp.get(data, field)
+        if value.is_array() || value.is_object() { values.push(sympp.s(value.encode())) }
+        else { values.push(move value) }
+    }
+    values
+}
+
+priv fn add_package(ctx: sympp.Context, id: str, op: std.json.Value) -> str needs { sympp.Runtime } fails { sympp.Error } {
+    let request = ctx.db.one("SELECT * FROM sympp_work_requests WHERE id=?", [sympp.s(id)])?
+    let data = validated(new_contract(request, op)?, op, .Null)?
+    let pid = sympp.text(data, "id")
+    if !ctx.db.one("SELECT id FROM sympp_work_packages WHERE id=?", [sympp.s(pid)])?.is_null() {
+        reject_errors([validation("id", "nil", "has already been taken")], "invalid_work_package")?
+    }
+    let params = columns(data, [
+        "id", "kind", "title", "goal", "repo", "base_branch", "group", "branch_pattern",
+        "product_description", "engineering_scope", "allowed_file_globs", "forbidden_file_globs",
+        "acceptance_criteria", "validation_steps", "stop_conditions", "review_requirement",
+        "policy_template", "worktree_path", "worktree_target_repo_root", "worktree_cleanup_proof",
+        "parent_id", "phase_id", "owner_id",
+    ])
+    params.push(sympp.s(id))
+    params.push(sympp.s(sympp.now()))
+    let _ = ctx.db.exec("""
+        INSERT INTO sympp_work_packages
+            (id, kind, title, goal, repo, base_branch, "group", branch_pattern,
+             product_description, engineering_scope, allowed_file_globs, forbidden_file_globs,
+             acceptance_criteria, validation_steps, stop_conditions, review_requirement,
+             policy_template, worktree_path, worktree_target_repo_root, worktree_cleanup_proof,
+             parent_id, phase_id, owner_id, work_request_id, inserted_at, updated_at, status, sequence)
+        SELECT ?,?,?,?,?,?,?,?, ?,?,?,?, ?,?,?,?, ?,?,?,?, ?,?,?, ?24,?25,?25,'planned',coalesce(max(sequence),0)+1
+        FROM sympp_work_packages WHERE work_request_id=?24
+        """, params)?
+    pid
+}
+
+priv fn revision_error(reason: str, status: str, revision: u64, action: str) -> sympp.Error {
+    sympp.detail(reason, sympp.obj([("state", sympp.s(status)), ("current_revision", sympp.n(revision)), ("next_action", sympp.s(action))]))
+}
+
+priv fn update_package(ctx: sympp.Context, row: std.json.Value, expected: u64, patch: std.json.Value) -> u64 needs { sympp.Runtime } fails { sympp.Error } {
+    let revision = sympp.get(row, "contract_revision").as_u64() ?? 0
+    let status = sympp.text(row, "status")
+    let conflict = revision_error("revision_conflict", status, revision, "Re-read with read_work_request view: package, then retry with expected_revision $revision.")
+    if revision != expected { fail conflict }
+    if status == "ended" {
+        fail revision_error("work_package_ended", status, revision, "An ended package cannot change. Add a successor with edit_plan add_package.")
+    }
+    if status == "ready" {
+        fail revision_error("contract_frozen", status, revision, "A ready package's contract is frozen. Add a successor with edit_plan add_package, then end this one with close_work_package outcome: superseded.")
+    }
+    let data = validated(patched_contract(row, patch), patch, row)?
+    // Only interpolate known column names. A patch must preserve unrelated
+    // fields even when an older ledger used different defaults.
+    let fields: Vec<str> = []
+    for field in ["kind", "title", "goal", "repo", "base_branch", "group", "branch_pattern",
+                  "allowed_file_globs", "forbidden_file_globs", "acceptance_criteria", "validation_steps",
+                  "stop_conditions", "review_requirement"] {
+        if patch.get_view(field).is_some() { fields.push(field.clone()) }
+    }
+    if patch.get_view("kind").is_some() { fields.push("policy_template") }
+    if patch.get_view("goal").is_some() { fields.push("engineering_scope") }
+    if patch.get_view("review_requirement").is_none() && !sympp.get(patch, "review").is_null() {
+        fields.push("review_requirement")
+    }
+    let sql = "UPDATE sympp_work_packages SET "
+    for field in fields { sql.push("[$field]=?, ") }
+    sql.push("updated_at=?, contract_revision=contract_revision+1 WHERE id=? AND contract_revision=? AND status=?")
+    let params = columns(data, fields)
+    params.push(sympp.s(sympp.now()))
+    params.push(sympp.get(row, "id"))
+    params.push(sympp.n(expected))
+    params.push(sympp.s(status))
+    let changed = ctx.db.exec(sql, params)?
+    if changed != 1 { fail conflict }
+    revision + 1
+}
+
+priv fn update_request(ctx: sympp.Context, id: str, op: std.json.Value) needs { sympp.Runtime } fails { sympp.Error } {
+    let row = ctx.db.one("SELECT * FROM sympp_work_requests WHERE id=?", [sympp.s(id)])?
+    let errors: Vec<std.json.Value> = []
+    let name = if op.get_view("title").is_some() && sympp.get(op, "title") != sympp.get(row, "title") {
+        title(sympp.get(op, "title"), "description", mut errors)
+    }
+        else { sympp.get(row, "title") }
+    let description = check_text(op.get("description") ?? sympp.get(row, "human_description"), "description", true, mut errors)
+    let constraints = op.get("constraints") ?? sympp.parse(sympp.text(row, "constraints"))
+    if constraints.is_null() { errors.push(validation("constraints", "required", "can't be blank")) }
+    else if !constraints.is_object() { errors.push(validation("constraints", "cast", "is invalid")) }
+    reject_errors(errors, "invalid_work_request")?
+    let clean = sympp.obj([])
+    if constraints is .Object { keys, .. } {
+        for i in 0..keys.len() {
+            let key = keys[i].clone()
+            if key != "approved_scope" || op.get_view("constraints").is_none() { sympp.put(mut clean, key, sympp.get(constraints, key)) }
+        }
+    }
+    if name != sympp.get(row, "title") || description != sympp.get(row, "human_description") || !equivalent(clean, sympp.parse(sympp.text(row, "constraints"))) {
+        let _ = ctx.db.exec("UPDATE sympp_work_requests SET title=?,human_description=?,constraints=?,updated_at=? WHERE id=?",
+            [name, description, sympp.s(clean.encode()), sympp.s(sympp.now()), sympp.s(id)])?
+    }
+}

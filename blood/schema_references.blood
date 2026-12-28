@@ -1,0 +1,116 @@
+namespace sympp.schema
+
+// Rewrite only structured references that belonged to planned slices.
+// Arbitrary content and unrelated progress payloads remain unchanged.
+priv fn rewrite_references(db: sympp.db.Db) needs { sympp.db.Sqlite } fails { sympp.Error } {
+    let ids: Map<str,str> = Map.new()
+    for pair in db.rows("SELECT old_id,work_package_id FROM sympp_canonical_work_package_map",[])? {
+        ids.insert(sympp.text(pair,"old_id"),sympp.text(pair,"work_package_id"))
+    }
+    for row in db.rows("SELECT id,tree_snapshot FROM sympp_product_tree_revisions WHERE tree_snapshot IS NOT NULL",[])? {
+        let snapshot = sympp.parse(sympp.text(row,"tree_snapshot"))
+        if !snapshot.is_object() { continue }
+        let original = snapshot.clone()
+        rename_ids(mut snapshot,"root_slice_ids","root_work_package_ids",ids)
+        if sympp.text(snapshot,"mode") == "direct_slices" {
+            sympp.put(mut snapshot,"mode",.Str("direct_work_packages"))
+        }
+        let summary = sympp.get(snapshot,"summary")
+        if summary.is_object() {
+            rename(mut summary,"root_slice_count","root_work_package_count")
+            rename(mut summary,"slice_count","work_package_count")
+            rename(mut summary,"linked_slice_count","node_work_package_count")
+            sympp.put(mut snapshot,"summary",move summary)
+        }
+        for key in ["nodes","dependency_edges"] {
+            let entries = sympp.get(snapshot,key)
+            if entries is .List(_) {
+                let values = sympp.items(entries)
+                for value in mut values {
+                    if key == "nodes" {
+                        rename_ids(mut value,"slice_ids","work_package_ids",ids)
+                        rename(mut value,"slice_count","work_package_count")
+                    } else {
+                        endpoint(mut value,"source",ids,false)
+                        endpoint(mut value,"target",ids,false)
+                    }
+                }
+                sympp.put(mut snapshot,key,sympp.arr(move values))
+            }
+        }
+        if snapshot != original {
+            db.exec("UPDATE sympp_product_tree_revisions SET tree_snapshot=? WHERE id=?", [.Str(std.json.encode(snapshot)),sympp.get(row,"id")])?
+        }
+    }
+    for row in db.rows("SELECT id,work_package_id,idempotency_key,payload FROM sympp_progress_events WHERE payload IS NOT NULL",[])? {
+        rewrite_event(db,row,ids)?
+    }
+}
+
+priv fn rename(mut v: std.json.Value, old: str, new: str) {
+    let .Ok(value) = try v.get(old) else { return }
+    remove(mut v,old)
+    if v.get_view(new).is_none() { sympp.put(mut v,new,move value) }
+}
+
+priv fn rename_ids(mut v: std.json.Value, old: str, new: str, ids: Map<str,str>) {
+    if v.get_view(new).is_some() { remove(mut v,old)
+        return }
+    rename(mut v,old,new)
+    if sympp.get(v,new) is .List(_) {
+        let values = sympp.items(sympp.get(v,new))
+        for value in mut values {
+            if value is .Str(id) {
+                if ids.lookup(id) is .Some(mapped) { value = .Str(mapped) }
+            }
+        }
+        sympp.put(mut v,new,sympp.arr(move values))
+    }
+}
+
+priv fn endpoint(mut v: std.json.Value, key: str, ids: Map<str,str>, blocker: bool) {
+    let item = sympp.get(v,key)
+    let kind = sympp.text(item,"kind")
+    if kind != "planned_slice" && !(blocker && kind == "slice") { return }
+    if ids.lookup(sympp.text(item,"id")) is .Some(mapped) {
+        sympp.put(mut item,"id",.Str(mapped))
+    } else if blocker { return }
+    sympp.put(mut item,"kind",.Str("work_package"))
+    sympp.put(mut v,key,move item)
+}
+
+priv fn rewrite_event(db: sympp.db.Db, row: std.json.Value, ids: Map<str,str>) needs { sympp.db.Sqlite } fails { sympp.Error } {
+    let v = sympp.parse(sympp.text(row,"payload"))
+    let kind = sympp.text(v,"type")
+    let tool = sympp.text(v,"source_tool")
+    let package = sympp.get(row,"work_package_id")
+    let key = sympp.get(row,"idempotency_key")
+    if kind == "blocker" && (tool == "report_blocker" || tool == "resolve_blocker") {
+        let original = v.clone()
+        endpoint(mut v,"blocked_by",ids,true)
+        endpoint(mut v,"blocked_item",ids,true)
+        if original == v { return }
+    } else if kind == "work_request_delivery_closeout" && tool == "record_planned_slice_delivery" {
+        let legacy = sympp.text(v,"planned_slice_id")
+        let .Some(mapped) = ids.lookup(legacy) else { return }
+        package = sympp.s(mapped)
+        remove(mut v,"planned_slice_id")
+        sympp.put(mut v,"source_tool",.Str("record_work_package_delivery"))
+        sympp.put(mut v,"work_package_id",sympp.s(mapped))
+        if v.get_view("successor_work_package_id").is_none() {
+            if ids.lookup(sympp.text(v,"successor_planned_slice_id")) is .Some(successor) {
+                sympp.put(mut v,"successor_work_package_id",.Str(successor))
+            }
+        }
+        rename(mut v,"successor_planned_slice_id","successor_work_package_id")
+        if sympp.get(v,"work_request_id") is .Str(request) {
+            let prefix = "work_request_delivery_closeout:$request:$legacy:"
+            if key is .Str(raw) {
+                if raw.starts_with(prefix) {
+                    key = .Str("work_request_delivery_closeout:$request:$mapped:${raw[prefix.len()..raw.len()]}")
+                }
+            }
+        }
+    } else { return }
+    let _ = db.exec("UPDATE sympp_progress_events SET work_package_id=?,idempotency_key=?,payload=? WHERE id=?", [package,key,.Str(std.json.encode(v)),sympp.get(row,"id")])?
+}

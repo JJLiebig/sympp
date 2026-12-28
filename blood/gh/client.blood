@@ -1,0 +1,57 @@
+namespace sympp.gh;
+
+priv fn cli_error(raw: str) -> str {
+    let msg = lower(raw)
+    for needle in ["not logged", "not authenticated", "requires authentication", "http 401", "http 403"] {
+        if msg.contains(needle) { return "gh_unauthorized" }
+    }
+    for needle in ["not found", "could not resolve", "http 404"] {
+        if msg.contains(needle) { return "gh_not_found" }
+    }
+    for needle in ["no such file", "not recognized"] {
+        if msg.contains(needle) { return "gh_unavailable" }
+    }
+    "request_failed"
+}
+
+priv fn cli(args: Vec<str>) -> str needs { Api } fails { sympp.Error } {
+    cli_until(args, 0)?
+}
+
+priv fn cli_until(args: Vec<str>, deadline_ns: u64) -> str needs { Api } fails { sympp.Error } {
+    let timeout = std.num.min(5000, remaining_ms(deadline_ns)?)
+    let output = sympp.process.run("gh", args, "", [], "", timeout) catch {
+        sympp.Error { code, .. } if deadline_ns != 0 && code == "process_timeout" => fail sympp.err("request_failed"),
+        sympp.Error { .. } => fail sympp.err("gh_unavailable"),
+    }
+    if output.status != 0 { fail sympp.err(cli_error("${output.stdout}\n${output.stderr}")) }
+    output.stdout
+}
+
+priv fn decode(raw: str) -> std.json.Value fails { sympp.Error } {
+    let value = sympp.parse(raw)
+    if !value.is_object() { fail sympp.err("invalid_github_response") }
+    value
+}
+
+priv fn env_token() -> str needs { std.sys.Env } {
+    (std.sys.Env.var("GITHUB_TOKEN") ?? (std.sys.Env.var("GH_TOKEN") ?? "")).trim()
+}
+
+pub fn auth_status(ctx: sympp.Context, local_only: bool) needs { Api } fails { sympp.Error } {
+    if ctx.offline { fail sympp.err("offline_sandbox") }
+    let command = if local_only { "token" } else { "status" }
+    if (try cli(["auth", command, "--hostname", "github.com"])).is_err() && env_token() == "" {
+        fail sympp.err("github_cli_or_token_required")
+    }
+}
+
+pub fn fetch_pull_request(ctx: sympp.Context, pr_ref: std.json.Value) -> std.json.Value needs { Api } fails { sympp.Error } {
+    if ctx.offline { fail sympp.err("offline_sandbox") }
+    let name = text(pr_ref, "repository")
+    let number = field(pr_ref, "number")
+    if number.as_u64().is_none() || (try repo_parts(name)).is_err() { fail sympp.err("invalid_pr_reference") }
+    let fields = "id,number,url,headRefName,headRefOid,baseRefName,baseRefOid,commits,changedFiles,files,statusCheckRollup,reviewDecision,state,isDraft,mergeable,mergeStateStatus,createdAt,updatedAt,mergedAt,mergeCommit"
+    let output = cli(["pr", "view", number.encode(), "--repo", name, "--json", fields])?
+    normalize_cli(decode(output)?, pr_ref)
+}

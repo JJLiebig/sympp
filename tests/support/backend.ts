@@ -18,7 +18,7 @@ export function childPath(root: string, fixtures?: string) {
     path = join(root, 'system-tools');
     if (mkdirSync(path, { recursive: true })) {
       symlinkSync(process.execPath, join(path, 'node'));
-      for (const tool of ['bash', 'env', 'git', 'git-receive-pack', 'git-upload-pack', 'python3', 'sh', 'which']) {
+      for (const tool of ['awk', 'bash', 'env', 'git', 'git-receive-pack', 'git-upload-pack', 'python3', 'sh', 'which']) {
         symlinkSync(join('/usr/bin', tool), join(path, tool));
       }
     }

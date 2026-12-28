@@ -1,0 +1,111 @@
+namespace sympp.gh;
+
+priv fn package_row(ctx: sympp.Context, pid: str) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    let package = ctx.db.one("SELECT * FROM sympp_work_packages WHERE id=?", [sympp.s(pid)])?
+    if package.is_null() { fail sympp.err("not_found") }
+    package
+}
+
+priv fn candidate(ctx: sympp.Context, package: std.json.Value) -> bool needs { sympp.Runtime } fails { sympp.Error } {
+    let status = text(package, "status")
+    if status == "ended" {
+        let prior = ctx.db.one("SELECT outcome FROM sympp_work_package_deliveries WHERE work_package_id=?", [field(package, "id")])?
+        return text(prior, "outcome") == "pr_merged"
+    }
+    (status == "dispatched" || status == "ready") && field(package, "work_request_id").is_str()
+}
+
+priv fn context_ref(events: Vec<std.json.Value>, supplied: std.json.Value) -> std.json.Value fails { sympp.Error } {
+    match try current_pr_state(events, false) {
+        .Ok(state) => field(state, "ref"),
+        .Err(error) => {
+            if error.code == "missing_attached_pr" && field(supplied, "attachment_repair") == .Bool(true) {
+                return parse(supplied, "")?
+            }
+            fail error
+        },
+    }
+}
+
+priv fn result(package: std.json.Value, payload: std.json.Value, status: str, reason: str) -> std.json.Value {
+    sympp.obj([("work_package_id", field(package, "id")), ("work_package_status", field(package, "status")),
+        ("kind", field(package, "kind")), ("pr_url", field(payload, "url")), ("repository", field(payload, "repository")),
+        ("number", field(payload, "number")), ("head_sha", field(payload, "head_sha")), ("status", sympp.s(status)),
+        ("reason", sympp.s(reason)), ("before_status", field(package, "status")), ("after_status", field(package, "status"))])
+}
+
+priv fn failed(package: std.json.Value, payload: std.json.Value, error: sympp.Error) -> std.json.Value {
+    let reason = if error.code == "github_status" { "github_status:${error.data.encode()}" } else { error.code.clone() }
+    result(package, payload, "error", reason)
+}
+
+priv fn validation(ctx: sympp.Context, package: std.json.Value, payload: std.json.Value) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    if !merged(payload) { return result(package, payload, "skipped", "pr_not_merged") }
+    let repo = text(package, "repo")
+    let repository = text(payload, "repository")
+    if repo.trim() == "" || repository.trim() == "" { return result(package, payload, "skipped", "missing_repository") }
+    if !scope_match(ctx, repo, repository)? {
+        let out = result(package, payload, "skipped", "repository_mismatch")
+        sympp.put(mut out, "expected_repository", sympp.s(repo))
+        sympp.put(mut out, "actual_repository", sympp.s(repository))
+        return out
+    }
+    let expected = text(package, "base_branch")
+    let actual = text(payload, "base_branch")
+    if expected.trim() == "" || actual.trim() == "" { return result(package, payload, "skipped", "missing_base_branch") }
+    if expected.trim() != actual.trim() {
+        let out = result(package, payload, "skipped", "base_branch_mismatch")
+        sympp.put(mut out, "expected_base_branch", sympp.s(expected))
+        sympp.put(mut out, "actual_base_branch", sympp.s(actual))
+        return out
+    }
+    validate_merge_evidence(payload) catch { sympp.Error { code, .. } => return result(package, payload, "skipped", code) }
+    .Null
+}
+
+priv fn observe(ctx: sympp.Context, events: Vec<std.json.Value>, supplied: std.json.Value, raw: std.json.Value) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    let pr = context_ref(events, supplied)?
+    let data = if raw.is_null() { fetch_with_fallback(ctx, pr)? } else { raw.clone() }
+    let payload = metadata(data, pr, "")?
+    sympp.put(mut payload, "source_tool", sympp.s("sync_pr"))
+    payload
+}
+
+priv fn history(ctx: sympp.Context, pid: str) -> Vec<std.json.Value> needs { sympp.Runtime } fails { sympp.Error } {
+    ctx.db.rows("SELECT * FROM sympp_progress_events WHERE work_package_id=? ORDER BY sequence,id", [sympp.s(pid)])?
+}
+
+pub fn reconcile_work_package(ctx: sympp.Context, package_id: str, pr_payload: std.json.Value, raw: std.json.Value) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    if ctx.offline { fail sympp.err("offline_sandbox") }
+    let package = package_row(ctx, package_id)?
+    let events = history(ctx, package_id)?
+    if !candidate(ctx, package)? { return result(package, .Null, "error", "not_merge_ready") }
+    let payload = match try observe(ctx, events, pr_payload, raw) {
+        .Ok(data) => data,
+        .Err(error) => return failed(package, .Null, error),
+    }
+    let skipped = validation(ctx, package, payload)?
+    if !skipped.is_null() { return skipped }
+    // GitHub and local git reads finish before taking the writer. Recheck the
+    // attachment and delivery scope in the same snapshot as the closeout.
+    ctx.db.script("BEGIN IMMEDIATE")?
+    let response = try persist(ctx, package, pr_payload, payload)
+    match response {
+        .Err(error) => {
+            sympp.rollback(ctx.db)
+            fail error
+        },
+        .Ok(data) => {
+            ctx.db.script("COMMIT") catch {
+                sympp.Error { code, .. } => {
+                    sympp.rollback(ctx.db)
+                    fail sympp.err(code)
+                },
+            }
+            if text(data, "reason") == "database_busy" || text(data, "delivery_error") == "database_busy" {
+                fail sympp.err("database_busy")
+            }
+            data
+        },
+    }
+}

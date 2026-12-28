@@ -1,0 +1,98 @@
+namespace sympp.worktree
+
+test "worker checkout avoids tracking writes and cleanup waits for inactive, online ownership" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic, sympp.db.Sqlite, sympp.domain.Pcre } {
+        let tmp = std.r#test.TempDir.with_prefix("sympp-git")?
+        defer tmp.close_quiet()
+        let env = std.sys.EnvMap.from([("HOME", tmp.path()), ("CODEX_HOME", tmp.path())])?
+        provide { std.sys.Env.Fixed(move env) } {
+            let checkout = "${tmp.path()}/checkout"
+            let bare = "${tmp.path()}/origin.git"
+            let _ = require_git(tmp.path(), ["init","-b","beta", checkout.clone()])?
+            let _ = require_git(checkout, ["-c","user.email=test@example.invalid","-c","user.name=Worker","commit","--allow-empty","-m","base"])?
+            let _ = require_git(tmp.path(), ["clone","--bare", checkout.clone(), bare.clone()])?
+            let _ = require_git(checkout, ["remote","add","origin", bare.clone()])?
+            let db = sympp.db.open(":memory:")?
+            defer db.close()
+            sympp.schema.migrate(db)?
+            let ctx = sympp.Context { db: db.clone(), root: checkout.clone() }
+            let offline = sympp.Context { db: db.clone(), root: checkout.clone(), offline: true }
+            let row = db.one("INSERT INTO sympp_work_packages (id,kind,title,repo,base_branch,branch_pattern,status,inserted_at,updated_at) VALUES ('wp1','feature','dispatch',?,'beta','feat/one','dispatched',?,?) RETURNING *", [sympp.s(checkout), sympp.s(sympp.now()), sympp.s(sympp.now())])?
+            let foreign = "${tmp.path()}/foreign"
+            let _ = require_git(tmp.path(), ["init","-b","beta", foreign.clone()])?
+            let refused = try prepare(ctx, row, foreign)
+            assert refused.err().unwrap_or(sympp.err("unexpected")).code == "target_repo_root_scope_mismatch"
+            let _ = require_git(checkout, ["config","branch.autoSetupMerge","true"])?
+            let config = "${checkout}/.git/config"
+            let initial = std.sys.Fs.read_text(config)?
+            std.sys.write_text("${config}.lock","held")?
+            let first = prepare(ctx, row, checkout)?
+            assert std.sys.Fs.read_text(config)? == initial
+            assert std.sys.Fs.read_text("${config}.lock")? == "held"
+            std.sys.Fs.remove("${config}.lock")?
+            let path = sympp.text(first,"worktree_path")
+            assert live_branch(path)? == "feat/one"
+            let pkg = sympp.get(first,"work_package")
+            let second = prepare(ctx, pkg,"")?
+            assert sympp.text(second,"status") == "already_prepared"
+            assert sympp.text(second,"worktree_path") == path
+            let _ = require_git(path, ["-c","user.email=test@example.invalid","-c","user.name=Worker","commit","--allow-empty","-m","divergent"])?
+            std.sys.write_text("${path}/untracked","keep")?
+            let ended = db.one("UPDATE sympp_work_packages SET status='ended' RETURNING *", [])?
+            enqueue_terminal(ctx, ended)?
+            reconcile(offline)?
+            assert exists("${path}/untracked")
+            let _ = db.exec("INSERT INTO sympp_agent_runs (id,work_package_id,status,started_at,last_seen_at,inserted_at,updated_at) VALUES ('run','wp1','running',?,?,?,?)", [sympp.s(sympp.now()), sympp.s(sympp.now()), sympp.s(sympp.now()), sympp.s(sympp.now())])?
+            reconcile(ctx)?
+            assert exists(path)
+            let deferred = db.one("SELECT * FROM sympp_worktree_cleanup_queue", [])?
+            assert sympp.text(deferred,"last_error") == ":active_runtime"
+            db.script("DELETE FROM sympp_agent_runs; UPDATE sympp_worktree_cleanup_queue SET next_attempt_at=NULL")?
+            reconcile(ctx)?
+            assert !exists(path)
+            let next = db.one("UPDATE sympp_work_packages SET status='dispatched' RETURNING *", [])?
+            let result = try prepare(ctx, next, checkout)
+            assert result.err().unwrap_or(sympp.err("unexpected")).code == "stale_existing_branch"
+            let fresh = db.one("UPDATE sympp_work_packages SET branch_pattern='feat/new' RETURNING *", [])?
+            let _ = require_git(checkout, ["branch","--track","feat/new","origin/beta"])?
+            let tracked = std.sys.Fs.read_text(config)?
+            let third = prepare(ctx, fresh, checkout)?
+            assert std.sys.Fs.read_text(config)? == tracked
+            let other = sympp.text(third,"worktree_path")
+            enqueue_for_deletion(ctx, sympp.get(third,"work_package"))?
+            db.script("DELETE FROM sympp_work_packages")?
+            reconcile(ctx)?
+            assert !exists(other)
+            assert db.one("SELECT * FROM sympp_worktree_cleanup_queue", [])?.is_null()
+        }
+    }
+}
+
+test "a replaced cleanup path cannot authorize removal outside the worktree root" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic, sympp.db.Sqlite, sympp.domain.Pcre } {
+        let tmp = std.r#test.TempDir.with_prefix("sympp-recovery")?
+        defer tmp.close_quiet()
+        let env = std.sys.EnvMap.from([("CODEX_HOME", tmp.path())])?
+        provide { std.sys.Env.Fixed(move env) } {
+            let path = "${worktree_root()?}/checkout"
+            let outside = "${tmp.path()}/outside"
+            std.sys.Fs.make_dir_all(parent(path))?
+            std.sys.Fs.make_dir_all(outside)?
+            std.sys.write_text("${outside}/keep","private")?
+            let db = sympp.db.open(":memory:")?
+            defer db.close()
+            sympp.schema.migrate(db)?
+            let ctx = sympp.Context { db: db.clone() }
+            let pkg = sympp.obj([
+                ("id", sympp.s("wp1")), ("worktree_path", sympp.s(path)),
+                ("worktree_target_repo_root", sympp.s(tmp.path()))
+            ])
+            enqueue_for_deletion(ctx, pkg)?
+            std.sys.Fs.symlink(outside, path)?
+            reconcile(ctx)?
+            assert std.sys.Fs.read_text("${outside}/keep")? == "private"
+            let entry = db.one("SELECT * FROM sympp_worktree_cleanup_queue", [])?
+            assert sympp.text(entry,"last_error") == ":unsafe_worktree_path"
+        }
+    }
+}

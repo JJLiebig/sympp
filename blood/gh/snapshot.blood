@@ -1,0 +1,124 @@
+namespace sympp.gh;
+
+priv fn ci(rollup: std.json.Value) -> std.json.Value {
+    if !rollup.is_object() { return sympp.obj([("status", sympp.s("unknown"))]) }
+    let status = match text(rollup, "state") {
+        "SUCCESS" => "passing",
+        "FAILURE" | "ERROR" => "failing",
+        "PENDING" | "EXPECTED" => "pending",
+        _ => "unknown",
+    }
+    let total: u64 = 0
+    let pending: u64 = 0
+    for key in ["checkRunCountsByState", "statusContextCountsByState"] {
+        for entry in sympp.items(field(field(rollup, "contexts"), key)) {
+            let count = field(entry, "count").as_u64() ?? 0
+            if count > std.u64.MAX - total { return sympp.obj([("status", sympp.s("unknown"))]) }
+            total += count
+            match text(entry, "state") {
+                "IN_PROGRESS" | "PENDING" | "QUEUED" | "WAITING" | "REQUESTED" | "EXPECTED" => { pending += count },
+                _ => {},
+            }
+        }
+    }
+    sympp.obj([("status", sympp.s(status)), ("total", sympp.n(total)), ("completed", sympp.n(total - pending))])
+}
+
+priv fn codex_review(nodes: std.json.Value) -> std.json.Value {
+    let latest: std.json.Value = .Null
+    for node in sympp.items(nodes) {
+        if text(field(node, "author"), "login") == "chatgpt-codex-connector" { latest = node.clone() }
+    }
+    if latest.is_null() { return .Null }
+    let state = field(latest, "state")
+    sympp.obj([("state", if state.is_null() { state } else { sympp.s(lower(string(state))) }),
+        ("commit", field(field(latest, "commit"), "oid")), ("submitted_at", field(latest, "submittedAt"))])
+}
+
+priv fn tip(node: std.json.Value) -> std.json.Value {
+    field(field(field(node, "baseRef"), "target"), "oid")
+}
+
+priv fn decode_pr(node: std.json.Value, owner: str, repo: str) -> std.json.Value {
+    let done = field(node, "merged") == .Bool(true)
+    let commits = field(node, "commits")
+    let nodes = sympp.items(field(commits, "nodes"))
+    let commit = field(nodes.pop() ?? .Null, "commit")
+    let result = sympp.obj([("repository", sympp.s("$owner/$repo")), ("state", sympp.s(if done { "merged" } else { lower(text(node, "state")) })),
+        ("draft", .Bool(field(node, "isDraft") == .Bool(true))), ("merged", .Bool(done)),
+        ("ci", ci(field(commit, "statusCheckRollup")))])
+    for (key, source) in [("number", "number"), ("url", "url"), ("merged_at", "mergedAt"),
+        ("head_sha", "headRefOid"), ("base_sha", "baseRefOid"), ("branch", "headRefName"), ("base_branch", "baseRefName")] {
+        optional(mut result, key, field(node, source))
+    }
+    for (key, source) in [("mergeable", "mergeable"), ("mergeable_state", "mergeStateStatus")] {
+        if field(node, source).is_str() { sympp.put(mut result, key, sympp.s(lower(text(node, source)))) }
+    }
+    optional(mut result, "merge_commit_sha", field(field(node, "mergeCommit"), "oid"))
+    optional(mut result, "base_tip_sha", tip(node))
+    optional(mut result, "commit_count", field(commits, "totalCount"))
+    optional(mut result, "github_review", codex_review(field(field(node, "reviews"), "nodes")))
+    result
+}
+
+priv fn decode_entry(entry: std.json.Value, data: std.json.Value) -> std.json.Value fails { sympp.Error } {
+    if data.is_null() { fail sympp.err("not_found") }
+    let owner = text(entry, "owner")
+    let repo = text(entry, "repo")
+    if field(entry, "number").as_u64().is_some() {
+        let node = field(data, "pullRequest")
+        if node.is_object() { return decode_pr(node, owner, repo) }
+        if data.get_view("pullRequest").is_some() && node.is_null() { return .Null }
+        fail sympp.err("request_failed")
+    }
+    // Prefer an open PR over the newest closed one, and never adopt a fork.
+    let nodes = field(field(data, "pullRequests"), "nodes")
+    if !nodes.is_array() { fail sympp.err("request_failed") }
+    let newest: std.json.Value = .Null
+    for node in sympp.items(nodes) {
+        let login = text(field(node, "headRepositoryOwner"), "login")
+        if login == "" || lower(login) != lower(owner) { continue }
+        let pr = decode_pr(node, owner, repo)
+        if text(pr, "state") == "open" { return pr }
+        if newest.is_null() { newest = pr }
+    }
+    newest
+}
+
+pub fn commit_list_available(pr: std.json.Value) -> bool {
+    (field(pr, "commit_count").as_u64() ?? 0) <= 250
+}
+
+pub fn read_base_tip(ctx: sympp.Context, repository: str, branch: str) -> std.json.Value needs { Api } {
+    let path = "repos/$repository/git/ref/heads/"
+    std.enc.push_percent(mut path, branch, .Component)
+    let sha = field(field(rest_get(ctx, path) ?? .Null, "object"), "sha")
+    if sha.is_str() { sha } else { .Null }
+}
+
+pub fn failing_checks(ctx: sympp.Context, repository: str, head_sha: str) -> std.json.Value needs { Api } fails { sympp.Error } {
+    let path = "repos/$repository/commits/"
+    std.enc.push_percent(mut path, head_sha, .Form)
+    let runs = field(rest_get(ctx, "$path/check-runs?per_page=100")?, "check_runs")
+    if !runs.is_array() { fail sympp.err("request_failed") }
+    let statuses = field(rest_get(ctx, "$path/status?per_page=100")?, "statuses")
+    if !statuses.is_array() { fail sympp.err("request_failed") }
+    let names: Vec<std.json.Value> = []
+    for run in sympp.items(runs) {
+        match text(run, "conclusion") {
+            "failure" | "cancelled" | "timed_out" | "startup_failure" | "action_required" | "stale" => {
+                let name = field(run, "name")
+                if run.get_view("name").is_some() && !names.contains(name) { names.push(move name) }
+            },
+            _ => {},
+        }
+    }
+    for status in sympp.items(statuses) {
+        let state = text(status, "state")
+        let name = field(status, "context")
+        if (state == "failure" || state == "error") && status.get_view("context").is_some() && !names.contains(name) {
+            names.push(move name)
+        }
+    }
+    sympp.arr(names)
+}

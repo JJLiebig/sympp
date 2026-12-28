@@ -1,0 +1,45 @@
+namespace sympp.planning
+
+pub fn require_ready(graph: std.json.Value, pid: str) fails { sympp.Error } {
+    let cycles = sympp.get(graph, "cycles")
+    if cycles.len() > 0 {
+        fail sympp.detail("execution_graph_cycle", sympp.obj([
+            ("cycles", cycles),
+            ("next_action", sympp.s("Use edit_plan with remove_dependency to break each cycle before dispatching again. Use `from` for the waiting package and `to` for its prerequisite.")),
+        ]))
+    }
+    for unmet in sympp.items(sympp.get(graph, "unmet_dependencies")) {
+        if sympp.text(unmet, "work_package_id") == pid {
+            fail sympp.detail("unmet_work_package_dependencies", sympp.obj([
+                ("state", sympp.s("planned")), ("work_package_id", sympp.s(pid)),
+                ("prerequisite_work_package_ids", sympp.get(unmet, "prerequisite_work_package_ids")),
+                ("next_action", sympp.s(waiting_next_action(sympp.items(sympp.get(unmet, "waiting_for"))))),
+            ]))
+        }
+    }
+}
+
+pub fn waiting_next_action(waits: Vec<std.json.Value>) -> str {
+    let open: Vec<str> = []
+    let ended: Vec<str> = []
+    for wait in waits {
+        let id = sympp.text(wait, "work_package_id")
+        let previous = sympp.text(wait, "successor_of")
+        let label = if previous.is_empty() { id.clone() } else { "$id (successor of $previous)" }
+        let outcome = sympp.text(wait, "ended_as")
+        if outcome.is_empty() { open.push(move label) }
+        else {
+            let action = if outcome == "superseded" || outcome == "skipped" {
+                "add a successor that delivers it or remove the dependency"
+            } else { "remove the dependency or depend on a package that delivers it" }
+            ended.push("$label ended $outcome and never delivers: $action")
+        }
+    }
+    let actions: Vec<str> = []
+    if !open.is_empty() {
+        let ids = std.text.join(open, ", ")
+        actions.push("wait for delivered closure (merged PR or completed without a PR) of $ids, then dispatch")
+    }
+    for action in move ended { actions.push(move action) }
+    std.text.join(actions, "; ")
+}

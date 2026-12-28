@@ -1,0 +1,117 @@
+namespace sympp.dispatch
+
+priv fn find(ctx: sympp.Context, id: str, pid: str) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    let pkg = ctx.db.one("SELECT * FROM sympp_work_packages WHERE id=? AND work_request_id=?", [sympp.s(pid), sympp.s(id)])?
+    if pkg == .Null { fail sympp.err("not_found") }
+    pkg
+}
+
+pub fn same_review(left: std.json.Value, right: std.json.Value) -> bool {
+    for key in ["review_mode", "review_id", "launch_machine"] {
+        if sympp.get(left, key) != sympp.get(right, key) { return false }
+    }
+    true
+}
+
+priv fn in_flight(pkg: std.json.Value) -> bool {
+    let state = sympp.text(pkg, "status")
+    state == "dispatched" || state == "ready"
+}
+
+priv fn options(pkg: std.json.Value, mode: str, machine: str, reuse: bool) -> (str, str) fails { sympp.Error } {
+    if reuse && in_flight(pkg) {
+        let previous = sympp.text(pkg, "launch_machine")
+        return (sympp.text(pkg, "review_mode"), if previous.is_empty() { machine.clone() } else { previous })
+    }
+    if mode.is_empty() { fail sympp.err("missing_review_mode") }
+    (mode.clone(), machine.clone())
+}
+
+priv fn require_contract(pkg: std.json.Value) fails { sympp.Error } {
+    let pattern = sympp.text(pkg, "branch_pattern")
+    let message = sympp.domain.branch_pattern_error(pattern)
+    if !message.is_empty() {
+        let reason = "unsupported_branch_pattern_wildcard"
+        let issue = sympp.obj([("field", sympp.s("branch_pattern")), ("value", sympp.s(pattern)),
+            ("reason", sympp.s(reason)), ("message", sympp.s(message))])
+        fail sympp.detail(reason, sympp.obj([("validation_errors", sympp.arr([move issue]))]))
+    }
+    let policy = if sympp.get(pkg, "policy_template") == .Null { sympp.text(pkg, "kind") } else { sympp.text(pkg, "policy_template") }
+    let policies: Vec<str> = ["adapter","standard_pr","mcp","mcp_current_pr_state","skill","hooks"]
+    let gated = policies.contains(policy)
+    let other: Vec<str> = ["quick_fix", "hotfix", "docs", "investigation"]
+    if !gated && !other.contains(policy) {
+        fail sympp.err("unknown_policy_template")
+    }
+    let criteria = sympp.parse(sympp.text(pkg, "acceptance_criteria"))
+    let .List { items: values } = criteria else { fail sympp.err("invalid_acceptance_criteria") }
+    if gated && values.len() == 0 { fail sympp.err("missing_acceptance_criteria") }
+    for i in 0..values.len() {
+        let .Str(item) = values[i] else { fail sympp.err("invalid_acceptance_criteria") }
+        if item.trim().is_empty() { fail sympp.err("invalid_acceptance_criteria") }
+    }
+}
+
+priv fn activate(ctx: sympp.Context, pkg: std.json.Value) needs { sympp.Runtime } fails { sympp.Error } {
+    let graph = sympp.signals.graph(ctx, sympp.text(pkg, "work_request_id"))?
+    sympp.planning.require_ready(graph, sympp.text(pkg, "id"))?
+    require_contract(pkg)?
+    let actor = sympp.ownership.attribution(ctx.terminal)
+    let stamp = sympp.s(sympp.now())
+    ctx.db.exec("UPDATE sympp_work_packages SET status='dispatched',dispatched_at=coalesce(dispatched_at,?),dispatched_by=?,updated_at=? WHERE id=?",
+        [stamp.clone(), if actor == .Null { .Null } else { sympp.s(std.json.encode(actor)) }, stamp, sympp.get(pkg, "id")])?
+    let title = if sympp.text(pkg, "kind") == "investigation" { "Investigate requested scope" } else { "Implement requested scope" }
+    let scope = sympp.text(pkg, "engineering_scope").trim()
+    let body = if scope.is_empty() { "Use the engineering scope from context.md." } else { scope }
+    let _ = sympp.planning.append_plan_node(ctx, sympp.obj([("title", sympp.s(title)), ("body", sympp.s(body)),
+        ("status", sympp.s("pending")), ("work_package_id", sympp.get(pkg, "id"))]))?
+}
+
+priv fn update(ctx: sympp.Context, pkg: std.json.Value, mode: str, machine: str) -> bool needs { sympp.Runtime } fails { sympp.Error } {
+    let status = sympp.text(pkg, "status")
+    let replay = in_flight(pkg)
+    if status == "planned" {
+        activate(ctx, pkg)?
+    } else if !replay {
+        let action = if status == "ended" { "The package has ended; nothing to dispatch." } else { "Read the WorkPackage before dispatching again." }
+        fail sympp.detail("invalid_work_package_status", sympp.obj([("state", sympp.s(status)), ("next_action", sympp.s(action))]))
+    }
+    let change = !replay || mode != sympp.text(pkg, "review_mode")
+    if change || status == "ready" || machine != sympp.text(pkg, "launch_machine") {
+        let review: std.json.Value = if !change { sympp.get(pkg, "review_id") } else if mode == "none" { .Null } else { new_review()? }
+        let now = sympp.s(sympp.now())
+        ctx.db.exec("UPDATE sympp_work_packages SET status='dispatched',review_mode=?,review_id=?,launch_machine=?,updated_at=?,dispatched_at=coalesce(dispatched_at,?) WHERE id=?",
+            [sympp.s(mode), review, sympp.s(machine), now.clone(), now, sympp.get(pkg, "id")])?
+    }
+    replay
+}
+
+// Resolve the active review without holding a writer lock, then verify it
+// still belongs to the same assignment before changing the ledger.
+priv fn commit_dispatch(ctx: sympp.Context, args: std.json.Value, reuse: bool, local: str) -> (std.json.Value, bool) needs { sympp.Runtime } fails { sympp.Error } {
+    let id = sympp.text(args, "work_request_id")
+    let pid = sympp.text(args, "work_package_id")
+    let req = ctx.db.one("SELECT default_review_mode FROM sympp_work_requests WHERE id=?", [sympp.s(id)])?
+    if req == .Null { fail sympp.err("not_found") }
+    let checked = find(ctx, id, pid)?
+    let mode = if sympp.get(args, "review_mode") == .Null { sympp.text(req, "default_review_mode") } else { sympp.text(args, "review_mode") }
+    let machine = if sympp.get(args, "machine") == .Null { local.clone() } else { sympp.text(args, "machine") }
+    let (initial, host) = options(checked, mode, machine, reuse)?
+    sympp.delivery.replay(ctx, checked, initial, host)?
+    begin_write(ctx.db)?
+    errdefer { sympp.rollback(ctx.db) }
+    if sympp.ownership.role(ctx.terminal) != "chief" { sympp.ownership.require_owner(ctx, id)? }
+    sympp.requests.writable(ctx, id)?
+    let pkg = find(ctx, id, pid)?
+    let (resolved, target) = options(pkg, mode, machine, reuse)?
+    sympp.delivery.require_current(ctx, pkg, checked, resolved, target)?
+    let replay = update(ctx, pkg, resolved, target)?
+    let updated = find(ctx, id, pid)?
+    ctx.db.script("COMMIT")?
+    (updated, replay)
+}
+
+priv fn new_review() -> std.json.Value needs { std.sys.Random } fails { sympp.Error } {
+    let bytes = std.sys.Random.bytes(8) ?? fail sympp.err("random_unavailable")
+    sympp.s("rvw_${std.enc.hex_str(bytes)}")
+}

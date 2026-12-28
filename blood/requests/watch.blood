@@ -1,0 +1,167 @@
+namespace sympp.requests
+
+pub fn watch(ctx: sympp.Context) -> Vec<std.json.Value> needs { sympp.Runtime } fails { sympp.Error } {
+    watching(ctx,false)?
+}
+
+priv fn watching(ctx: sympp.Context, archived: bool) -> Vec<std.json.Value> needs { sympp.Runtime } fails { sympp.Error } {
+    let entries = Vec.new<std.json.Value>()
+    let requests = ctx.db.rows("""
+        SELECT id,report FROM sympp_work_requests
+        WHERE (? OR archived_at IS NULL) AND json_type(report,'$.parking.targets')='array'
+        """,[.Bool(archived)])?
+    for r in requests {
+        let parking = sympp.get(sympp.parse(sympp.text(r,"report")),"parking")
+        if !open_interval(parking) { continue }
+        let targets = sympp.get(parking,"targets")
+        for t in sympp.items(targets) {
+            if sympp.text(t,"state") != "cleared" {
+                entries.push(sympp.obj([("work_request_id",sympp.get(r,"id")),("parking",parking.clone()),("targets",targets.clone())]))
+                break
+            }
+        }
+    }
+    let rows = ctx.db.rows("""
+        SELECT p.work_request_id,e.* FROM sympp_progress_events e
+        JOIN sympp_work_packages p ON p.id=e.work_package_id JOIN sympp_work_requests r ON r.id=p.work_request_id
+        WHERE (? OR r.archived_at IS NULL) AND p.status!='ended' AND json_extract(e.payload,'$.type')='blocker'
+        ORDER BY p.work_request_id,p.id,e.sequence
+        """,[.Bool(archived)])?
+    let i: u64 = 0
+    while i < rows.len() {
+        let pid = sympp.text(rows[i],"work_package_id")
+        let id = sympp.text(rows[i],"work_request_id")
+        let events = Vec.new<std.json.Value>()
+        let history = Vec.new<std.json.Value>()
+        while i < rows.len() && sympp.text(rows[i],"work_package_id") == pid {
+            let event = rows[i].clone()
+            let payload = sympp.parse(sympp.text(event,"payload"))
+            let known = sympp.text(payload,"state") != "unknown"
+            sympp.put(mut event,"payload",payload)
+            if known { history.push(event.clone()) }
+            events.push(event)
+            i += 1
+        }
+        let previous = Map.new<str,std.json.Value>()
+        for b in sympp.items(sympp.asks.blockers(history)?) {
+            if sympp.get(b,"active") == .Bool(true) { previous.insert(sympp.text(b,"id"),sympp.get(b,"state")) }
+        }
+        for b in sympp.items(sympp.asks.blockers(events)?) {
+            let target = sympp.get(b,"target")
+            if sympp.get(b,"active") != .Bool(true) || !target.is_object() { continue }
+            sympp.put(mut target,"state",sympp.get(b,"state"))
+            entries.push(sympp.obj([("work_request_id",sympp.s(id)),("work_package_id",sympp.s(pid)),
+                ("blocker",b.clone()),("last_known_state",previous.get(sympp.text(b,"id")) ?? .Null),("targets",sympp.arr([target]))]))
+        }
+    }
+    entries
+}
+
+pub fn pr_entries(watching: Vec<std.json.Value>) -> Vec<str> {
+    let ids = Vec.new<str>()
+    for entry in watching {
+        for t in sympp.items(sympp.get(entry,"targets")) {
+            if sympp.text(t,"kind") == "pr" && sympp.text(t,"state") != "cleared" { ids.push(sympp.text(t,"id")) }
+        }
+    }
+    ids
+}
+
+priv fn subject(entry: std.json.Value) -> str {
+    let pid = sympp.text(entry,"work_package_id")
+    if !pid.is_empty() { return "work_package:$pid" }
+    let id = sympp.text(entry,"work_request_id")
+    "work_request:$id"
+}
+
+priv fn vertices(ctx: sympp.Context, t: std.json.Value) -> Vec<str> needs { sympp.Runtime } fails { sympp.Error } {
+    let result = Vec.new<str>()
+    if sympp.text(t,"state") == "cleared" { return result }
+    let kind = sympp.text(t,"kind")
+    let id = sympp.text(t,"id")
+    if kind == "work_request" {
+        if state(ctx,t,.Null)? != "cleared" { result.push(target_id(t)) }
+    } else if kind == "work_package" {
+        let waiting = waiting_for(ctx,id) ?? []
+        if dependency_state(waiting) == "waiting" {
+            for w in waiting {
+                let pid = sympp.text(w,"work_package_id")
+                result.push("work_package:$pid")
+            }
+        }
+    } else if kind == "pr" {
+        let rows = ctx.db.rows("""
+            SELECT DISTINCT p.id FROM sympp_work_packages p JOIN sympp_progress_events e ON e.work_package_id=p.id
+            WHERE p.status!='ended' AND p.work_request_id IS NOT NULL AND json_extract(e.payload,'$.type')='pr'
+            """,[])?
+        for p in rows {
+            let pid = sympp.text(p,"id")
+            if attached_pr_id(ctx,pid)? == id { result.push("work_package:$pid") }
+        }
+    }
+    result
+}
+
+priv fn prerequisites(ctx: sympp.Context, vertex: str) -> Vec<str> needs { sympp.Runtime } fails { sympp.Error } {
+    let result = Vec.new<str>()
+    if vertex.starts_with("work_request:") {
+        for p in packages(ctx,vertex[13..vertex.len()].clone())? {
+            if sympp.text(p,"status") == "ended" { continue }
+            let pid = sympp.text(p,"id")
+            result.push("work_package:$pid")
+        }
+    } else if vertex.starts_with("work_package:") {
+        let pid = vertex[13..vertex.len()].clone()
+        let package = ctx.db.one("SELECT work_request_id FROM sympp_work_packages WHERE id=? AND status!='ended'",[sympp.s(pid)])?
+        if package.is_null() { return result }
+        let edges = sympp.signals.effective_edges(ctx,sympp.text(package,"work_request_id")) ?? []
+        for edge in edges {
+            if sympp.text(edge,"dependent_work_package_id") != pid { continue }
+            let waiting = sympp.items(sympp.get(edge,"waiting_for"))
+            if dependency_state(waiting) != "waiting" { continue }
+            for item in waiting {
+                let next = sympp.text(item,"work_package_id")
+                result.push("work_package:$next")
+            }
+        }
+    }
+    result
+}
+
+// A plan edit checks only cycles that pass through a blocker declaration.
+// Ordinary dependency cycles are diagnosed separately by the execution graph.
+priv fn cyclic(ctx: sympp.Context, entries: Vec<std.json.Value>, goal: str, targets: Vec<std.json.Value>, declared_only: bool) -> bool needs { sympp.Runtime } fails { sympp.Error } {
+    let pending = Vec.new<(str,bool)>()
+    for target in targets {
+        for v in vertices(ctx,target)? { pending.push((v.clone(),!declared_only)) }
+    }
+    let seen = Set.new<(str,bool)>()
+    while !pending.is_empty() {
+        let (vertex,declared) = pending.pop() ?? break
+        if vertex == goal {
+            if declared { return true }
+            continue
+        }
+        if !seen.insert((vertex.clone(),declared)) { continue }
+        for entry in entries {
+            if subject(entry) != vertex { continue }
+            for t in sympp.items(sympp.get(entry,"targets")) {
+                for v in vertices(ctx,t)? { pending.push((v.clone(),true)) }
+            }
+        }
+        for v in prerequisites(ctx,vertex)? { pending.push((v.clone(),declared)) }
+    }
+    false
+}
+
+pub fn require_acyclic(ctx: sympp.Context, kind: str, id: str, targets: Vec<std.json.Value>, declared_only: bool) needs { sympp.Runtime } fails { sympp.Error } {
+    let check = false
+    for t in targets {
+        if sympp.text(t,"kind") == kind && sympp.text(t,"id") == id { fail sympp.err("blocker_cycle") }
+        if sympp.text(t,"kind") != "ask" && sympp.text(t,"state") != "cleared" { check = true }
+    }
+    if !check { return }
+    let entries = watching(ctx,true)?
+    if declared_only && entries.is_empty() { return }
+    if cyclic(ctx,entries,"$kind:$id",targets,declared_only)? { fail sympp.err("blocker_cycle") }
+}
