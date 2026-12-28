@@ -1,0 +1,72 @@
+namespace sympp.ownership
+
+priv fn valid_client(value: str) -> bool {
+    if value == "" || value.len() > 160 { return false }
+    for c in value.chars() {
+        if c < 33 || c > 126 { return false }
+    }
+    true
+}
+
+priv fn lease_live(target: str) -> bool needs { sympp.Runtime } fails { sympp.Error } {
+    if target == "" { return false }
+    let db = start()?
+    defer db.close()
+    !db.one("SELECT 1 FROM leases WHERE terminal=? AND expires>=? LIMIT 1",[sympp.s(target),sympp.n(now_ms())])?.is_null()
+}
+
+pub fn active_count(ctx: sympp.Context) -> u64 needs { sympp.Runtime } fails { sympp.Error } {
+    let db = start()?
+    defer db.close()
+    stamp(db.one("SELECT count(*) AS total FROM leases WHERE expires>=?",[sympp.n(now_ms())])?,"total")
+}
+
+priv fn update_leases(ctx: sympp.Context, client: str, target: str, action: str) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    let db = start()?
+    defer db.close()
+    let now = now_ms()
+    db.script("BEGIN IMMEDIATE")?
+    errdefer sympp.rollback(db)
+    let _ = db.exec("DELETE FROM leases WHERE expires<?",[sympp.n(now)])?
+    if action == "detach" {
+        let _ = db.exec("DELETE FROM leases WHERE client_id=?",[sympp.s(client)])?
+        let _ = db.exec("UPDATE activity SET idle=coalesce(idle,?) WHERE seen=1 AND NOT EXISTS(SELECT 1 FROM leases)",[sympp.n(now)])?
+    } else {
+        let _ = db.exec("INSERT INTO leases(client_id,terminal,expires) VALUES(?,?,?) ON CONFLICT(client_id) DO UPDATE SET terminal=coalesce(excluded.terminal,terminal),expires=excluded.expires",
+            [sympp.s(client),if target=="" { .Null } else { sympp.s(target) },sympp.n(now+180000)])?
+        db.script("UPDATE activity SET idle=NULL, seen=1")?
+    }
+    let count = stamp(db.one("SELECT count(*) AS total FROM leases",[])?,"total")
+    db.script("COMMIT")?
+    if action == "detach" && target != "" && !lease_live(target)? { detached(ctx,target) ?? () }
+    sympp.obj([("active_client_count",sympp.n(count)),("stale_after_ms",sympp.n(180000))])
+}
+
+pub fn lease(ctx: sympp.Context, payload: std.json.Value) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    if !payload.is_object() { fail sympp.err("invalid_request") }
+    let client = sympp.text(payload,"client_id").trim()
+    if !valid_client(client) { fail sympp.err("invalid_client_id") }
+    let action = sympp.text(payload,"action")
+    if action != "attach" && action != "detach" && action != "heartbeat" { fail sympp.err("invalid_action") }
+    update_leases(ctx,client,key(sympp.get(payload,"terminal")),action) catch {
+        _ => fail sympp.err("client_lease_unavailable")
+    }
+}
+
+pub fn shutdown_due() -> bool needs { sympp.Runtime } fails { sympp.Error } {
+    let enabled = std.text.lower((std.sys.Env.var("SYMPP_MCP_SHUTDOWN_ON_IDLE") ?? "").trim())
+    if enabled != "1" && enabled != "on" && enabled != "true" && enabled != "yes" { return false }
+    let db = start()?
+    defer db.close()
+    let now = now_ms()
+    let _ = db.exec("UPDATE activity SET idle=? WHERE seen=1 AND idle IS NULL AND NOT EXISTS(SELECT 1 FROM leases WHERE expires>=?)",[sympp.n(now),sympp.n(now)])?
+    let row = db.one("SELECT idle FROM activity WHERE idle IS NOT NULL",[])?
+    !row.is_null() && now >= stamp(row,"idle") + 1000
+}
+
+pub fn revision() -> u64 needs { sympp.Runtime } fails { sympp.Error } {
+    let db = start()?
+    defer db.close()
+    let _ = db.exec("DELETE FROM leases WHERE expires<?",[sympp.n(now_ms())])?
+    stamp(db.one("SELECT rev FROM activity",[])?,"rev")
+}

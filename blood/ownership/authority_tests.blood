@@ -1,0 +1,80 @@
+namespace sympp.ownership
+
+test "authority is tied to a complete bridge identity and only chiefs carry attribution" {
+    let meta = sympp.parse(r#"{"core_id":" c ","terminal_id":"t","labels":{"sympp.role":"chief","sympp.domain":" run "}}"#)
+    assert key(meta) == "c/t"
+    assert sympp.text(attribution(meta),"domain") == "run"
+    assert terminal(sympp.parse(r#"{"core_id":"c","terminal_id":"t\nb"}"#)).is_null()
+    assert attribution(sympp.parse(r#"{"core_id":"c","terminal_id":"t","labels":{"sympp.domain":"x"}}"#)).is_null()
+}
+
+test "owner race preserves replacement and failed audit rolls back release" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sympp.db.Sqlite, sympp.domain.Pcre } {
+        let db = sympp.db.open(":memory:")?
+        let ctx = sympp.Context { db }
+        defer ctx.db.close()
+        ctx.db.script("""
+            CREATE TABLE sympp_work_requests(id TEXT PRIMARY KEY, archived_at TEXT, vacated_owner_id TEXT, updated_at TEXT);
+            INSERT INTO sympp_work_requests(id,vacated_owner_id) VALUES('work','old');
+            CREATE TABLE sympp_worked_on(id TEXT PRIMARY KEY, subject_kind TEXT, subject_id TEXT, terminal_key TEXT,
+                display_address TEXT, role TEXT, domain TEXT, state TEXT, finish_reason TEXT, started_at TEXT,
+                finished_at TEXT, inserted_at TEXT, updated_at TEXT);
+            CREATE UNIQUE INDEX one_live ON sympp_worked_on(subject_kind,subject_id) WHERE state='live';
+        """)?
+        ctx.terminal = sympp.parse(r#"{"core_id":"c","terminal_id":"a"}"#)
+        acquire(ctx,"work")?
+        let first = owner(ctx,"work")?
+        assert sympp.get(ctx.db.one("SELECT vacated_owner_id FROM sympp_work_requests",[])?, "vacated_owner_id").is_null()
+        ctx.terminal = sympp.parse(r#"{"core_id":"c","terminal_id":"b"}"#)
+        assert take(ctx,"work",terminal(ctx.terminal),sympp.text(first,"id"))?.is_null()
+        let replaced = owner(ctx,"work")?
+        ctx.terminal = sympp.parse(r#"{"core_id":"c","terminal_id":"a"}"#)
+        assert take(ctx,"work",terminal(ctx.terminal),sympp.text(first,"id"))? == replaced
+        ctx.terminal = sympp.parse(r#"{"core_id":"c","terminal_id":"chief","labels":{"sympp.role":"chief"}}"#)
+        assert (try release_as(ctx,"work",true)).is_err()
+        assert owner(ctx,"work")? == replaced
+        assert sympp.text(release(ctx,"work")?,"finish_reason") == "released_by_operator"
+    }
+}
+
+test "worker roster respects the read boundary, other cores and one-shot finished records" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sympp.db.Sqlite, sympp.domain.Pcre } {
+        let ctx = sympp.Context { db: sympp.db.open(":memory:")? }
+        defer ctx.db.close()
+        ctx.db.script("""
+            CREATE TABLE sympp_worked_on(id TEXT PRIMARY KEY, subject_kind TEXT, subject_id TEXT, terminal_key TEXT,
+                display_address TEXT, role TEXT, domain TEXT, state TEXT, finish_reason TEXT, started_at TEXT,
+                finished_at TEXT, inserted_at TEXT, updated_at TEXT);
+            CREATE UNIQUE INDEX one_live ON sympp_worked_on(subject_kind,subject_id) WHERE state='live';
+        """)?
+        let first = sympp.parse(r#"{"core_id":"c","terminals":{"addr":{"state":"live","labels":{"sympp.role":"worker","sympp.work_package_id":"wp"}}}}"#)
+        observe_core(ctx,first,["wp"],"2000")?
+        observe_core(ctx,sympp.parse(r#"{"core_id":"other","terminals":{}}"#),[],"9999")?
+        let empty = sympp.parse(r#"{"core_id":"c","terminals":{}}"#)
+        observe_core(ctx,empty,[],"2000")?
+        assert sympp.text(worker(ctx,"wp")?,"state") == "live"
+        observe_core(ctx,empty,[],"9999")?
+        assert sympp.text(worker(ctx,"wp")?,"finish_reason") == "terminal_finished"
+        observe_core(ctx,sympp.parse(first.encode().replace("live","finished")),["wp"],"9999")?
+        assert ctx.db.rows("SELECT id FROM sympp_worked_on",[])?.len() == 1
+    }
+}
+
+test "bridge lease survives heartbeat without meta and one of two clients detaching" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sympp.db.Sqlite, sympp.domain.Pcre } {
+        let ctx = sympp.Context { db: sympp.db.open(":memory:")? }
+        defer ctx.db.close()
+        let anchor = start()?
+        defer anchor.close()
+        let attach = r#"{"action":"attach","client_id":"one","terminal":{"core_id":"c","terminal_id":"a"}}"#
+        let _ = lease(ctx,sympp.parse(attach))?
+        let _ = lease(ctx,sympp.parse(attach.replace("one","two")))?
+        let _ = lease(ctx,sympp.parse(r#"{"action":"heartbeat","client_id":"two"}"#))?
+        let _ = lease(ctx,sympp.parse(attach.replace("attach","detach")))?
+        assert active_count(ctx)? == 1
+        assert lease_live("c/a")?
+        let _ = anchor.exec("UPDATE leases SET expires=0",[])?
+        assert !lease_live("c/a")?
+        assert active_count(ctx)? == 0
+    }
+}
