@@ -15,3 +15,25 @@ test "a reload that parses but breaks a rule keeps the last good workflow" {
         }
     }
 }
+
+test "a packaged service restart wraps the last full log and keeps reporting worker diagnostics" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.new()?
+        defer tmp.close_quiet()
+        let path = "${tmp.path()}/symphony.log"
+        let last = "$path.$LOG_FILES"
+        let fd = std.sys.Fs.open(last, .CreateNew)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.truncate(fd, LOG_BYTES)?
+        provide { ServiceLog(path) } {
+            scope {
+                let job = fork { std.sys.Stdio.eprintln("worker diagnostic") }
+                std.tasks.Task.join_ok(move job)
+            }
+        }
+        let body = std.sys.Fs.read_text("$path.1")?
+        assert body.contains("Starting sympp service")
+        assert body.contains("worker diagnostic")
+        assert std.sys.Fs.stat(last)?.len == LOG_BYTES
+    }
+}

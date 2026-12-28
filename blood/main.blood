@@ -115,6 +115,12 @@ priv fn launch(opts: Launch) needs { Runtime, std.os.Libc } fails { Error, sympp
     if opts.cockpit is .Some(options) {
         sympp.tasks.cockpit_assets(options, std.path.join(root, "elixir"))?
     }
+    let log_path = ""
+    if opts.packaged && opts.github_api.is_empty() {
+        let dir = std.path.join(sympp.tasks.expanded(env("SYMPP_LOGS_ROOT").trim())?, "log")
+        std.sys.Fs.make_dir_all(dir) catch { _ => fail sympp.tasks.refuse("Cannot create the packaged service log directory.") }
+        log_path = std.path.join(dir, "symphony.log")
+    }
     // The signal watcher must be installed before migration spawns its
     // heartbeat thread. STDIO clients control lifetime through EOF instead.
     let core: Option<std.sync.Shared<sympp.transport.Core>> = if opts.http { .Some(sympp.transport.core()?) } else { .None }
@@ -149,7 +155,7 @@ priv fn launch(opts: Launch) needs { Runtime, std.os.Libc } fails { Error, sympp
         defer badges.close()
         let sessions = sympp.mcp.start()?
         defer sessions.close()
-        serve(ctx, opts, root, server)?
+        provide { sympp.upstream.ServiceLog(log_path) } { serve(ctx, opts, root, server)? }
     } else {
         stdio(ctx)?
     }
