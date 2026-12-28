@@ -78,6 +78,7 @@ test "only a request with the authority to do so creates or migrates the ledger,
                 }
                 assert sent(base, "POST", "/mcp", "unknown", CALL).status == 404
                 assert sent(base, "POST", "/mcp/client-lease", "", "{\"client_id\":\"bridge\",\"action\":\"detach\"}").status == 200
+                assert sent(base, "POST", "/mcp/client-lease", "", DETACH.replace("bridge", "")).status == 400
                 assert std.sys.Fs.read(path)? == before && std.sys.Fs.list(dir)?.len() == 1
 
                 assert sent(base, "POST", "/mcp", session, CALL).status == 200
@@ -87,10 +88,15 @@ test "only a request with the authority to do so creates or migrates the ledger,
             let db = sympp.db.open(path)?
             defer db.close()
             db.script("INSERT INTO sympp_worked_on(id,subject_kind,subject_id,terminal_key,display_address,role,state,started_at,inserted_at,updated_at) VALUES('w','card','x','c/t','chief','chief','live','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')")?
+            let leases = sympp.ownership.start()?
+            defer leases.close()
             let restarted = new_ledger()
             defer release_ledger(move restarted)
             provide { sympp.transport.Live(core), sympp.web.NoOrchestrator } { provide { Mounted(web, restarted, [path.clone()], base) } {
+                assert sent(base, "POST", "/mcp/client-lease", "", DETACH.replace("bridge", "other").replace("detach", "attach")).status == 200
                 assert sent(base, "POST", "/mcp/client-lease", "", DETACH).status == 200
+                assert text(db.one("SELECT state FROM sympp_worked_on", [])?, "state") == "live"
+                assert sent(base, "POST", "/mcp/client-lease", "", DETACH.replace("bridge", "other")).status == 200
             } }
             assert text(db.one("SELECT state FROM sympp_worked_on", [])?, "state") == "finished"
         }

@@ -202,7 +202,7 @@ priv fn mcp_use(ledger: std.sync.Shared<Ledger>, path: str, places: Vec<str>, re
         // The last bridge of a terminal ends its ownership, also in a ledger that nothing has used since a restart.
         // That needs no migration, as a ledger too old for owners has none.
         let body = std.json.Value.parse(req.body) catch { std.json.Bad { .. } => std.json.Value.Null }
-        if text(body, "action") == "detach" && !sympp.ownership.key(get(body, "terminal")).is_empty() && !file_id(path).is_empty() { return .Write }
+        if sympp.ownership.leaves_terminal(body) && !file_id(path).is_empty() { return .Write }
     } else if local {
         let keys = sympp.transport.header_values(req, "mcp-session-id")
         // Without a usable place, sessions belong to the first one.
@@ -305,9 +305,12 @@ priv fn bound(base: Context, path: str, file: str, db: sympp.db.Db) -> Context n
 priv fn existing(base: Context, path: str, file: str) -> Context needs { Runtime } fails { Error } {
     let now = file_id(path)
     if now.is_empty() || (!file.is_empty() && file != now) { fail err("storage_failed") }
-    let db = verified(path) catch { sympp.tasks.Raise { .. } => fail err("storage_failed"), Error { code, internal } => fail Error { code, internal } }
+    let db = sympp.db.open_existing(path)?
     errdefer db.close()
-    bound(base, path, now, db)?
+    sympp.tasks.verify_connection(db) catch { sympp.tasks.Raise { .. } => fail err("storage_failed") }
+    let own = bound(base, path, now, db)?
+    db.configure()?
+    own
 }
 
 priv fn created(base: Context, path: str) -> Context needs { Runtime } fails { Error } {

@@ -44,6 +44,12 @@ priv fn update_leases(ctx: sympp.Context, client: str, target: str, action: str)
     sympp.obj([("active_client_count",sympp.n(count)),("stale_after_ms",sympp.n(180000))])
 }
 
+/// Whether `lease` may have to end a terminal's ownership for `payload`. It finds out under its own lock
+/// whether this is the terminal's last bridge, as two may leave at once.
+pub fn leaves_terminal(payload: std.json.Value) -> bool {
+    valid_client(sympp.text(payload,"client_id").trim()) && sympp.text(payload,"action") == "detach" && key(sympp.get(payload,"terminal")) != ""
+}
+
 pub fn lease(ctx: sympp.Context, payload: std.json.Value) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
     if !payload.is_object() { fail sympp.err("invalid_request") }
     let client = sympp.text(payload,"client_id").trim()

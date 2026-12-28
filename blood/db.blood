@@ -61,10 +61,13 @@ priv fn Db.check(db: Db, rc: i32) needs { Sqlite } fails { sympp.Error } {
     fail error(message)
 }
 
-priv fn connect(path: str, readonly: bool) -> Db needs { Sqlite } fails { sympp.Error } {
+// SQLITE_OPEN_URI with READONLY, READWRITE or READWRITE | CREATE.
+priv const READ: i32 = 65
+priv const WRITE: i32 = 66
+priv const CREATE: i32 = 70
+
+priv fn connect(path: str, flags: i32) -> Db needs { Sqlite } fails { sympp.Error } {
     let raw: u64 = 0
-    // SQLITE_OPEN_URI with READONLY or READWRITE | CREATE.
-    let flags: i32 = if readonly { 65 } else { 70 }
     let rc = provide { std.mem.Arena } {
         let s = std.ffi.CStr.from_str(path) catch { _ => fail error("invalid database path") }
         Sqlite.connect(s, mut raw, flags, 0)
@@ -73,7 +76,7 @@ priv fn connect(path: str, readonly: bool) -> Db needs { Sqlite } fails { sympp.
     let db = Db { raw }
     errdefer db.close()
     db.check(rc)?
-    if !readonly { db.script("PRAGMA busy_timeout=2000")? }
+    if flags != READ { db.script("PRAGMA busy_timeout=2000")? }
     db
 }
 
@@ -93,13 +96,18 @@ pub fn open(path: str) -> Db needs { Sqlite } fails { sympp.Error } {
 }
 
 pub fn open_readonly(path: str) -> Db needs { Sqlite } fails { sympp.Error } {
-    connect(path, true)?
+    connect(path, READ)?
 }
 
 /// The entry point checks the offline marker on this exact connection
 /// before enabling WAL. A refused snapshot must keep its journal mode.
 pub fn open_unconfigured(path: str) -> Db needs { Sqlite } fails { sympp.Error } {
-    connect(path, false)?
+    connect(path, CREATE)?
+}
+
+/// Like `open_unconfigured`, but fails if there is no file.
+pub fn open_existing(path: str) -> Db needs { Sqlite } fails { sympp.Error } {
+    connect(path, WRITE)?
 }
 
 pub fn Db.configure(db: Db) needs { Sqlite } fails { sympp.Error } {
