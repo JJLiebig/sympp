@@ -1,0 +1,82 @@
+namespace sympp.transport
+
+priv fn head_of(wire: str) -> Option<Request> {
+    let rx = std.bytes.Bytes.new()
+    rx.push_str(wire)
+    let scan: u64 = 0
+    match http.next_head(rx, mut scan) {
+        .Whole { head, .. } => read_head(rx, head, "127.0.0.1"),
+        _ => .None,
+    }
+}
+
+priv fn local(host: str, headers: Vec<(str, str)>) -> Request {
+    let (name, port) = split_authority(host)
+    Request { peer: "127.0.0.1", host: name, port, headers: headers.clone() }
+}
+
+priv fn page_error(origin: str) -> str {
+    local_error(local("localhost:4000", [("origin", origin.clone())]), false)
+}
+
+test "a request head keeps its order, duplicates and raw target" {
+    let .Some(req) = head_of("POST /a%20b?x=1&y HTTP/1.1\r\nHost: [::1]:19998\r\nX-One:  a \r\nx-one: b\r\n\r\n") else { assert false; return }
+    assert req.method == "POST" && req.path == "/a%20b" && req.query == "x=1&y"
+    assert req.host == "::1" && req.port == 19998
+    assert header_values(req, "x-one") == ["a", "b"]
+}
+
+test "a request without exactly one host is refused" {
+    assert head_of("GET / HTTP/1.0\r\n\r\n") is .None
+    assert head_of("GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n") is .None
+}
+
+test "a reply header cannot inject another header or a body" {
+    let tx = std.bytes.Bytes.new()
+    write_head(mut tx, 200, [("x-a", "1\r\nset-cookie: stolen"), ("content-length", "9"), ("x-b", "2")], 5, false, 1, false, "")
+    let out = tx.to_str()?
+    assert !out.contains("stolen") && !out.contains("length: 9")
+    assert out.contains("content-length: 5\r\n") && out.contains("x-b: 2\r\n")
+}
+
+test "MCP accepts only this machine unless the access gate authenticated the caller" {
+    assert local_error(local("localhost:80", []), false) == ""
+    assert local_error(local("[::1]:80", []), false) == ""
+    assert local_error(local("example.com", []), false) == "local_only"
+    assert local_error(local("127.0.0.1.example.com", []), false) == "local_only"
+    for name in ["forwarded", "x-real-ip", "x-forwarded-for"] {
+        assert local_error(local("localhost", [(name.clone(), "127.0.0.1")]), false) == "local_only"
+    }
+    let remote = local("localhost", [])
+    for peer in ["192.168.1.4", "::ffff:10.0.0.1", "100.64.0.1", ""] {
+        remote.peer = peer.clone()
+        assert local_error(remote, false) == "local_only"
+        assert local_error(remote, true) == ""
+    }
+    remote.peer = "::ffff:127.0.0.1"
+    assert local_error(remote, false) == ""
+}
+
+test "MCP refuses a web page from any other origin" {
+    assert page_error("http://localhost:4000") == ""
+    assert page_error("HTTP://LOCALHOST:4000/") == ""
+    for origin in ["http://localhost", "http://localhost:4001", "https://localhost:4000", "http://127.0.0.1:4000", "http://evil.test:4000", "http://localhost:4000@evil.test", "null", ""] {
+        assert page_error(origin) == "origin_not_allowed"
+    }
+    let twice = local("localhost:4000", [("origin", "http://localhost:4000"), ("origin", "http://localhost:4000")])
+    assert local_error(twice, false) == "origin_not_allowed"
+}
+
+test "every server connection sees one in-memory ledger and files keep their address" {
+    for path in ["/tmp/a.db", "relative.db", "file:/tmp/a.db?mode=rwc&cache=private", ""] { assert connection(path) == path }
+    assert connection("file::memory:") == "file::memory:?cache=shared"
+    assert connection("file:x?cache=private&mode=Memory") == "file:x?mode=Memory&cache=shared"
+    provide { sympp.db.Sqlite } {
+        let first = sympp.db.open(connection(":memory:"))?
+        first.script("CREATE TABLE seen(a)")?
+        let second = sympp.db.open(connection(":memory:"))?
+        assert sympp.get(second.one("SELECT count(*) AS n FROM seen", [])?, "n") == sympp.n(0)
+        second.close()
+        first.close()
+    }
+}

@@ -1,0 +1,69 @@
+/// MCP over standard input and output: one JSON message per line, answered in order.
+namespace sympp.transport
+
+priv const PARSE_ERROR: str = "{\"error\":{\"code\":-32700,\"data\":{},\"message\":\"Parse error\"},\"id\":null,\"jsonrpc\":\"2.0\"}"
+
+/// Serves one client until its input ends or it stops reading.
+pub fn stdio(ctx: sympp.Context) needs { sympp.Runtime } fails { sympp.Error } {
+    let initialized = false
+    let input = std.bytes.Bytes.new()
+    let scanned: u64 = 0
+    let open = true
+    while open {
+        let end = std.bytes.find_byte(input, scanned, input.len(), '\n')
+        if end == input.len() {
+            scanned = end
+            let got = std.sys.Stdio.read_in_max(mut input, 65536) catch {
+                std.sys.IoError { kind, .. } => fail sympp.Error { code: "stdin_failed", internal: "$kind" },
+            }
+            if got > 0 { continue }
+            open = false
+            if input.len() == 0 { break }
+        }
+        let stop = if end > 0 && input.byte(end - 1) == '\r' { end - 1 } else { end }
+        let line = try input.to_str_range(0, stop)
+        input.consume(if end < input.len() { end + 1 } else { end })
+        scanned = 0
+        let answer = match line {
+            .Ok(body) => if body == "" { "" } else { sympp.mcp.stdio(ctx, mut initialized, body)? },
+            .Err(_) => PARSE_ERROR.clone(),
+        }
+        if answer == "" { continue }
+        answer.push("\n")
+        // A client that stopped reading ends the session, not the process by signal.
+        std.sys.Stdio.write_out_no_sigpipe(answer) catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .BrokenPipe { break }
+                fail sympp.Error { code: "stdout_failed", internal: "$kind" }
+            },
+        }
+    }
+}
+
+/// Runs observer passes named on standard input, one at a time, and reports each when it is done.
+/// Stops the server when the input ends.
+pub fn watch_input(ctx: sympp.Context) needs { sympp.Runtime, Hub } fails { sympp.Error } {
+    defer Hub.stop()
+    let lines = std.io.StdinLineReader.new(std.io.Options {})
+    let turn: u64 = 0
+    loop {
+        let .Some(line) = lines.next_line() catch {
+            std.sys.IoError { kind, .. } => fail sympp.Error { code: "stdin_failed", internal: "$kind" },
+            std.Malformed { .. } => fail sympp.err("invalid_input"),
+            std.io.TooLong { .. } => fail sympp.err("invalid_input"),
+        } else { break }
+        let tick = line.trim()
+        if tick == "sweep" { sympp.observer.sweep(ctx, turn)? }
+        else if tick == "terminals" { sympp.observer.terminals(ctx)? }
+        else { fail sympp.err("unknown_pass") }
+        turn += 1
+        std.sys.Stdio.write_out("watcher: $tick done\n") ?? ()
+    }
+}
+
+/// Stops the server once every MCP client has left, when the runtime asks for that.
+pub fn watch_idle() needs { sympp.Runtime, Hub } {
+    while !Hub.wait(1000) {
+        if sympp.ownership.shutdown_due() ?? false { Hub.stop() }
+    }
+}
