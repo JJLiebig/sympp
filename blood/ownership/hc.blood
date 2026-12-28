@@ -1,10 +1,10 @@
 namespace sympp.ownership
 
-pub fn command_path() -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, sympp.db.Sqlite } fails { sympp.Error } {
+pub fn command_path() -> str needs { std.sys.Env, std.sys.Fs } fails { sympp.Error } {
     std.sys.which("hc",.BinaryOnly) ?? ""
 }
 
-priv fn run(path: str, args: Vec<str>, timeout: u64) -> std.json.Value needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, sympp.db.Sqlite } {
+priv fn run(path: str, args: Vec<str>, timeout: u64) -> std.json.Value needs { std.sys.Process, std.sys.Env } {
     let result = try sympp.process.run(path,args,"",[],"",timeout)
     let .Ok(output) = result else { return .Null }
     if output.status == 0 { sympp.parse(output.stdout) } else { .Null }
@@ -88,7 +88,9 @@ pub fn deliver_result(target: str, message: str) -> str needs { std.sys.Process,
     let state = view(target,true)?
     if state == "finished" { return "terminal_finished" }
     if state != "live" { return "terminal_unreachable" }
-    let result = try sympp.process.run("hc",["send","--raw",address,message.clone()],"",[],"",75000)
+    let path = command_path()?
+    if path == "" { return "send_failed" }
+    let result = try sympp.process.run(path,["send","--raw",address,message.clone()],"",[],"",75000)
     let .Ok(out) = result else { return "send_failed" }
     if out.status == 0 { "" } else { "send_failed" }
 }

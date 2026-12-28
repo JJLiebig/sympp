@@ -32,7 +32,7 @@ pub fn public_owner(ctx: sympp.Context, row: std.json.Value) -> std.json.Value n
         ("address",sympp.get(row,"display_address")),
         ("role",sympp.get(row,"role")),
         ("liveness",.Str(liveness(ctx,row)?)),
-        ("since",.Str("${sympp.text(row,"started_at")}Z"))
+        ("since",.Str(sympp.datetime(sympp.timestamp(sympp.text(row,"started_at")))))
     ])
     let domain = sympp.get(row,"domain")
     if !domain.is_null() { sympp.put(mut result,"domain",move domain) }
@@ -46,7 +46,7 @@ priv fn refusal(row: std.json.Value) -> sympp.Error needs { sympp.Runtime } fail
         ("address",sympp.s(display)),
         ("role",sympp.get(row,"role")),
         ("status_state",sympp.get(status,"status_state")),
-        ("since",.Str("${sympp.text(row,"started_at")}Z"))
+        ("since",.Str(sympp.datetime(sympp.timestamp(sympp.text(row,"started_at")))))
     ])
     sympp.detail("owned_by_other_terminal",sympp.obj([
         ("state",.Str("owned")),("owner",other),

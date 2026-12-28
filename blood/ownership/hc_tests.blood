@@ -1,0 +1,44 @@
+namespace sympp.ownership
+
+test "hc delivery uses only the local roster and worker closeout rechecks the binding" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sympp.db.Sqlite, sympp.domain.Pcre } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("hc")?
+        let script = r#"#!/bin/sh
+case "$1" in
+    server) echo '{"core":{"id":"local","name":"machine"}}';;
+    connect)
+        read -r line
+        case "$line" in
+            *terminal.list*) echo '{"id":1,"result":{"terminals":[{"address":"a","state":"live","argv":["sensitive"]}]}}';;
+        esac
+        read -r more;;
+    send) printf '%s\n' "$2" "$3" "$4" > "$0.sent";;
+    get) echo '{"address":"w","state":"live","name":"wp-a","labels":{"sympp.role":"worker","sympp.work_package_id":"wp-a"}}';;
+    kill) echo "$2" > "$0.killed"; echo '{"state":"finished"}';;
+esac
+"#
+        std.sys.write_text(path,script)?
+        let setup = sympp.process.run("/bin/chmod",["700",path.clone()],"",[],"",5000)?
+        assert setup.status == 0
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH",std.path.parent(path)?)
+            assert command_path()? == path
+            let anchor = start()?
+            defer anchor.close()
+            let core = refresh()?
+            assert sympp.text(core,"core_name") == "machine"
+            assert !core.encode().contains("sensitive")
+            assert deliver_result("remote/a","message")? == "terminal_unreachable"
+            assert deliver_result("local/gone","message")? == "terminal_finished"
+            assert !std.sys.Fs.exists("$path.sent")?
+            assert deliver("local/a","value <> &")?
+            assert std.sys.Fs.read_text("$path.sent")? == "--raw\na\nvalue <> &\n"
+            assert close_worker("w","wp-b")?
+            assert !std.sys.Fs.exists("$path.killed")?
+            assert close_worker("w","wp-a")?
+            assert std.sys.Fs.read_text("$path.killed")? == "w\n"
+        }
+    }
+}
