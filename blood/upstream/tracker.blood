@@ -1,0 +1,234 @@
+/// Trackers: Linear over GraphQL, and the empty in-memory tracker.
+namespace sympp.upstream
+
+priv const POLL_QUERY: str = "query SymphonyLinearPoll($$projectSlug: String!, $$stateNames: [String!]!, $$first: Int!, $$relationFirst: Int!, $$after: String) {\n  issues(filter: {project: {slugId: {eq: $$projectSlug}}, state: {name: {in: $$stateNames}}}, first: $$first, after: $$after) {\n    nodes {\n      id\n      identifier\n      title\n      description\n      priority\n      state {\n        name\n      }\n      branchName\n      url\n      assignee {\n        id\n      }\n      labels {\n        nodes {\n          name\n        }\n      }\n      inverseRelations(first: $$relationFirst) {\n        nodes {\n          type\n          issue {\n            id\n            identifier\n            state {\n              name\n            }\n          }\n        }\n      }\n      createdAt\n      updatedAt\n    }\n    pageInfo {\n      hasNextPage\n      endCursor\n    }\n  }\n}\n"
+priv const BY_IDS_QUERY: str = "query SymphonyLinearIssuesById($$ids: [ID!]!, $$first: Int!, $$relationFirst: Int!) {\n  issues(filter: {id: {in: $$ids}}, first: $$first) {\n    nodes {\n      id\n      identifier\n      title\n      description\n      priority\n      state {\n        name\n      }\n      branchName\n      url\n      assignee {\n        id\n      }\n      labels {\n        nodes {\n          name\n        }\n      }\n      inverseRelations(first: $$relationFirst) {\n        nodes {\n          type\n          issue {\n            id\n            identifier\n            state {\n              name\n            }\n          }\n        }\n      }\n      createdAt\n      updatedAt\n    }\n  }\n}\n"
+priv const VIEWER_QUERY: str = "query SymphonyLinearViewer {\n  viewer {\n    id\n  }\n}\n"
+priv const COMMENT_MUTATION: str = "mutation SymphonyCreateComment($$issueId: String!, $$body: String!) {\n  commentCreate(input: {issueId: $$issueId, body: $$body}) {\n    success\n  }\n}\n"
+priv const STATE_MUTATION: str = "mutation SymphonyUpdateIssueState($$issueId: String!, $$stateId: String!) {\n  issueUpdate(id: $$issueId, input: {stateId: $$stateId}) {\n    success\n  }\n}\n"
+priv const STATE_QUERY: str = "query SymphonyResolveStateId($$issueId: String!, $$stateName: String!) {\n  issue(id: $$issueId) {\n    team {\n      states(filter: {name: {eq: $$stateName}}, first: 1) {\n        nodes {\n          id\n        }\n      }\n    }\n  }\n}\n"
+priv const PAGE: u64 = 50
+
+/// An issue as dispatch needs it. Missing texts are empty; `view` is what a prompt template sees.
+pub struct Issue {
+    id: str
+    identifier: str
+    title: str
+    state: str
+    url: str
+    priority: Option<i64>
+    created: Option<i64>
+    routed: bool
+    blockers: Vec<Option<str>>
+    view: std.json.Value
+}
+
+pub fn issue_ref(i: Issue) -> IssueRef {
+    IssueRef { id: if i.id.is_empty() { .None } else { .Some(i.id.clone()) }, identifier: if i.identifier.is_empty() { "issue" } else { i.identifier.clone() } }
+}
+
+/// Sends one GraphQL request. Answers the decoded body of a 200, `errors` included.
+pub fn graphql(query: str, variables: std.json.Value) -> std.json.Value needs { sympp.Runtime, Daemon } fails { Fault } {
+    let s = settings()?
+    let token = match s.api_key {
+        .Some(t) => t.clone()
+        .None => {
+            oops("Linear GraphQL request failed: :missing_linear_api_token")
+            fail fault("{:linear_api_request, :missing_linear_api_token}")
+        }
+    }
+    let body = jobj([("query", js(query)), ("variables", variables.clone())]).encode()
+    let reply = try { sympp.process.request("POST", s.endpoint, [("authorization", token), ("content-type", "application/json")], body, 30000)? } catch {
+        sympp.Error { code, .. } => {
+            let reason = "%Req.TransportError{reason: :${if code == "http_timeout" { "timeout" } else { "econnrefused" }}}"
+            oops("Linear GraphQL request failed: $reason")
+            fail fault("{:linear_api_request, $reason}")
+        }
+    }
+    let is_json = match reply.headers.find({ h => h.0 == "content-type" }) { .Some(h) => h.1.contains("json"), .None => false }
+    let decoded: std.json.Value = if is_json { std.json.Value.parse(reply.body) ?? js(reply.body) } else { js(reply.body) }
+    if reply.status != 200 {
+        oops("Linear GraphQL request failed status=${reply.status} body=${error_body(decoded)}")
+        fail fault("{:linear_api_status, ${reply.status}}")
+    }
+    decoded
+}
+
+priv fn error_body(v: std.json.Value) -> str {
+    if v.as_str() is .Some(s) {
+        let words = s.replace("\n", " ").replace("\t", " ").replace("\r", " ").split(" ").filter({ w => !w.is_empty() })
+        return inspect_str(clip_bytes(std.text.join(words, " ")))
+    }
+    clip_bytes(inspect(v))
+}
+
+priv fn clip_bytes(s: str) -> str {
+    if s.len() <= 1000 { s.clone() } else { "${cut(s, 0, s.floor_char_boundary(1000))}...<truncated>" }
+}
+
+/// The assignee id issues must have; `.None` takes every issue.
+priv fn assignee(s: Settings) -> Option<str> needs { sympp.Runtime, Daemon } fails { Fault } {
+    let wanted = (s.assignee ?? "").trim()
+    if wanted.is_empty() { return .None }
+    if wanted != "me" { return .Some(wanted) }
+    let id = text_of(dig(graphql(VIEWER_QUERY, jobj([]))?, ["data", "viewer"]), "id").trim()
+    if id.is_empty() { fail fault(":missing_linear_viewer_identity") }
+    .Some(id)
+}
+
+priv fn nullable(v: std.json.Value, key: str) -> std.json.Value { field(v, key) }
+
+pub fn read_issue(raw: std.json.Value, only: Option<str>) -> Issue {
+    let who = field(raw, "assignee")
+    let routed = match only { .None => true, .Some(id) => text_of(who, "id").trim() == id }
+    let blocked: Vec<std.json.Value> = []
+    let blockers: Vec<Option<str>> = []
+    for r in items_of(dig(raw, ["inverseRelations", "nodes"])) {
+        let other = field(r, "issue")
+        if !other.is_object() || text_of(r, "type").trim().lower() != "blocks" { continue }
+        let state = dig(other, ["state", "name"])
+        blockers.push(state.as_str())
+        blocked.push(jobj([("id", nullable(other, "id")), ("identifier", nullable(other, "identifier")), ("state", state)]))
+    }
+    let labels: Vec<std.json.Value> = []
+    for l in items_of(dig(raw, ["labels", "nodes"])) {
+        if field(l, "name").as_str() is .Some(name) { labels.push(js(name.lower())) }
+    }
+    let priority = field(raw, "priority").as_i64()
+    let (created, created_text) = read_time(field(raw, "createdAt"))
+    let (_, updated_text) = read_time(field(raw, "updatedAt"))
+    let state = dig(raw, ["state", "name"])
+    Issue {
+        id: text_of(raw, "id"), identifier: text_of(raw, "identifier"), title: text_of(raw, "title"), state: state.as_str() ?? "", url: text_of(raw, "url")
+        priority, created, routed, blockers
+        view: jobj([
+            ("id", nullable(raw, "id")), ("identifier", nullable(raw, "identifier")), ("title", nullable(raw, "title")),
+            ("description", nullable(raw, "description")), ("priority", match priority { .Some(n) => ji(n), .None => std.json.Value.Null }),
+            ("state", state), ("branch_name", nullable(raw, "branchName")), ("url", nullable(raw, "url")),
+            ("assignee_id", field(who, "id")), ("blocked_by", jlist(blocked)), ("labels", jlist(labels)),
+            ("assigned_to_worker", std.json.Value.Bool(routed)), ("created_at", created_text), ("updated_at", updated_text),
+        ])
+    }
+}
+
+/// Microseconds and the UTC text of an ISO time, or nothing when it is malformed.
+priv fn read_time(v: std.json.Value) -> (Option<i64>, std.json.Value) {
+    let raw = v.as_str() ?? ""
+    let t = std.time.parse_rfc3339(raw) catch { std.Malformed { .. } => return (Option.None, std.json.Value.Null) }
+    (Option.Some(t.ns / 1000), js(if raw.ends_with("Z") { raw } else { std.time.format_rfc3339(t) }))
+}
+
+priv fn issues_in(body: std.json.Value, only: Option<str>) -> Vec<Issue> fails { Fault } {
+    let nodes = dig(body, ["data", "issues", "nodes"])
+    if !nodes.is_array() {
+        if has_key(body, "errors") { fail fault("{:linear_graphql_errors, ${scrub(inspect(field(body, "errors")))}}") }
+        fail fault(":linear_unknown_payload")
+    }
+    let out: Vec<Issue> = []
+    for n in items_of(nodes) { if n.is_object() { out.push(read_issue(n, only)) } }
+    out
+}
+
+priv fn by_states(s: Settings, states: Vec<str>, only: Option<str>) -> Vec<Issue> needs { sympp.Runtime, Daemon } fails { Fault } {
+    let out: Vec<Issue> = []
+    let after = std.json.Value.Null
+    loop {
+        let body = graphql(POLL_QUERY, jobj([
+            ("projectSlug", js(s.project_slug ?? "")), ("stateNames", jlist(states.map({ x => js(x) }))),
+            ("first", ju(PAGE)), ("relationFirst", ju(PAGE)), ("after", after),
+        ]))?
+        for i in issues_in(body, only)? { out.push(i.clone()) }
+        let page = dig(body, ["data", "issues", "pageInfo"])
+        if field(page, "hasNextPage").as_bool() != .Some(true) { return out }
+        after = field(page, "endCursor")
+        if (after.as_str() ?? "").is_empty() { fail fault(":linear_missing_end_cursor") }
+    }
+}
+
+pub fn fetch_candidates() -> Vec<Issue> needs { sympp.Runtime, Daemon } fails { Fault } {
+    let s = settings()?
+    if s.tracker_kind == .Some("memory") { return [] }
+    if s.api_key is .None { fail fault(":missing_linear_api_token") }
+    if s.project_slug is .None { fail fault(":missing_linear_project_slug") }
+    let only = assignee(s)?
+    by_states(s, s.active_states, only)?
+}
+
+pub fn fetch_by_states(names: Vec<str>) -> Vec<Issue> needs { sympp.Runtime, Daemon } fails { Fault } {
+    let s = settings()?
+    let states: Vec<str> = []
+    for n in names { if !states.contains(n) { states.push(n.clone()) } }
+    if states.is_empty() || s.tracker_kind == .Some("memory") { return [] }
+    if s.api_key is .None { fail fault(":missing_linear_api_token") }
+    if s.project_slug is .None { fail fault(":missing_linear_project_slug") }
+    by_states(s, states, .None)?
+}
+
+/// The issues with these ids, in the order asked for.
+pub fn fetch_by_ids(wanted: Vec<str>) -> Vec<Issue> needs { sympp.Runtime, Daemon } fails { Fault } {
+    let s = settings()?
+    let ids: Vec<str> = []
+    for i in wanted { if !ids.contains(i) { ids.push(i.clone()) } }
+    if ids.is_empty() || s.tracker_kind == .Some("memory") { return [] }
+    let only = assignee(s)?
+    let found: Vec<Issue> = []
+    let from: u64 = 0
+    while from < ids.len() {
+        let to = if from + PAGE < ids.len() { from + PAGE } else { ids.len() }
+        let batch = ids.slice(from, to)
+        let body = graphql(BY_IDS_QUERY, jobj([("ids", jlist(batch.map({ x => js(x) }))), ("first", ju(batch.len())), ("relationFirst", ju(PAGE))]))?
+        for i in issues_in(body, only)? { found.push(i.clone()) }
+        from = to
+    }
+    let out: Vec<Issue> = []
+    for id in ids { for i in found { if i.id == id { out.push(i.clone()) } } }
+    for i in found { if !ids.contains(i.id) { out.push(i.clone()) } }
+    out
+}
+
+pub fn create_comment(issue_id: str, body: str) needs { sympp.Runtime, Daemon } fails { Fault } {
+    if settings()?.tracker_kind == .Some("memory") { return () }
+    let reply = graphql(COMMENT_MUTATION, jobj([("issueId", js(issue_id)), ("body", js(body))]))?
+    if dig(reply, ["data", "commentCreate", "success"]).as_bool() != .Some(true) { fail fault(":comment_create_failed") }
+}
+
+pub fn update_state(issue_id: str, state: str) needs { sympp.Runtime, Daemon } fails { Fault } {
+    if settings()?.tracker_kind == .Some("memory") { return () }
+    let found = graphql(STATE_QUERY, jobj([("issueId", js(issue_id)), ("stateName", js(state))]))?
+    let id = field(json_at(dig(found, ["data", "issue", "team", "states", "nodes"]), 0), "id")
+    if !id.is_str() { fail fault(":state_not_found") }
+    let reply = graphql(STATE_MUTATION, jobj([("issueId", js(issue_id)), ("stateId", id)]))?
+    if dig(reply, ["data", "issueUpdate", "success"]).as_bool() != .Some(true) { fail fault(":issue_update_failed") }
+}
+
+/// `sympp provider-api WORKFLOW issues|comment|state JSON`: one tracker call, reported as a JSON line.
+pub fn provider_api(args: Vec<str>) -> u8 needs { sympp.Runtime } {
+    let usage = "Usage: sympp provider-api <path-to-WORKFLOW.md> issues|comment|state <json-arguments>"
+    if args.len() != 3 || !["issues", "comment", "state"].any({ o => o == args[1] }) {
+        std.sys.Stdio.eprintln(usage)
+        return 1
+    }
+    let input = std.json.Value.parse(args[2]) catch { std.json.Bad { .. } => {
+        std.sys.Stdio.eprintln(usage)
+        return 1
+    } }
+    let workflow = load_workflow(expand_path(args[0])) catch { Fault { text } => {
+        std.sys.Stdio.eprintln(text)
+        return 1
+    } }
+    provide { Daemon.Live(expand_path(args[0]), "", workflow, std.sys.Env.snapshot()) } {
+        let result = try {
+            if args[1] == "issues" {
+                let found = fetch_by_ids(items_of(input).map({ x => x.as_str() ?? "" }))?
+                jobj([("status", js("ok")), ("issues", jlist(found.map({ i => jobj([("id", field(i.view, "id")), ("state", field(i.view, "state"))]) })))])
+            } else {
+                let id = json_at(input, 0).as_str() ?? ""
+                let value = json_at(input, 1).as_str() ?? ""
+                if args[1] == "comment" { create_comment(id, value)? } else { update_state(id, value)? }
+                jobj([("status", js("ok"))])
+            }
+        } catch { Fault { text } => jobj([("status", js("error")), ("reason", js(text))]) }
+        std.sys.Stdio.write_out("${jobj([("provider_result", result)]).encode()}\n") catch { std.sys.IoError { .. } => return 1 }
+        0
+    }
+}

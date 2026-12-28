@@ -340,6 +340,13 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.Server do
         do: owner_gated(name, arguments, terminal, config, run),
         else: run.(arguments)
     end
+  rescue
+    error in Exqlite.Error ->
+      # Some tools also run inside the board's audited transaction. Only a
+      # refused BEGIN guarantees the tool's transaction made no change.
+      if error.statement == "BEGIN IMMEDIATE TRANSACTION" and Repository.busy?(error),
+        do: ErrorDetails.ledger_busy(name),
+        else: reraise(error, __STACKTRACE__)
   end
 
   defp owner_gated(name, arguments, %Terminal{} = terminal, config, run) do
@@ -501,6 +508,9 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.Server do
 
       {:error, :work_request_archived} ->
         archived_error("set_report")
+
+      {:error, :database_busy} ->
+        ErrorDetails.ledger_busy("set_report")
 
       {:error, _reason} ->
         service_error("set_report")

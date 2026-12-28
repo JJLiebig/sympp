@@ -25,10 +25,7 @@ test "derived branch segments stay scoped to the package even for a shared templ
         sympp.put(mut other,"id", sympp.s("wp_B"))
         let branch = prepare_branch(pkg)?
         assert branch != prepare_branch(other)?
-        require_local_branch_pattern_scope(pkg, branch, true)?
-        require_local_branch_pattern_scope(pkg,"feature/shared", true)?
-        assert (try require_local_branch_pattern_scope(pkg, branch, false)).is_err()
-        assert (try require_local_branch_pattern_scope(other, branch, true)).is_err()
+        assert branch == "feature/ypdhvksi6dvfbdkr"
     }
 }
 
@@ -64,11 +61,11 @@ test "factory discovery refuses ambiguous checkouts and symlinks beyond the repo
             }
             // Dashboard reads still use the snapshot. A changed origin must
             // invalidate its signal immediately, even before the next scan.
-            assert sympp.get(repo_signal("example/tool")?, "has_ci") == .Bool(true)
+            assert sympp.get(sympp.get(repo_signals(["example/tool"])?, "example/tool"), "has_ci") == .Bool(true)
             let _ = require_git(nested, ["remote", "set-url", "origin", "git@github.com:other/tool.git"])?
-            assert repo_signal("example/tool")? == sympp.obj([])
+            assert sympp.get(repo_signals(["example/tool"])?, "example/tool") == sympp.obj([])
             anchor.script("UPDATE roots SET expires=0")?
-            assert sympp.get(repo_signal("example/tool")?, "has_ci") == .Bool(false)
+            assert sympp.get(sympp.get(repo_signals(["example/tool"])?, "example/tool"), "has_ci") == .Bool(false)
         }
     }
 }

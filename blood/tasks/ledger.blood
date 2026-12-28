@@ -60,7 +60,7 @@ priv fn decoded(text: str) -> str {
 }
 
 // The file SQLite opens for a `file:` URI, or "" for an in-memory database.
-priv fn file_of(database: str) -> str {
+pub fn file_of(database: str) -> str {
     if database == ":memory:" { return "" }
     if !database.starts_with("file:") { return database.clone() }
     let uri = database[5..database.find("#") ?? database.len()].clone()

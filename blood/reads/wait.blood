@@ -142,7 +142,7 @@ priv fn costly_wait(ctx: sympp.Context, request: std.json.Value, rows: Vec<std.j
         if delay.sum < 7200 || delay.longest < 3600 { continue }
         if delay.sum < best.sum { continue }
         if delay.sum == best.sum && (delay.longest < best.longest || (delay.longest == best.longest && id < target)) { continue }
-        best = delay.clone()
+        best = delay
         target = id.clone()
     }
     if target.is_empty() { return .Null }

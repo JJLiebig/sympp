@@ -5,7 +5,7 @@ namespace sympp
 pub bundle Runtime = {
     std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Unix,
     std.sys.Dns, std.sys.Poll, std.sys.Signals, std.sys.Env, std.sys.Stdio,
-    std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, sympp.db.Sqlite
+    std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, sympp.db.Sqlite, sympp.domain.Pcre
 }
 
 pub struct Context {
@@ -17,6 +17,7 @@ pub struct Context {
     pub terminal: std.json.Value = .Null
     pub session: str = ""
     pub http: bool = false
+    pub packaged: bool = false
     pub launch: bool = false
     pub explicit_database: bool = false
     pub github_api: str = ""
@@ -113,7 +114,9 @@ pub fn datetime(micros: i64) -> str {
 }
 
 pub fn timestamp(value: str) -> i64 {
-    let parsed = std.time.parse_rfc3339(value) ?? (std.time.parse_rfc3339("${value}Z") ?? std.time.Timestamp { ns: 0 })
+    // SQLite CURRENT_TIMESTAMP uses a space; Ecto writes ISO 8601.
+    let stamp = if value.len() > 10 && value.byte(10) == ' ' { value.replace(" ", "T") } else { value.clone() }
+    let parsed = std.time.parse_rfc3339(stamp) ?? (std.time.parse_rfc3339("${stamp}Z") ?? std.time.Timestamp { ns: 0 })
     parsed.ns / 1000
 }
 

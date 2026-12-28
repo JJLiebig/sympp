@@ -9,7 +9,7 @@ priv fn data_of(body: str) -> std.json.Value {
 }
 
 test "only standalone initialization changes stdio state and notification replies are dropped" {
-    provide { std.sys.Host, std.tasks.PoolTasks, sympp.db.Sqlite } {
+    provide { std.sys.Host, std.tasks.PoolTasks, sympp.db.Sqlite, sympp.domain.Pcre } {
         let db = sympp.db.open(":memory:")?
         defer db.close()
         let ctx = sympp.Context { db: db.clone(), database: ":memory:", mode: "stdio" }
@@ -43,7 +43,7 @@ test "catalog validates required types while dropping tolerated keys" {
 }
 
 test "HTTP refuses batches and lost sessions and persists each failed tool once without arguments" {
-    provide { std.sys.Host, std.tasks.PoolTasks, sympp.db.Sqlite } {
+    provide { std.sys.Host, std.tasks.PoolTasks, sympp.db.Sqlite, sympp.domain.Pcre } {
         let ctx = sympp.Context { db: sympp.db.open(":memory:")?, database: ":memory:", mode: "http", http: true }
         defer ctx.db.close()
         ctx.db.script("CREATE TABLE sympp_failed_calls(day, tool, reason, layer, count INTEGER, last_at, UNIQUE(day, tool, reason, layer))")?
@@ -85,7 +85,7 @@ test "TOON redacts nested credentials and summarizes progress payloads" {
 }
 
 test "unknown tools and missing authorization cannot reveal an existing target" {
-    provide { std.sys.Host, std.tasks.PoolTasks, sympp.db.Sqlite } {
+    provide { std.sys.Host, std.tasks.PoolTasks, sympp.db.Sqlite, sympp.domain.Pcre } {
         let ctx = sympp.Context { db: sympp.db.open(":memory:")? }
         defer ctx.db.close()
         ctx.db.script("CREATE TABLE sympp_work_packages(id, status); INSERT INTO sympp_work_packages VALUES ('wp','planned');")?
@@ -100,7 +100,7 @@ test "unknown tools and missing authorization cannot reveal an existing target" 
 }
 
 test "SQLite health strips URI options and checks the opened ledger through symlinks" {
-    provide { std.sys.Host, std.tasks.PoolTasks, sympp.db.Sqlite } {
+    provide { std.sys.Host, std.tasks.PoolTasks, sympp.db.Sqlite, sympp.domain.Pcre } {
         let dir = std.test.TempDir.new()?
         defer dir.close_quiet()
         let path = dir.join("ledger file.sqlite3")?

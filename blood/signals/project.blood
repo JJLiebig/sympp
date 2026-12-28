@@ -81,17 +81,25 @@ priv fn load_edges(ctx: sympp.Context, ids: Vec<str>) -> Map<str, Vec<std.json.V
     out
 }
 
-/// The dependency graph of one WorkRequest, with every package visible.
-pub fn graph(ctx: sympp.Context, id: str) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
-    let packages = load_packages(ctx, id)?
+/// Dependency resolution needs package identity and status, even for ended
+/// packages. Contracts and other documents stay in the ledger.
+priv fn graph_inputs(ctx: sympp.Context, id: str) -> (Endings, Vec<std.json.Value>) needs { sympp.Runtime } fails { sympp.Error } {
+    let packages = ctx.db.rows("SELECT id,work_request_id,status FROM sympp_work_packages WHERE work_request_id=? ORDER BY sequence,id", [sympp.s(id)])?
     let deliveries = load_deliveries(ctx, row_ids_of(packages))?
     let edges = load_edges(ctx, [id.clone()])?
-    evaluate(edges.lookup(id) ?? [], packages, deliveries, successors_of(ctx, packages, .Null)?)
+    (endings(packages, deliveries, successors_of(ctx, packages, .Null)?), edges.lookup(id) ?? [])
+}
+
+/// The dependency graph of one WorkRequest, with every package visible.
+pub fn graph(ctx: sympp.Context, id: str) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    let (all, edges) = graph_inputs(ctx, id)?
+    full_graph(all, edges)
 }
 
 /// One edge per prerequisite and dependent, with whether it is delivered.
 pub fn effective_edges(ctx: sympp.Context, id: str) -> Vec<std.json.Value> needs { sympp.Runtime } fails { sympp.Error } {
-    sympp.items(sympp.get(graph(ctx, id)?, "effective_edges"))
+    let (all, edges) = graph_inputs(ctx, id)?
+    resolved_edges(all, edges)
 }
 
 priv fn successors_of(ctx: sympp.Context, packages: Vec<std.json.Value>, given: std.json.Value) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {

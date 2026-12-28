@@ -1,0 +1,83 @@
+namespace sympp
+
+test "an indirect SQLite URI cannot turn an offline snapshot into a live ledger" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sympp.db.Sqlite, sympp.domain.Pcre } {
+        let tmp = std.test.TempDir.new()?
+        defer tmp.close_quiet()
+        let run = tmp.join("data/run")?
+        std.sys.Fs.make_dir_all(run)?
+        std.sys.Fs.symlink(run, tmp.join("current")?)?
+        let path = tmp.join("data/snapshot.sqlite3")?
+        let db = sympp.db.open_unconfigured(path)?
+        db.script("PRAGMA journal_mode=DELETE; CREATE TABLE sympp_offline_sandbox(id INTEGER)")?
+        db.close()
+
+        provide { std.sys.Env.Test } {
+            // SQLite resolves the symlink before it collapses missing/.. .
+            let uri = "file:${tmp.path()}/current/missing/../../snapshot.sqlite3"
+            let file = ledger_path(uri)?
+            let reason = try {
+                let opened = migrated(file, false)?
+                opened.close()
+                ""
+            } catch {
+                sympp.tasks.Raise { message } => message,
+                Error { code, .. } => code,
+            }
+            assert reason.contains("offline snapshot")
+        }
+        let read = sympp.db.open_readonly(path)?
+        defer read.close()
+        assert text(read.one("PRAGMA journal_mode", [])?, "journal_mode") == "delete"
+        assert read.one("SELECT name FROM sqlite_master WHERE name='schema_migrations'", [])?.is_null()
+    }
+}
+
+test "an empty isolation argument cannot open the normal ledger" {
+    provide { std.sys.Host } {
+        assert (try stdio_options(["--database", ""])).is_err()
+        assert (try stdio_options(["--database=  "])).is_err()
+        let .Some(defaults) = stdio_options([])? else { assert false; return }
+        assert !defaults.has("database")
+    }
+}
+
+test "a cockpit inheriting the packaged environment does not run factory work" {
+    provide { std.sys.Host, sympp.db.Sqlite } {
+        let db = sympp.db.open(":memory:")?
+        defer db.close()
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("SYMPP_RUNTIME_ARTIFACT", "1")
+            let ctx = Context { db: db.clone(), http: true }
+            assert jobs(ctx) == ["review"]
+            ctx.packaged = true
+            assert jobs(ctx).contains("cleanup")
+            assert jobs(ctx).contains("sweep")
+            ctx.offline = true
+            assert jobs(ctx).is_empty()
+        }
+    }
+}
+
+test "a local SQLite authority resolves to the filesystem path before directory preparation" {
+    provide { std.sys.Host, sympp.db.Sqlite } {
+        let tmp = std.test.TempDir.new()?
+        defer tmp.close_quiet()
+        let uri = "file://localhost${tmp.path()}/missing%20dir/ledger.db?mode=rwc"
+        assert ledger_path(uri)? == uri
+        let db = sympp.db.open(uri)?
+        defer db.close()
+        assert std.sys.Fs.exists("${tmp.path()}/missing dir/ledger.db")?
+    }
+}
+
+test "packaged configuration trims the ledger path, while stdio keeps literal filenames" {
+    provide { std.sys.SystemStdio, std.sys.Env.Test } {
+        std.sys.Env.Test.set("SYMPP_DATABASE", "  ledger name.db \n")
+        assert packaged_database() == .Some("ledger name.db")
+        std.sys.Env.Test.set("SYMPP_DATABASE", " \n")
+        assert packaged_database().is_none()
+        let .Some(explicit) = stdio_options(["--database", "ledger name.db "])? else { assert false; return }
+        assert explicit.text("database") == .Some("ledger name.db ")
+    }
+}
