@@ -43,3 +43,23 @@ test "A stacking read never starts a provider request beyond its sweep budget" {
         assert (try remaining_ms(999999)).is_err()
     }
 }
+
+priv fn update_budget(index: u64) -> bool needs { sympp.db.Sqlite } {
+    let db = start() catch { sympp.Error { .. } => return false }
+    defer db.close()
+    let headers: Vec<(str, str)> = [("x-ratelimit-limit", "100"), ("x-ratelimit-reset", "100"), ("x-ratelimit-remaining", "$index")]
+    record(db, "parallel", headers, false, 1) catch { sympp.Error { .. } => return false }
+    true
+}
+
+test "Concurrent responses preserve the smallest remaining budget" {
+    provide { sympp.db.Sqlite, std.tasks.PoolTasks } {
+        let db = start()?
+        defer db.close()
+        let indices: Vec<u64> = [90, 71, 5, 42]
+        let updates = std.tasks.par_map(indices.view_of(), update_budget)
+        assert !updates.contains(false)
+        assert (try allow(db, "parallel", "core", false, 5)).is_err()
+        allow(db, "parallel", "core", true, 5)?
+    }
+}

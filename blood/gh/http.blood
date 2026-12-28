@@ -14,11 +14,30 @@ priv fn status_error(status: u64) -> sympp.Error {
     }
 }
 
-priv fn default_get(ctx: sympp.Context, path: str, token: str, partial: bool) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
-    let base = api_base(ctx)?
-    let response = sympp.process.request("GET", "$base/$path", headers(token), "", 5000) catch {
-        sympp.Error { .. } => fail sympp.err("request_failed"),
+priv fn redirect_url(base: str, location: str) -> str fails { sympp.Error } {
+    if location.starts_with("/") && !location.starts_with("//") { return "$base$location" }
+    if location.starts_with("$base/") { return location.clone() }
+    fail sympp.err("request_failed")
+}
+
+// Repository renames redirect the old name to GitHub's canonical resource.
+// The general HTTP layer does not forward credentials through redirects.
+priv fn repository_get(base: str, path: str, token: str) -> sympp.process.Response needs { sympp.Runtime } fails { sympp.Error } {
+    let url = "$base/$path"
+    for _ in 0..=10 {
+        let response = sympp.process.request("GET", url, headers(token), "", 5000) catch {
+            sympp.Error { .. } => fail sympp.err("request_failed"),
+        }
+        match response.status {
+            301 | 302 | 303 | 307 | 308 => { url = redirect_url(base, header(response.headers, "location"))? },
+            _ => return response,
+        }
     }
+    fail sympp.err("request_failed")
+}
+
+priv fn default_get(ctx: sympp.Context, path: str, token: str, partial: bool) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    let response = repository_get(api_base(ctx)?, path, token)?
     if !partial {
         let result = sympp.parse(response.body)
         if response.status != 200 || !result.is_object() { fail sympp.err("request_failed") }

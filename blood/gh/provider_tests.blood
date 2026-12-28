@@ -38,3 +38,11 @@ test "A later manual sync wins even within one clock tick" {
     sympp.put(mut pr, "observed_at", sympp.s("2026-01-01T12:00:00.001Z"))
     assert !newer_manual_snapshot([event], pr)
 }
+
+test "Repository rename redirects retain the authenticated origin" {
+    let origin = "https://api.github.com"
+    assert redirect_url(origin, "/repositories/7")? == "https://api.github.com/repositories/7"
+    assert redirect_url(origin, "https://api.github.com/repositories/7")? == "https://api.github.com/repositories/7"
+    assert (try redirect_url(origin, "//other.invalid/repos/a/b")).is_err()
+    assert (try redirect_url(origin, "https://api.github.com.other.invalid/repos/a/b")).is_err()
+}

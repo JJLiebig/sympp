@@ -1,7 +1,7 @@
 namespace sympp.gh;
 
 priv bundle Api = { std.sys.Process, std.sys.Env, std.sys.Clock, sympp.db.Sqlite, std.tasks.Tasks }
-priv fn credential(ctx: sympp.Context, db: sympp.db.Db) -> str needs { Api } fails { sympp.Error } {
+priv fn credential(ctx: sympp.Context, db: sympp.db.Db, deadline_ns: u64) -> str needs { Api } fails { sympp.Error } {
     if ctx.offline { fail sympp.err("offline") }
     let entry = db.one("SELECT token,retry FROM auth WHERE id=1", [])?
     let cached = text(entry, "token")
@@ -10,7 +10,17 @@ priv fn credential(ctx: sympp.Context, db: sympp.db.Db) -> str needs { Api } fai
     if (field(entry, "retry").as_u64() ?? 0) > now { fail sympp.err("github_token_required") }
     let token = (std.sys.Env.var("GITHUB_TOKEN") ?? "").trim()
     if token == "" { token = (std.sys.Env.var("GH_TOKEN") ?? "").trim() }
-    if token == "" { token = (cli(["auth", "token", "--hostname", "github.com"]) ?? "").trim() }
+    if token == "" {
+        let timeout = std.num.min(5000, remaining_ms(deadline_ns)?)
+        let command: Vec<str> = ["auth", "token", "--hostname", "github.com"]
+        match try sympp.process.run("gh", command, "", [], "", timeout) {
+            .Ok(output) => { if output.status == 0 { token = output.stdout.trim() } },
+            .Err(error) => {
+                if timeout < 5000 && error.code == "process_timeout" { fail sympp.err("request_failed") }
+            },
+        }
+        let _ = remaining_ms(deadline_ns)?
+    }
     if token == "" {
         let _ = db.exec("INSERT OR REPLACE INTO auth VALUES(1,NULL,?)", [sympp.n(now + 300000)])?
         fail sympp.err("github_token_required")
@@ -22,7 +32,7 @@ priv fn credential(ctx: sympp.Context, db: sympp.db.Db) -> str needs { Api } fai
 pub fn authenticated(ctx: sympp.Context) -> bool needs { Api } {
     let db = start() catch { sympp.Error { .. } => return false }
     defer db.close()
-    (try credential(ctx, db)).is_ok()
+    (try credential(ctx, db, 0)).is_ok()
 }
 
 priv fn request(ctx: sympp.Context, db: sympp.db.Db, token: str, path: str, payload: str, conditional: bool, deadline_ns: u64) -> std.json.Value needs { Api } fails { sympp.Error } {
@@ -60,7 +70,7 @@ priv fn request(ctx: sympp.Context, db: sympp.db.Db, token: str, path: str, payl
 priv fn graphql(ctx: sympp.Context, query: str, variables: std.json.Value) -> std.json.Value needs { Api } fails { sympp.Error } {
     let db = start()?
     defer db.close()
-    let token = credential(ctx, db)?
+    let token = credential(ctx, db, 0)?
     let input = sympp.obj([("query", sympp.s(query)), ("variables", variables.clone())])
     let data = field(request(ctx, db, token, "graphql", input.encode(), false, 0)?, "data")
     if !data.is_object() { fail sympp.err("request_failed") }
@@ -71,7 +81,7 @@ pub fn rest_get(ctx: sympp.Context, path: str) -> std.json.Value needs { Api } f
     if !path.starts_with("repos/") { fail sympp.err("request_failed") }
     let db = start()?
     defer db.close()
-    request(ctx, db, credential(ctx, db)?, path, "", true, 0)?
+    request(ctx, db, credential(ctx, db, 0)?, path, "", true, 0)?
 }
 
 priv fn valid_commit(sha: str) -> bool {
@@ -94,7 +104,8 @@ pub fn compare_until(ctx: sympp.Context, repository: str, left: str, right: str,
     if !valid_commit(left) || !valid_commit(right) { fail sympp.err("request_failed") }
     let db = start()?
     defer db.close()
-    let token = credential(ctx, db)?
+    let token = credential(ctx, db, deadline_ns)?
+    let _ = remaining_ms(deadline_ns)?
     if left == right { return sympp.obj([("merge_base", sympp.s(left)), ("ahead", sympp.n(0)), ("behind", sympp.n(0))]) }
     let key = sympp.domain.sha256(token)
     let (a, b) = if left < right { (left.clone(), right.clone()) } else { (right.clone(), left.clone()) }
@@ -115,6 +126,7 @@ pub fn compare_until(ctx: sympp.Context, repository: str, left: str, right: str,
         let _ = db.exec("DELETE FROM comparisons WHERE (SELECT count(*) FROM comparisons)>=4096", [])?
         let _ = db.exec("INSERT OR REPLACE INTO comparisons VALUES(?,?,?)", [sympp.s(key), sympp.s(path), sympp.s(summary.encode())])?
     }
+    let _ = remaining_ms(deadline_ns)?
     if left == a { return summary }
     sympp.obj([("merge_base", field(summary, "merge_base")), ("ahead", field(summary, "behind")), ("behind", field(summary, "ahead"))])
 }

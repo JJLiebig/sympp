@@ -3,7 +3,9 @@ namespace sympp.gh;
 // This database lives only for the service lifetime. All ledger handlers see
 // the same budgets, even though they use independent ledger connections.
 pub fn start() -> sympp.db.Db needs { sympp.db.Sqlite } fails { sympp.Error } {
-    let db = sympp.db.open("file:sympp-gh?mode=memory&cache=shared")?
+    // memdb shares the in-memory file with ordinary SQLite locking. The
+    // shared-cache table locks would bypass busy_timeout during parallel reads.
+    let db = sympp.db.open("file:/sympp-gh?vfs=memdb")?
     errdefer db.close()
     db.script("""
         CREATE TABLE IF NOT EXISTS auth (id INTEGER PRIMARY KEY, token TEXT, retry INTEGER);
