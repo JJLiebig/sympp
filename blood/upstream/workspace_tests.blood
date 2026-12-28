@@ -224,6 +224,7 @@ test "folded and diffed records keep the name of their credential" {
         for record in [
             "  {\"name\": \"DB_PASS\",\n\"value\": \"opaque\"}",
             "level=debug value=opaque name=SMTP_PASS",
+            "level=debug value=it's-opaque name=SMTP_PASS",
             "level=debug Value=\"opaque words\" Name=SMTP_PASS",
             "Name=SMTP_PASS Value=opaque",
             "{\"token\":\"first\",\"credentials\":\n  {\"user\":\"opaque\"}}",
