@@ -206,10 +206,9 @@ priv fn read_view(state: State, ctx: sympp.Context, index: u64, held: Vec<str>) 
     // Claiming the build and reading the serial together means a quick build cannot be missed.
     let (started, before, refused): (bool, u64, Option<Answer>) = std.sync.Mutex.with(state.cells) { mut c =>
         let claimed = c.slots[index].start(generation, now)
-        let answer = offer(c.slots[index], held)
-        let failed = match answer { .Failed(_) => true, _ => false }
+        let failed = c.slots[index].entry is .None && !c.slots[index].error.is_empty()
         let wait = !failed && c.slots[index].joinable(generation, now)
-        (claimed, c.slots[index].serial, if wait { Option.None } else { Option.Some(answer) })
+        (claimed, c.slots[index].serial, if wait { Option.None } else { Option.Some(offer(c.slots[index], held)) })
     }
     if started { let _ = state.builds.send(index) }
     match move refused { .Some(answer) => return answer, .None => () }
