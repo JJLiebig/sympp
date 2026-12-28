@@ -1,0 +1,75 @@
+namespace sympp.gh;
+
+// Operator snapshots are keyed by their persisted Erlang External Term Format.
+// The payload is a small string-keyed map of provider metadata and file records.
+priv fn binary(mut out: std.bytes.Bytes, value: str) {
+    out.push_byte(109)
+    out.push_u32_be(value.len().to_u32())
+    out.push_str(value)
+}
+
+priv fn number_term(mut out: std.bytes.Bytes, value: std.json.Value) {
+    if value.as_u64() is .Some(num) {
+        if num < 256 {
+            out.push_byte(97)
+            out.push_byte(num.to_u8())
+        } else if num < 2147483648 {
+            out.push_byte(98)
+            out.push_u32_be(num.to_u32())
+        } else {
+            let digits: Vec<u8> = []
+            let x = num
+            while x > 0 {
+                digits.push((x % 256).to_u8())
+                x /= 256
+            }
+            out.push_byte(110)
+            out.push_byte(digits.len().to_u8())
+            out.push_byte(0)
+            out.push_bytes(digits)
+        }
+    } else {
+        out.push_byte(70)
+        out.push_u64_be((value.as_f64() ?? 0.0).to_bits())
+    }
+}
+
+priv fn term(mut out: std.bytes.Bytes, value: std.json.Value) {
+    match value {
+        .Str(raw) => binary(mut out, raw),
+        .Number(_) => number_term(mut out, value),
+        .List(entries) => {
+            if entries.len() > 0 {
+                out.push_byte(108)
+                out.push_u32_be(entries.len().to_u32())
+                for i in 0..entries.len() { term(mut out, entries[i]) }
+            }
+            out.push_byte(106)
+        },
+        .Object { keys, .. } => {
+            out.push_byte(116)
+            out.push_u32_be(keys.len().to_u32())
+            let sorted: Vec<str> = []
+            for i in 0..keys.len() { sorted.push(keys[i].clone()) }
+            sorted.sort()
+            for key in sorted {
+                binary(mut out, key)
+                term(mut out, field(value, key))
+            }
+        },
+        _ => {
+            let atom = if value.is_null() { "nil" } else { value.encode() }
+            out.push_byte(119)
+            out.push_byte(atom.len().to_u8())
+            out.push_str(atom)
+        },
+    }
+}
+
+priv fn snapshot_key(pid: str, payload: std.json.Value) -> str {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_byte(131)
+    term(mut bytes, payload)
+    let token = std.enc.base64_str(bytes.view_of(), .UrlNoPad)
+    "operator_sync_pr:${pid}:operator:$token"
+}

@@ -1,0 +1,71 @@
+namespace sympp.gh;
+
+priv fn provider_error(error: sympp.Error) -> std.json.Value {
+    let failure = sympp.obj([("error", sympp.s(error.code))])
+    if error.code == "github_status" { sympp.put(mut failure, "status", error.data.clone()) }
+    if error.code == "rate_limited" { sympp.put(mut failure, "until_ms", error.data.clone()) }
+    failure
+}
+
+priv fn fetch_batch(ctx: sympp.Context, entries: Vec<std.json.Value>, lists: bool) -> Vec<std.json.Value> needs { Api } {
+    let (query, variables) = document(entries, lists)
+    let data = graphql(ctx, query, variables) catch {
+        sympp.Error { code, data, .. } => return Vec.filled(entries.len(), provider_error(sympp.detail(code, data.clone()))),
+    }
+    let results: Vec<std.json.Value> = []
+    for i in 0..entries.len() {
+        let node = field(data, "e$i")
+        let result = if lists { try read_commits(ctx, entries[i], field(node, "pullRequest")) } else { try decode_entry(entries[i], node) }
+        match result {
+            .Ok(value) => results.push(sympp.obj([("ok", value)])),
+            .Err(error) => results.push(provider_error(error)),
+        }
+    }
+    results
+}
+
+priv fn query_batches(ctx: sympp.Context, entries: Vec<std.json.Value>, lists: bool) -> Vec<std.json.Value> needs { Api } {
+    let unique: Vec<std.json.Value> = []
+    let index: Map<str, u64> = Map.new()
+    let order: Vec<u64> = []
+    for entry in entries {
+        let key = sympp.arr([field(entry, "owner"), field(entry, "repo"), field(entry, "number"), field(entry, "branch"), field(entry, "base")]).encode()
+        let slot = index.get(key) ?? unique.len()
+        if slot == unique.len() {
+            index.insert(move key, slot)
+            unique.push(entry.clone())
+        }
+        order.push(slot)
+    }
+    let batches: Vec<Vec<std.json.Value>> = []
+    let start: u64 = 0
+    while start < unique.len() {
+        batches.push(unique.slice(start, std.num.min(start + 25, unique.len())))
+        start += 25
+    }
+    let replies: Vec<Vec<std.json.Value>> = []
+    if lists || batches.len() <= 1 {
+        for batch in batches { replies.push(fetch_batch(ctx, batch, lists)) }
+    } else {
+        let env = std.sys.Env.snapshot()
+        scope(max_concurrency = 4) {
+            replies = std.tasks.par_map(batches.view_of()) { batch => worker(ctx, batch, env) }
+        }
+    }
+    let results: Vec<std.json.Value> = []
+    for slot in order { results.push(replies[slot / 25][slot % 25].clone()) }
+    results
+}
+
+pub fn fetch(ctx: sympp.Context, entries: Vec<std.json.Value>) -> Vec<std.json.Value> needs { Api } {
+    query_batches(ctx, entries, false)
+}
+
+pub fn commits(ctx: sympp.Context, entries: Vec<std.json.Value>) -> Vec<std.json.Value> needs { Api } {
+    query_batches(ctx, entries, true)
+}
+
+priv fn worker(ctx: sympp.Context, batch: Vec<std.json.Value>, env: std.sys.EnvMap) -> Vec<std.json.Value>
+    needs { std.sys.Clock, std.sys.Process, sympp.db.Sqlite, std.tasks.Tasks } {
+    provide { std.sys.Env.Fixed(env.clone()) } { fetch_batch(ctx, batch, false) }
+}
