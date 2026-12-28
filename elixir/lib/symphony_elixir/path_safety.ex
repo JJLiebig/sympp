@@ -47,11 +47,16 @@ defmodule SymphonyElixir.PathSafety do
       {:ok, %File.Stat{type: :symlink}} ->
         resolve_symlink(root, resolved_segments, candidate_path, rest, links_left)
 
+      {:ok, %File.Stat{type: :regular}} when rest != [] ->
+        {:error, :enotdir}
+
       {:ok, _stat} ->
         resolve_segments(root, resolved_segments ++ [segment], rest, links_left)
 
       {:error, :enoent} ->
-        resolve_segments(root, resolved_segments ++ [segment], rest, links_left)
+        if ".." in rest,
+          do: {:error, :enoent},
+          else: resolve_segments(root, resolved_segments ++ [segment], rest, links_left)
 
       {:error, reason} ->
         {:error, reason}

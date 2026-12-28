@@ -80,11 +80,16 @@ defmodule SymphonyElixir.WorkspaceAndConfigTest do
       File.mkdir_p!(Path.join(outside, "nested"))
       File.mkdir_p!(Path.join(outside, "checkout"))
       File.ln_s!(Path.join(outside, "nested"), Path.join(root, "jump"))
+      # Going up from a missing directory or a file fails, so such a link must not lead to MT-KEEP.
+      File.mkdir_p!(Path.join(root, "MT-KEEP"))
+      File.write!(Path.join(root, "file"), "")
 
       for {identifier, target, reason} <- [
             {"MT-OUT", outside, :workspace_symlink_escape},
             {"MT-NESTED", "jump/../checkout", :workspace_symlink_escape},
-            {"MT-LOOP", "MT-LOOP", :workspace_path_unreadable}
+            {"MT-LOOP", "MT-LOOP", :workspace_path_unreadable},
+            {"MT-GONE", "gone/../MT-KEEP", :workspace_path_unreadable},
+            {"MT-FILE", "file/../MT-KEEP", :workspace_path_unreadable}
           ] do
         write_workflow_file!(Workflow.workflow_file_path(),
           workspace_root: root,
@@ -96,8 +101,10 @@ defmodule SymphonyElixir.WorkspaceAndConfigTest do
         assert {:ok, workspace} = Workspace.create_for_issue(identifier)
         assert {:error, {^reason, ^workspace, _detail}} = Workspace.run_before_run_hook(workspace, identifier)
         assert :ok = Workspace.run_after_run_hook(workspace, identifier)
+        assert :ok = Workspace.remove_issue_workspaces(identifier)
       end
 
+      assert File.dir?(Path.join(root, "MT-KEEP"))
       assert Enum.sort(File.ls!(outside)) == ["checkout", "nested"]
       assert File.ls!(Path.join(outside, "checkout")) == []
     end
