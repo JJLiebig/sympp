@@ -73,6 +73,67 @@ test "worker checkout avoids tracking writes and cleanup waits for inactive, onl
     }
 }
 
+test "cleanup defers attached, launched checkouts while their Herdr workers are live" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic, sympp.db.Sqlite, sympp.domain.Pcre } {
+        let tmp = std.test.TempDir.with_prefix("sympp-cleanup")?
+        defer tmp.close_quiet()
+        let hc = tmp.join("hc")?
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(hc), .CreateNew, 0o755)?
+        std.sys.Fs.close(move fd)?
+        std.sys.write_text(hc, r#"#!/bin/sh
+echo "$1" >> "$0.calls"
+case "$1" in
+  server) echo '{"core":{"id":"local"}}';;
+  connect)
+    read -r line
+    state=live
+    [ -f "$0.done" ] && state=finished
+    printf '{"id":1,"result":{"terminals":['
+    printf '{"address":"t1","name":"one","state":"%s","labels":{"sympp.role":"worker","sympp.work_package_id":"one"}},' "$state"
+    printf '{"address":"t2","name":"two","state":"live","labels":{"sympp.role":"worker","sympp.work_package_id":"two"}},'
+    echo '{"address":"t3","name":"other","state":"live","labels":{"sympp.role":"worker","sympp.work_package_id":"other"}}]}}';;
+esac
+"#)?
+        let env = std.sys.EnvMap.from([("CODEX_HOME", tmp.path()), ("PATH", tmp.path())])?
+        provide { std.sys.Env.Fixed(move env), std.sys.Clock.Test } {
+            let repo = tmp.join("repo")?
+            let root = worktree_root()?
+            let _ = require_git(tmp.path(), ["init", "-b", "main", repo.clone()])?
+            let _ = require_git(repo, ["-c","user.email=test@example.invalid","-c","user.name=Worker","commit","--allow-empty","-m","base"])?
+            let db = sympp.db.open(":memory:")?
+            defer db.close()
+            sympp.schema.migrate(db)?
+            let ctx = sympp.Context { db: db.clone() }
+            for id in ["one", "two", "other"] {
+                let path = "$root/$id"
+                let _ = require_git(repo, ["worktree","add","--detach",path.clone(),"main"])?
+                let pkg = db.one("""
+                    INSERT INTO sympp_work_packages (id,kind,title,repo,base_branch,status,worktree_path,
+                        worktree_target_repo_root,launch_machine,inserted_at,updated_at)
+                    VALUES (?,'feature','test','repo','main','ended',?,?,?,'now','now') RETURNING *
+                    """, [sympp.s(id),sympp.s(path),sympp.s(repo),if id == "other" { .Null } else { sympp.s("local") }])?
+                enqueue_terminal(ctx, pkg)?
+            }
+            reconcile(ctx)?
+            assert exists("$root/one") && exists("$root/two") && !exists("$root/other")
+            assert db.rows("SELECT * FROM sympp_worktree_cleanup_queue WHERE attempts=1 AND last_error=':active_runtime'", [])?.len() == 2
+            reconcile(ctx)?
+            assert std.sys.Fs.read_text("$hc.calls")? == "server\nconnect\n"
+
+            std.sys.write_text("$hc.done","")?
+            std.sys.Clock.Test.advance(std.time.millis(1000))
+            reconcile(ctx)?
+            assert !exists("$root/one") && exists("$root/two")
+            db.script("DELETE FROM sympp_work_packages WHERE id='two'")?
+            std.sys.Clock.Test.advance(std.time.millis(2000))
+            reconcile(ctx)?
+            assert !exists("$root/two")
+            assert db.one("SELECT * FROM sympp_worktree_cleanup_queue", [])?.is_null()
+            assert std.sys.Fs.read_text("$hc.calls")? == "server\nconnect\nserver\nconnect\n"
+        }
+    }
+}
+
 test "a replaced cleanup path cannot authorize removal outside the worktree root" {
     provide { std.sys.Host, std.tasks.Tasks.Deterministic, sympp.db.Sqlite, sympp.domain.Pcre } {
         let tmp = std.r#test.TempDir.with_prefix("sympp-recovery")?
