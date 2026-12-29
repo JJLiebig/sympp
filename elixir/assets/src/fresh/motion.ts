@@ -4,7 +4,7 @@
 import { Component, useCallback, useEffectEvent, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { flushSync } from "react-dom";
 
-import { drawAll, drawn, drawWhenIdle } from "./draw";
+import { arrived, drawAll, drawn } from "./draw";
 
 export const EASE = "cubic-bezier(0.2, 0, 0, 1)";
 export const POP: Keyframe[] = [{ transform: "scale(2.6)", filter: "brightness(1.6)" }, { transform: "scale(1)", filter: "brightness(1)" }];
@@ -158,7 +158,7 @@ export class Presence<T> extends Component<PresenceProps<T>, PresenceState<T>> {
       ref = (node) => {
         if (!node) return void this.nodes.delete(key);
         this.nodes.set(key, node);
-        if ("undrawn" in node.dataset) drawWhenIdle();
+        if ("undrawn" in node.dataset) arrived(node);
       };
       this.handles.set(key, ref);
     }

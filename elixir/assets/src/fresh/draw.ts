@@ -8,12 +8,20 @@ const SLICE_MS = 80;
 // What can take the screen somewhere else. Focus is dispatched after its scroll, and a frame before the scroll event.
 const MOVED = ["scroll", "focusin"];
 let waiting = false;
+let away = false;
 
 export const drawn = (row: HTMLElement) => row.removeAttribute("data-undrawn");
 
 // Before a jump: where a row is depends on the real height of all the rows above it.
 export function drawAll() {
   document.querySelectorAll<HTMLElement>(ROWS).forEach(drawn);
+}
+
+// A row has come onto the page. Well down the page all are drawn at once: a new view opens where the last one was
+// scrolled to, which likely heights would put at other rows.
+export function arrived(row: HTMLElement) {
+  if (away) drawn(row);
+  else drawWhenIdle();
 }
 
 export function drawWhenIdle() {
@@ -37,9 +45,7 @@ function draw() {
     void document.body.offsetHeight;
     next += BATCH;
   }
-  if (next < rows.length) return drawWhenIdle();
-  for (const moved of MOVED) window.removeEventListener(moved, onMoved);
-  window.removeEventListener("keydown", onKey);
+  if (next < rows.length) drawWhenIdle();
 }
 
 // Rows above the screen change height as they are drawn; what is on screen stays where it is. The browser's own
@@ -56,10 +62,11 @@ function holding(change: () => void) {
   style.overflowAnchor = "";
 }
 
-// What the operator is looking at: the control in use, or else a row around the middle of the screen.
+// What the operator is looking at: the control in use, unless it is in the header, which never moves, or else a row
+// around the middle of the screen.
 function inSight() {
   const active = document.activeElement;
-  if (active && active !== document.body && onScreen(active)) return active;
+  if (active?.closest("main") && onScreen(active)) return active;
   const rows = [0.5, 0.25, 0.75].map((share) => document.elementFromPoint(window.innerWidth / 2, window.innerHeight * share)?.closest("[data-goal], li"));
   return rows.find(Boolean) ?? null;
 }
@@ -72,6 +79,8 @@ function onScreen(node: Element) {
 // The page has just gone somewhere by likely heights, with the wheel, a scrollbar or the focus. The browser would draw
 // the rows around the screen next, moving what is on it, so they are drawn now, with that kept in place.
 function onMoved() {
+  away = window.scrollY > window.innerHeight;
+  if (!waiting) return;
   const near = (row: HTMLElement) => {
     const { bottom, top } = row.getBoundingClientRect();
     return bottom > -2 * window.innerHeight && top < 3 * window.innerHeight;
@@ -82,5 +91,5 @@ function onMoved() {
 
 // The end of the page is only there once every row has its real height.
 function onKey({ key, metaKey }: KeyboardEvent) {
-  if (key === "End" || (metaKey && key === "ArrowDown")) drawAll();
+  if (waiting && (key === "End" || (metaKey && key === "ArrowDown"))) drawAll();
 }
