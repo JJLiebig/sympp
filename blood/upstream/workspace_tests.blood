@@ -62,12 +62,11 @@ test "a packaged workflow file supplies the before_remove hook" {
 }
 
 test "only the shipped before_remove command is replaced" {
-    provide { std.sys.Host } {
-        assert(native_hook("cd elixir && mise exec -- mix workspace.before_remove").ends_with(" workspace.before_remove"))
-        assert(!native_hook("cd elixir && mise exec -- mix workspace.before_remove").contains("mix"))
-        let own = "cd elixir && mise exec -- mix workspace.before_remove --keep"
-        assert(native_hook(own) == own)
-    }
+    let shipped = "cd elixir && mise exec -- mix workspace.before_remove"
+    assert(native_hook(shipped, "/path with spaces/sympp") == .Some("cd elixir && '/path with spaces/sympp' workspace.before_remove"))
+    assert(native_hook(shipped, "").is_none())
+    let own = "cd elixir && mise exec -- mix workspace.before_remove --keep"
+    assert(native_hook(own, "") == .Some(own.clone()))
 }
 
 test "children can be ended although this program holds back its own signals" {
