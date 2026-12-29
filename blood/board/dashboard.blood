@@ -70,15 +70,14 @@ priv fn priority(ctx: sympp.Context, loaded: Loaded, names: std.json.Value, conf
 /// What a package is doing now, for the board's live signals.
 priv fn package_signal(context: PackageContext, now: i64) -> std.json.Value {
     let active = active_of(context.blockers)
-    let latest = latest_us(context.events, ["created_at"])
     sympp.obj([
         ("id", sympp.get(context.package, "id")),
-        ("active_agent_run", latest_active_run(context.runs, now)),
+        ("active_agent_run", latest_active_run(context.live_runs, now)),
         ("active_blocker_count", sympp.n(active.len())),
         ("active_blockers", sympp.arr(active.clone())),
         ("runtime", context.runtime.clone()),
         ("metadata", only(context.metadata, ["pr"])),
-        ("latest_progress_at", us_value(latest)),
+        ("latest_progress_at", us_value(context.latest_progress_us)),
         ("inserted_at", timestamp(sympp.get(context.package, "inserted_at"))),
         ("updated_at", timestamp(sympp.get(context.package, "updated_at"))),
     ])

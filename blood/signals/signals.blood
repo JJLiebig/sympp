@@ -483,7 +483,7 @@ priv fn latest_time(values: Vec<std.json.Value>) -> std.json.Value {
 }
 
 /// One package's activity line: stage, wait, next actor and last update.
-priv fn activity_signal(package: std.json.Value, summary: std.json.Value, key: str, events: Vec<std.json.Value>, now_ns: i64) -> std.json.Value {
+priv fn activity_signal(package: std.json.Value, summary: std.json.Value, key: str, last: std.json.Value, now_ns: i64) -> std.json.Value {
     let status = sympp.text(package, "status")
     let review = sympp.get(summary, "review_signal")
     let runtime = sympp.get(summary, "runtime_state")
@@ -493,7 +493,6 @@ priv fn activity_signal(package: std.json.Value, summary: std.json.Value, key: s
         sympp.n(std.num.max(now_ns - at, 0).cast_unsigned() / 1000000000)
     } else { .Null }
     let owner = sympp.get(package, "owner_id")
-    let last: std.json.Value = if events.is_empty() { .Null } else { events[events.len() - 1].clone() }
     let step = next_activity(status, summary, review)
     sympp.board.redacted_json(compact([
         ("work_package_id", sympp.get(package, "id")),

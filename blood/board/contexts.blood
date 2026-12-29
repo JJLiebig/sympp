@@ -3,8 +3,9 @@ namespace sympp.board
 /// Everything the board derives for one package from its ledger records.
 priv struct PackageContext {
     package: std.json.Value
-    events: Vec<std.json.Value>
-    runs: Vec<std.json.Value>
+    last_event: std.json.Value
+    latest_progress_us: i64
+    live_runs: Vec<std.json.Value>
     activity: std.json.Value
     blockers: Vec<std.json.Value>
     runtime: std.json.Value
@@ -74,12 +75,20 @@ priv fn package_contexts(ctx: sympp.Context, packages: Vec<std.json.Value>, line
         let seen = activity(runs, events, package, now)
         let holds = blockers(events)
         let meta = metadata(events)
-        let failures = readiness_failures(package, events)
+        let failures = if str_is(package, "status", "ready") { readiness_failures(package, events) } else { [] }
         let shown = package_state(package, events, runs, holds, meta, failures, links, sympp.get(seen, "worker_signal"))
+        let latest_progress_us = latest_us(events, ["created_at"])
+        let runtime = runtime_summary(runs, now)
+        // Activity uses the last event in sequence order, even if an earlier
+        // event has the newest timestamp.
+        let last_event = events.pop() ?? .Null
+        // Recheck freshness when rendering. Terminal runs cannot become active.
+        let live_runs: Vec<std.json.Value> = []
+        for run in move runs { if is_live_status(run) { live_runs.push(run) } }
         out.insert(id.clone(), PackageContext {
             package: package.clone()
-            runtime: runtime_summary(runs, now)
-            activity: seen, blockers: holds, metadata: meta, state: shown, events, runs
+            runtime, latest_progress_us, last_event, live_runs
+            activity: seen, blockers: holds, metadata: meta, state: shown
         })
     }
     out
@@ -88,7 +97,8 @@ priv fn package_contexts(ctx: sympp.Context, packages: Vec<std.json.Value>, line
 /// What the delivery board reads from a package context.
 priv fn board_context(context: PackageContext) -> sympp.signals.Evidence {
     sympp.signals.Evidence {
-        package: context.package.clone(), events: context.events.clone()
+        package: context.package.clone()
+        progress: sympp.signals.Progress { last: context.last_event.clone(), blockers: context.blockers.clone() }
         activity: context.activity.clone(), metadata: context.metadata.clone()
     }
 }

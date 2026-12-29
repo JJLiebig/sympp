@@ -47,7 +47,7 @@ priv fn put_plan(mut out: std.json.Value, all: Projected, id: str) needs { std.s
     let sessions: Vec<std.json.Value> = []
     for package in rows_of(all.loaded.packages, id) {
         if all.contexts.get_view(sympp.text(package, "id")) is .Some(context) {
-            let session = sympp.get(latest_active_run(context.runs, now), "session_id")
+            let session = sympp.get(latest_active_run(context.live_runs, now), "session_id")
             if sympp.text(sympp.obj([("id", session.clone())]), "id").len() > 0 {
                 sessions.push(sympp.obj([("work_package_id", sympp.get(package, "id")), ("agent_session_id", session)]))
             }
