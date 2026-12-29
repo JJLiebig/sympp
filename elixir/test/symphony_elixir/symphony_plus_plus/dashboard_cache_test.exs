@@ -80,13 +80,13 @@ defmodule SymphonyElixir.SymphonyPlusPlus.DashboardCacheTest do
     {_cache, ref} = watch(:time, builder)
     assert_receive {:dashboard_changed, ^ref, _version}
     assert {:ok, old, etag} = DashboardCache.json(Repo, :time, builder)
-    assert Jason.decode!(old)["delivery"] == "delivering"
+    assert Jason.decode!(old.identity)["delivery"] == "delivering"
 
     :atomics.put(clock, 1, initial + 61_000)
     refresh_watches()
     assert_receive {:dashboard_changed, ^ref, _version}
     assert {:ok, fresh, fresh_etag} = DashboardCache.json(Repo, :time, builder)
-    assert Jason.decode!(fresh)["delivery"] == "delivery_interrupted"
+    assert Jason.decode!(fresh.identity)["delivery"] == "delivery_interrupted"
     refute fresh_etag == etag
   end
 
@@ -107,19 +107,19 @@ defmodule SymphonyElixir.SymphonyPlusPlus.DashboardCacheTest do
     {_cache, ref} = watch(:hydrated, builder)
     assert_receive {:dashboard_changed, ^ref, _initial}
     assert {:ok, body, _etag} = DashboardCache.json(Repo, :hydrated, builder)
-    assert %{"cards" => [%{"id" => "ended"}], "stale" => false} = Jason.decode!(body)
+    assert %{"cards" => [%{"id" => "ended"}], "stale" => false} = Jason.decode!(body.identity)
 
     :atomics.put(clock, 1, start + 60_010)
     refresh_watches()
     assert_receive {:dashboard_changed, ^ref, _retention}
     assert {:ok, body, _etag} = DashboardCache.json(Repo, :hydrated, builder)
-    assert %{"cards" => [], "stale" => false} = Jason.decode!(body)
+    assert %{"cards" => [], "stale" => false} = Jason.decode!(body.identity)
 
     :atomics.put(clock, 1, start + 300_010)
     refresh_watches()
     assert_receive {:dashboard_changed, ^ref, _stale_run}
     assert {:ok, body, _etag} = DashboardCache.json(Repo, :hydrated, builder)
-    assert %{"cards" => [], "stale" => true} = Jason.decode!(body)
+    assert %{"cards" => [], "stale" => true} = Jason.decode!(body.identity)
   end
 
   test "provider and config changes refresh a watched board without a ledger write", %{path: path} do
@@ -147,7 +147,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.DashboardCacheTest do
     on_exit(fn -> send(request, {:reply, {:error, :unavailable}}) end)
     assert_receive {:dashboard_changed, ^ref, _cold}
     assert {:ok, body, _etag} = DashboardCache.json(Repo, :hydrated, builder)
-    assert %{"area" => ["Before"], "work_request_details" => [%{"work_request" => pending}]} = Jason.decode!(body)
+    assert %{"area" => ["Before"], "work_request_details" => [%{"work_request" => pending}]} = Jason.decode!(body.identity)
     refute Map.has_key?(pending, "default_branch")
 
     slot = {:signal, {:default_branch, repo}}
@@ -163,13 +163,13 @@ defmodule SymphonyElixir.SymphonyPlusPlus.DashboardCacheTest do
 
     assert_receive {:dashboard_changed, ^ref, _provider}
     assert {:ok, body, _etag} = DashboardCache.json(Repo, :hydrated, builder)
-    assert [%{"work_request" => %{"default_branch" => "main"}}] = Jason.decode!(body)["work_request_details"]
+    assert [%{"work_request" => %{"default_branch" => "main"}}] = Jason.decode!(body.identity)["work_request_details"]
 
     File.write!(config_path, Jason.encode!(put_in(config, ["repos", repo, "area"], ["After"])))
     refresh_watches()
     assert_receive {:dashboard_changed, ^ref, _config}
     assert {:ok, body, _etag} = DashboardCache.json(Repo, :hydrated, builder)
-    assert %{"area" => ["After"], "work_request_details" => [%{"work_request" => %{"default_branch" => "main"}}]} = Jason.decode!(body)
+    assert %{"area" => ["After"], "work_request_details" => [%{"work_request" => %{"default_branch" => "main"}}]} = Jason.decode!(body.identity)
   end
 
   defp operator_config_file(path, config) do
@@ -201,7 +201,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.DashboardCacheTest do
     {_cache, ref} = watch(:hydrated, builder)
     assert_receive {:dashboard_changed, ^ref, _version}
     assert {:ok, body, _etag} = DashboardCache.json(Repo, :hydrated, builder)
-    assert Jason.decode!(body)["live"]
+    assert Jason.decode!(body.identity)["live"]
 
     now = System.monotonic_time(:millisecond)
     :sys.replace_state(leases, &put_in(&1.leases["bridge"].last_seen_ms, now - ttl - 1))
@@ -209,13 +209,13 @@ defmodule SymphonyElixir.SymphonyPlusPlus.DashboardCacheTest do
     refresh_watches()
     assert_receive {:dashboard_changed, ^ref, _version}
     assert {:ok, body, _etag} = DashboardCache.json(Repo, :hydrated, builder)
-    refute Jason.decode!(body)["live"]
+    refute Jason.decode!(body.identity)["live"]
 
     :atomics.put(clock, 1, System.monotonic_time(:millisecond))
     assert {:ok, _} = ClientLeases.heartbeat("bridge", leases, terminal)
     assert_receive {:dashboard_changed, ^ref, _version}
     assert {:ok, body, _etag} = DashboardCache.json(Repo, :hydrated, builder)
-    assert Jason.decode!(body)["live"]
+    assert Jason.decode!(body.identity)["live"]
   end
 
   test "a watched board keeps last-good liveness until expiry and recovers without a ledger write" do
@@ -242,19 +242,19 @@ defmodule SymphonyElixir.SymphonyPlusPlus.DashboardCacheTest do
     {_cache, ref} = watch(:hydrated, builder)
     assert_receive {:dashboard_changed, ^ref, _initial}
     assert {:ok, body, _etag} = DashboardCache.json(Repo, :hydrated, builder)
-    assert Jason.decode!(body)["worker"] == "live"
+    assert Jason.decode!(body.identity)["worker"] == "live"
 
     :persistent_term.put(cache_key, {command, now, :unavailable, {now - 120_001, snapshot}})
     refresh_watches()
     assert_receive {:dashboard_changed, ^ref, _expired}
     assert {:ok, body, _etag} = DashboardCache.json(Repo, :hydrated, builder)
-    assert Jason.decode!(body)["worker"] == "unknown"
+    assert Jason.decode!(body.identity)["worker"] == "unknown"
 
     :persistent_term.put(cache_key, {command, now, snapshot, {now, snapshot}})
     refresh_watches()
     assert_receive {:dashboard_changed, ^ref, _updated}
     assert {:ok, body, _etag} = DashboardCache.json(Repo, :hydrated, builder)
-    assert Jason.decode!(body)["worker"] == "live"
+    assert Jason.decode!(body.identity)["worker"] == "live"
   end
 
   test "stalled cold projections isolate writes and other reads, and notify on failure", %{pid: pid} do
@@ -297,7 +297,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.DashboardCacheTest do
     assert %{num_rows: 1} = Task.await(write, 1_000)
     independent = :gen_server.send_request(cache, {:json, pid, :independent, &payload/0})
     assert {:reply, {:ok, body, _etag}} = :gen_server.wait_response(independent, 1_000)
-    assert Jason.decode!(body)["decision"] == "acknowledged"
+    assert Jason.decode!(body.identity)["decision"] == "acknowledged"
 
     send(first, :fail)
     assert_receive {:dashboard_changed, ^ref, _failed}
@@ -315,7 +315,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.DashboardCacheTest do
     release.()
     assert_receive {:dashboard_changed, ^ref, _recovered}
     assert {:ok, body, _etag} = DashboardCache.json(Repo, :browser_checkout, cold)
-    assert Jason.decode!(body)["decision"] == "acknowledged"
+    assert Jason.decode!(body.identity)["decision"] == "acknowledged"
   end
 
   test "external writes during projection catch up to the latest commit", %{path: path} do
@@ -352,7 +352,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.DashboardCacheTest do
     release.()
     assert_receive {:dashboard_changed, ^ref, _version}
     assert {:ok, body, _etag} = DashboardCache.json(Repo, :coalesced, builder)
-    assert Jason.decode!(body)["decision"] == "latest"
+    assert Jason.decode!(body.identity)["decision"] == "latest"
   end
 
   test "the last disconnect stops probes and catch-up even during a build", %{path: path} do
@@ -397,7 +397,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.DashboardCacheTest do
     refute log =~ "board_build"
     refute_received {:build, "latest", _worker}
     assert {:ok, fresh, _etag} = DashboardCache.json(Repo, :disconnected, builder)
-    assert Jason.decode!(fresh)["decision"] == "latest"
+    assert Jason.decode!(fresh.identity)["decision"] == "latest"
   end
 
   test "a failed refresh preserves the last board and coalesces retries across readers", %{pid: pid, path: path} do
@@ -410,6 +410,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.DashboardCacheTest do
     end
 
     assert {:ok, old, etag} = DashboardCache.json(Repo, :failed, &payload/0)
+    assert Jason.decode!(:zlib.gunzip(old.gzip))["decision"] == "recorded"
     {cache, ref} = watch(:failed, builder)
     {:ok, writer} = Exqlite.Sqlite3.open(path)
     on_exit(fn -> Exqlite.Sqlite3.close(writer) end)
@@ -438,7 +439,8 @@ defmodule SymphonyElixir.SymphonyPlusPlus.DashboardCacheTest do
     release.()
     assert_receive {:dashboard_changed, ^ref, _recovered}
     assert {:ok, body, new_etag} = DashboardCache.json(Repo, :failed, builder)
-    assert Jason.decode!(body)["decision"] == "acknowledged"
+    assert Jason.decode!(body.identity)["decision"] == "acknowledged"
+    assert Jason.decode!(:zlib.gunzip(body.gzip))["decision"] == "acknowledged"
     refute new_etag == etag
   end
 end

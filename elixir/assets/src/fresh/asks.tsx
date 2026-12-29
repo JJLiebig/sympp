@@ -1,10 +1,11 @@
 import { LoaderCircle } from "lucide-react";
-import { useId, useLayoutEffect, useRef, useState } from "react";
+import { memo, useId, useLayoutEffect, useRef, useState } from "react";
 
+import { Since } from "./clock";
 import { track } from "./delivery";
 import { answerAsk } from "./exits";
 import { useKept } from "./kept";
-import { span, type Ask, type Board, type Choice, type GoalView } from "./model";
+import { type Ask, type Board, type Choice, type GoalView } from "./model";
 import type { Unarrived } from "./delivery";
 import { Presence, useOpenWhenBrought } from "./motion";
 import { REDIRECT, useAct, type Answer } from "./operator";
@@ -12,13 +13,14 @@ import { Fold, LINK } from "./parts";
 import { useOperation } from "./pending";
 import { PhaseBadge, reportFor } from "./report";
 import { Reveal } from "./reveal";
+import { same } from "./steady";
 import { UnarrivedAnswer } from "./unarrived";
 
 // What the ask is about: its goal, with the package it names, or the card it came from.
 export type Subject = { title: string; goalId: string | null; view: GoalView | null; repo: string; summary: string; about: string | null };
 
 export function subjectOf(ask: Ask, board: Board, views: GoalView[]): Subject {
-  const view = views.find((entry) => entry.goal.id === ask.goalId) ?? null;
+  const view = viewOf(views, ask.goalId);
   const goal = view?.goal ?? board.goals.find((entry) => entry.id === ask.goalId);
   if (goal) {
     const about = goal.pkgs.find((pkg) => pkg.id === ask.pkgId)?.title ?? null;
@@ -28,11 +30,19 @@ export function subjectOf(ask: Ask, board: Board, views: GoalView[]): Subject {
   return { title: card?.task ?? "", goalId: null, view: null, repo: repoName(card?.repo ?? ""), summary: "", about: null };
 }
 
+// Every question looks its goal up, so the lookup is made once per list.
+const byGoal = new WeakMap<GoalView[], Map<string | null, GoalView>>();
+function viewOf(views: GoalView[], goalId: string | null) {
+  const found = byGoal.get(views) ?? new Map(views.map((view) => [view.goal.id, view]));
+  byGoal.set(views, found);
+  return found.get(goalId) ?? null;
+}
+
 const repoName = (repo: string) => repo.split("/").pop() ?? "";
 
 // Every question waiting on the operator, oldest first, each with its answer form, then the answers that did not
 // reach the terminal that asked. `onGoal` lifts the area filter before it goes to the ask's goal, which may be filtered out.
-export function NeedsYou({ asks, at, board, onGoal, unarrived, views }: { asks: Ask[]; at: number; board: Board; onGoal: (goalId: string) => void; unarrived: Unarrived[]; views: GoalView[] }) {
+export function NeedsYou({ asks, board, onGoal, unarrived, views }: { asks: Ask[]; board: Board; onGoal: (goalId: string) => void; unarrived: Unarrived[]; views: GoalView[] }) {
   const sorted = [...asks].sort((left, right) => left.from - right.from);
   const count = asks.length + unarrived.length;
 
@@ -42,7 +52,7 @@ export function NeedsYou({ asks, at, board, onGoal, unarrived, views }: { asks: 
         <h2 className="mb-2 text-[11px] font-semibold uppercase tracking-[0.14em] text-you">Needs you · {count}</h2>
         <ul className="divide-y divide-line border-y border-line">
           <Presence items={sorted} keyOf={(ask) => ask.id}>
-            {({ item, key, ref }) => <AskItem key={key} ref={ref} ask={item} at={at} subject={subjectOf(item, board, views)} onGoal={onGoal} />}
+            {({ item, key, ref }) => <Row key={key} ref={ref} ask={item} subject={subjectOf(item, board, views)} onGoal={onGoal} />}
           </Presence>
           <Presence items={unarrived} keyOf={(entry) => `unarrived:${entry.ask.id}`}>
             {({ item, key, ref }) => <UnarrivedAnswer key={key} ref={ref} board={board} className="py-4 pl-7 pr-2" entry={item} views={views} onGoal={onGoal} />}
@@ -53,17 +63,19 @@ export function NeedsYou({ asks, at, board, onGoal, unarrived, views }: { asks: 
   );
 }
 
+const Row = memo(AskItem, same);
+
 // A question lines up with the goals below: the chevron in the same gutter, the text under the title.
 // Open, it says what it is about, then asks; folded, it keeps its title line and the question's first line.
 // What was entered, and a send still under way or refused, survive folding.
-function AskItem({ ask, at, onGoal, ref, subject }: { ask: Ask; at: number; onGoal: (goalId: string) => void; ref: (node: HTMLElement | null) => void; subject: Subject }) {
+function AskItem({ ask, onGoal, ref, subject }: { ask: Ask; onGoal: (goalId: string) => void; ref: (node: HTMLElement | null) => void; subject: Subject }) {
   const [open, setOpen] = useState(true);
   const [entered, update] = useKept(answerKey(ask.id), BLANK_ENTRY);
   const enter = (change: Partial<Entry>) => update((was) => ({ ...was, ...change }));
   useOpenWhenBrought(`ask:${ask.id}`, () => setOpen(true));
 
   return (
-    <li ref={ref} className="py-4 pr-2" data-ask={ask.id}>
+    <li ref={ref} className="py-4 pr-2" data-ask={ask.id} data-undrawn>
       <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
         <div className="flex min-w-[min(100%,18rem)] flex-1 items-start gap-3">
           <Fold className="-mx-1" label="Question" open={open} onToggle={() => setOpen(!open)} />
@@ -79,7 +91,7 @@ function AskItem({ ask, at, onGoal, ref, subject }: { ask: Ask; at: number; onGo
             {subject.repo ? <span className="min-w-0 truncate text-xs text-faint">· {subject.repo}</span> : null}
           </span>
         </div>
-        <span className="ml-auto shrink-0 font-mono text-[11px] text-faint">{span(at - ask.from)} ago</span>
+        <span className="ml-auto shrink-0 font-mono text-[11px] text-faint"><Since from={ask.from} /> ago</span>
       </div>
       <Reveal className="pl-7" show={open}>
         {subject.summary ? (
@@ -151,7 +163,7 @@ const FORM_SIZE = { pointer: { text: "min-h-8 text-sm", send: "h-8 px-3.5" }, to
 export function AnswerForm({ ask, entered, onEnter, touch }: { ask: Ask; entered: Entry; onEnter: (change: Partial<Entry>) => void; touch?: boolean }) {
   const act = useAct();
   const id = useId();
-  const form = useRef<HTMLFormElement>(null);
+  const box = useRef<HTMLDivElement>(null);
   const { choice, text } = entered;
   const { busy, failure } = useAnswering(ask.id);
   const chosen = ask.choices.length > 0;
@@ -165,24 +177,19 @@ export function AnswerForm({ ask, entered, onEnter, touch }: { ask: Ask; entered
   const submit = () => {
     if (!ready || busy) return;
     track(ask, spoken(ask, answer));
-    void answerAsk(ask.id, form.current?.closest<HTMLElement>("[data-ask]") ?? null, () => act({ kind: "answer", askId: ask.id, answer }));
+    void answerAsk(ask.id, box.current?.closest<HTMLElement>("[data-ask]") ?? null, () => act({ kind: "answer", askId: ask.id, answer }));
   };
 
+  // Not a <form>: once a script touches one, Chromium keeps a live list of its controls and refreshes every such list
+  // on every insertion anywhere in the page. With hundreds of questions open that made drawing the board far slower.
   return (
-    <form
-      ref={form}
-      className={`mt-3 ${MEASURE}`}
-      onSubmit={(event) => {
-        event.preventDefault();
-        submit();
-      }}
-    >
+    <div ref={box} className={`mt-3 ${MEASURE}`}>
       <div className={`overflow-hidden rounded-lg border bg-panel transition-colors ${failure ? "border-fail has-[textarea:focus]:ring-2 has-[textarea:focus]:ring-fail/35" : "border-line has-[textarea:focus]:border-you/70"}`}>
         {chosen ? (
           <fieldset className="divide-y divide-line border-b border-line" disabled={busy}>
             <legend className="sr-only">{ask.question}</legend>
             {choices.map((entry) => (
-              <ChoiceOption key={entry.id} touch={touch} choice={entry} group={id} picked={choice === entry.id} plain={entry.id === REDIRECT} onPick={() => onEnter({ choice: entry.id })} />
+              <ChoiceOption key={entry.id} touch={touch} choice={entry} group={id} picked={choice === entry.id} plain={entry.id === REDIRECT} onPick={() => onEnter({ choice: entry.id })} onSend={submit} />
             ))}
           </fieldset>
         ) : null}
@@ -204,7 +211,8 @@ export function AnswerForm({ ask, entered, onEnter, touch }: { ask: Ask; entered
           <button
             className={`flex shrink-0 items-center gap-1.5 rounded-md ${size.send} text-sm font-semibold transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-you enabled:bg-you enabled:text-bg enabled:hover:bg-you/90 disabled:bg-line disabled:text-faint`}
             disabled={busy || !ready}
-            type="submit"
+            type="button"
+            onClick={submit}
           >
             {busy ? <LoaderCircle aria-hidden className="size-3.5 animate-spin motion-reduce:animate-none" /> : null}
             {busy ? "Sending" : "Send"}
@@ -216,7 +224,7 @@ export function AnswerForm({ ask, entered, onEnter, touch }: { ask: Ask; entered
           {failure}
         </p>
       ) : null}
-    </form>
+    </div>
   );
 }
 
@@ -240,12 +248,12 @@ function spoken(ask: Ask, answer: Answer) {
 }
 
 // One choice as a row of the form: a radio, the label, and what speaks for and against it. Arrow keys move
-// between the rows of one question, as with any radio group.
-function ChoiceOption({ choice, group, onPick, picked, plain, touch }: { choice: Choice; group: string; onPick: () => void; picked: boolean; plain?: boolean; touch?: boolean }) {
+// between the rows of one question, as with any radio group, and Enter sends.
+function ChoiceOption({ choice, group, onPick, onSend, picked, plain, touch }: { choice: Choice; group: string; onPick: () => void; onSend: () => void; picked: boolean; plain?: boolean; touch?: boolean }) {
   const detailed = choice.description || choice.pros.length > 0 || choice.cons.length > 0;
   return (
     <label className={`relative flex cursor-pointer gap-3 px-3.5 ${touch ? "min-h-12 py-3" : "py-2.5"} text-sm transition-colors has-[:disabled]:cursor-default has-[:focus-visible]:outline-2 has-[:focus-visible]:-outline-offset-2 has-[:focus-visible]:outline-you/70 ${picked ? "bg-you/[0.1]" : "hover:bg-white/[0.03]"}`}>
-      <input checked={picked} className="absolute inset-0 size-full cursor-pointer appearance-none opacity-0 disabled:cursor-default" name={group} type="radio" onChange={onPick} />
+      <input checked={picked} className="absolute inset-0 size-full cursor-pointer appearance-none opacity-0 disabled:cursor-default" name={group} type="radio" onChange={onPick} onKeyDown={(event) => { if (event.key === "Enter") onSend(); }} />
       <span aria-hidden className={`mt-0.5 flex size-4 shrink-0 items-center justify-center rounded-full border transition-colors ${picked ? "border-you" : "border-faint"}`}>
         <span className={`size-2 rounded-full bg-you transition-transform duration-150 motion-reduce:transition-none ${picked ? "scale-100" : "scale-0"}`} />
       </span>

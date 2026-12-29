@@ -88,6 +88,14 @@ or repair the ledger.
 Dashboard reads (priority, deferred, hydrated, archived, and Herdr) return an
 `ETag` and `Cache-Control: private, no-cache`. Send that route's previous ETag
 as `If-None-Match`; HTTP 304 has no body and means keep the existing board.
+The four browser routes use one weak ETag for both plain JSON and gzip. They
+accept the previous strong form for revalidation. Responses include
+`Vary: Accept-Encoding` on both 200 and 304 and add `no-transform` to the
+cache policy. A missing or empty `Accept-Encoding` requests plain JSON.
+The server sends gzip when accepted, including by wildcard, unless the client
+prefers plain JSON. Excluding both encodings returns HTTP 406. Herdr continues
+to receive plain JSON with its ETag in both the header and the body.
+
 Successful writes are durable before HTTP 200. Clients should discard reads
 started before their successful mutation and read again for the committed state.
 
@@ -471,9 +479,14 @@ under [Cards](#cards).
 Finish and the five request actions above also have native routes under
 `/api/v1/sympp/herdr`, listed under [Native human actions](#native-human-actions).
 
-Worktree cleanup runs asynchronously and defers active workers while
-their package records exist. Deleting those records removes that activity check,
-so deletion must not be treated as a way to stop a running worker.
+Worktree cleanup runs asynchronously. While the package still points to the
+checkout, active agent runs defer removal. For an ended package with a recorded
+launch machine, cleanup also waits while Herdr reports a live terminal matching
+the worker's launch name, role and package ID. Cleanup retries as long as that
+match persists. An unavailable Herdr lookup does not by itself defer removal.
+
+Deleting the package or detaching the checkout removes these activity checks.
+Stop active workers before deleting a goal.
 
 ## Worked on by
 

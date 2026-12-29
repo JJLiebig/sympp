@@ -253,6 +253,51 @@ test('creating a job sends its intake and reads the saved job back through the s
   assert.ok(panel.view.net.data.jobs.some((job) => job.id === created));
 });
 
+test('remote recovery revalidates the retained board and waits for confirmation through a cold build', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: NOW });
+  const home = await mkdtemp(join(tmpdir(), 'sympp-panel-recovery-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  setAppHome(home);
+  const endpoint = 'https://factory.invalid';
+  await writeFile(join(home, 'sympp-remote.json'), JSON.stringify({ endpoint, token: 'sample' }));
+  const payload = { ...boardPayload(), etag: '"stable"' };
+  const tags = [], leases = [];
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    if (url.endsWith("/client-lease")) {
+      leases.push(JSON.parse(options.body).action);
+      return response(url);
+    }
+    const tag = options.headers['If-None-Match'];
+    tags.push(tag);
+    if (tags.length === 2) throw new Error('offline');
+    if (tags.length === 3) return { ok: true, status: 202, url };
+    if (tag === payload.etag) return { ok: false, status: 304, url };
+    return { ...response(url), json: async () => structuredClone(payload) };
+  });
+  const panel = open({ endpoint, role: 'panel', remote: true }, { leases: true });
+  await panel.finish();
+  const { data, receivedAt } = panel.view.net;
+  const since = panel.view.readSince;
+  async function refresh() {
+    t.mock.timers.tick(60_000);
+    panel.view.retry(panel.cx);
+    await panel.finish();
+  }
+  await refresh();
+  assert.ok(panel.view.net.error);
+  await refresh();
+  assert.equal(panel.view.net.building, true);
+  assert.equal(panel.view.readSince, since);
+  assert.equal(panel.view.net.receivedAt, receivedAt);
+  assert.deepEqual(leases, ['attach']);
+  await refresh();
+  assert.deepEqual(tags, [undefined, payload.etag, payload.etag, payload.etag]);
+  assert.equal(panel.view.net.data, data);
+  assert.equal(panel.view.net.receivedAt, Date.now());
+  assert.ok(panel.view.readSince > since);
+  assert.deepEqual(leases, ['attach', 'heartbeat']);
+});
+
 test('credential rotation starts a separate read and a refusal invalidates the authenticated board', async (t) => {
   const home = await mkdtemp(join(tmpdir(), 'sympp-panel-remote-'));
   t.after(() => rm(home, { recursive: true, force: true }));

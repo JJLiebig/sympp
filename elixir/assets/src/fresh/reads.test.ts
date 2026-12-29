@@ -89,7 +89,7 @@ it("explicit refreshes recover from stalled reads and reject pre-save data and e
 function factory(start: DemoLedger) {
   let ledger = start;
   let version = 1;
-  let building = false;
+  let building: "live" | "archive" | null = null;
   let refreshing = false;
   let hold: Promise<void> | null = null;
   const asked: Array<string | null> = [];
@@ -98,7 +98,7 @@ function factory(start: DemoLedger) {
     const tag = (init?.headers as Record<string, string> | undefined)?.["if-none-match"] ?? null;
     const archivedRoute = url.includes("archived");
     if (!archivedRoute) asked.push(tag);
-    if (!archivedRoute && building) return new Response(JSON.stringify({ status: "building" }), { status: 202 });
+    if (building === (archivedRoute ? "archive" : "live")) return new Response(JSON.stringify({ status: "building" }), { status: 202, headers: { "retry-after": "1" } });
     // What the read answers is fixed when it reaches the factory, however long it then takes to arrive.
     const [body, current] = [archivedRoute ? ledger.archived : ledger.hydrated, etag()];
     if (!archivedRoute && hold) await hold;
@@ -115,7 +115,7 @@ function factory(start: DemoLedger) {
       ledger = next;
       version += 1;
     },
-    building(pending: boolean) {
+    building(pending: "live" | "archive" | null) {
       building = pending;
     },
     refreshing(pending: boolean) {
@@ -154,37 +154,390 @@ class FakeStream {
 }
 
 // The board's read path, as App wires it: change signals and reconnects read against what is shown.
-async function load(shown: Fetched | null) {
-  const fetched = await readBoard(shown);
-  return fetched && { loaded: { board: buildBoard(fetched.hydrated.body, {}).board }, fetched };
+async function load(shown: Fetched | null, signal: AbortSignal, preview: (partial: Read<{ board: Board }>) => void) {
+  const prepare = (fetched: Fetched) => ({ loaded: { board: buildBoard(fetched.hydrated.body, {}, fetched.archived?.body).board }, fetched });
+  const fetched = await readBoard(shown, signal, (partial) => preview(prepare(partial)));
+  return fetched && prepare(fetched);
 }
 
-function liveBoard() {
+function liveBoard(fail: (error: unknown) => void = (error) => { throw error; }) {
   let shown: Board | null = null;
   const show = vi.fn((fresh: Read<{ board: Board }> | null) => {
     if (fresh) shown = fresh.loaded.board;
   });
-  const { read, changed } = boardReads(load, show, (error) => { throw error; });
+  const { read, changed, cancel } = boardReads(load, show, fail);
   FakeStream.opened = [];
   vi.stubGlobal("EventSource", FakeStream);
-  const stop = listen("/events", { read, changed });
+  const disconnect = listen("/events", { read, changed });
+  const stop = () => { disconnect(); cancel(); };
   const openAsks = () => (shown ? project(shown, pendingActions()).asks.filter((ask) => openAt(ask, Infinity)).map((ask) => ask.id) : []);
-  return { read, show, stop, openAsks, stream: () => FakeStream.opened.at(-1)! };
+  return { read, show, stop, openAsks, visible: () => project(shown!, pendingActions()), stream: () => FakeStream.opened.at(-1)! };
 }
 
 const NOW = Date.parse("2026-11-10T12:00:00Z");
 
-it("a first read still building leaves the board waiting for its first snapshot", async () => {
+function holdArchive(server: ReturnType<typeof factory>) {
+  const archive = deferred<Response>();
+  server.fetch.mockImplementationOnce(server.fetch.getMockImplementation()!).mockReturnValueOnce(archive.promise);
+  return () => archive.resolve(new Response(JSON.stringify(server.ledger.archived), { headers: { etag: '"late"' } }));
+}
+
+it("lets a ready event through when a first 202 is paired with a stalled archive", async () => {
+  vi.useFakeTimers();
   const server = factory(demoLedger(NOW));
   const board = liveBoard();
+  server.building("live");
+  const release = holdArchive(server);
+  void board.read();
+  server.building(null);
+  board.stream().emit("dashboard_changed");
+  await vi.advanceTimersByTimeAsync(1000);
+  expect(board.openAsks()).toContain("ask-slack");
+  expect(server.asked).toEqual([null, null]);
+  release();
+  board.stop();
+});
 
-  server.building(true);
+it("shows live data while the first archive is stalled, then adds it without another GET", async () => {
+  vi.useFakeTimers();
+  const server = factory(demoLedger(NOW));
+  const board = liveBoard();
+  const release = holdArchive(server);
+  const reading = board.read();
+  await vi.advanceTimersByTimeAsync(1000);
+  expect(board.openAsks()).toContain("ask-slack");
+  const first = board.show.mock.lastCall![0]!.fetched!;
+  expect(first.archived).toBeNull();
+  expect(first.state).toBe("pending");
+  await vi.advanceTimersByTimeAsync(10_000);
+  release();
+  await reading;
+  expect(server.fetch).toHaveBeenCalledTimes(2);
+  expect(board.show.mock.lastCall![0]!.fetched!.hydrated).toBe(first.hydrated);
+  expect(board.show.mock.lastCall![0]!.fetched!.archived?.body).toEqual(server.ledger.archived);
+  board.stop();
+});
+
+it("retains the old shelf and saved action until a newer read supersedes a slow archive", async () => {
+  vi.useFakeTimers();
+  const server = factory(demoLedger(NOW));
+  const board = liveBoard();
+  await board.read();
+  expect(board.show).toHaveBeenCalledTimes(1);
+  const first = board.show.mock.lastCall![0]!.fetched!;
+  const action: OperatorAction = { kind: "goal", goalId: "wr-qr", step: "archive" };
+  await operate(action, async () => server.change(applyDemo(server.ledger, action, NOW)), () => {});
+  const release = holdArchive(server);
+  const stalled = board.read();
+  await vi.advanceTimersByTimeAsync(1000);
+  expect(board.show.mock.lastCall![0]!.fetched!.archived).toBe(first.archived);
+  expect(pendingActions()).toContainEqual(action);
+  const visible = project(board.show.mock.lastCall![0]!.loaded.board, pendingActions());
+  expect(visible.goals.find((goal) => goal.id === "wr-qr")?.phase).toBe("archived");
+
+  await board.read();
+  expect(server.asked).toEqual([null, '"v1"', '"v1"']);
+  expect(server.fetch.mock.lastCall![1]?.headers).toMatchObject({ "if-none-match": '"v1"' });
+  expect(pendingActions()).not.toContainEqual(action);
+  release();
+  await stalled;
+  expect(board.show.mock.lastCall![0]!.fetched!.archived?.etag).toBe('"v2"');
+  board.stop();
+});
+
+it("keeps a goal on the shelf after Archive when only the live response arrives", async () => {
+  vi.useFakeTimers();
+  const server = factory(demoLedger(NOW));
+  const board = liveBoard();
+  await board.read();
+  const move: OperatorAction = { kind: "archive", goalIds: ["wr-qr", "wr-recap"] };
+  const written = deferred<void>();
+  const saving = operate(move, async () => {
+    const moved = applyDemo(server.ledger, move, NOW);
+    server.change(applyDemo(moved, { kind: "answer", askId: "ask-slack", answer: { text: "Added." } }, NOW));
+    await written.promise;
+  }, () => {});
+  // One GET reached the server before the move, the other afterwards. Neither reports pending.
+  const respond = server.fetch.getMockImplementation()!;
+  server.fetch.mockImplementationOnce(respond).mockResolvedValueOnce(new Response(null, { status: 304 }));
+  await board.read();
+  const split = project(board.show.mock.lastCall![0]!.loaded.board, pendingActions());
+  written.resolve();
+  await saving;
+  server.fetch.mockImplementationOnce(server.fetch.getMockImplementation()!).mockRejectedValueOnce(new TypeError("offline"));
+  await board.read();
+  const shown = board.visible;
+  const shelf = () => shown().goals.filter((goal) => goal.phase === "archived").map((goal) => goal.id);
+  const during = shelf();
+  expect(board.openAsks()).not.toContain("ask-slack");
+  expect(pendingActions()).toContainEqual(move);
+  await vi.advanceTimersByTimeAsync(1000);
+  expect(pendingActions()).not.toContainEqual(move);
+  expect(shelf().sort()).toEqual(["wr-qr", "wr-recap", "wr-vod"]);
+  expect(split.goals.filter((goal) => goal.phase === "archived").map((goal) => goal.id).sort()).toEqual(shelf().sort());
+  expect(during.sort()).toEqual(shelf().sort());
+  board.stop();
+});
+
+it("replays Complete before Archive so an immediate Restore returns the goal to Done", async () => {
+  vi.useFakeTimers();
+  const server = factory(demoLedger(NOW));
+  const board = liveBoard();
+  await board.read();
+  const step = (step: "complete" | "archive" | "restore") => operate(
+    { kind: "goal", goalId: "wr-recap", step },
+    async (action) => server.change(applyDemo(server.ledger, action, NOW)),
+    () => {},
+  );
+  await Promise.all([step("complete"), step("archive")]);
+  server.fetch.mockImplementationOnce(server.fetch.getMockImplementation()!).mockRejectedValueOnce(new TypeError("offline"));
+  await board.read();
+  await step("restore");
+  const projected = project(board.show.mock.lastCall![0]!.loaded.board, pendingActions());
+  await board.read();
+  expect(projected.goals.find((goal) => goal.id === "wr-recap")?.phase).toBe("done");
+  board.stop();
+});
+
+it("keeps Restore visible while the live route still serves its previous snapshot", async () => {
+  vi.useFakeTimers();
+  const server = factory(demoLedger(NOW));
+  const board = liveBoard();
+  await board.read();
+  const restore: OperatorAction = { kind: "goal", goalId: "wr-vod", step: "restore" };
+  await operate(restore, async () => server.change(applyDemo(server.ledger, restore, NOW)), () => {});
+  server.fetch.mockResolvedValueOnce(new Response(null, { status: 304, headers: { "x-sympp-board-refresh": "pending" } }));
+  await board.read();
+  const partial = board.show.mock.lastCall![0]!.loaded.board;
+  const projected = project(partial, pendingActions());
+  expect(pendingActions()).toContainEqual(restore);
+  await board.read();
+  expect(pendingActions()).not.toContainEqual(restore);
+  expect(projected.goals.find((goal) => goal.id === "wr-vod")?.phase).toBe("done");
+  board.stop();
+});
+
+it("keeps the shelf and an agreed action through a dropped archive response until conditional recovery", async () => {
+  vi.useFakeTimers();
+  const server = factory(demoLedger(NOW));
+  const board = liveBoard();
+  await board.read();
+  const archive = board.show.mock.lastCall![0]!.fetched!.archived;
+  const ack: OperatorAction = { kind: "ack", decisionId: "dec-alerts-scope" };
+  const send = vi.fn(async () => server.change(applyDemo(server.ledger, ack, NOW)));
+  await operate(ack, send, () => {});
+  const respond = server.fetch.getMockImplementation()!;
+  server.fetch.mockImplementationOnce(respond).mockRejectedValueOnce(new TypeError("Failed to fetch"));
+  await board.read();
+  const partial = board.show.mock.lastCall![0]!.fetched!;
+  expect(partial.archived).toBe(archive);
+  expect(partial.hydrated.etag).toBe('"v2"');
+  expect(pendingActions()).toContainEqual(ack);
+
+  await vi.advanceTimersByTimeAsync(1000);
+  expect(server.fetch.mock.lastCall![1]?.headers).toMatchObject({ "if-none-match": '"v1"' });
+  expect(board.show.mock.lastCall![0]!.fetched!.hydrated).toBe(partial.hydrated);
+  expect(board.show.mock.lastCall![0]!.fetched!.archived?.etag).toBe('"v2"');
+  expect(pendingActions()).not.toContainEqual(ack);
+  expect(send).toHaveBeenCalledTimes(1);
+  board.stop();
+});
+
+it("keeps the running clock when the archive drops and both routes recover unchanged", async () => {
+  vi.useFakeTimers();
+  const server = factory(demoLedger(NOW));
+  const board = liveBoard();
+  await board.read();
+  await vi.advanceTimersByTimeAsync(3600_000);
+  server.fetch.mockImplementationOnce(server.fetch.getMockImplementation()!).mockRejectedValueOnce(new TypeError("offline"));
+  await board.read();
+  await vi.advanceTimersByTimeAsync(1000);
+  // App resets the clock to generated_at for every non-null publication.
+  expect(board.show.mock.calls.slice(1)).toEqual([[null], [null]]);
+  board.stop();
+});
+
+function slowResponse(signal: AbortSignal) {
+  let stream!: ReadableStreamDefaultController<Uint8Array>;
+  const response = new Response(new ReadableStream<Uint8Array>({
+    start(controller) {
+      stream = controller;
+      signal.addEventListener("abort", () => controller.error(signal.reason));
+    },
+  }));
+  return { response, stream };
+}
+
+it("lets a large body continue downloading while bytes keep arriving", async () => {
+  vi.useFakeTimers();
+  const server = factory(demoLedger(NOW));
+  const board = liveBoard();
+  let body!: ReturnType<typeof slowResponse>;
+  server.fetch.mockImplementationOnce(async (_url, init) => {
+    body = slowResponse(init!.signal!);
+    return body.response;
+  });
+  const downloading = board.read();
+  const bytes = new TextEncoder().encode(JSON.stringify(server.ledger.hydrated));
+  for (const chunk of [bytes.slice(0, 100), bytes.slice(100, 200), bytes.slice(200)]) {
+    await vi.advanceTimersByTimeAsync(20_000);
+    body.stream.enqueue(chunk);
+  }
+  body.stream.close();
+  await downloading;
+  expect(board.openAsks()).toContain("ask-slack");
+  board.stop();
+});
+
+it.each(["headers", "body"])("a change queued behind stalled %s catches up on timeout without an extra retry", async (stage) => {
+  vi.useFakeTimers();
+  const server = factory(demoLedger(NOW));
+  const failed = vi.fn();
+  const board = liveBoard(failed);
+  await board.read();
+  server.fetch.mockImplementationOnce(async (_url, init) => {
+    const signal = init!.signal!;
+    if (stage === "body") return slowResponse(signal).response;
+    return new Promise<Response>((_resolve, reject) => signal.addEventListener("abort", () => reject(signal.reason)));
+  });
+  const stalled = board.read();
+  server.change(applyDemo(server.ledger, { kind: "answer", askId: "ask-slack", answer: { text: "Added." } }, NOW));
+  board.stream().emit("dashboard_changed");
+  await vi.advanceTimersByTimeAsync(60_000);
+  await stalled;
+  expect(failed).toHaveBeenCalledTimes(1);
+  expect(board.openAsks()).not.toContain("ask-slack");
+  expect(server.fetch).toHaveBeenCalledTimes(6);
+  board.stop();
+});
+
+it("keeps both delayed archive attempts after several quick change signals during an outage", async () => {
+  vi.useFakeTimers();
+  const server = factory(demoLedger(NOW));
+  const board = liveBoard();
+  await board.read();
+  server.change(server.ledger);
+  const respond = server.fetch.getMockImplementation()!;
+  server.fetch.mockImplementation(async (url, init) => {
+    if (url.includes("archived")) throw new TypeError("offline");
+    return respond(url, init);
+  });
+  await board.read();
+  for (let i = 0; i < 2; i++) {
+    board.stream().emit("dashboard_changed");
+    await vi.advanceTimersByTimeAsync(50);
+  }
+  await vi.advanceTimersByTimeAsync(3200);
+  server.fetch.mockImplementation(respond);
+  await vi.advanceTimersByTimeAsync(60_000);
+  expect(board.show.mock.lastCall![0]?.fetched?.archived?.etag).toBe('"v2"');
+  expect(server.asked).toHaveLength(6);
+  board.stop();
+});
+
+it("bounds retries during an outage, recovers on a signal and stops retrying after teardown", async () => {
+  vi.useFakeTimers();
+  const server = factory(demoLedger(NOW));
+  const respond = server.fetch.getMockImplementation()!;
+  const failed = vi.fn();
+  const board = liveBoard(failed);
+  server.fetch.mockRejectedValue(new TypeError("offline"));
+  await board.read();
+  await vi.advanceTimersByTimeAsync(120_000);
+  expect(failed).toHaveBeenCalledTimes(3);
+  server.fetch.mockImplementation(respond);
+  board.stream().emit("dashboard_changed");
+  await vi.advanceTimersByTimeAsync(0);
+  expect(board.openAsks()).toContain("ask-slack");
+  server.fetch.mockRejectedValue(new TypeError("offline"));
+  await board.read();
+  board.stop();
+  await vi.advanceTimersByTimeAsync(120_000);
+  expect(failed).toHaveBeenCalledTimes(4);
+});
+
+it("recovers a lost ready response after reconnecting to a board still building", async () => {
+  vi.useFakeTimers();
+  const server = factory(demoLedger(NOW));
+  const respond = server.fetch.getMockImplementation()!;
+  const board = liveBoard(vi.fn());
+  server.fetch.mockRejectedValue(new TypeError("offline"));
+  await board.read();
+  await vi.advanceTimersByTimeAsync(10_000);
+
+  server.fetch.mockImplementation(respond);
+  server.building("live");
+  board.stream().emit("open");
+  await vi.advanceTimersByTimeAsync(0);
+  server.building(null);
+  server.fetch.mockRejectedValueOnce(new TypeError("lost ready read"));
+  board.stream().emit("dashboard_changed");
+  await vi.advanceTimersByTimeAsync(1000);
+  expect(board.openAsks()).toContain("ask-slack");
+  board.stop();
+});
+
+it("retries a first snapshot still building when the stream goes quiet", async () => {
+  vi.useFakeTimers();
+  const server = factory(demoLedger(NOW));
+  const board = liveBoard();
+  server.building("live");
   await board.read();
   expect(board.show).toHaveBeenCalledExactlyOnceWith(null);
+  await vi.advanceTimersByTimeAsync(999);
+  expect(server.asked).toEqual([null]);
 
-  server.building(false);
+  // A large snapshot can take longer than the first two attempts.
+  await vi.advanceTimersByTimeAsync(12_000);
+  server.building(null);
+  await vi.advanceTimersByTimeAsync(60_000);
+  expect(board.openAsks()).toContain("ask-slack");
+  expect(server.asked).toEqual([null, null, null, null]);
+  board.stop();
+});
+
+it("fills a late first archive while keeping the live board visible", async () => {
+  vi.useFakeTimers();
+  const server = factory(demoLedger(NOW));
+  const board = liveBoard();
+  server.building("archive");
   await board.read();
+  expect(board.openAsks()).toContain("ask-slack");
+  expect(board.show.mock.lastCall![0]!.fetched!.archived).toBeNull();
+
+  server.building(null);
+  await vi.advanceTimersByTimeAsync(60_000);
+  expect(server.asked).toEqual([null, '"v1"']);
+  expect(board.show.mock.lastCall![0]!.fetched!.archived?.body).toEqual(server.ledger.archived);
+  board.stop();
+});
+
+it("takes a ready signal immediately instead of retrying a completed first build", async () => {
+  vi.useFakeTimers();
+  const server = factory(demoLedger(NOW));
+  const board = liveBoard();
+  server.building("live");
+  await board.read();
+  server.building(null);
+  board.stream().emit("dashboard_changed");
+  await vi.advanceTimersByTimeAsync(0);
+  expect(board.openAsks()).toContain("ask-slack");
+  await vi.advanceTimersByTimeAsync(120_000);
   expect(server.asked).toEqual([null, null]);
+  board.stop();
+});
+
+it("stops checking a stuck first build but still responds to a later change", async () => {
+  vi.useFakeTimers();
+  const server = factory(demoLedger(NOW));
+  const board = liveBoard();
+  server.building("live");
+  await board.read();
+  await vi.advanceTimersByTimeAsync(240_000);
+  expect(server.asked).toHaveLength(5);
+  server.building(null);
+  board.stream().emit("dashboard_changed");
+  await vi.advanceTimersByTimeAsync(0);
   expect(board.openAsks()).toContain("ask-slack");
   board.stop();
 });

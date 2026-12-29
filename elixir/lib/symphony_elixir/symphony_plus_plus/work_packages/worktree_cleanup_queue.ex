@@ -7,6 +7,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorktreeCleanupQueue do
 
   import Ecto.Query, only: [from: 2]
 
+  alias SymphonyElixir.SymphonyPlusPlus.HerdrCore
   alias SymphonyElixir.SymphonyPlusPlus.MCP.Repository, as: MCPRepository
   alias SymphonyElixir.SymphonyPlusPlus.OfflineSandbox
   alias SymphonyElixir.SymphonyPlusPlus.Planning.Redactor
@@ -167,13 +168,31 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorktreeCleanupQueue do
   defp reconcile_online(repo, opts) do
     now = DateTime.utc_now(:microsecond)
 
-    repo.all(
-      from(entry in Entry,
-        where: is_nil(entry.next_attempt_at) or entry.next_attempt_at <= ^now,
-        order_by: [asc: entry.inserted_at, asc: entry.worktree_path]
+    due =
+      repo.all(
+        from(entry in Entry,
+          left_join: package in WorkPackage,
+          on:
+            package.id == entry.work_package_id and package.worktree_path == entry.worktree_path and
+              package.status == "ended" and not is_nil(package.launch_machine),
+          where: is_nil(entry.next_attempt_at) or entry.next_attempt_at <= ^now,
+          order_by: [asc: entry.inserted_at, asc: entry.worktree_path],
+          select: {entry, package.id}
+        )
       )
-    )
-    |> Enum.each(&reconcile_entry(repo, &1, opts, now))
+
+    # Read Herdr once, outside any ledger write. Recheck attachment after the lookup.
+    live =
+      if Enum.any?(due, fn {_, id} -> not is_nil(id) end) do
+        for {_, record} <- HerdrCore.closeout_terminals(),
+            id = HerdrCore.live_worker_package_id(record),
+            into: MapSet.new(),
+            do: id
+      else
+        MapSet.new()
+      end
+
+    Enum.each(due, fn {entry, id} -> reconcile_entry(repo, entry, opts, MapSet.member?(live, id)) end)
 
     :ok
   rescue
@@ -265,11 +284,11 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorktreeCleanupQueue do
     end
   end
 
-  defp reconcile_entry(repo, %Entry{} = entry, opts, now) do
+  defp reconcile_entry(repo, %Entry{} = entry, opts, live_worker?) do
     result =
       case Repository.get(repo, entry.work_package_id) do
         {:ok, %WorkPackage{worktree_path: path} = work_package} when path == entry.worktree_path ->
-          if cleanup_deferred?(repo, work_package),
+          if cleanup_deferred?(repo, work_package, live_worker?),
             do: {:error, :active_runtime},
             else: WorktreeLifecycle.cleanup(repo, work_package.id, opts)
 
@@ -285,18 +304,21 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorktreeCleanupQueue do
 
     case result do
       {:ok, _cleanup} -> repo.delete_all(from(queued in Entry, where: queued.worktree_path == ^entry.worktree_path))
-      {:error, reason} -> postpone(repo, entry, reason, opts, now)
+      {:error, reason} -> postpone(repo, entry, reason, opts)
     end
   end
 
-  defp cleanup_deferred?(repo, %WorkPackage{} = work_package) do
+  defp cleanup_deferred?(_repo, %WorkPackage{status: "ended", launch_machine: machine}, true) when not is_nil(machine), do: true
+
+  defp cleanup_deferred?(repo, %WorkPackage{} = work_package, _live_worker?) do
     context = WorkPackageActivity.context(repo, work_package.id)
     worker_status = get_in(context, [:worker_signal, :status])
     runtime_active? = get_in(context, [:runtime_state, :active?]) == true
     worker_status == "active" or runtime_active?
   end
 
-  defp postpone(repo, entry, reason, opts, now) do
+  defp postpone(repo, entry, reason, opts) do
+    now = DateTime.utc_now(:microsecond)
     attempts = entry.attempts + 1
     base = Keyword.get(opts, :base_backoff_ms, @base_backoff_ms)
     maximum = Keyword.get(opts, :max_backoff_ms, @max_backoff_ms)
