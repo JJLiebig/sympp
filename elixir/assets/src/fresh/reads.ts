@@ -12,17 +12,32 @@ type SurfaceRead<T> = { snapshot: Tagged<T> | null; pending: boolean };
 async function conditional<T>(url: string, shown: Tagged<T> | null, signal: AbortSignal): Promise<SurfaceRead<T>> {
   const headers: Record<string, string> = { accept: "application/json" };
   if (shown?.etag) headers["if-none-match"] = shown.etag;
-  // Bound the wait for headers. Large snapshots can take much longer to transfer on a slow link.
+  // Bound silence, not transfer time. A large snapshot can take minutes over a slow link.
   const deadline = new AbortController();
-  const timer = setTimeout(() => deadline.abort(), 30_000);
-  const response = await fetch(url, { headers, signal: AbortSignal.any([signal, deadline.signal]) })
-    .finally(() => clearTimeout(timer));
-  const pending = response.headers.get("x-sympp-board-refresh") === "pending";
-  if (response.status === 202) return { snapshot: shown, pending: true };
-  if (response.status === 304 && shown) return { snapshot: shown, pending };
-  // A refused or failed read is an error, not an empty ledger.
-  if (!response.ok) throw new Error(`Could not read the ledger (${response.status})`);
-  return { snapshot: { body: (await response.json()) as T, etag: response.headers.get("etag") }, pending };
+  let timer: ReturnType<typeof setTimeout>;
+  const progress = () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => deadline.abort(), 30_000);
+  };
+  progress();
+  try {
+    const response = await fetch(url, { headers, signal: AbortSignal.any([signal, deadline.signal]) });
+    const pending = response.headers.get("x-sympp-board-refresh") === "pending";
+    if (response.status === 202) return { snapshot: shown, pending: true };
+    if (response.status === 304 && shown) return { snapshot: shown, pending };
+    if (!response.ok || !response.body) throw new Error(`Could not read the ledger (${response.status})`);
+    progress();
+    const bytes = response.body.pipeThrough(new TransformStream({
+      transform(chunk, controller) {
+        progress();
+        controller.enqueue(chunk);
+      },
+    }));
+    const body = await new Response(bytes).json() as T;
+    return { snapshot: { body, etag: response.headers.get("etag") }, pending };
+  } finally {
+    clearTimeout(timer!);
+  }
 }
 
 function readState(live: SurfaceRead<Hydrated>, archive: SurfaceRead<Archived> | null): Fetched["state"] {

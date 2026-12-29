@@ -215,34 +215,49 @@ it("keeps the running clock when the archive drops and both routes recover uncha
   board.stop();
 });
 
-it("lets a large body continue downloading after headers arrive", async () => {
+function slowResponse(signal: AbortSignal) {
+  let stream!: ReadableStreamDefaultController<Uint8Array>;
+  const response = new Response(new ReadableStream<Uint8Array>({
+    start(controller) {
+      stream = controller;
+      signal.addEventListener("abort", () => controller.error(signal.reason));
+    },
+  }));
+  return { response, stream };
+}
+
+it("lets a large body continue downloading while bytes keep arriving", async () => {
   vi.useFakeTimers();
   const server = factory(demoLedger(NOW));
   const board = liveBoard();
-  const body = deferred<DemoLedger["hydrated"]>();
+  let body!: ReturnType<typeof slowResponse>;
   server.fetch.mockImplementationOnce(async (_url, init) => {
-    init!.signal!.addEventListener("abort", () => body.reject(init!.signal!.reason));
-    const response = new Response();
-    response.json = () => body.promise;
-    return response;
+    body = slowResponse(init!.signal!);
+    return body.response;
   });
   const downloading = board.read();
-  await vi.advanceTimersByTimeAsync(60_000);
-  body.resolve(server.ledger.hydrated);
+  const bytes = new TextEncoder().encode(JSON.stringify(server.ledger.hydrated));
+  for (const chunk of [bytes.slice(0, 100), bytes.slice(100, 200), bytes.slice(200)]) {
+    await vi.advanceTimersByTimeAsync(20_000);
+    body.stream.enqueue(chunk);
+  }
+  body.stream.close();
   await downloading;
   expect(board.openAsks()).toContain("ask-slack");
   board.stop();
 });
 
-it("a change queued behind a stalled GET catches up on timeout without an extra retry", async () => {
+it.each(["headers", "body"])("a change queued behind stalled %s catches up on timeout without an extra retry", async (stage) => {
   vi.useFakeTimers();
   const server = factory(demoLedger(NOW));
   const failed = vi.fn();
   const board = liveBoard(failed);
   await board.read();
-  server.fetch.mockImplementationOnce((_url, init) => new Promise((_resolve, reject) => {
-    init!.signal!.addEventListener("abort", () => reject(init!.signal!.reason));
-  }));
+  server.fetch.mockImplementationOnce(async (_url, init) => {
+    const signal = init!.signal!;
+    if (stage === "body") return slowResponse(signal).response;
+    return new Promise<Response>((_resolve, reject) => signal.addEventListener("abort", () => reject(signal.reason)));
+  });
   const stalled = board.read();
   server.change(applyDemo(server.ledger, { kind: "answer", askId: "ask-slack", answer: { text: "Added." } }, NOW));
   board.stream().emit("dashboard_changed");
