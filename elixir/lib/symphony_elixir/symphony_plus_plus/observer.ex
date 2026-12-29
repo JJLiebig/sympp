@@ -49,6 +49,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Observer do
   alias SymphonyElixir.SymphonyPlusPlus.Planning.Repository, as: PlanningRepository
   alias SymphonyElixir.SymphonyPlusPlus.{Repo, RepoIdentity, ReviewStatus}
   alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.{Lifecycle, Qualification, ReviewAuthority, Stacking, WorkPackage}
+  alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorktreeCleanupQueue
   alias SymphonyElixir.SymphonyPlusPlus.WorkRequests.{BlockerObservations, Wakes, WorkRequest}
 
   @terminal_interval_ms 15_000
@@ -128,7 +129,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Observer do
     |> Enum.group_by(&worker_route/1)
     |> Enum.reduce(state, fn {route, workers}, state ->
       start_closeout_task(state, route, fn ->
-        close_workers(workers)
+        close_workers(workers, state.repo)
         []
       end)
     end)
@@ -263,8 +264,8 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Observer do
   @spec observe_terminals(module(), {:ok, map()} | :unavailable | nil) :: :ok
   def observe_terminals(repo, snapshot \\ nil) do
     case observe_and_find_ended_workers(repo, snapshot, &Wakes.deliver/2) do
-      :lookup_reachable_workers -> repo |> reachable_ended_workers() |> close_workers()
-      workers -> close_workers(workers)
+      :lookup_reachable_workers -> repo |> reachable_ended_workers() |> close_workers(repo)
+      workers -> close_workers(workers, repo)
     end
   end
 
@@ -303,12 +304,20 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Observer do
     Enum.filter(workers, fn {id, _address} -> MapSet.member?(ended, id) end)
   end
 
-  defp close_workers(workers) do
-    Enum.each(workers, fn {id, address} ->
-      if HerdrCore.close_worker(address, id) == :error do
+  defp close_workers(workers, repo), do: Enum.each(workers, &close_worker(&1, repo))
+
+  defp close_worker({id, address}, repo) do
+    case HerdrCore.close_worker(address, id) do
+      :ok ->
+        :ok
+
+      :lookup_failed ->
+        Logger.warning("sympp could not confirm worker terminal #{address} for #{id}")
+
+      :stop_failed ->
         Logger.warning("sympp could not close worker terminal #{address} for #{id}")
-      end
-    end)
+        safely(fn -> WorktreeCleanupQueue.record_failed_stop(repo, id) end)
+    end
   end
 
   defp ended_dispatched_ids(_repo, []), do: MapSet.new()

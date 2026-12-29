@@ -19,6 +19,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorktreeCleanupQueue do
   @base_backoff_ms 1_000
   @idle_poll_ms 60_000
   @max_backoff_ms 60_000
+  @stop_grace_seconds 300
 
   defmodule Entry do
     @moduledoc false
@@ -33,6 +34,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorktreeCleanupQueue do
       field(:cleanup_proof, :string)
       field(:attempts, :integer, default: 0)
       field(:next_attempt_at, :utc_datetime_usec)
+      field(:first_stop_failed_at, :utc_datetime_usec)
       field(:last_error, :string)
 
       timestamps(type: :utc_datetime_usec)
@@ -159,6 +161,28 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorktreeCleanupQueue do
     :ok
   end
 
+  @doc "Start the cleanup deadline only after a stop against a confirmed worker fails."
+  @spec record_failed_stop(module(), String.t()) :: :ok
+  def record_failed_stop(repo, id) do
+    checkout =
+      from(package in WorkPackage,
+        where: package.id == ^id and package.status == "ended" and not is_nil(package.launch_machine),
+        select: package.worktree_path
+      )
+
+    now = DateTime.utc_now(:microsecond)
+
+    repo.update_all(
+      from(entry in Entry,
+        where: entry.work_package_id == ^id and is_nil(entry.first_stop_failed_at),
+        where: entry.worktree_path in subquery(checkout)
+      ),
+      set: [first_stop_failed_at: now, updated_at: now]
+    )
+
+    :ok
+  end
+
   @doc false
   @spec reconcile(module(), keyword()) :: :ok | {:error, term()}
   def reconcile(repo, opts \\ []) do
@@ -166,7 +190,8 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorktreeCleanupQueue do
   end
 
   defp reconcile_online(repo, opts) do
-    now = DateTime.utc_now(:microsecond)
+    now = now(opts)
+    cutoff = DateTime.add(now, -@stop_grace_seconds, :second)
 
     due =
       repo.all(
@@ -174,14 +199,15 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorktreeCleanupQueue do
           left_join: package in WorkPackage,
           on:
             package.id == entry.work_package_id and package.worktree_path == entry.worktree_path and
-              package.status == "ended" and not is_nil(package.launch_machine),
+              package.status == "ended" and not is_nil(package.launch_machine) and
+              (is_nil(entry.first_stop_failed_at) or entry.first_stop_failed_at > ^cutoff),
           where: is_nil(entry.next_attempt_at) or entry.next_attempt_at <= ^now,
           order_by: [asc: entry.inserted_at, asc: entry.worktree_path],
           select: {entry, package.id}
         )
       )
 
-    # Read Herdr once, outside any ledger write. Recheck attachment after the lookup.
+    # Expiry skips only Herdr. Recheck attachment and agent activity before removal.
     live =
       if Enum.any?(due, fn {_, id} -> not is_nil(id) end) do
         for {_, record} <- HerdrCore.closeout_terminals(),
@@ -304,7 +330,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorktreeCleanupQueue do
 
     case result do
       {:ok, _cleanup} -> repo.delete_all(from(queued in Entry, where: queued.worktree_path == ^entry.worktree_path))
-      {:error, reason} -> postpone(repo, entry, reason, opts)
+      {:error, reason} -> postpone(repo, entry, reason, opts, live_worker?)
     end
   end
 
@@ -317,18 +343,27 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorktreeCleanupQueue do
     worker_status == "active" or runtime_active?
   end
 
-  defp postpone(repo, entry, reason, opts) do
-    now = DateTime.utc_now(:microsecond)
+  defp now(opts), do: Keyword.get_lazy(opts, :now, fn -> DateTime.utc_now(:microsecond) end)
+
+  defp postpone(repo, entry, reason, opts, live_worker?) do
+    now = now(opts)
     attempts = entry.attempts + 1
     base = Keyword.get(opts, :base_backoff_ms, @base_backoff_ms)
     maximum = Keyword.get(opts, :max_backoff_ms, @max_backoff_ms)
-    delay = min(base * attempts, maximum)
+    retry_at = DateTime.add(now, min(base * attempts, maximum), :millisecond)
+
+    next_attempt_at =
+      if live_worker? && entry.first_stop_failed_at do
+        Enum.min([retry_at, DateTime.add(entry.first_stop_failed_at, @stop_grace_seconds, :second)], DateTime)
+      else
+        retry_at
+      end
 
     repo.update_all(
       from(queued in Entry, where: queued.worktree_path == ^entry.worktree_path),
       set: [
         attempts: attempts,
-        next_attempt_at: DateTime.add(now, delay, :millisecond),
+        next_attempt_at: next_attempt_at,
         last_error: sanitize_error(reason),
         updated_at: now
       ]
