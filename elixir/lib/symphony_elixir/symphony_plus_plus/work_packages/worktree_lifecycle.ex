@@ -85,6 +85,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorktreeLifecycle do
          {:ok, branch} <- ref_name(attrs, "branch", :invalid_branch, target_repo_root, opts),
          {:ok, worktree_parent} <- worktree_parent(attrs, opts),
          worktree_parent = factory_worktree_parent(worktree_parent, target_repo_root),
+         opts = Keyword.put(opts, :worktree_list, reserved_worktree_list(target_repo_root, opts)),
          {:ok, worktree_path} <- worktree_path(work_package, target_repo_root, branch, worktree_parent, opts),
          {:ok, worktree_path} <-
            validate_recorded_prepare_path(
@@ -261,7 +262,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorktreeLifecycle do
   defp worktree_leaf(%WorkPackage{} = work_package, repo_root, branch, worktree_parent, opts) do
     with {:ok, leaves} <- WorktreePath.collision_worktree_leaves(repo_root, work_package.id, branch) do
       leaves = factory_worktree_leaves(leaves, branch)
-      worktree_list = reserved_worktree_list(repo_root, opts)
+      worktree_list = Keyword.fetch!(opts, :worktree_list)
 
       case Enum.find_value(leaves, &available_worktree_leaf(&1, work_package, worktree_parent, worktree_list)) do
         nil -> {:error, :worktree_path_exists}
@@ -364,8 +365,8 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorktreeLifecycle do
 
     with :ok <- File.mkdir_p(Path.dirname(worktree_path)),
          :ok <- fetch_remote_base(repo_root, base_branch, git_opts),
-         :ok <- git(repo_root, ["worktree", "prune"], git_opts),
          {:ok, branch_exists?} <- local_branch_exists?(repo_root, branch, git_opts),
+         :ok <- prune_stale_worktrees(repo_root, branch_exists?, git_opts),
          :ok <- add_worktree(repo_root, worktree_path, base_branch, branch, branch_exists?, git_opts) do
       record_prepared_worktree(
         repo,
@@ -379,6 +380,18 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorktreeLifecycle do
       )
     else
       {:error, reason} -> {:error, reason}
+    end
+  end
+
+  # A missing checkout can still reserve a deleted branch. Reuse the list
+  # already read for path selection and keep pruning if that read failed.
+  defp prune_stale_worktrees(repo_root, branch_exists?, opts) do
+    list = Keyword.fetch!(opts, :worktree_list)
+
+    if branch_exists? or list == "" or String.contains?(list, "\nprunable") do
+      git(repo_root, ["worktree", "prune"], opts)
+    else
+      :ok
     end
   end
 
@@ -1218,7 +1231,13 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorktreeLifecycle do
     end
   end
 
-  defp git_output(repo_root, args, opts) do
+  defp git_output(repo_root, [command | _] = args, opts) when command in ["worktree", "branch"] do
+    WorktreeTargetRoot.with_worktree_lock(repo_root, opts, fn -> execute_git(repo_root, args, opts) end)
+  end
+
+  defp git_output(repo_root, args, opts), do: execute_git(repo_root, args, opts)
+
+  defp execute_git(repo_root, args, opts) do
     with {:ok, git} <- git_executable(opts) do
       {output, status} = run_git(git, repo_root, args)
 
