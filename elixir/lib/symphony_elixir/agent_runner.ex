@@ -113,13 +113,11 @@ defmodule SymphonyElixir.AgentRunner do
   end
 
   defp do_run_codex_turns(app_session, workspace, issue, codex_update_recipient, opts, issue_state_fetcher, turn_number, max_turns) do
-    prompt = build_turn_prompt(issue, opts, turn_number, max_turns)
-
     with :ok <- check_workspace_before_turn(turn_number, app_session),
          {:ok, turn_session} <-
            AppServer.run_turn(
              app_session,
-             prompt,
+             fn -> build_turn_prompt(issue, opts, turn_number, max_turns) end,
              issue,
              on_message: codex_message_handler(codex_update_recipient, issue)
            ) do
