@@ -465,14 +465,8 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.Server do
       {:error, :work_request_archived} ->
         archived_error(tool)
 
-      {:error, :work_request_owner_required} ->
-        completion_owner_error(tool)
-
-      {:error, :database_busy} ->
-        ErrorDetails.ledger_busy(tool)
-
-      {:error, _reason} ->
-        service_error(tool)
+      {:error, reason} ->
+        completion_error(tool, reason)
     end
   end
 
@@ -600,8 +594,13 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.Server do
     end
   end
 
-  defp completion_owner_error(tool),
+  defp completion_error(tool, :work_request_owner_required),
     do: {:error, -32_003, "Forbidden", %{"tool" => tool, "reason" => "work_request_owner_required", "next_action" => "Ask the owning orchestrator or a chief to complete the WorkRequest."}}
+
+  defp completion_error(tool, :worktree_cleanup_failed), do: ErrorDetails.cleanup_failed(tool)
+  defp completion_error(tool, {:worktree_cleanup_failed, _reason}), do: ErrorDetails.cleanup_failed(tool)
+  defp completion_error(tool, :database_busy), do: ErrorDetails.ledger_busy(tool)
+  defp completion_error(tool, _reason), do: service_error(tool)
 
   defp create_work_request_error(%Ecto.Changeset{} = changeset),
     do: ErrorDetails.changeset_invalid_params_error("create_work_request", "invalid_work_request", changeset)
