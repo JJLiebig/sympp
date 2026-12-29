@@ -2,10 +2,11 @@
 
 One Linux factory owns the ledger. Agents and Herdr on the owner's devices connect
 over HTTP on a private tailnet. The service listens on both `127.0.0.1:19998` and
-the configured tailnet IPv4 address. The board is readable without a token from the tailnet; all other remote requests require the factory token;
-loopback access keeps the existing local trust rules. The token grants the same
-operator access as a local client. Writes still need a Herdr terminal identity and
-WorkRequest ownership.
+the configured tailnet IPv4 address. Limit access to trusted devices. Direct
+tailnet clients using a recognized factory address have full board and native
+Herdr access, including operator actions. See [Board access](operator-board-api.md#access)
+for the address, origin and credential rules. Agent writes still need the
+appropriate Herdr terminal identity and WorkRequest ownership.
 
 Install Git, mise, Python 3, iproute2 (`ss`), a C/C++ build toolchain and the system libraries needed
 by Erlang/Elixir. The installer uses `elixir/mise.toml` for Node, Erlang and Elixir.
@@ -95,11 +96,10 @@ Service installs record their checkout and ref for future updates. Older Skills
 service installs use the documented default checkout and main ref; reinstall a
 custom checkout once with `just install` before updating it from a client.
 
-Clients send `Authorization: Bearer <token>` on every remote HTTP request,
-including MCP, readiness, leases and dashboard API calls. Missing or incorrect
-credentials return `401` except for board reads from the tailnet. Forwarded requests remain rejected.
-A plain tailnet browser can read the board; `sympp board` signs in with the saved token for editing. No proxy, SSH tunnel or
-TLS endpoint is required on the private tailnet.
+Configured remote clients send the saved factory token on HTTP requests.
+Direct tailnet users can open and edit the board in a browser without signing
+in. Browser writes must come from the board's own origin. Other remote clients
+need credentials for the routes they use.
 
 The service stays running with zero clients and restarts on process failure.
 It does not open a browser. Inspect or stop it with:
