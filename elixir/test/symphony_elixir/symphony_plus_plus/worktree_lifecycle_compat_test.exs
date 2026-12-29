@@ -166,6 +166,40 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorktreeLifecycleCompatTest do
     assert cleaned_package.worktree_cleanup_proof == nil
   end
 
+  @tag skip: match?({:win32, _}, :os.type())
+  test "proven cleanup recovers nested locked directories without changing linked files or targets", %{repo: repo} do
+    {fixture, package, prepared, opts} = prepare_hook_worktree(repo)
+    opts = Keyword.put(opts, :git, partial_remove_git(prepared.worktree_path))
+    assert {:error, {:git_failed, 255, _}} = WorktreeLifecycle.cleanup(repo, package.id, opts)
+
+    cache = Path.join(prepared.worktree_path, "cache")
+    nested = Path.join(cache, "private")
+    outside = Path.join(fixture.root, "outside")
+    sentinel = Path.join(outside, "sentinel")
+    File.mkdir_p!(nested)
+    File.mkdir!(outside)
+    File.write!(sentinel, "keep")
+    File.chmod!(sentinel, 0o444)
+    File.ln!(sentinel, Path.join(cache, "shared"))
+    File.ln_s!(outside, Path.join(nested, "external"))
+    File.write!(Path.join(nested, "artifact"), "discard")
+    File.chmod!(outside, 0o555)
+    File.chmod!(nested, 0o000)
+    File.chmod!(cache, 0o555)
+
+    try do
+      assert {:ok, %{stage: "residue_removal"}} = WorktreeLifecycle.cleanup(repo, package.id, opts)
+      refute File.exists?(prepared.worktree_path)
+      assert File.read!(sentinel) == "keep"
+      assert Bitwise.band(File.stat!(sentinel).mode, 0o777) == 0o444
+      assert Bitwise.band(File.stat!(outside).mode, 0o777) == 0o555
+    after
+      File.chmod(outside, 0o755)
+      File.chmod(cache, 0o755)
+      File.chmod(nested, 0o755)
+    end
+  end
+
   test "cleanup removes residue after Git reports successful worktree removal", %{repo: repo} do
     fixture = TestSupport.git_repo_fixture!("main", prefix: "sympp-worktree-residue")
     codex_home = Path.join(fixture.root, "codex-home")
