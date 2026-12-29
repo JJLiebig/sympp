@@ -66,3 +66,40 @@ test "a package that still needs closeout keeps a finished request open" {
     assert sympp.text(request_state(request, [merged], "done"), "key") == "delivered"
     assert sympp.text(request_state(request, [], "done"), "key") == "completed"
 }
+
+test "archive refresh keeps oversized and cached package blockers current until restore" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sympp.db.Sqlite, sympp.domain.Pcre } {
+        let ctx = sympp.Context { db: sympp.db.open(":memory:")?, offline: true }
+        defer ctx.db.close()
+        sympp.schema.migrate(ctx.db)?
+        let cache = std.sync.Mutex.new(Archive {})
+        defer { let _ = std.sync.Mutex.into_inner(move cache) }
+        ctx.db.script("""
+            INSERT INTO sympp_work_requests
+              (id,title,repo,base_branch,work_type,human_description,desired_dispatch_shape,inserted_at,updated_at,archived_at)
+            VALUES ('wr','Plan','a/b','main','feature','Plan','single_package','now','now','now');
+            INSERT INTO sympp_work_packages
+              (id,work_request_id,sequence,kind,title,repo,base_branch,status,inserted_at,updated_at)
+            VALUES ('large','wr',1,'task','First','a/b','main','planned','now','now'),
+                   ('small','wr',2,'task','Second','a/b','main','planned','now','now');
+            INSERT INTO sympp_progress_events
+              (id,work_package_id,summary,status,sequence,created_at,inserted_at,updated_at,body,payload)
+            VALUES ('hold','large','Waiting','planned',1,'now','now','now',printf('%*s',$HISTORY_BUDGET,''),
+                    '{"type":"blocker","source_tool":"set_blocker","blocker_id":"first-hold","active":true}');
+            """)?
+        let cold = sympp.get(payload(ctx, "archived", .Some(cache))?.payload, "archived_work_requests")
+        assert cold.encode().contains("first-hold")
+        assert cold == sympp.get(payload(ctx, "archived", .Some(cache))?.payload, "archived_work_requests")
+        ctx.db.script("""
+            INSERT INTO sympp_progress_events
+              (id,work_package_id,summary,status,sequence,created_at,inserted_at,updated_at,payload)
+            VALUES ('new','small','Waiting','planned',1,'now','now','now',
+                    '{"type":"blocker","source_tool":"set_blocker","blocker_id":"second-hold","active":true}');
+            """)?
+        let details = payload(ctx, "herdr", .Some(cache))?.payload.encode()
+        assert details.contains("first-hold") && details.contains("second-hold")
+        ctx.db.script("UPDATE sympp_work_requests SET archived_at=NULL WHERE id='wr'")?
+        let archive = sympp.get(payload(ctx, "archived", .Some(cache))?.payload, "archived_work_requests")
+        assert sympp.get(archive, "total_count") == sympp.n(0)
+    }
+}

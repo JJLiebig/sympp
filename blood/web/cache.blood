@@ -126,11 +126,11 @@ priv fn revisions(ctx: sympp.Context) -> Vec<str> needs { sympp.Runtime } fails 
 }
 
 /// Builds one view inside a single read snapshot.
-priv fn build_view(ctx: sympp.Context, surface: str) -> sympp.board.Snapshot needs { sympp.Runtime } fails { sympp.Error } {
+priv fn build_view(state: State, ctx: sympp.Context, surface: str) -> sympp.board.Snapshot needs { sympp.Runtime } fails { sympp.Error } {
     ctx.db.script("BEGIN")?
     // Nothing was written, so ending the snapshot either way is the same.
     defer sympp.rollback(ctx.db)
-    sympp.board.snapshot(ctx, surface)?
+    sympp.board.snapshot(ctx, surface, state.archive)?
 }
 
 priv fn entry_of(surface: str, generation: str, move built: sympp.board.Snapshot) -> Entry {
@@ -303,7 +303,7 @@ priv fn build(state: State, ctx: sympp.Context, index: u64) needs { sympp.Runtim
         match c.slots[index].build { .Some(b) => Option.Some(b.generation.clone()), .None => Option.None }
     }
     let .Some(generation) = claimed else { return }
-    let news = match try build_view(ctx, surface) {
+    let news = match try build_view(state, ctx, surface) {
         .Ok(built) => {
             let entry = entry_of(surface, generation, built)
             let changed = std.sync.Mutex.with(state.cells) { mut c =>

@@ -179,7 +179,7 @@ priv fn dispatch(state: State, ctx: sympp.Context, req: sympp.transport.Request,
         .Config => {
             if !browser(state.factory, req, remote) { return unauthorized() }
             let config = runtime_config()
-            if (try build_view(ctx, "priority")) is .Ok(built) { sympp.put(mut config, "dashboard", built.payload) }
+            if (try build_view(state, ctx, "priority")) is .Ok(built) { sympp.put(mut config, "dashboard", built.payload) }
             sympp.transport.json(200, config)
         },
         .Board(surface) => {

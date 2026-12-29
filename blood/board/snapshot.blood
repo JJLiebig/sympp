@@ -40,11 +40,11 @@ priv fn expiry(ctx: sympp.Context, view: str) -> i64 needs { sympp.Runtime } fai
 
 /// One board payload: priority, deferred, hydrated, archived or herdr. The
 /// caller holds a read transaction.
-pub fn snapshot(ctx: sympp.Context, view: str) -> Snapshot needs { sympp.Runtime } fails { sympp.Error } {
+pub fn snapshot(ctx: sympp.Context, view: str, archive: std.sync.Mutex<Archive>) -> Snapshot needs { sympp.Runtime } fails { sympp.Error } {
     // Read before the payload, so a change during the build shows up afterwards.
     let inputs = sympp.obj([("config", .Str(config_revision(ctx))), ("terminals", sympp.n(sympp.ownership.revision()?))])
     let expires_us = expiry(ctx, view)?
-    let built = payload(ctx, view)?
+    let built = payload(ctx, view, .Some(archive))?
     sympp.put(mut inputs, "deployments", built.deployments)
     Snapshot { payload: built.payload, expires_us, inputs }
 }
