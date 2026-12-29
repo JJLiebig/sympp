@@ -53,12 +53,17 @@ priv fn call(ctx: sympp.Context, req: Request) -> Reply needs { sympp.Runtime } 
 priv fn client_lease(ctx: sympp.Context, req: Request) -> Reply needs { sympp.Runtime } {
     let payload = std.json.Value.parse(req.body) catch { std.json.Bad { .. } => return rpc_error(400, "invalid_json") }
     match try sympp.ownership.lease(ctx, payload) {
-        .Ok(result) => json(200, sympp.obj([
-            ("active_client_count", sympp.get(result, "active_client_count")),
-            ("factory_owned_worktrees", .Bool(std.sys.Env.var("SYMPP_REPOS_ROOT") is .Some(_))),
-            ("stale_after_ms", sympp.get(result, "stale_after_ms")),
-            ("status", sympp.s("ok")),
-        ])),
+        .Ok(result) => {
+            let reply = json(200, sympp.obj([
+                ("active_client_count", sympp.get(result, "active_client_count")),
+                ("factory_owned_worktrees", .Bool(std.sys.Env.var("SYMPP_REPOS_ROOT") is .Some(_))),
+                ("stale_after_ms", sympp.get(result, "stale_after_ms")),
+                ("status", sympp.s("ok")),
+            ]))
+            let retry = sympp.get(result, "retry")
+            if !retry.is_null() { reply.after.push(retry) }
+            reply
+        },
         .Err(err) => if err.code == "invalid_request" || err.code == "invalid_client_id" || err.code == "invalid_action" {
             rpc_error(400, "invalid_request")
         } else {

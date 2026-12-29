@@ -308,6 +308,11 @@ priv fn delivery_work(mut payload: std.json.Value) -> Option<std.json.Value> {
 }
 
 priv fn finish_work(state: State, ctx: sympp.Context, work: std.json.Value) needs { sympp.Runtime, sympp.transport.Hub } {
+    if sympp.text(work, "kind") == "detach" {
+        sympp.ownership.retry_detach(ctx, work)
+        wake(state)
+        return
+    }
     sympp.asks.deliver(ctx, sympp.text(work, "kind"), sympp.text(work, "id"), sympp.get(work, "delivery")) catch { e => warn("answer delivery", e) }
     publish_invalidated()
     publish_board(state)

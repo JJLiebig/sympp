@@ -1,0 +1,54 @@
+namespace sympp.ownership
+
+// The lease has already been removed. A busy writer merits one more
+// attempt on the transport's after-response queue. All other errors
+// retain the best-effort behavior of a clean bridge exit.
+priv fn needs_retry(ctx: sympp.Context, work: std.json.Value) -> bool needs { sympp.Runtime } {
+    let result = try finish_detached(ctx,work,false)
+    if result is .Err(e) && e.code == "database_busy" { return true }
+    forget_detach(work)
+    false
+}
+
+pub fn retry_detach(ctx: sympp.Context, work: std.json.Value) needs { sympp.Runtime } {
+    defer forget_detach(work)
+    finish_detached(ctx,work,true) ?? ()
+}
+
+pub fn forget_detach(work: std.json.Value) needs { sympp.Runtime } {
+    let db = start() catch { sympp.Error { .. } => return }
+    defer db.close()
+    let _ = cache_attempt() { try db.exec("DELETE FROM pending_detach WHERE id=?", [sympp.get(work,"id")]) } ?? 0
+}
+
+priv fn finish_detached(ctx: sympp.Context, work: std.json.Value, retry: bool) needs { sympp.Runtime } fails { sympp.Error } {
+    let target = sympp.text(work,"terminal")
+    // BEGIN IMMEDIATE can initialize an empty file left by a failed first open.
+    if ctx.db.one("SELECT 1 FROM sqlite_master WHERE name='sympp_worked_on'",[])?.is_null() { return }
+    if retry {
+        // Let the writer finish before asking Herdr again. Never hold a
+        // ledger or lease lock across the provider call.
+        ctx.db.script("BEGIN IMMEDIATE; ROLLBACK")?
+        let _ = refresh()?
+        if view(target,false)? == "live" { return }
+    } else if view(target,true)? == "live" { return }
+
+    // Take the ledger's writer slot first. A bridge can still attach or
+    // heartbeat while we are waiting and invalidate this departure.
+    ctx.db.script("BEGIN IMMEDIATE")?
+    errdefer sympp.rollback(ctx.db)
+    let db = start()?
+    defer db.close()
+    cache_attempt() { try db.script("BEGIN IMMEDIATE") }?
+    defer sympp.rollback(db)
+    let active = db.one("SELECT 1 FROM pending_detach WHERE id=? AND terminal=?",
+        [sympp.get(work,"id"),sympp.s(target)])?
+    if !active.is_null() {
+        let at = sympp.now()
+        let _ = ctx.db.exec("""
+            UPDATE sympp_worked_on SET state='finished',finish_reason='terminal_finished',finished_at=?,updated_at=?
+            WHERE terminal_key=? AND state='live' AND started_at<=?
+            """,[sympp.s(at),sympp.s(at),sympp.s(target),sympp.get(work,"at")])?
+    }
+    ctx.db.script("COMMIT")?
+}

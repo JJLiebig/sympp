@@ -114,9 +114,20 @@ layer Mounted(web: std.sync.Shared<sympp.web.State>, ledger: std.sync.Shared<Led
         }
     }
     fn after(ctx: Context, work: std.json.Value) {
-        let own = existing(base, text(work, "ledger"), text(work, "file")) catch { e => { background_error("ledger", e); return } }
+        let job = get(work, "work")
+        let detach = text(job, "kind") == "detach"
+        let path = text(work, "ledger")
+        let file = text(work, "file")
+        // As on the request path, a bridge exit alone must not enable WAL.
+        let own = (if detach { attached(base, path, file)? } else { existing(base, path, file)? }) catch {
+            e => {
+                if detach { sympp.ownership.forget_detach(job) }
+                background_error("ledger", e)
+                return
+            }
+        }
         defer own.db.close()
-        provide { sympp.web.Live(web) } { sympp.transport.App.after(own, get(work, "work")) }
+        provide { sympp.web.Live(web) } { sympp.transport.App.after(own, job) }
     }
     fn refresh(ctx: Context, key: std.json.Value) {
         let now = in_use(ledger)

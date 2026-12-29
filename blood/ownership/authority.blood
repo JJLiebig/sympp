@@ -170,23 +170,3 @@ pub fn end_subject(ctx: sympp.Context, kind: str, id: str) needs { sympp.Runtime
 pub fn delete_subject(ctx: sympp.Context, kind: str, id: str) needs { sympp.Runtime } fails { sympp.Error } {
     let _ = ctx.db.exec("DELETE FROM sympp_worked_on WHERE subject_kind=? AND subject_id=?", [sympp.s(kind),sympp.s(id)])?
 }
-
-pub fn detached(ctx: sympp.Context, target: str) needs { sympp.Runtime } fails { sympp.Error } {
-    let (_,address) = split_key(target)
-    if address == "" || view(target,true)? == "live" { return }
-    // A new bridge may have attached during the provider lookup. Serialize
-    // the final check with attaches and heartbeats, after all external I/O.
-    cache_attempt() { try finish_detached(ctx,target) }?
-}
-
-priv fn finish_detached(ctx: sympp.Context, target: str) needs { sympp.Runtime } fails { sympp.Error } {
-    let db = start()?
-    defer db.close()
-    db.script("BEGIN IMMEDIATE")?
-    defer sympp.rollback(db)
-    let live = db.one("SELECT 1 FROM leases WHERE terminal=? AND expires>=? LIMIT 1",[sympp.s(target),sympp.n(now_ms())])?
-    if !live.is_null() { return }
-    let at = sympp.now()
-    let _ = ctx.db.exec("UPDATE sympp_worked_on SET state='finished',finish_reason='terminal_finished',finished_at=?,updated_at=? WHERE terminal_key=? AND state='live'",
-        [sympp.s(at),sympp.s(at),sympp.s(target)])?
-}
