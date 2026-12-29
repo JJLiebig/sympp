@@ -137,15 +137,16 @@ def run(command, seed, dest, worktrees):
                                check=True, timeout=300)
                 after, peak = usage(server.pid)
             finally:
-                if server.poll() is None:
-                    os.killpg(server.pid, signal.SIGTERM)
-                    try:
-                        server.wait(timeout=15)
-                    except subprocess.TimeoutExpired:
-                        os.killpg(server.pid, signal.SIGKILL)
-                        server.wait()
-                        raise
+                # Both watchers use EOF for orderly shutdown and flushing profiles.
                 server.stdin.close()
+                try:
+                    server.wait(timeout=15)
+                except subprocess.TimeoutExpired:
+                    os.killpg(server.pid, signal.SIGKILL)
+                    server.wait()
+                    raise
+            if server.returncode:
+                raise RuntimeError(f"Watcher exited with status {server.returncode}; see {dest / 'server.log'}")
         overhead = dict(watcher_ready_ms=ready, workload_cpu_seconds=after - before, peak_rss_kib=peak)
         (dest / "service.json").write_text(json.dumps(overhead, indent=2))
         return verify(dest, home, db, worktrees, env)
