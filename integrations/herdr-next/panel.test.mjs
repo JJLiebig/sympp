@@ -96,7 +96,7 @@ function open(props, { leases = false } = {}) {
       child.node.children.forEach(visit);
     };
     visit(view.render(cx));
-    return { text: text.join('\n'), click: (id) => controls.get(id)({}, { ...cx, stop_propagation() {} }), has: (id) => controls.has(id) };
+    return { text: text.join('\n'), click: (id) => controls.get(id)({}, { ...cx, stop_propagation() {} }), has: (id) => controls.has(id), ids: [...controls.keys()] };
   };
   return { view, cx, draw, async finish() {
     while (tasks.length) await Promise.all(tasks.splice(0));
@@ -714,6 +714,41 @@ test('opening an archived task reads its packages once and again only when that 
   assert.match(returned, /#74/);
   assert.doesNotMatch(returned, /#7[13]/, 'the read left behind never lands');
   assert.equal(served.details.length, 4);
+});
+
+test('the keys follow the rows on screen and never open a task on a closed shelf', async (t) => {
+  const served = factory(t);
+  const panel = open({ endpoint: 'http://127.0.0.1:4025', role: 'panel' });
+  await panel.finish();
+  panel.view.keys = { is_focused: () => true, focus() {} };
+  const press = (key) => { panel.view.onKey({ key }, { ...panel.cx, stop_propagation() {} }); return panel.draw(); };
+  // Every row the keys reach from the top, against the same rows in drawn order.
+  const reached = (drawn) => {
+    panel.view.cursor = null;
+    const keys = [];
+    for (let row = null; ; row = panel.view.cursor) {
+      press('down');
+      if (panel.view.cursor === row) break;
+      keys.push(panel.view.cursor);
+    }
+    const ids = keys.map((key) => key.replace(':', '-'));
+    assert.deepEqual(ids, drawn.ids.filter((id) => ids.includes(id)));
+    return keys;
+  };
+  panel.view.openTopic('nowhere', panel.cx);
+  const shelves = ['later:nowhere:', 'later:archived:nowhere:'];
+  const closed = reached(panel.draw());
+  assert.deepEqual(closed.slice(-2), shelves);
+  assert.ok(!closed.includes('task:wr-shaping') && !closed.includes('task:wr-old'));
+
+  // Enter on the last row opens the shelf, not a task behind it.
+  assert.ok(press('enter').has('task-wr-old'));
+  assert.equal(panel.view.path.job, null);
+  assert.deepEqual(reached(panel.draw()).slice(-4), [...shelves, 'task:wr-old', 'task:wr-older']);
+  panel.view.toggleExpanded('nowhere:', panel.cx);
+  assert.deepEqual(reached(panel.draw()).slice(-5), [shelves[0], 'task:wr-shaping', shelves[1], 'task:wr-old', 'task:wr-older']);
+  await panel.finish();
+  assert.deepEqual(served.details, [], 'moving through the shelves reads no archived task');
 });
 
 test('a late archived response never lands on another task, after a write, on a restored task or with replaced credentials', async (t) => {

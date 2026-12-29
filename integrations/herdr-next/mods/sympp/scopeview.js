@@ -272,16 +272,17 @@ export function compactTask(v, t, job, now) {
   return reach(v, t, el, `ftask:${job.id}`, (cx) => v.openJob(job, { pkg: task.asks.find((a) => a.pkgId)?.pkgId ?? null }, cx), job.title);
 }
 
-// A shelf, closed until asked for, as the dashboard keeps its shelves.
-function shelf(v, t, key, label, rows) {
-  if (!rows.length) return [];
+// A shelf, closed until asked for, as the dashboard keeps its shelves. Its rows are drawn after the
+// header and only while open, since drawing one lets the keys reach it.
+function shelf(v, t, key, label, tasks, wide) {
+  if (!tasks.length) return [];
   const open = v.expanded.has(key);
   const toggle = reach(v, t, h_flex().id(`later-${key}`).flex_none().mt(14).px(10).py(7).gap(8).items_center(), `later:${key}`,
     (cx) => v.toggleExpanded(key, cx), label)
     .child(svg(icon(open ? "chevron-down" : "chevron-right")).size(11).flex_none().text_color(t.dim))
     .child(micro(t, label, t.dim))
-    .child(mono(10.5, t.dim).child(String(rows.length)));
-  return [toggle, ...(open ? rows : [])];
+    .child(mono(10.5, t.dim).child(String(tasks.length)));
+  return [toggle, ...(open ? tasks.map((task) => taskRow(v, t, task, wide)) : [])];
 }
 
 // Small work: one row per card, open ones first, with each card's asks under it.
@@ -313,8 +314,8 @@ function scopeRows(v, t, tasks, cards, key) {
     asking.length && rest.length ? div().h(14).flex_none() : null,
     ...rest.map(group),
     ...cardRows(v, t, cards),
-    ...shelf(v, t, key, "Planned and landed", tasks.filter((task) => task.later && !task.archived).map((task) => taskRow(v, t, task, wide))),
-    ...shelf(v, t, `archived:${key}`, "Archived", tasks.filter((task) => task.archived).map((task) => taskRow(v, t, task, wide))),
+    ...shelf(v, t, key, "Planned and landed", tasks.filter((task) => task.later && !task.archived), wide),
+    ...shelf(v, t, `archived:${key}`, "Archived", tasks.filter((task) => task.archived), wide),
   ];
 }
 
