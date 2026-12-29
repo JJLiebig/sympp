@@ -1,0 +1,34 @@
+namespace sympp.web
+
+/// Use the same ordered, already redacted Herdr rows for both representations.
+priv fn summary_rows(payload: std.json.Value) -> std.json.Value {
+    let rows: Vec<std.json.Value> = []
+    if payload.get_view("work_request_details") is .Some(.List { items }) {
+        for i in 0..items.len() { rows.push(shelf_row(items.get(i))) }
+    }
+    sympp.arr(move rows)
+}
+
+priv fn shelf_row(detail: std.json.Value) -> std.json.Value {
+    let .Some(request) = detail.get_view("work_request") else { return detail.clone() }
+    if sympp.text(request, "phase") != "archived" { return detail.clone() }
+    let packages: Vec<std.json.Value> = []
+    if detail.get_view("work_packages") is .Some(.List { items }) {
+        for i in 0..items.len() { packages.push(package_summary(items.get(i))) }
+    }
+    sympp.obj([
+        ("work_request", sympp.get(detail, "work_request")),
+        ("work_packages", sympp.arr(move packages)),
+        ("asks", sympp.get(detail, "asks")),
+        ("decisions_to_review", sympp.get(detail, "decisions_to_review")),
+        ("archived_summary", .Bool(true)),
+    ])
+}
+
+priv fn package_summary(package: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    for key in ["id", "title", "repo", "repo_display", "sequence", "group", "status", "dispatched_at", "inserted_at", "delivery"] {
+        if package.get_view(key) is .Some(value) && !value.is_null() { out.push(key, value.clone()) }
+    }
+    out.finish()
+}

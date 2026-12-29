@@ -1,15 +1,21 @@
 namespace sympp.web
 
 @derive(Copy, Eq, Show)
-priv enum Coding {
+priv enum Representation {
     Identity
     Gzip
+    ArchiveSummary
     Unacceptable
+}
+
+priv fn representation(surface: str, input: std.json.Value, req: sympp.transport.Request) -> Representation {
+    if surface != "herdr" { return browser_coding(req) }
+    if sympp.text(input, "archived") == "summary" { .ArchiveSummary } else { .Identity }
 }
 
 /// A named weight overrides the wildcard. Without an explicit preference
 /// identity is the fallback unless the client refused it (RFC 9110 §12.5.3).
-priv fn browser_coding(req: sympp.transport.Request) -> Coding {
+priv fn browser_coding(req: sympp.transport.Request) -> Representation {
     let gzip: Option<f64> = .None
     let identity: Option<f64> = .None
     let wildcard: Option<f64> = .None
