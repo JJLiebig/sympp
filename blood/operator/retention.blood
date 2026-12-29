@@ -13,18 +13,17 @@ priv fn cutoff(now_us: i64, count: u64) -> i64 {
 priv fn archive_candidates(ctx: sympp.Context, completed: i64, unstarted: i64) -> Vec<(str,str)> needs { sympp.Runtime } fails { sympp.Error } {
     let archives: Vec<(str,str)> = []
     let sql = """
-        SELECT r.id, r.restored_at, coalesce(r.restored_at, r.inserted_at) AS started_at,
+        SELECT r.id, r.operator_completed_at, r.restored_at, coalesce(r.restored_at, r.inserted_at) AS started_at,
             r.operator_completed_at IS NULL
             AND NOT EXISTS (SELECT 1 FROM sympp_work_packages p WHERE p.work_request_id=r.id
                             AND (p.status != 'planned' OR p.dispatched_at IS NOT NULL))
-            AND NOT EXISTS (SELECT 1 FROM sympp_work_package_deliveries d WHERE d.work_request_id=r.id)
+            AND r.id NOT IN (SELECT work_request_id FROM sympp_work_package_deliveries)
             AS never_started
         FROM sympp_work_requests r WHERE r.archived_at IS NULL ORDER BY r.inserted_at, r.id
         """
     let clocks = sympp.obj([])
-    for row in ctx.db.rows(sql, [])? {
+    for (row, state) in move sympp.requests.summaries(ctx, ctx.db.rows(sql, [])?)? {
         let id = sympp.text(row, "id")
-        let state = sympp.requests.summary(ctx, id)?
         let phase = sympp.text(state, "phase")
         if phase == "done" {
             let end_us = sympp.board.time_us(sympp.get(state, "completed_at"))
@@ -91,7 +90,7 @@ priv fn archive_history(ctx: sympp.Context, now: str, completed: i64, unstarted:
             let _ = ctx.db.exec("UPDATE sympp_work_requests SET archived_at=?, archive_reason='never_started', updated_at=? WHERE id=?", [sympp.s(now), sympp.s(now), sympp.s(id)])?
             sympp.asks.withdraw(ctx, "work_request", id)?
         } else {
-            sympp.requests.archive_for(ctx, id, reason)?
+            sympp.requests.archive_selected(ctx, id, reason)?
         }
     }
     ctx.db.script("COMMIT")?

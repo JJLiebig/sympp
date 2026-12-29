@@ -20,46 +20,79 @@ priv struct Graph {
 }
 
 priv fn graph(ctx: sympp.Context, id: str) -> Graph needs { sympp.Runtime } fails { sympp.Error } {
+    let by_request = graphs(ctx, [sympp.s(id)])?
+    by_request.remove(id) ?? Graph { rows: [], successors: Map.new() }
+}
+
+// Fetch package rows once per page or retention pass, with one successor
+// graph per request so that a recut cannot be satisfied by another request.
+priv fn graphs(ctx: sympp.Context, move ids: Vec<std.json.Value>) -> Map<str,Graph> needs { sympp.Runtime } fails { sympp.Error } {
+    let result = Map.new<str,Graph>()
+    if ids.is_empty() { return result }
     let rows = ctx.db.rows("""
-        SELECT p.id,p.status,coalesce(d.recorded_at,p.updated_at) AS ended_at,
+        SELECT p.work_request_id,p.id,p.status,coalesce(d.recorded_at,p.updated_at) AS ended_at,
                d.outcome,d.legacy_status,d.successor_work_package_id
         FROM sympp_work_packages p LEFT JOIN sympp_work_package_deliveries d ON d.work_package_id=p.id
-        WHERE p.work_request_id=?
-        """,[.Str(id.clone())])?
-    let successors = Map.new<str,Vec<str>>()
-    let needs_links = false
-    for row in rows {
+        WHERE p.work_request_id IN (SELECT value FROM json_each(?))
+        """,[.Str(sympp.arr(ids).encode())])?
+    let retired: Vec<std.json.Value> = []
+    for row in move rows {
+        let id = sympp.text(row,"work_request_id")
+        let g = result.remove(id) ?? Graph { rows: [], successors: Map.new() }
         let outcome = sympp.text(row, "outcome")
-        if outcome == "skipped" || outcome == "superseded" { needs_links = true }
+        if outcome == "skipped" || outcome == "superseded" { retired.push(sympp.s(id)) }
         let successor = sympp.text(row,"successor_work_package_id")
         if outcome == "superseded" && !successor.is_empty() {
-            successors.insert(sympp.text(row,"id"),[successor])
+            g.successors.insert(sympp.text(row,"id"),[successor])
         }
+        g.rows.push(row)
+        result.insert(id,g)
     }
     // Only skipped or superseded packages resolve through operational lineage.
-    if !needs_links { return Graph { rows, successors } }
+    if retired.is_empty() { return result }
     // Missing successors must block resolution. Existing packages in other requests cannot participate.
     let links = ctx.db.rows("""
-        SELECT src.id AS source,json_extract(e.payload,'$.target_work_package_id') AS target
+        SELECT src.work_request_id,src.id AS source,json_extract(e.payload,'$.target_work_package_id') AS target
         FROM sympp_progress_events e
         JOIN sympp_work_packages src ON src.id=coalesce(json_extract(e.payload,'$.source_work_package_id'),e.work_package_id)
         LEFT JOIN sympp_work_packages dst ON dst.id=json_extract(e.payload,'$.target_work_package_id')
-        WHERE src.work_request_id=? AND (dst.id IS NULL OR dst.work_request_id=src.work_request_id)
+        WHERE src.work_request_id IN (SELECT value FROM json_each(?))
+          AND (dst.id IS NULL OR dst.work_request_id=src.work_request_id)
           AND e.status='operational_lineage_recorded'
           AND json_extract(e.payload,'$.type')='operational_lineage'
           AND json_extract(e.payload,'$.source_tool')='record_operational_lineage'
           AND json_extract(e.payload,'$.relationship') IN ('superseded_by','recut_as')
           AND json_type(e.payload,'$.target_work_package_id')='text'
         ORDER BY e.created_at,e.sequence,e.id
-        """,[.Str(id.clone())])?
+        """,[.Str(sympp.arr(retired).encode())])?
     for link in links {
+        let id = sympp.text(link,"work_request_id")
+        let .Some(g) = result.remove(id) else { continue }
         let source = sympp.text(link,"source")
         let target = sympp.text(link,"target")
-        let ids = successors.remove(source) ?? []
-        if !ids.contains(target) { ids.push(target) }
-        successors.insert(source,ids)
+        let targets = g.successors.remove(source) ?? []
+        if !targets.contains(target) { targets.push(target) }
+        g.successors.insert(source,targets)
+        result.insert(id,g)
     }
-    Graph { rows, successors }
+    result
+}
+
+/// Pair each request with its phase and completion time in input order.
+pub fn summaries(ctx: sympp.Context, move rows: Vec<std.json.Value>) -> Vec<(std.json.Value,std.json.Value)> needs { sympp.Runtime } fails { sympp.Error } {
+    let ids: Vec<std.json.Value> = []
+    for row in rows {
+        if sympp.get(row,"operator_completed_at").is_null() { ids.push(sympp.get(row,"id")) }
+    }
+    let by_request = graphs(ctx, ids)?
+    let result: Vec<(std.json.Value,std.json.Value)> = []
+    for row in move rows {
+        let id = sympp.text(row,"id")
+        let g = by_request.remove(id) ?? Graph { rows: [], successors: Map.new() }
+        let summary = summarize(row,g)
+        result.push((row,summary))
+    }
+    result
 }
 
 // Start with delivered leaves and mark a predecessor only after every successor
