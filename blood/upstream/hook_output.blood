@@ -112,7 +112,8 @@ priv fn without_named(s: str) -> str {
         while i < s.len() && in_name(s.byte(i)) { i += 1 }
         let name = std.text.ascii_lower_str(cut(s, from, i))
         let record = name == "value" && label > 0 && from - label < 2048
-        let start = named_value(s, from, i, record)
+        let logfmt = if name == "value" { reverse_logfmt_end(s, i) } else { 0 }
+        let start = if logfmt > 0 { i + 1 } else { named_value(s, from, i, record) }
         if start == 0 {
             if names_credential(name) {
                 if record_margin(s, from) is .Some(left) {
@@ -123,7 +124,8 @@ priv fn without_named(s: str) -> str {
             }
             continue
         }
-        let end = if record { record_end(s, from, start) } else { block_end(s, from, start, named_end(s, start), false) }
+        let end = if logfmt > 0 { logfmt } else if record { record_end(s, from, start) }
+            else { block_end(s, from, start, named_end(s, start), false) }
         if cut(s, start, end).trim().is_empty() { continue }
         if record && is_own_value(s, label, from, i, end) { label = 0 }
         out.push(cut(s, at, start))
@@ -133,6 +135,22 @@ priv fn without_named(s: str) -> str {
     }
     out.push(cut(s, at, s.len()))
     out
+}
+
+/// The end of the logfmt line for value="..." name=SMTP_PASS, or zero for other fields.
+priv fn reverse_logfmt_end(s: str, end: u64) -> u64 {
+    if end >= s.len() || s.byte(end) != 61 { return 0 }
+    // Logfmt quotes a string at its start. An apostrophe inside bare text is ordinary.
+    let over = end + 1
+    if over < s.len() && s.byte(over) == 34 { over = quoted_end(s, over) }
+    else { while over < s.len() && s.byte(over) > 32 { over += 1 } }
+    let next = gap_end(s, over, false)
+    if std.text.ascii_lower_str(cut(s, next, next + 5)) != "name=" { return 0 }
+    let start = next + 5
+    if start < s.len() && is_quote(s.byte(start)) { start += 1 }
+    let stop = start
+    while stop < s.len() && in_name(s.byte(stop)) { stop += 1 }
+    if names_credential(cut(s, start, stop)) { s.find_from("\n", stop) ?? s.len() } else { 0 }
 }
 
 /// The place of the : or = behind a name that ends at `end`, if that is what stands there.
