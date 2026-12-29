@@ -465,7 +465,7 @@ function fold(v, t, job, label, parts, ctx, wide) {
 
 // The task's head: its phase, the terminal working on it, and the person's calls on it. An
 // unresolved task names the packages that didn't land.
-function taskHead(v, t, job, task) {
+function taskHead(v, t, job, task, partial) {
   const dropped = job.packages.filter((pkg) => pkg.outcome === "dropped");
   return v_flex().id("task-head").flex_none().px(10).pb(12).gap(10).when(v.glowing === `job:${job.id}`, (el) => el.rounded(6).bg(tint(t.accent, "40")))
     .child(h_flex().gap(12).items_center().flex_wrap()
@@ -474,11 +474,20 @@ function taskHead(v, t, job, task) {
       .when(Boolean(job.ownerStatus), (x) => x.child(micro(t, job.ownerStatus, signal().checks)))
       .child(div().flex_1())
       .child(P.phaseActions(v, t, job)))
-    .when(task.total > 0, (el) => el.child(strip(v, t, task.strip, `strip-${job.id}`, 11)))
+    .when(task.total > 0 && !partial, (el) => el.child(strip(v, t, task.strip, `strip-${job.id}`, 11)))
     .when(job.phase === "unresolved" && dropped.length > 0, (el) => el.child(v_flex().id("unresolved").gap(2)
       .children(dropped.map((pkg) => h_flex().gap(8).items_center()
         .child(div().min_w(0).truncate().text_size(12.5).text_color(t.foreground).child(pkg.title))
         .child(mono(11, pkg.ending === "abandoned" ? signal().fail : t.dim).child(M.ENDING_LABEL[pkg.ending].toLowerCase()))))));
+}
+
+// An opened archived task's packages on their way, or why they didn't come. The rest of the task
+// stays usable meanwhile.
+function detailRow(v, t, job, { partial, error }) {
+  if (!error) return partial ? empty(t, "Loading packages…") : null;
+  return h_flex().id(`detail-${job.id}`).flex_none().px(10).py(10).gap(10).items_center()
+    .child(div().flex_1().min_w(0).text_size(12.5).text_color(signal().fail).child(`Couldn't ${partial ? "load" : "refresh"} the packages. ${error}`))
+    .child(ghost(t, `retry-detail-${job.id}`, "Retry", (cx) => v.retry(cx), { strong: true }));
 }
 
 // The task's head, its asks and decisions, then the packages at work under their groups in planned
@@ -486,20 +495,22 @@ function taskHead(v, t, job, task) {
 function jobRows(v, t, job, ctx) {
   const task = S.taskOf(job, ctx.now);
   const wide = !v.compact;
-  const parts = S.packageParts(task);
+  const { partial } = ctx.detail;
+  const parts = partial ? { active: [], landed: [], queued: [] } : S.packageParts(task);
   const folded = (label, list) => (list.length ? [`fold:${label}:${job.id}`, ...(v.expanded.has(`${label}:${job.id}`) ? list.map((e) => e.pkg.id) : [])] : []);
   const order = [];
   const visit = (node) => { order.push(...node.items.map((e) => e.pkg.id)); node.children.forEach(visit); };
   S.groupTree(parts.active).forEach(visit);
   v.rowOrder = [...order, ...folded("Landed", parts.landed), ...folded("Up next", parts.queued)];
-  if (v.pkgSel && !v.rowOrder.includes(v.pkgSel)) v.pkgSel = null;
+  if (v.pkgSel && !partial && !v.rowOrder.includes(v.pkgSel)) v.pkgSel = null;
   return [
-    taskHead(v, t, job, task),
+    taskHead(v, t, job, task, partial),
     task.asks.length ? div().px(10).pb(4).child(micro(t, "Needs you", signal().you)) : null,
     ...task.asks.map((ask) => div().pl(10).rounded(6).when(v.glowing === `ask:${ask.question.id}`, (el) => el.bg(tint(t.accent, "40"))).child(P.askBlock(v, t, ask.question))),
     task.decisions.length ? div().px(10).pt(4).pb(4).child(micro(t, "Decisions to review", t.dim)) : null,
     ...task.decisions.map((d) => div().pl(10).child(P.decisionBlock(v, t, d))),
-    !task.total ? empty(t, "Not sliced into packages yet") : null,
+    detailRow(v, t, job, ctx.detail),
+    !task.total && !partial ? empty(t, "Not sliced into packages yet") : null,
     ...grouped(v, t, job, parts.active, ctx, wide),
     ...fold(v, t, job, "Landed", parts.landed, ctx, wide),
     ...fold(v, t, job, "Up next", parts.queued, ctx, wide),

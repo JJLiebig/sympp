@@ -8,7 +8,7 @@ export async function request(url, options = {}) {
   } catch (caught) {
     // Herdr rejects oversized responses before exposing a status. Its error includes the URL.
     if ((options.method ?? "GET") === "GET" && /^response body from .+ exceeded the \d+ byte limit$/.test(caught?.message)) {
-      throw failure("The board is too large for Herdr. Open the sympp dashboard in your browser.");
+      throw failure("This response is too large for Herdr. Open the sympp dashboard in your browser.");
     }
     throw Object.assign(failure("Couldn't reach sympp. Check the connection and retry."), { unreachable: true });
   }
