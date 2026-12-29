@@ -88,7 +88,7 @@ test('moving a renamed repository keeps its attached PR and records the merge un
 test('moving imported work waits for source PRs and dispatches inherited scope from the destination', async ({ delivery: { factory, provider, root } }) => {
   const orchestrator = await factory.client();
   const checkout = await repository(root, 'imported');
-  const attachedCheckout = await repository(root, 'attached');
+  const attachedCheckout = await repository(root, 'task-scheduler');
   await git(root, checkout.checkout, 'push', 'origin', 'beta:integration');
   await githubOrigin(root, checkout, source);
   await githubOrigin(root, attachedCheckout, source);
