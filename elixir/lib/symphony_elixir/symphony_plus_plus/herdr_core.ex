@@ -17,7 +17,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.HerdrCore do
   """
 
   alias SymphonyElixir.SymphonyPlusPlus.Dashboard.Inputs
-  alias SymphonyElixir.SymphonyPlusPlus.{DashboardCache, DashboardPubSub, Observer}
+  alias SymphonyElixir.SymphonyPlusPlus.{DashboardCache, DashboardPubSub, Observer, OfflineSandbox}
   alias SymphonyElixir.SymphonyPlusPlus.Ownership.Terminal
 
   @cache_key {__MODULE__, :snapshot}
@@ -409,7 +409,8 @@ defmodule SymphonyElixir.SymphonyPlusPlus.HerdrCore do
   defp last_good(_cached, _command), do: nil
 
   defp load_command(command, timeout \\ @command_timeout_ms) do
-    with path when is_binary(path) <- System.find_executable(command),
+    with :ok <- OfflineSandbox.require_online(),
+         path when is_binary(path) <- System.find_executable(command),
          {:ok, %{"core" => %{"id" => core_id} = core}} when is_binary(core_id) <- run(path, ["server", "status", "--json"]),
          {:ok, %{"terminals" => records}} when is_list(records) <- list_terminals(path, timeout) do
       terminals = Map.new(records, fn record -> {record["address"], Map.delete(record, "argv")} end)
