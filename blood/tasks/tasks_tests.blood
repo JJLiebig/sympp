@@ -14,7 +14,7 @@ priv fn set_mode(path: str, mode: u32) needs { std.sys.Fs, std.os.Libc } fails {
 }
 
 test "a service token is private, kept across starts and never empty" {
-    provide { std.sys.Host, std.os.Libc, TokenMode } {
+    provide { std.sys.Host, std.os.Libc, sympp.FileMode } {
         let tmp = std.r#test.TempDir.with_prefix("sympp-token")?
         defer tmp.close_quiet()
         let home = tmp.path()

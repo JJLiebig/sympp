@@ -45,14 +45,14 @@ priv fn terminal_loop(ctx: Context) needs { Runtime, sympp.transport.Hub } {
     }
 }
 
-priv fn cleanup_loop(ctx: Context) needs { Runtime, sympp.transport.Hub } {
+priv fn cleanup_loop(ctx: Context) needs { Runtime, std.os.Libc, FileMode, sympp.transport.Hub } {
     loop {
         sympp.worktree.reconcile(ctx) catch { e => background_error("worktree cleanup", e) }
         if sympp.transport.Hub.wait(1000) { return }
     }
 }
 
-pub fn job(ctx: Context, name: str) needs { Runtime, sympp.transport.Hub } {
+pub fn job(ctx: Context, name: str) needs { Runtime, std.os.Libc, FileMode, sympp.transport.Hub } {
     match name {
         "watcher" => sympp.transport.watch_input(ctx) catch {
             e => { background_error("watcher", e); sympp.transport.Hub.stop() },

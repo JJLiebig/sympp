@@ -8,6 +8,16 @@ pub bundle Runtime = {
     std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, sympp.db.Sqlite, sympp.domain.Pcre
 }
 
+pub shareable extern service FileMode {
+    fn chmod(path: std.ffi.CStr, mode: u32) -> i32 fails { std.os.Errno } = "chmod"
+}
+
+pub fn set_mode(path: str, mode: u32) needs { FileMode } fails { std.Malformed, std.os.Errno } {
+    provide { std.mem.Arena } {
+        let _ = FileMode.chmod(std.ffi.CStr.from_str(path)?, mode)?
+    }
+}
+
 pub struct Context {
     pub db: sympp.db.Db
     pub database: str = ""

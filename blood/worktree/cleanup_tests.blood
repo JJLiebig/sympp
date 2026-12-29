@@ -1,7 +1,7 @@
 namespace sympp.worktree
 
 test "worker checkout avoids tracking writes and cleanup waits for inactive, online ownership" {
-    provide { std.sys.Host, std.tasks.Tasks.Deterministic, sympp.db.Sqlite, sympp.domain.Pcre } {
+    provide { std.sys.Host, std.os.Libc, sympp.FileMode, std.tasks.Tasks.Deterministic, sympp.db.Sqlite, sympp.domain.Pcre } {
         let tmp = std.r#test.TempDir.with_prefix("sympp-git")?
         defer tmp.close_quiet()
         let env = std.sys.EnvMap.from([("HOME", tmp.path()), ("CODEX_HOME", tmp.path())])?
@@ -85,7 +85,7 @@ priv fn queue_checkout(ctx: sympp.Context, repo: str, id: str, machine: std.json
 }
 
 test "cleanup defers attached, launched checkouts while their Herdr workers are live" {
-    provide { std.sys.Host, std.tasks.Tasks.Deterministic, sympp.db.Sqlite, sympp.domain.Pcre } {
+    provide { std.sys.Host, std.os.Libc, sympp.FileMode, std.tasks.Tasks.Deterministic, sympp.db.Sqlite, sympp.domain.Pcre } {
         let tmp = std.test.TempDir.with_prefix("sympp-cleanup")?
         defer tmp.close_quiet()
         let hc = tmp.join("hc")?
@@ -139,7 +139,7 @@ esac
 }
 
 test "cleanup counts five minutes from the first failed stop and still protects active agent runs" {
-    provide { std.sys.Host, std.tasks.PoolTasks, sympp.db.Sqlite, sympp.domain.Pcre } {
+    provide { std.sys.Host, std.os.Libc, sympp.FileMode, std.tasks.PoolTasks, sympp.db.Sqlite, sympp.domain.Pcre } {
         let tmp = std.test.TempDir.with_prefix("sympp-stop")?
         defer tmp.close_quiet()
         let hc = tmp.join("hc")?
@@ -206,8 +206,63 @@ esac
     }
 }
 
+test "cleanup removes nested read-only residue without changing linked files or following links" {
+    provide { std.sys.Host, std.os.Libc, sympp.FileMode } {
+        let tmp = std.r#test.TempDir.with_prefix("sympp-residue")?
+        defer tmp.close_quiet()
+        let path = canonical(tmp.join("checkout")?)
+        let build = "${path}/build"
+        let cache = "${build}/cache"
+        let outside = tmp.join("outside")?
+        let keep = tmp.join("keep")?
+        std.sys.Fs.create_dir_mode(outside, 0o555)?
+        let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(keep), .CreateNew, 0o444)?
+        defer std.sys.Fs.close_quiet(move file)
+        std.sys.Fs.write_all(file, "kept")?
+        let original = std.sys.Fs.stat(keep)?.mode
+        let target = std.sys.Fs.stat(outside)?.mode
+        std.sys.Fs.make_dir_all(cache)?
+        std.sys.Fs.link_os(std.path.OsPath.from_str(keep), std.path.OsPath.from_str("${cache}/object"))?
+        std.sys.Fs.symlink(outside, "${build}/link")?
+        let inner = std.os.open(cache, std.os.o_directory(), 0)?
+        defer std.os.close_quiet(move inner)
+        let outer = std.os.open(build, std.os.o_directory(), 0)?
+        defer std.os.close_quiet(move outer)
+        defer {
+            let _ = try std.os.fchmod(outer.borrow().raw_fd(), 0o700)
+            let _ = try std.os.fchmod(inner.borrow().raw_fd(), 0o700)
+        }
+        std.os.fchmod(inner.borrow().raw_fd(), 0o555)?
+        std.os.fchmod(outer.borrow().raw_fd(), 0)?
+        remove_residue(path)?
+        assert !exists(path)
+        assert std.sys.Fs.read_text(keep)? == "kept"
+        assert std.sys.Fs.stat(keep)?.mode == original
+        assert std.sys.Fs.stat(outside)?.mode == target
+    }
+}
+
+test "residue repair rejects an owner mismatch and a redirected directory" {
+    provide { std.sys.Host, std.os.Libc, sympp.FileMode } {
+        let tmp = std.r#test.TempDir.with_prefix("sympp-owner")?
+        defer tmp.close_quiet()
+        let root = canonical(tmp.path())
+        let cache = "${root}/cache"
+        std.sys.Fs.create_dir_mode(cache, 0o555)?
+        std.sys.Fs.symlink(root, "${root}/alias")?
+        let before = std.sys.Fs.stat(cache)?.mode
+        let owner = std.os.current_euid() ?? fail sympp.err("missing_uid")
+        let other = if owner == 0 { 1u32 } else { 0u32 }
+        assert !restore_access(cache, other)
+        assert !restore_access("${root}/alias/cache", owner)
+        assert std.sys.Fs.stat(cache)?.mode == before
+        assert restore_access(cache, owner)
+        assert std.sys.Fs.stat(cache)?.mode == (before | 0o700)
+    }
+}
+
 test "a replaced cleanup path cannot authorize removal outside the worktree root" {
-    provide { std.sys.Host, std.tasks.Tasks.Deterministic, sympp.db.Sqlite, sympp.domain.Pcre } {
+    provide { std.sys.Host, std.os.Libc, sympp.FileMode, std.tasks.Tasks.Deterministic, sympp.db.Sqlite, sympp.domain.Pcre } {
         let tmp = std.r#test.TempDir.with_prefix("sympp-recovery")?
         defer tmp.close_quiet()
         let env = std.sys.EnvMap.from([("CODEX_HOME", tmp.path())])?

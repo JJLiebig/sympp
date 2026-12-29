@@ -38,19 +38,8 @@ priv fn write_private(path: str, text: str) needs { std.sys.Fs } fails { std.sys
     std.sys.Fs.sync(fd, .Stable)?
 }
 
-// By path, because a token its owner cannot read cannot be opened to repair it.
-pub shareable extern service TokenMode {
-    fn chmod(path: std.ffi.CStr, mode: u32) -> i32 fails { std.os.Errno } = "chmod"
-}
-
-priv fn restrict(path: str) needs { TokenMode } fails { std.Malformed, std.os.Errno } {
-    provide { std.mem.Arena } {
-        let _ = TokenMode.chmod(std.ffi.CStr.from_str(path)?, 384)?
-    }
-}
-
 /// .None unless the process runs as a service.
-pub fn service() -> Option<Service> needs { std.sys.Fs, std.sys.Env, std.sys.Random, TokenMode } fails { Raise } {
+pub fn service() -> Option<Service> needs { std.sys.Fs, std.sys.Env, std.sys.Random, sympp.FileMode } fails { Raise } {
     if !truthy(std.sys.Env.var("SYMPP_SERVICE_MODE") ?? "") { return .None }
     if !truthy(std.sys.Env.var("SYMPP_RUNTIME_ARTIFACT") ?? "") {
         fail refuse("SYMPP_SERVICE_MODE requires the packaged runtime")
@@ -64,7 +53,8 @@ pub fn service() -> Option<Service> needs { std.sys.Fs, std.sys.Env, std.sys.Ran
     let token = try {
         std.sys.Fs.make_dir_all(home)?
         if kind_at(path).is_none() { create_token(path)? }
-        restrict(path)?
+        // By path, because a token its owner cannot read cannot be opened to repair it.
+        sympp.set_mode(path, 0o600)?
         std.sys.Fs.read_text(path)?
     } catch {
         _ => fail refuse("Cannot create or read the service token file $path"),
