@@ -136,36 +136,11 @@ pub fn expand_path(path: str) -> str needs { std.sys.Env, std.sys.Fs } {
 /// Resolves every symbolic link of `path`; what does not exist yet stays as written.
 pub fn canonical_path(path: str) -> str needs { std.sys.Env, std.sys.Fs } fails { Fault } {
     let expanded = expand_path(path)
-    let rest = expanded.split("/").filter({ p => !p.is_empty() })
-    rest.reverse()
-    let done = ""
-    let hops: u64 = 0
-    while !rest.is_empty() {
-        let part = rest.pop() ?? ""
-        if part.len() > 255 { fail fault("{:path_canonicalize_failed, ${inspect_str(expanded)}, :enametoolong}") }
-        let candidate = "$done/$part"
-        let stat = try { std.sys.Fs.stat(candidate)? } catch {
-            std.sys.IoError { kind, .. } => {
-                if kind is .NotFound {
-                    rest.reverse()
-                    for p in rest { candidate.push("/$p") }
-                    return candidate
-                }
-                fail fault("{:path_canonicalize_failed, ${inspect_str(expanded)}, :${posix(kind)}}")
-            }
-        }
-        if stat.kind is .Symlink {
-            hops += 1
-            let target = if hops > 40 { "" } else { std.sys.Fs.read_link(candidate) ?? "" }
-            if target.is_empty() { fail fault("{:path_canonicalize_failed, ${inspect_str(expanded)}, :eloop}") }
-            let resolved = expand_path(if target.starts_with("/") { target } else { "$done/$target" })
-            let more = resolved.split("/").filter({ p => !p.is_empty() })
-            more.reverse()
-            for p in more { rest.push(p.clone()) }
-            done = ""
-        } else { done = candidate }
+    // A link target can itself cross a link before "..". Resolve those
+    // components in filesystem order, including missing and non-directory parents.
+    std.sys.Fs.resolve(expanded) catch {
+        std.sys.IoError { kind, .. } => fail fault("{:path_canonicalize_failed, ${inspect_str(expanded)}, :${posix(kind)}}")
     }
-    if done.is_empty() { "/" } else { done }
 }
 
 /// Refuses a workspace that is the root itself or, once links are resolved, lies outside it.
@@ -292,22 +267,22 @@ pub fn run_hook(command: str, workspace: str, issue: IssueRef, hook: str, host: 
         if host.is_empty() {
             let shell = match find_program("sh") { .Some(p) => p, .None => fail Halt.Failed(":shell_not_found") }
             exec([shell, "-lc", command.clone()], workspace, limit, run)?
-        } else { exec_remote(host, "${remote_assign("root", s.root)}\n${remote_assign("workspace", workspace)}\n$REMOTE_ENTER\n$command", limit, run)? }
+        } else { exec_remote(host, "${remote_enter(s.root, workspace)}\n$command", limit, run)? }
     } catch {
         h => {
             if h is .Timeout && host.is_empty() { warn("Workspace hook timed out hook=$hook ${issue_log(issue)} workspace=$workspace worker_host=local timeout_ms=$limit") }
             fail halted(h, if host.is_empty() { hook } else { "remote_command" }, limit)
         }
     }
-    check_hook(ran, workspace, issue, hook)?
+    check_hook(ran, workspace, issue, hook, s.api_key)?
 }
 
-priv fn check_hook(ran: Ran, workspace: str, issue: IssueRef, hook: str) needs { Daemon } fails { Fault } {
+priv fn check_hook(ran: Ran, workspace: str, issue: IssueRef, hook: str, api_key: Option<str>) needs { Daemon, std.sys.Env } fails { Fault } {
     if ran.status == 0 { return () }
-    let output = scrub(ran.output)
+    let output = scrub_hook(ran.output, api_key)
     let shown = if output.len() <= 2048 { output.clone() } else { "${cut(output, 0, output.floor_char_boundary(2048))}... (truncated)" }
     warn("Workspace hook failed hook=$hook ${issue_log(issue)} workspace=$workspace status=${ran.status} output=${inspect_str(shown)}")
-    fail fault("{:workspace_hook_failed, ${inspect_str(hook)}, ${ran.status}, ${inspect_str(output)}}")
+    fail fault("{:workspace_hook_failed, ${inspect_str(hook)}, ${ran.status}, ${inspect_str(shown)}}")
 }
 
 pub fn remote_assign(name: str, path: str) -> str {
@@ -315,7 +290,24 @@ pub fn remote_assign(name: str, path: str) -> str {
 }
 
 /// Shell that enters `$workspace`, and exits unless that really lies under `$root`.
-pub const REMOTE_ENTER: str = "root=$$(cd \"$$root\" && pwd -P) || exit 1\ncd \"$$workspace\" || exit 1\ncase \"$$(pwd -P)\" in\n  \"$$root\"/*) ;;\n  *) echo 'workspace is outside its root' >&2; exit 1 ;;\nesac"
+pub const REMOTE_ENTER: str = "root=$$(cd \"$$root\" && pwd -P) || exit 1\ncd \"$$workspace\" || exit 1\ncase \"$$(pwd -P)\" in\n  \"$${root%/}\"/?*) ;;\n  *) echo 'workspace is outside its root' >&2; exit 1 ;;\nesac"
+
+priv fn remote_enter(root: str, workspace: str) -> str {
+    "${remote_assign("root", root)}\n${remote_assign("workspace", workspace)}\n$REMOTE_ENTER"
+}
+
+/// The launch already checked the first turn. Later turns reuse the session's
+/// exact cwd, which the agent may have replaced while working.
+priv fn check_continuation(workspace: str, host: str, run: u64) needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs, Daemon } fails { Fault } {
+    let s = settings()?
+    if host.is_empty() { return check_workspace(workspace, s.root)? }
+    let ran = exec_remote(host, remote_enter(s.root, workspace), s.hook_timeout_ms, run) catch {
+        h => fail halted(h, "remote_command", s.hook_timeout_ms)
+    }
+    if ran.status != 0 {
+        fail fault("{:workspace_check_failed, ${inspect_str(host)}, ${ran.status}, ${inspect_str(scrub(ran.output))}}")
+    }
+}
 
 priv fn prepare_remote(workspace: str, issue: IssueRef, host: str, run: u64, s: Settings) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs, Daemon } fails { Fault } {
     if workspace.trim().is_empty() { fail fault("{:workspace_path_unreadable, ${inspect_str(workspace)}, :empty}") }
@@ -328,7 +320,7 @@ priv fn prepare_remote(workspace: str, issue: IssueRef, host: str, run: u64, s: 
         "printf '%s\\t%s\\t%s\\n' '__SYMPHONY_WORKSPACE__' \"$$created\" \"$$(pwd -P)\"",
     ], "\n")
     let ran = exec_remote(host, script, s.hook_timeout_ms, run) catch { h => fail halted(h, "remote_command", s.hook_timeout_ms) }
-    if ran.status != 0 { fail fault("{:workspace_prepare_failed, ${inspect_str(host)}, ${ran.status}, ${inspect_str(scrub(ran.output))}}") }
+    if ran.status != 0 { fail fault("{:workspace_prepare_failed, ${inspect_str(host)}, ${ran.status}, ${inspect_str(scrub_hook(ran.output, s.api_key))}}") }
     for line in ran.output.split("\n") {
         let parts = line.splitn("\t", 3)
         if parts.len() != 3 || parts[0] != "__SYMPHONY_WORKSPACE__" || parts[2].is_empty() { continue }
@@ -337,7 +329,7 @@ priv fn prepare_remote(workspace: str, issue: IssueRef, host: str, run: u64, s: 
         if parts[1] == "1" { if s.after_create is .Some(command) { run_hook(command, path, issue, "after_create", host, run)? } }
         return path
     }
-    fail fault("{:workspace_prepare_failed, :invalid_output, ${inspect_str(scrub(ran.output))}}")
+    fail fault("{:workspace_prepare_failed, :invalid_output, ${inspect_str(scrub_hook(ran.output, s.api_key))}}")
 }
 
 /// Runs the before_remove hook if there is one; its failure never keeps a workspace.
@@ -351,7 +343,7 @@ pub fn run_before_remove(workspace: str, host: str) needs { std.sys.Process, std
     }
     let script = "${remote_assign("root", s.root)}\n${remote_assign("workspace", workspace)}\nif [ -d \"$$workspace\" ]; then\n$REMOTE_ENTER\n  $command\nfi"
     let ran = exec_remote(host, script, s.hook_timeout_ms, 0) catch { Halt.Timeout | Halt.Stopped | Halt.Failed { .. } => return () }
-    check_hook(ran, workspace, who, "before_remove") ?? ()
+    check_hook(ran, workspace, who, "before_remove", s.api_key) ?? ()
 }
 
 /// The shipped hook names a Mix task that this program carries itself; any other hook, and any hook on an SSH host, runs as written.

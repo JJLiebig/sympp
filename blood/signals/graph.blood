@@ -219,13 +219,11 @@ priv fn full_graph(all: Endings, edges: Vec<std.json.Value>) -> std.json.Value {
 
 /// The graph as seen by a caller limited to these packages. Eligibility keeps
 /// the reasons that hidden prerequisites cause.
-pub fn scoped(graph: std.json.Value, visible: Vec<str>) -> std.json.Value {
-    let shown: Set<str> = Set.new()
-    for id in visible { let _ = shown.insert(id.clone()) }
+pub fn scoped(move graph: std.json.Value, shown: Set<str>) -> std.json.Value {
     let all = texts(graph, "work_package_ids")
     let ids: Vec<str> = []
     for id in all { if shown.contains(id) { ids.push(id.clone()) } }
-    if ids.len() == all.len() { return graph.clone() }
+    if ids.len() == all.len() { return graph }
     let edges: Vec<std.json.Value> = []
     for edge in sympp.items(sympp.get(graph, "effective_edges")) {
         if shown.contains(sympp.text(edge, "prerequisite_work_package_id")) && shown.contains(sympp.text(edge, "dependent_work_package_id")) {

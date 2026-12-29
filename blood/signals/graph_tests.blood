@@ -51,7 +51,9 @@ test "a dependent merged before its prerequisite is out of order" {
 
 test "scoping keeps the hold a hidden prerequisite causes" {
     let packages: Vec<std.json.Value> = [package("a", "dispatched"), package("b", "ready")]
-    let graph = scoped(evaluate([depends("d1", "b", "a")], packages, [], .Null), ["b"])
+    let shown: Set<str> = Set.new()
+    let _ = shown.insert("b")
+    let graph = scoped(evaluate([depends("d1", "b", "a")], packages, [], .Null), shown)
     assert sympp.items(sympp.get(graph, "effective_edges")).is_empty()
     assert !flag(row_for(graph, "merge_eligibility", "b"), "eligible")
 }

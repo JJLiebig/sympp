@@ -9,6 +9,8 @@ No Elixir runtime is required. On Ubuntu, install these tools.
 - `clang` >= 16, `make`, `libsqlite3-dev`, `libpcre2-dev`, `git`, `/usr/bin/curl` >= 7.83, and Python 3
 - Node from `elixir/mise.toml` (`npm`)
 
+Installing Ubuntu's optional `lld` package alongside `clang` enables ThinLTO for `make -C blood release`. This takes longer to build and speeds up cold board reads. Development builds stay unchanged.
+
 Install Blood `v0.0.26` into a dedicated directory, keeping the compiler and `std-store` together.
 
 ```bash
@@ -67,6 +69,8 @@ env -i HOME="$tmp/home" PATH="" SYMPP_DATABASE="$tmp/test.sqlite3" \
 ```
 
 Keep `start` and `upstream` away from live provider access. Both can launch background work.
+
+`upstream --port` also serves the board, its API and MCP. It needs no ledger to start. The first board request or MCP tool call that needs one opens or creates `.agents/splusplus/symphony_plus_plus.sqlite3` in the home directory, or else in `TMPDIR`, so set `HOME` and `TMPDIR` to disposable directories here too.
 
 ## Shared tests
 

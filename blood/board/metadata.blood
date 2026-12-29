@@ -2,15 +2,17 @@ namespace sympp.board
 
 /// Decodes the stored payload of each progress event row.
 pub fn events(rows: Vec<std.json.Value>) -> Vec<std.json.Value> {
-    [event(row) for row in rows]
+    [event(row.clone()) for row in rows]
 }
 
-priv fn event(row: std.json.Value) -> std.json.Value {
-    let out = row.clone()
-    if row.get_view("payload") is .Some(payload) {
-        if payload is .Str(text) { sympp.put(mut out, "payload", sympp.parse(text)) }
+priv fn event(move row: std.json.Value) -> std.json.Value {
+    if row.get_view("payload") is .Some(value) {
+        if value is .Str(text) {
+            let decoded = sympp.parse(text)
+            sympp.put(mut row, "payload", decoded)
+        }
     }
-    out
+    row
 }
 
 /// Where an event falls in time, then in the ledger.

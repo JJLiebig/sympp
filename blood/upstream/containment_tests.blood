@@ -1,0 +1,24 @@
+namespace sympp.upstream
+
+test "workspace containment follows links before parent components and rejects broken traversals" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sympp.db.Sqlite, sympp.domain.Pcre } {
+        let tmp = std.r#test.TempDir.with_prefix("sympp-path")?
+        defer tmp.close_quiet()
+        let root = "${tmp.path()}/root"
+        let outside = "${tmp.path()}/outside"
+        std.sys.Fs.make_dir_all("$outside/sub")?
+        std.sys.Fs.make_dir_all("$outside/target")?
+        std.sys.Fs.make_dir_all("$root/target")?
+        std.sys.Fs.symlink("$outside/sub", "$root/link")?
+        std.sys.Fs.symlink("link/../target", "$root/issue")?
+        std.sys.Fs.symlink("loop", "$root/loop")?
+        std.sys.Fs.symlink("gone/../target", "$root/missing")?
+        std.sys.write_text("$root/file", "regular")?
+        std.sys.Fs.symlink("file/../target", "$root/notdir")?
+        assert(failure_of("$root/loop", root).contains(":eloop"))
+        assert(failure_of("$root/issue", root).starts_with("{:workspace_symlink_escape"))
+        assert(failure_of("$root/missing", root).contains(":enoent"))
+        assert(failure_of("$root/notdir", root).contains(":enotdir"))
+        assert(canonical_path("$root/new/sub")? == "$root/new/sub")
+    }
+}

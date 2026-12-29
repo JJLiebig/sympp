@@ -78,7 +78,7 @@ priv fn request(ctx: sympp.Context, request_id: str, pid: str, wait: bool) needs
 }
 
 pub fn refresh(ctx: sympp.Context, request_id: str, pid: str, wait: bool) needs { sympp.Runtime } fails { sympp.Error } {
-    if !ctx.offline { request(ctx, request_id, pid, wait) ?? () }
+    if !ctx.offline && !ctx.read_only { request(ctx, request_id, pid, wait) ?? () }
 }
 
 priv fn complete(db: sympp.db.Db, ledger: str, id: str) needs { sympp.db.Sqlite } fails { sympp.Error } {

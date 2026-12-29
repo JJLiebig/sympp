@@ -35,9 +35,18 @@ priv fn grouped(ctx: sympp.Context, sql: str, ids: Vec<str>, key: str) -> Map<st
 }
 
 priv fn package_events(ctx: sympp.Context, ids: Vec<str>) -> Map<str, Vec<std.json.Value>> needs { sympp.Runtime } fails { sympp.Error } {
-    let raw = grouped(ctx, "SELECT * FROM sympp_progress_events WHERE work_package_id IN (SELECT value FROM json_each(?)) ORDER BY work_package_id, sequence, inserted_at", ids, "work_package_id")?
     let out: Map<str, Vec<std.json.Value>> = Map.new()
-    raw.for_each { id, rows => out.insert(id.clone(), events(rows)) }
+    if ids.is_empty() { return out }
+    let rows = ctx.db.rows("""
+        SELECT id, work_package_id, summary, body, status, sequence, created_at,
+               idempotency_key, actor_id, actor_type, agent_run_id, payload
+        FROM sympp_progress_events WHERE work_package_id IN (SELECT value FROM json_each(?))
+        ORDER BY work_package_id, sequence, inserted_at
+        """, [id_param(ids)])?
+    for row in move rows {
+        let id = sympp.text(row, "work_package_id")
+        out.push_entry(id, event(row))
+    }
     out
 }
 

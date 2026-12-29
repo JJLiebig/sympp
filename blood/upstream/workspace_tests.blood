@@ -105,3 +105,127 @@ test "a remote path under the home directory is found there" {
         assert(ran.output == "/h/work\n")
     }
 }
+
+/// Every credential in here holds "opaque".
+priv const HOOK_OUTPUT: str = """
+fetching dependencies
+DATABASE_DSN=opaque one two=opaque three
+declare -x SETTINGS="first
+opaque second"
++ MODE=ci DEPLOY_KEY='it'\\''s
+opaque' ./deploy
+{"apiKey": "opaque", "n": 1}
+db_password: opaque
+"db_pass" => opaque words
+caller passphrase: opaque
+db_pass: |
+  opaque
+
+  opaque
+port: 5432
+ftp_pass: # set by CI
+# rotated
+  opaque
+host: ftp
++ migrate --db-pass opaque
++ migrate --db.passphrase opaque
+"credentials": ["opaque",
+  "opaque"],
+"region": "north"
+{"name": "DB_PASS", "value": "opaque", "error": "connection refused"}
+- name: SMTP_PASS # set by CI
+  fallback_pass: opaque
+  # rotated
+  value: opaque
+    opaque
+  status: failed
+- name: FTP_PASS
+  value: |
+    opaque
+  state: absent
+- credentials: &deploy
+    pass: opaque
+  zone: east
+- name: MODE
+  value: ci
+- name: IMAP_PASS # set by CI
+  # name: IMAP_USER
+  source:
+    name: vault
+    value: opaque
+  value: opaque
+- metric: latency
+  value: 42
+{"name":
+  "LDAP_PASS", "source": {"name": "vault", "value": "opaque"}, "value": "opaque", "code": "E17"}
+GET https://store.example.test/box?part=1&sig=opaque
+> Authorization: token opaque
+"credentials": {
+  "user": "opaque"
+}
+smtp_passwd:
+- opaque
+issued Bearer opaque-remote
+> Authorization: Basic opaque
+> Cookie: session=opaque
++ docker login --username ci --password opaque registry.example.test
++ MODE=ci login --password 'first
+opaque' registry.example.test
+fatal: unable to access 'https://user:opaque+A=@example.test/repo.git/'
+-----BEGIN RSA PRIVATE KEY-----
+opaque
+-----END RSA PRIVATE KEY-----
+cloned with github_pat_opaque1234
+error: lockfile is out of date (é)
+"""
+
+test "failed hook output shows no credentials in the log or the error, also where it is cut" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sympp.db.Sqlite, sympp.domain.Pcre } {
+        let dir = scratch("hook-output")?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        std.sys.Fs.make_dir_all("$dir/root/MT-1")?
+        let last = "${std.text.repeat("z", 1100)}secret: ${std.text.repeat("opaque", 200)}\n${std.text.repeat(".", 3000)}"
+        std.sys.write_text("$dir/output", "$HOOK_OUTPUT\nheld opaque-inherited opaque-tracker b3BhcXVl/AQ== https://hooks.example.test/opaque?token=other db:0paq1\n$last\n")?
+        // Stands in for ssh as well.
+        std.sys.write_text("$dir/ssh", "#!/bin/sh\ncat '$dir/output'\nexit 17\n")?
+        let _ = std.sys.Process.run(std.sys.argv_command(["chmod", "+x", "$dir/ssh"]))?
+        let flow = Workflow { config: jobj([("workspace", jobj([("root", js("$dir/root"))])), ("tracker", jobj([("api_key", js("opaque-tracker"))]))]), prompt: "" }
+        let env = std.sys.EnvMap.from([("PATH", "$dir:/usr/bin:/bin"), ("HOOK_TEST_TOKEN", "opaque-inherited"), ("HOOK_TEST_DB_PASS", "0paq1"), ("TOKEN_TYPE", "Bearer"), ("TOKEN_NAME", "Authorization"), ("TOKEN_HEADER", "Authorization: token"), ("SECRET_STORE", "https://store.example.test/box"), ("PADDED_PASSWORD", "b3BhcXVl/AQ=="), ("WEBHOOK_SECRET", "https://hooks.example.test/opaque?token=other")])?
+        provide { std.sys.Env.Fixed(env), Daemon.Live("$dir/none.md", "$dir/log", flow, std.sys.EnvMap.empty()) } {
+            let who = IssueRef { id: .None, identifier: "MT-1" }
+            let said: Vec<str> = []
+            for host in ["", "build.test"] {
+                said.push(try { run_hook("cat '$dir/output'; exit 17", "$dir/root/MT-1", who, "before_run", host, NEVER)?; "" } catch { Fault { text } => text.clone() })
+            }
+            said.push(std.sys.Fs.read_text("$dir/log.1")?)
+            for text in said {
+                assert(!text.contains("opaque") && !text.contains("0paq1") && !text.contains("b3BhcXVl"))
+                for kept in ["before_run", "17", "fetching dependencies", "DATABASE_DSN=[REDACTED]", "port: 5432", "host: ftp", "north", "connection refused", "status: failed", "state: absent", "zone: east", "value: ci", "value: 42", "E17", "@example.test/repo.git/", "error: lockfile is out of date (é)", "(truncated)"] { assert(text.contains(kept)) }
+            }
+            let prepared = try { prepare_workspace(who, "build.test", NEVER)? } catch { Fault { text } => text }
+            assert(prepared.contains("workspace_prepare_failed") && !prepared.contains("opaque"))
+        }
+    }
+}
+
+test "hook output without credentials stays as it is" {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("USE_TOKEN", "true"), ("HOME", "/home/me")])?) } {
+        let plain = "npm error code E404\nx=1 name=value\nuntrue: /home/me/tokens/a.txt\nsrc/token.ts:12:5 - error TS2304: Cannot find name\ncat: config/secrets.yml: No such file or directory\nSyntaxError: Unexpected token: punc (})\nsee https://registry.test/@scope/pkg and git@example.test:me/app\n-----BEGIN CERTIFICATE-----\nabc\n-----END CERTIFICATE-----\nAuthorization failed for user"
+        assert(scrub_hook(plain, .None) == plain)
+        assert(scrub_hook("KEY=\"-----BEGIN PRIVATE KEY-----\nopaque\n-----END PRIVATE KEY-----\"\nnext \"line\"", .None) == "KEY=[REDACTED]\nnext \"line\"")
+        assert(scrub_hook("ftp.passwd: 123456", .None) == "ftp.passwd: [REDACTED]")
+        assert(!scrub_hook("-----BEGIN PRIVATE KEY-----\nopaque", .None).contains("opaque"))
+    }
+}
+
+test "folded and diffed records keep the name of their credential" {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.empty()) } {
+        // Each stands alone, because a name that is still held would hide the next case.
+        for record in [
+            "  {\"name\": \"DB_PASS\",\n\"value\": \"opaque\"}",
+            "   - name: DB_PASS\n-    value: opaque\n+    value: opaque",
+            " \t\"name\": \"DB_PASS\",\n-\t\"value\": \"opaque\",\n+\t\"value\": \"opaque\",",
+        ] { assert(!scrub_hook(record, .None).contains("opaque")) }
+        assert(scrub_hook("- name: DB_PASS\n  value: opaque\n- name: MODE\n  value: ci", .None) == "- name: DB_PASS\n  value: [REDACTED]\n- name: MODE\n  value: ci")
+    }
+}

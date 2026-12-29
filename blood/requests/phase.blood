@@ -27,12 +27,17 @@ priv fn graph(ctx: sympp.Context, id: str) -> Graph needs { sympp.Runtime } fail
         WHERE p.work_request_id=?
         """,[.Str(id.clone())])?
     let successors = Map.new<str,Vec<str>>()
+    let needs_links = false
     for row in rows {
+        let outcome = sympp.text(row, "outcome")
+        if outcome == "skipped" || outcome == "superseded" { needs_links = true }
         let successor = sympp.text(row,"successor_work_package_id")
-        if sympp.text(row,"outcome") == "superseded" && !successor.is_empty() {
+        if outcome == "superseded" && !successor.is_empty() {
             successors.insert(sympp.text(row,"id"),[successor])
         }
     }
+    // Only skipped or superseded packages resolve through operational lineage.
+    if !needs_links { return Graph { rows, successors } }
     // Missing successors must block resolution. Existing packages in other requests cannot participate.
     let links = ctx.db.rows("""
         SELECT src.id AS source,json_extract(e.payload,'$.target_work_package_id') AS target
@@ -109,9 +114,12 @@ priv fn work_phase(g: Graph) -> str {
 }
 
 pub fn summary(ctx: sympp.Context, id: str) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
-    let row = request(ctx,id)?
+    summary_for(ctx, request(ctx,id)?)?
+}
+
+pub fn summary_for(ctx: sympp.Context, row: std.json.Value) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
     if !sympp.get(row,"operator_completed_at").is_null() { return summarize(row,Graph { rows: [], successors: Map.new() }) }
-    summarize(row,graph(ctx,id)?)
+    summarize(row,graph(ctx,sympp.text(row, "id"))?)
 }
 
 pub fn derive(row: std.json.Value, packages: Vec<std.json.Value>, deliveries: std.json.Value, successors: std.json.Value) -> std.json.Value {

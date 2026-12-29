@@ -36,6 +36,18 @@ priv fn touch(ctx: sympp.Context, key: str, create: bool) -> bool needs { sympp.
     ])? == 1
 }
 
+/// Whether `key` names a live session of the ledger at `database`.
+pub fn holds(database: str, key: str) -> bool needs { sympp.db.Sqlite, std.sys.Clock } {
+    if !valid_key(key) { return false }
+    let db = session_store() catch { sympp.Error { .. } => return false }
+    defer db.close()
+    // Connections share one cache, where a read lock would make another request's update fail at once.
+    db.script("PRAGMA read_uncommitted=ON") catch { sympp.Error { .. } => return false }
+    let now = std.sys.Clock.now() / 1000000
+    let row = db.one("SELECT 1 AS held FROM sessions WHERE key=? AND ledger=? AND expires>?", [sympp.s(key), sympp.s(database), sympp.n(now)]) ?? .Null
+    !row.is_null()
+}
+
 priv fn valid_key(key: str) -> bool {
     if key.is_empty() || key.len() > 256 { return false }
     if key == "__sympp_mcp_client_lock__" || key == "__sympp_mcp_current_state__" || key == "__sympp_mcp_unbound__" { return false }

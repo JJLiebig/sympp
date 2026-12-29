@@ -57,6 +57,11 @@ priv fn found_in(rows: Map<str, std.json.Value>, id: str) -> std.json.Value {
     if rows.get_view(id) is .Some(row) { row.to_owned() } else { .Null }
 }
 
+/// Copy the array from its view without also copying the surrounding JSON value.
+priv fn array_field(value: std.json.Value, key: str) -> Vec<std.json.Value> {
+    if value.get_view(key) is .Some(field) { sympp.items(field) } else { [] }
+}
+
 priv fn load_packages(ctx: sympp.Context, id: str) -> Vec<std.json.Value> needs { sympp.Runtime } fails { sympp.Error } {
     ctx.db.rows("SELECT * FROM sympp_work_packages WHERE work_request_id=? ORDER BY sequence,id", [sympp.s(id)])?
 }
@@ -110,21 +115,39 @@ priv fn successors_of(ctx: sympp.Context, packages: Vec<std.json.Value>, given: 
     sympp.board.successors(ctx, ended)?
 }
 
+priv fn visible_ids(opts: Options) -> Set<str> {
+    let out: Set<str> = Set.new()
+    if opts.visible is .Some(ids) { for id in ids { let _ = out.insert(id.clone()) } }
+    out
+}
+
 priv fn build_graphs(ctx: sympp.Context, requests: Vec<std.json.Value>, packages: Vec<std.json.Value>, deliveries: Map<str, std.json.Value>, opts: Options) -> Map<str, std.json.Value> needs { sympp.Runtime } fails { sympp.Error } {
     let missing: Vec<str> = []
     for id in row_ids_of(requests) { if opts.edges.get_view(id).is_none() { missing.push(id.clone()) } }
     let loaded = load_edges(ctx, missing)?
     let successors = successors_of(ctx, packages, opts.lineage)?
+    let visible = visible_ids(opts)
     let grouped: Map<str, Vec<std.json.Value>> = Map.new()
-    for package in packages { grouped.push_entry(sympp.text(package, "work_request_id"), package.clone()) }
+    // Match graph_inputs. Resolving edges never reads a contract or a review document.
+    for package in packages {
+        let id = sympp.text(package, "work_request_id")
+        grouped.push_entry(id.clone(), sympp.obj([
+            ("id", sympp.get(package, "id")),
+            ("work_request_id", .Str(id)),
+            ("status", .Str(status_of(package))),
+        ]))
+    }
     let out: Map<str, std.json.Value> = Map.new()
     for id in row_ids_of(requests) {
         let own = grouped.lookup(id) ?? []
         let ended: Vec<std.json.Value> = []
-        for package in own { if deliveries.get_view(sympp.text(package, "id")) is .Some(row) { ended.push(row.to_owned()) } }
-        let edges = if opts.edges.get_view(id).is_some() { sympp.items(sympp.get(opts.edges, id)) } else { loaded.lookup(id) ?? [] }
+        for package in own {
+            let pid = sympp.text(package, "id")
+            if deliveries.get_view(pid) is .Some(row) { ended.push(row.to_owned()) }
+        }
+        let edges = if opts.edges.get_view(id) is .Some(value) { sympp.items(value) } else { loaded.lookup(id) ?? [] }
         let full = evaluate(edges, own, ended, successors)
-        out.insert(id.clone(), if opts.visible is .Some(shown) { scoped(full, shown) } else { full })
+        out.insert(id.clone(), if opts.visible.is_some() { scoped(full, visible) } else { full })
     }
     out
 }
@@ -177,40 +200,46 @@ priv fn given_metadata(context: std.json.Value) -> std.json.Value {
     .Null
 }
 
-priv fn load_view(ctx: sympp.Context, packages: Vec<std.json.Value>, deliveries: Map<str, std.json.Value>, graphs: Map<str, std.json.Value>, opts: Options) -> View needs { sympp.Runtime } fails { sympp.Error } {
+priv fn load_view(ctx: sympp.Context, packages: Vec<std.json.Value>, known: Map<str, std.json.Value>, move deliveries: Map<str, std.json.Value>, graphs: Map<str, std.json.Value>, opts: Options) -> View needs { sympp.Runtime } fails { sympp.Error } {
     let view = View {
-        packages: Map.new(), deliveries: deliveries.clone(), events: Map.new(), activity: Map.new(), metadata: Map.new(),
+        packages: Map.new(), deliveries, events: Map.new(), activity: Map.new(), metadata: Map.new(),
         observations: Map.new(), workers: Map.new(), repos: .Null, hidden: Set.new(), eligibility: Map.new(), incoming: Map.new(), unmet: Map.new(),
         now_ns: std.time.wall_ns()
     }
     for request in graphs.keys() {
         let .Some(graph) = graphs.get_view(request) else { continue }
-        for row in move sympp.items(sympp.get(graph, "merge_eligibility")) {
+        for row in move array_field(graph, "merge_eligibility") {
             view.eligibility.insert(sympp.text(row, "work_package_id"), row)
         }
-        for edge in sympp.items(sympp.get(graph, "effective_edges")) { view.incoming.push_entry(sympp.text(edge, "dependent_work_package_id"), edge.clone()) }
-        for row in sympp.items(sympp.get(graph, "unmet_dependencies")) { view.unmet.insert(sympp.text(row, "work_package_id"), texts(row, "prerequisite_work_package_ids")) }
+        for edge in move array_field(graph, "effective_edges") { view.incoming.push_entry(sympp.text(edge, "dependent_work_package_id"), edge) }
+        for row in array_field(graph, "unmet_dependencies") { view.unmet.insert(sympp.text(row, "work_package_id"), texts(row, "prerequisite_work_package_ids")) }
     }
     let ids: Vec<str> = []
-    for id in context_ids(packages, deliveries, view.unmet, opts.row_ids) {
-        let shown = if opts.visible is .Some(visible) { visible.contains(id) } else { true }
+    let visible = visible_ids(opts)
+    for id in context_ids(packages, view.deliveries, view.unmet, opts.row_ids) {
+        let shown = opts.visible.is_none() || visible.contains(id)
         if shown { ids.push(id.clone()) } else { let _ = view.hidden.insert(id.clone()) }
     }
     if ids.is_empty() { return view }
-    let known = keyed(packages, "id")
     let unknown: Vec<str> = []
     let silent: Vec<str> = []
     let idle: Vec<str> = []
     for id in ids {
-        let context = sympp.get(opts.contexts, id)
-        let package = sympp.get(context, "work_package")
+        let package: std.json.Value = .Null
+        if opts.contexts.get_view(id) is .Some(context) {
+            package = sympp.get(context, "work_package")
+            if context.get_view("progress_events") is .Some(events) {
+                if events.is_array() { view.events.insert(id.clone(), sympp.items(events)) }
+            }
+            let activity = given_activity(context)
+            if !activity.is_null() { view.activity.insert(id.clone(), activity) }
+            let metadata = given_metadata(context)
+            if !metadata.is_null() { view.metadata.insert(id.clone(), metadata) }
+        }
         if !package.is_object() { package = found_in(known, id) }
         if package.is_object() { view.packages.insert(id.clone(), package) } else { unknown.push(id.clone()) }
-        if sympp.get(context, "progress_events").is_array() { view.events.insert(id.clone(), sympp.items(sympp.get(context, "progress_events"))) } else { silent.push(id.clone()) }
-        let activity = given_activity(context)
-        if activity.is_null() { idle.push(id.clone()) } else { view.activity.insert(id.clone(), activity) }
-        let metadata = given_metadata(context)
-        if !metadata.is_null() { view.metadata.insert(id.clone(), metadata) }
+        if !view.events.contains(id) { silent.push(id.clone()) }
+        if !view.activity.contains(id) { idle.push(id.clone()) }
     }
     if !unknown.is_empty() {
         for row in ctx.db.rows("SELECT * FROM sympp_work_packages WHERE id IN (SELECT value FROM json_each(?))", [ids_param(unknown)])? {
@@ -225,8 +254,8 @@ priv fn load_view(ctx: sympp.Context, packages: Vec<std.json.Value>, deliveries:
         for event in sympp.board.events(rows) { view.events.push_entry(sympp.text(event, "work_package_id"), event.clone()) }
     }
     load_activity(ctx, mut view, idle)?
-    for row in ctx.db.rows("SELECT * FROM sympp_work_package_observations WHERE work_package_id IN (SELECT value FROM json_each(?))", [ids_param(ids)])? {
-        view.observations.insert(sympp.text(row, "work_package_id"), row.clone())
+    for row in move ctx.db.rows("SELECT * FROM sympp_work_package_observations WHERE work_package_id IN (SELECT value FROM json_each(?))", [ids_param(ids)])? {
+        view.observations.insert(sympp.text(row, "work_package_id"), row)
     }
     if opts.live_signals { load_workers(ctx, mut view, ids)? }
     if opts.live_signals && !opts.operational {
@@ -270,7 +299,7 @@ priv fn load_workers(ctx: sympp.Context, mut view: View, ids: Vec<str>) needs { 
         SELECT * FROM sympp_worked_on WHERE subject_kind='work_package' AND role='worker'
         AND subject_id IN (SELECT value FROM json_each(?)) ORDER BY state='live',started_at,rowid DESC
         """, [ids_param(ids)])?
-    for row in rows { view.workers.insert(sympp.text(row, "subject_id"), row.clone()) }
+    for row in move rows { view.workers.insert(sympp.text(row, "subject_id"), row) }
 }
 
 /// The activity of a package without runs or blocker events.
@@ -395,10 +424,8 @@ priv fn blockers_of(view: View, package: std.json.Value, events: Vec<std.json.Va
 }
 
 /// What the ledger and the Observer say about a package. Null when hidden.
-priv fn summarize(view: View, id: str, delivery: std.json.Value, opts: Options) -> std.json.Value needs { sympp.Runtime } {
-    let package = found_in(view.packages, id)
-    if package.is_null() { return .Null }
-    let events = view.events.lookup(id) ?? []
+priv fn summarize(view: View, id: str, delivery: std.json.Value, events: Vec<std.json.Value>, opts: Options) -> std.json.Value needs { sympp.Runtime } {
+    let .Some(package) = view.packages.get_view(id) else { return .Null }
     let activity = activity_of(view, id)
     let metadata = metadata_of(view, id, events)
     let status = sympp.text(package, "status")
@@ -572,11 +599,18 @@ priv fn successor_of(view: View, delivery: std.json.Value, siblings: Map<str, st
 }
 
 priv fn project_row(view: View, package: std.json.Value, siblings: Map<str, std.json.Value>, opts: Options) -> std.json.Value needs { sympp.Runtime } {
+    if view.events.get_view(sympp.text(package, "id")) is .Some(events) {
+        row_with_events(view, package, siblings, opts, events)
+    } else {
+        row_with_events(view, package, siblings, opts, [])
+    }
+}
+
+priv fn row_with_events(view: View, package: std.json.Value, siblings: Map<str, std.json.Value>, opts: Options, events: Vec<std.json.Value>) -> std.json.Value needs { sympp.Runtime } {
     let id = sympp.text(package, "id")
     let delivery = found_in(view.deliveries, id)
-    let events = view.events.lookup(id) ?? []
     let hidden = view.hidden.contains(id)
-    let summary = summarize(view, id, delivery, opts)
+    let summary = summarize(view, id, delivery, events, opts)
     let blockers = blockers_of(view, package, events)
     if !summary.is_null() { sympp.put(mut summary, "blockers", sympp.arr(blockers.clone())) }
     let state = operational_state(package, delivery, summary, hidden)
@@ -624,15 +658,29 @@ priv fn counts_of(rows: Vec<std.json.Value>) -> std.json.Value {
     out
 }
 
+priv fn request_rows(view: View, packages: std.json.Value, id: str, known: Map<str, std.json.Value>, opts: Options) -> Vec<std.json.Value> needs { sympp.Runtime } {
+    let .Some(list) = packages.get_view(id) else { return [] }
+    let .List { items } = list else { return [] }
+    let rows: Vec<std.json.Value> = []
+    for i in 0..items.len() {
+        let package = items.get(i)
+        if opts.row_ids is .Some(ids) {
+            if !ids.contains(sympp.text(package, "id")) { continue }
+        }
+        rows.push(project_row(view, package, known, opts))
+    }
+    rows
+}
+
 /// The delivery boards of several WorkRequests, keyed by request id.
 /// `packages` holds each request's raw package rows under its id.
 pub fn project_many(ctx: sympp.Context, requests: Vec<std.json.Value>, packages: std.json.Value, opts: Options) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
     let all: Vec<std.json.Value> = []
     for request in requests {
         let id = sympp.text(request, "id")
-        for package in sympp.items(sympp.get(packages, id)) {
+        for package in move array_field(packages, id) {
             if sympp.text(package, "work_request_id") != id { fail sympp.err("not_found") }
-            all.push(package.clone())
+            all.push(package)
         }
     }
     let known = keyed(all, "id")
@@ -643,15 +691,11 @@ pub fn project_many(ctx: sympp.Context, requests: Vec<std.json.Value>, packages:
     }
     let deliveries = keyed(ended, "work_package_id")
     let graphs = build_graphs(ctx, requests, all, deliveries, opts)?
-    let view = load_view(ctx, all, deliveries, graphs, opts)?
+    let view = load_view(ctx, all, known, deliveries, graphs, opts)?
     let out = std.json.object()
     for request in requests {
         let id = sympp.text(request, "id")
-        let rows: Vec<std.json.Value> = []
-        for package in sympp.items(sympp.get(packages, id)) {
-            let wanted = if opts.row_ids is .Some(ids) { ids.contains(sympp.text(package, "id")) } else { true }
-            if wanted { rows.push(project_row(view, package, known, opts)) }
-        }
+        let rows = request_rows(view, packages, id, known, opts)
         let board = sympp.obj([
             ("work_request_id", sympp.s(id)),
             ("blockers", sympp.arr(sympp.requests.blockers(decoded(request, "report")))),
@@ -703,7 +747,7 @@ pub fn live(ctx: sympp.Context, request: std.json.Value) -> Vec<std.json.Value> 
     }
     let deliveries = keyed(load_deliveries(ctx, row_ids_of(packages))?, "work_package_id")
     let graphs = build_graphs(ctx, [request.clone()], packages, deliveries, opts)?
-    let view = load_view(ctx, packages, deliveries, graphs, opts)?
+    let view = load_view(ctx, packages, known, deliveries, graphs, opts)?
     let out: Vec<std.json.Value> = []
     for package in move packages {
         if sympp.text(package, "status") == "ended" { continue }

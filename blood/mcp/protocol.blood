@@ -29,6 +29,16 @@ priv fn tool_request(v: std.json.Value) -> bool {
     sympp.text(v, "jsonrpc") == "2.0" && sympp.text(v, "method") == "tools/call"
 }
 
+/// Whether `body` is a well-formed call of a known tool that reads the ledger. Only health for a caller
+/// outside Herdr does not.
+pub fn calls_ledger(body: str) -> bool {
+    let v = std.json.Value.parse(body) catch { std.json.Bad { .. } => return false }
+    let params = sympp.get(v, "params")
+    let name = sympp.text(params, "name")
+    tool_request(v) && valid_id(sympp.get(v, "id")) && !spec(name).is_null() && arguments_of(params, name) is .Some(_)
+        && (name != "sympp.health" || sympp.get(params, "_meta").get_view("herdr").is_some())
+}
+
 priv fn valid_id(id: std.json.Value) -> bool {
     id.is_null() || id.is_str() || id.is_number()
 }
@@ -128,13 +138,18 @@ priv fn dispatch(ctx: sympp.Context, id: std.json.Value, method: str, params: st
     }
 }
 
+/// None for arguments that no tool takes.
+priv fn arguments_of(params: std.json.Value, name: str) -> Option<std.json.Value> {
+    let args = params.get("arguments") ?? sympp.obj([])
+    if !args.is_object() || (name == "sympp.health" && args.len() != 0) { .None } else { .Some(args) }
+}
+
 priv fn tool(ctx: sympp.Context, id: std.json.Value, params: std.json.Value) -> std.json.Value needs { sympp.Runtime } {
     if !sympp.get(params, "name").is_str() { return bad_params(id, "missing_tool_name") }
     let name = sympp.text(params, "name")
-    let args = params.get("arguments") ?? sympp.obj([])
-    if !args.is_object() || (name == "sympp.health" && args.len() != 0) {
+    let .Some(args) = arguments_of(params, name) else {
         let data = sympp.obj([("state", .Null), ("next_action", sympp.s("fix_arguments"))])
-        return tool_error(ctx, id, name, args, sympp.detail("invalid_tool_arguments", move data))
+        return tool_error(ctx, id, name, sympp.get(params, "arguments"), sympp.detail("invalid_tool_arguments", move data))
     }
     if spec(name).is_null() { return tool_error(ctx, id, name, args, sympp.err("method_not_found")) }
     let local = ctx.clone()

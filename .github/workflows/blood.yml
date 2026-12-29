@@ -35,14 +35,15 @@ jobs:
         working-directory: ${{ runner.temp }}
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang libsqlite3-dev libpcre2-dev
+          sudo apt-get install -y clang lld libsqlite3-dev libpcre2-dev
           archive=blood-0.0.26-linux-x86_64.tar.gz
           curl --fail --location --retry 3 -o "$archive" "https://github.com/anomalyco/blood/releases/download/v0.0.26/$archive"
           echo "48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6  $archive" | sha256sum -c -
           mkdir compiler
           tar -xzf "$archive" -C compiler
           echo "$PWD/compiler" >> "$GITHUB_PATH"
-          echo "BLOOD_CC=$(command -v clang)" >> "$GITHUB_ENV"
+          test -x "$(dirname "$(readlink -f /usr/bin/clang)")/ld.lld"
+          echo "BLOOD_CC=/usr/bin/clang" >> "$GITHUB_ENV"
       - name: Check and test native sources
         run: |
           make -C blood check test
