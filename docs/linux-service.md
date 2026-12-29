@@ -95,6 +95,38 @@ Service installs record their checkout and ref for future updates. Older Skills
 service installs use the documented default checkout and main ref; reinstall a
 custom checkout once with `just install` before updating it from a client.
 
+## Trying Blood on Linux
+
+Elixir remains the default, including on the `blood` branch. For an isolated
+trial use a disposable Linux account with a private test IPv4 address and
+no provider credentials. Install the [Blood toolchain](../blood/README.md)
+and keep the Elixir build tools available for switching back. On the `blood`
+checkout, set `SYMPP_SERVICE_HOST` to that address and run the following.
+
+```sh
+export SYMPP_HOME="$HOME/sympp-trial" SYMPP_SERVICE_NAME=sympp-trial SYMPP_BACKEND_PORT=19999
+export SYMPP_DATABASE="$SYMPP_HOME/trial.sqlite3" SYMPP_REPOS_ROOT="$SYMPP_HOME/repos"
+mkdir -p "$SYMPP_REPOS_ROOT"
+SYMPP_SERVICE_ENGINE=blood just install
+```
+
+With the Skills helper from this branch, set both `SYMPP_SERVICE_REF=blood` and
+`SYMPP_SERVICE_ENGINE=blood` on the setup command. Older helpers can install a
+fresh trial. Use `just install` to change an existing factory's engine. A checkout install follows
+its branch or pins a detached commit. Use a ref that contains the Blood installer.
+After client setup for this trial, `sympp update` keeps its engine and ref.
+Blood builds from source and checks the staged service and board on a temporary
+ledger before restarting. Keep `blood`, Node and npm on the installation PATH
+or in `~/.local/bin` for non-interactive updates.
+
+To switch back, repeat the install with the same settings and
+`SYMPP_SERVICE_ENGINE=elixir just install`. This reuses the trial ledger and
+token. A failed build leaves the running service alone. Failed activation
+restores the previous release and unit and reports whether they became ready.
+Switching engines does not undo database writes.
+
+## Client access and service lifecycle
+
 Clients send `Authorization: Bearer <token>` on every remote HTTP request,
 including MCP, readiness, leases and dashboard API calls. Missing or incorrect
 credentials return `401` except for board reads from the tailnet. Forwarded requests remain rejected.
