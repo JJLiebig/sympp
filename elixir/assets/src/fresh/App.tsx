@@ -200,6 +200,7 @@ function useLiveBoard() {
   // recover and respect committed writes: a read started before a write the factory agreed to is thrown away.
   const [{ read, changed, tick, cancel }] = useState(() => {
     let shownNow: number | null = null;
+    let lastHydrated: Fetched["hydrated"] | undefined;
     let readAt = { now: 0, wall: 0 };
     const follow = (now: number) => {
       const before = shownNow;
@@ -210,6 +211,12 @@ function useLiveBoard() {
       setFailure(null);
       // Nothing changed: the board stays as it is.
       if (!fresh) return;
+      // An archive arriving later carries the same live snapshot. Keep the ticking clock and selection.
+      if (fresh.fetched && fresh.fetched.hydrated === lastHydrated && shownNow !== null) {
+        setLoaded({ ...fresh.loaded, now: shownNow });
+        return;
+      }
+      lastHydrated = fresh.fetched?.hydrated;
       const first = shownNow === null;
       readAt = { now: fresh.loaded.now, wall: Date.now() };
       const moved = follow(fresh.loaded.now);
@@ -299,20 +306,26 @@ async function demoRead() {
   if (wanted === "fail") throw new Error("Could not read the ledger");
 }
 
-async function load(shown: Fetched | null, signal: AbortSignal): Promise<Fresh> {
+async function load(shown: Fetched | null, signal: AbortSignal, preview: (partial: Read<Loaded>) => void): Promise<Fresh> {
   if (DEMO) {
     await demoRead();
     const { ledger, now } = demoNow();
     return { loaded: { board: buildBoard(ledger.hydrated, {}, ledger.archived).board, now, busiest: now, samples: [], replayable: false, settings: {} }, fetched: null };
   }
   const [fetched, history, local] = await Promise.all([
-    readBoard(shown, signal),
+    readBoard(shown, signal, (partial) => {
+      if (import.meta.env.MODE !== "snapshot") preview(prepare(partial, null));
+    }),
     sketchOnly<Record<string, HistoryEvent[]>>("/__snapshot/history"),
     sketchOnly<{ areas?: AreaRule[]; samples?: SampleRule[] }>("/__snapshot/local"),
   ]);
   if (!fetched) return null;
   setAreas(local?.areas ?? []);
   setSamples(local?.samples ?? []);
+  return prepare(fetched, history);
+}
+
+function prepare(fetched: Fetched, history: Record<string, HistoryEvent[]> | null): Read<Loaded> {
   const { hydrated, archived } = fetched;
   const { board, now } = buildBoard(hydrated.body, history ?? {}, archived?.body ?? null);
   // Against a backend there is no history to replay: the board shows the present.
