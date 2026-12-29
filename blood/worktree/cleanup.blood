@@ -58,7 +58,32 @@ priv fn cleanup_targets(packages: Vec<std.json.Value>) -> Vec<CleanupTarget> nee
 pub fn backfill_roots(ctx: sympp.Context, packages: Vec<std.json.Value>) needs { sympp.Runtime } fails { sympp.Error } {
     if ctx.offline { return }
     let legacy = packages.filter({ p => !sympp.text(p,"worktree_path").is_empty() && sympp.text(p,"worktree_target_repo_root").is_empty() })
-    for entry in cleanup_targets(legacy)? {
+    record_roots(ctx, cleanup_targets(legacy)?)?
+}
+
+// An unavailable checkout blocks only its own automatic archive. Keep all
+// original roots for that request, including any that resolved successfully.
+pub fn backfill_archives(ctx: sympp.Context, legacy: Vec<std.json.Value>) -> Vec<str> needs { sympp.Runtime } fails { sympp.Error } {
+    let groups: Map<str, Vec<std.json.Value>> = Map.new()
+    for pkg in legacy { groups.push_entry(sympp.text(pkg,"work_request_id"), pkg.clone()) }
+    let blocked = Vec.new<str>()
+    let ready = Vec.new<Vec<CleanupTarget>>()
+    for id in groups.keys() {
+        let targets = cleanup_targets(groups.get(id) ?? []) catch {
+            err => {
+                if err.code != "worktree_cleanup_failed" { fail err }
+                blocked.push(id.clone())
+                continue
+            }
+        }
+        ready.push(targets)
+    }
+    for targets in ready { record_roots(ctx, targets)? }
+    blocked
+}
+
+priv fn record_roots(ctx: sympp.Context, targets: Vec<CleanupTarget>) needs { sympp.Runtime } fails { sympp.Error } {
+    for entry in targets {
         let _ = record_checkout(ctx, entry.pkg, sympp.text(entry.pkg,"worktree_path"), entry.repo)?
     }
 }
