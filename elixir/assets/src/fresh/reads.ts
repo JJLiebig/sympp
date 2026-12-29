@@ -95,8 +95,12 @@ export function boardReads<L extends { board: Board }>(load: (shown: Fetched | n
   let failures = 0;
   let builds = 0;
   const recover = () => {
-    const delay = [1000, 5000][failures++];
-    if (delay) retry = setTimeout(reads.changed, delay);
+    // A stream event can replace this timer. Only charge attempts that actually run.
+    const delay = [1000, 5000][failures];
+    if (delay) retry = setTimeout(() => {
+      failures++;
+      reads.changed();
+    }, delay);
   };
   const afterRead = () => {
     if (shown?.fetched?.state === "incomplete") return recover();

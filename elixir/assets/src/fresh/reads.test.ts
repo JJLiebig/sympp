@@ -339,6 +339,30 @@ it.each(["headers", "body"])("a change queued behind stalled %s catches up on ti
   board.stop();
 });
 
+it("keeps both delayed archive attempts after several quick change signals during an outage", async () => {
+  vi.useFakeTimers();
+  const server = factory(demoLedger(NOW));
+  const board = liveBoard();
+  await board.read();
+  server.change(server.ledger);
+  const respond = server.fetch.getMockImplementation()!;
+  server.fetch.mockImplementation(async (url, init) => {
+    if (url.includes("archived")) throw new TypeError("offline");
+    return respond(url, init);
+  });
+  await board.read();
+  for (let i = 0; i < 2; i++) {
+    board.stream().emit("dashboard_changed");
+    await vi.advanceTimersByTimeAsync(50);
+  }
+  await vi.advanceTimersByTimeAsync(3200);
+  server.fetch.mockImplementation(respond);
+  await vi.advanceTimersByTimeAsync(60_000);
+  expect(board.show.mock.lastCall![0]?.fetched?.archived?.etag).toBe('"v2"');
+  expect(server.asked).toHaveLength(6);
+  board.stop();
+});
+
 it("bounds retries during an outage, recovers on a signal and stops retrying after teardown", async () => {
   vi.useFakeTimers();
   const server = factory(demoLedger(NOW));
