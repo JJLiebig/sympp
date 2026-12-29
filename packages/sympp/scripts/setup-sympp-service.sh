@@ -25,4 +25,4 @@ if [[ "${SYMPP_SERVICE_ENGINE:-}" == blood && ! -f "$source_root/scripts/install
   exit 1
 fi
 export SYMPP_SERVICE_REF="$ref"
-exec bash "$source_root/scripts/install-sympp-checkout.sh"
+exec bash "$source_root/scripts/install-sympp-checkout.sh" --setup

@@ -110,8 +110,9 @@ mkdir -p "$SYMPP_REPOS_ROOT"
 SYMPP_SERVICE_ENGINE=blood just install
 ```
 
-With the Skills helper, set both `SYMPP_SERVICE_REF=blood` and
-`SYMPP_SERVICE_ENGINE=blood` on the setup command. A checkout install follows
+With the Skills helper from this branch, set both `SYMPP_SERVICE_REF=blood` and
+`SYMPP_SERVICE_ENGINE=blood` on the setup command. Older helpers can install a
+fresh trial. Use `just install` to change an existing factory's engine. A checkout install follows
 its branch or pins a detached commit. Use a ref that contains the Blood installer.
 After client setup for this trial, `sympp update` keeps its engine and ref.
 Blood builds from source and checks the staged service and board on a temporary

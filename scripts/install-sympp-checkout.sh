@@ -22,13 +22,16 @@ export SYMPP_SERVICE_CONFIG="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 systemctl --user show-environment >/dev/null
 command -v ss >/dev/null
 mkdir -p "$SYMPP_HOME/service"
+unit_file="$SYMPP_SERVICE_CONFIG/$SYMPP_SERVICE_NAME.service"
 if [[ -z "${SYMPP_UPDATE_LOCK_FD:-}" ]]; then
   exec {SYMPP_UPDATE_LOCK_FD}>>"${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/sympp-factory-update.lock"
+elif [[ "${1:-}" != --setup && -f "$unit_file" ]]; then
+  # Older local updaters pass the lock and the caller's shell environment.
+  # Only an explicit setup or checkout install may change the saved engine.
+  unset SYMPP_SERVICE_ENGINE
 fi
 flock -n "$SYMPP_UPDATE_LOCK_FD" || { echo 'Another factory update is running. Retry later.' >&2; exit 1; }
 
-# Existing update clients forward the ref and paths but don't know about engines.
-unit_file="$SYMPP_SERVICE_CONFIG/$SYMPP_SERVICE_NAME.service"
 if [[ -z "${SYMPP_SERVICE_ENGINE:-}" && -f "$unit_file" ]]; then
   SYMPP_SERVICE_ENGINE="$(sed -n 's/^Environment="SYMPP_SERVICE_ENGINE=\([^"]*\)"$/\1/p' "$unit_file")"
 fi
@@ -182,9 +185,15 @@ if { write_unit &&
   printf 'factory: ready (%ss)\n' "$((SECONDS-started))"
 else
   echo "factory: failed during restarting/readiness; inspect $build_log and journalctl --user -u $SYMPP_SERVICE_NAME; restoring previous release" >&2
-  if [[ -n "$previous_release" && -f "$previous_unit" ]]; then
+  # The previous unit can point at a different home. Restore the candidate
+  # home's link separately, then use the old unit's own settings for readiness.
+  if [[ -n "$previous_release" ]]; then
     ln -s "$previous_release" "$SYMPP_HOME/service/current.rollback"
     mv -Tf "$SYMPP_HOME/service/current.rollback" "$SYMPP_HOME/service/current"
+  elif [[ "$SYMPP_HOME/service/current" -ef "$release" ]]; then
+    unlink "$SYMPP_HOME/service/current"
+  fi
+  if [[ -f "$previous_unit" ]]; then
     cp "$previous_unit" "$unit_file"
     mapfile -t previous_settings < <(python3 - "$unit_file" <<'REV'
 import shlex, sys
@@ -197,25 +206,26 @@ for line in open(sys.argv[1]):
 for key in ['SYMPP_SOURCE_REVISION', 'SYMPP_BACKEND_PORT', 'SYMPP_SERVICE_HOST']:
     print(values[key])
 print(values.get('SYMPP_SERVICE_ENGINE', 'elixir'))
+print(values.get('SYMPP_HOME', '').replace('%%', '%'))
 REV
 )
     export SYMPP_SOURCE_REVISION="${previous_settings[0]}"
     export SYMPP_BACKEND_PORT="${previous_settings[1]}"
     export SYMPP_SERVICE_HOST="${previous_settings[2]}"
     export SYMPP_SERVICE_ENGINE="${previous_settings[3]}"
+    export SYMPP_HOME="${previous_settings[4]:-$SYMPP_HOME}"
     systemctl --user daemon-reload
     if { systemctl --user restart "$SYMPP_SERVICE_NAME.service" && wait_ready; } >>"$build_log" 2>&1; then
       echo 'factory: previous release restored and ready' >&2
     else
       echo 'factory: rollback failed readiness; inspect the service journal' >&2
     fi
-  elif [[ -z "$previous_release" && ! -f "$previous_unit" && "$SYMPP_SERVICE_ENGINE" == blood ]]; then
+  else
     # No old service to restart. A newly enabled candidate must not keep retrying.
     if [[ "$(systemctl --user show "$SYMPP_SERVICE_NAME.service" -p FragmentPath --value)" -ef "$unit_file" ]]; then
       systemctl --user disable --now "$SYMPP_SERVICE_NAME.service" >>"$build_log" 2>&1
     fi
     rm -f "$unit_file"
-    if [[ "$SYMPP_HOME/service/current" -ef "$release" ]]; then unlink "$SYMPP_HOME/service/current"; fi
     systemctl --user daemon-reload
   fi
   exit 1

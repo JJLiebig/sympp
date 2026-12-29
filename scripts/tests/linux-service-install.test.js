@@ -272,14 +272,25 @@ test('Linux factory keeps the chosen engine across builds, failures and a switch
   assert.equal(read(unit), saved);
   assert.equal(fs.readlinkSync(current), previous);
   assert.equal(read(root + '/running'), original);
+  // A different home has no current link. The old unit still has its own release.
+  const other = root + '/second-factory';
+  await assert.rejects(install({ ...blood, SYMPP_HOME: other, SYMPP_DATABASE: other + '/new.sqlite3' }), /previous release restored and ready/);
+  assert.equal(read(unit), saved);
+  assert.equal(read(root + '/running'), original);
+  assert.ok(!fs.existsSync(other + '/service/current'));
   fs.unlinkSync(root + '/reject');
   await update();
   assert.equal(read(root + '/running'), target);
   assert.match(read(unit), /SYMPP_SERVICE_ENGINE=blood/);
-  // A client that only knows the saved ref still runs the selected engine.
-  await install({});
+  // Older local clients pass the update lock but inherit the shell's engine.
+  const legacyUpdate = engine => exec('bash', ['-c', `
+    exec 9>>"$XDG_RUNTIME_DIR/sympp-factory-update.lock"
+    flock -n 9 && SYMPP_UPDATE_LOCK_FD=9 bash "$1"
+  `, 'update', managed + '/scripts/install-sympp-checkout.sh'], { env: { ...env, SYMPP_SERVICE_ENGINE: engine } });
+  await legacyUpdate('elixir');
   assert.match(read(unit), /SYMPP_SERVICE_ENGINE=blood/);
-  await install({ SYMPP_SERVICE_ENGINE: 'elixir' });
+  await setup({ SYMPP_SERVICE_ENGINE: 'elixir', SYMPP_SERVICE_REF: 'blood' });
+  await legacyUpdate('blood');
   assert.match(read(unit), /SYMPP_SERVICE_ENGINE=elixir/);
   assert.match(read(unit), /ExecStart=.*\/bin\/symphony_elixir" start/);
   assert.ok(read(unit).includes('SYMPP_DATABASE=' + env.SYMPP_DATABASE));
