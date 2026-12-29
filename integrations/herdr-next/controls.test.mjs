@@ -154,10 +154,12 @@ test('an offline copy with identical job IDs cannot authorize an agent jump', as
   t.after(() => new Promise(resolve => server.close(resolve)));
   const endpoint = `http://127.0.0.1:${server.address().port}`;
   await C.requireAgentAccess(endpoint);
+  const original = { etag: '"online"', board: { offline: false } };
+  const focus = () => C.requireAgentAccess(endpoint, fetch, () => original);
   mode = true;
-  await assert.rejects(C.requireAgentAccess(endpoint), /offline copy/);
+  await assert.rejects(focus(), /offline copy/);
   mode = null;
-  await assert.rejects(C.requireAgentAccess(endpoint), /verify agent access/);
+  await assert.rejects(focus(), /verify agent access/);
 });
 
 const H = '/api/v1/sympp/herdr';

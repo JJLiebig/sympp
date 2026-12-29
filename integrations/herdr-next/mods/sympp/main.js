@@ -1299,7 +1299,12 @@ export default class Lens extends View {
     const op = this.ops[key] = { pending: true, error: null };
     cx.spawn(async (cx) => {
       try {
-        await C.requireAgentAccess(this.endpoint, this.request);
+        const connection = this.connection;
+        await C.requireAgentAccess(this.endpoint, this.request, () => {
+          if (!connection || this.connection !== connection || connection.endpoint !== this.endpoint ||
+              !currentConnection(connection) || connection.denied || connection.disconnected) return null;
+          return connection.latest;
+        });
         if (!this.running(address)) throw new Error("That agent isn't running where Herdr can reach it.");
         const split = address.indexOf("/");
         const destination = M.agentDestination({ address, machine: split < 0 ? null : address.slice(0, split) }, panes(), spaces());
