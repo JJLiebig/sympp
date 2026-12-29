@@ -62,7 +62,12 @@ priv fn sensitive_text(s: [u8]) -> bool {
             'b' | 'B' => bearer_at(s, i),
             'w' | 'W' => has_at(s, i, "wk_") && has_run(s, i + 3, 43, true, true),
             'r' | 'R' => raw_secret_at(s, i),
-            's' | 'S' => has_at(s, i, "sk-") && has_run(s, i + 3, 8, true, true),
+            's' | 'S' => {
+                // A short match inside a word can be a name such as task-scheduler.
+                // Keep the full 20-character key shape hidden in any position.
+                let min: u64 = if i > 0 && std.text.is_ascii_alpha(s[i - 1]) { 20 } else { 8 }
+                has_at(s, i, "sk-") && has_run(s, i + 3, min, true, true)
+            },
             'g' | 'G' => prefixed_at(s, i, "gh", "pousr", '_', true, false),
             'x' | 'X' => prefixed_at(s, i, "xox", "baprs", '-', false, true),
             _ => false

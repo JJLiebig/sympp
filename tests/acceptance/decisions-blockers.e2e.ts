@@ -17,14 +17,16 @@ factoryTest('only the explicit Herdr choice amends the current agreement', async
     description: 'Fix missing rows in downloads.', constraints: { approved_scope: scope },
   });
   const work_request_id = work_request.id;
-  const proposal = { work_request_id, ...exportProposal };
+  const proposal = { work_request_id, ...exportProposal, question: 'Should task-scheduler downloads include time zones?' };
   const { change, ...details } = proposal.scope_change;
   const open = async () => (await chief.call('ask', proposal)).ask;
   const answer = (id: string, params: object) => owner.operator(`/api/v1/sympp/operator/asks/${id}/answer`, params);
   const current = async () => (await owner.call('read_work_request', { work_request_id, view: 'request' })).work_request.approved_scope;
   await owner.reject('ask', proposal, 'chief_only');
   await chief.reject('ask', exportProposal, 'missing_work_request_id');
-  await chief.reject('ask', { ...proposal, scope_change: { ...details, change, evidence: ' ' } }, 'invalid_scope_change');
+  for (const evidence of [' ', 'sk-12345678', 'prefixsk-synthetic-progress-token']) {
+    await chief.reject('ask', { ...proposal, scope_change: { ...details, change, evidence } }, 'invalid_scope_change');
+  }
   const live = await open();
   const stale = await open();
   const approval = { answer_choice: 'approve_change', answer_note: 'Change the online report too.' };
