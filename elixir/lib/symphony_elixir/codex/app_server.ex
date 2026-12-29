@@ -42,45 +42,53 @@ defmodule SymphonyElixir.Codex.AppServer do
 
     with {:ok, expanded_workspace} <- validate_workspace_cwd(workspace, worker_host),
          {:ok, port} <- start_port(expanded_workspace, worker_host) do
-      metadata = port_metadata(port, worker_host)
+      with_failure_cleanup(port, worker_host, fn ->
+        initialize_session(port, expanded_workspace, worker_host)
+      end)
+    end
+  end
 
-      with {:ok, session_policies} <- session_policies(expanded_workspace, worker_host),
-           {:ok, thread_id} <- do_start_session(port, expanded_workspace, session_policies) do
-        {:ok,
-         %{
-           port: port,
-           metadata: metadata,
-           approval_policy: session_policies.approval_policy,
-           auto_approve_requests: session_policies.approval_policy == "never",
-           thread_sandbox: session_policies.thread_sandbox,
-           turn_sandbox_policy: session_policies.turn_sandbox_policy,
-           thread_id: thread_id,
-           workspace: expanded_workspace,
-           worker_host: worker_host
-         }}
-      else
-        {:error, reason} ->
-          stop_port(port)
-          {:error, reason}
-      end
+  defp initialize_session(port, expanded_workspace, worker_host) do
+    metadata = port_metadata(port, worker_host)
+
+    with {:ok, session_policies} <- session_policies(expanded_workspace, worker_host),
+         {:ok, thread_id} <- do_start_session(port, expanded_workspace, session_policies) do
+      {:ok,
+       %{
+         port: port,
+         metadata: metadata,
+         approval_policy: session_policies.approval_policy,
+         auto_approve_requests: session_policies.approval_policy == "never",
+         thread_sandbox: session_policies.thread_sandbox,
+         turn_sandbox_policy: session_policies.turn_sandbox_policy,
+         thread_id: thread_id,
+         workspace: expanded_workspace,
+         worker_host: worker_host
+       }}
     end
   end
 
   @spec run_turn(session(), String.t(), map(), keyword()) :: {:ok, map()} | {:error, term()}
-  def run_turn(
-        %{
-          port: port,
-          metadata: metadata,
-          approval_policy: approval_policy,
-          auto_approve_requests: auto_approve_requests,
-          turn_sandbox_policy: turn_sandbox_policy,
-          thread_id: thread_id,
-          workspace: workspace
-        },
-        prompt,
-        issue,
-        opts \\ []
-      ) do
+  def run_turn(session, prompt, issue, opts \\ []) do
+    with_failure_cleanup(session.port, session.worker_host, fn ->
+      do_run_turn(session, prompt, issue, opts)
+    end)
+  end
+
+  defp do_run_turn(
+         %{
+           port: port,
+           metadata: metadata,
+           approval_policy: approval_policy,
+           auto_approve_requests: auto_approve_requests,
+           turn_sandbox_policy: turn_sandbox_policy,
+           thread_id: thread_id,
+           workspace: workspace
+         },
+         prompt,
+         issue,
+         opts
+       ) do
     on_message = Keyword.get(opts, :on_message, &default_on_message/1)
 
     tool_executor =
@@ -193,14 +201,13 @@ defmodule SymphonyElixir.Codex.AppServer do
       {:error, :bash_not_found}
     else
       port =
-        LocalWorker.open(
-          LocalWorker.owner(),
-          {:spawn_executable, String.to_charlist(executable)},
+        LocalWorker.open_app_server(
+          executable,
+          Config.settings!().codex.command,
           [
             :binary,
             :exit_status,
             :stderr_to_stdout,
-            args: [~c"-lc", String.to_charlist(Config.settings!().codex.command)],
             cd: String.to_charlist(workspace),
             line: @port_line_bytes
           ]
@@ -363,32 +370,13 @@ defmodule SymphonyElixir.Codex.AppServer do
 
     case Jason.decode(payload_string) do
       {:ok, %{"method" => "turn/completed"} = payload} ->
-        emit_turn_event(on_message, :turn_completed, payload, payload_string, port, payload)
-        {:ok, :turn_completed}
+        completed_turn(payload, payload_string, port, on_message)
 
       {:ok, %{"method" => "turn/failed", "params" => _} = payload} ->
-        emit_turn_event(
-          on_message,
-          :turn_failed,
-          payload,
-          payload_string,
-          port,
-          Map.get(payload, "params")
-        )
-
-        {:error, {:turn_failed, Map.get(payload, "params")}}
+        turn_error(:turn_failed, payload, payload_string, port, on_message)
 
       {:ok, %{"method" => "turn/cancelled", "params" => _} = payload} ->
-        emit_turn_event(
-          on_message,
-          :turn_cancelled,
-          payload,
-          payload_string,
-          port,
-          Map.get(payload, "params")
-        )
-
-        {:error, {:turn_cancelled, Map.get(payload, "params")}}
+        turn_error(:turn_cancelled, payload, payload_string, port, on_message)
 
       {:ok, %{"method" => method} = payload}
       when is_binary(method) ->
@@ -433,6 +421,22 @@ defmodule SymphonyElixir.Codex.AppServer do
 
         receive_loop(port, on_message, timeout_ms, "", tool_executor, auto_approve_requests)
     end
+  end
+
+  defp completed_turn(%{"params" => %{"turn" => %{"status" => status}}} = payload, raw, port, on_message)
+       when status in ["failed", "interrupted"] do
+    event = if status == "failed", do: :turn_failed, else: :turn_cancelled
+    turn_error(event, payload, raw, port, on_message)
+  end
+
+  defp completed_turn(payload, raw, port, on_message) do
+    emit_turn_event(on_message, :turn_completed, payload, raw, port, payload)
+    {:ok, :turn_completed}
+  end
+
+  defp turn_error(event, payload, raw, port, on_message) do
+    emit_turn_event(on_message, event, payload, raw, port, payload["params"])
+    {:error, {event, payload["params"]}}
   end
 
   defp emit_turn_event(on_message, event, payload, payload_string, port, payload_details) do
@@ -985,6 +989,26 @@ defmodule SymphonyElixir.Codex.AppServer do
 
   defp issue_context(%{id: issue_id, identifier: identifier}) do
     "issue_id=#{issue_id} issue_identifier=#{identifier}"
+  end
+
+  defp with_failure_cleanup(port, worker_host, operation) do
+    case operation.() do
+      {:error, _} = error ->
+        stop_failed_session(port, worker_host)
+        error
+
+      success ->
+        success
+    end
+  catch
+    kind, reason ->
+      stop_failed_session(port, worker_host)
+      :erlang.raise(kind, reason, __STACKTRACE__)
+  end
+
+  defp stop_failed_session(port, worker_host) do
+    if is_nil(worker_host), do: LocalWorker.stop(port)
+    stop_port(port)
   end
 
   defp stop_port(port) when is_port(port) do
