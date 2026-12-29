@@ -21,7 +21,6 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorDeliveryTools do
     Config,
     ErrorDetails,
     OrchestratorPRSync,
-    Repository,
     ToolResult,
     WorkPackageLaunch,
     WorkRequestPayloads,
@@ -37,6 +36,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorDeliveryTools do
   alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.ReviewAuthority
   alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorkPackage
   alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorkPackageDelivery
+  alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorktreeCleanupQueue
   alias SymphonyElixir.SymphonyPlusPlus.WorkRequests.DeliveryCloseout
   alias SymphonyElixir.SymphonyPlusPlus.WorkRequests.Service, as: WorkRequestService
   alias SymphonyElixir.SymphonyPlusPlus.WorkRequests.WorkRequest
@@ -153,8 +153,11 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorDeliveryTools do
   end
 
   defp closeout(repo, work_request_id, work_package_id, attrs, terminal) do
-    mutate_product_tree(repo, work_request_id, "close_work_package", terminal_name(terminal), fn ->
-      DeliveryCloseout.record_in_transaction(repo, work_request_id, work_package_id, attrs)
+    WorktreeCleanupQueue.write_with_cleanup(repo, {:id, work_package_id}, fn ->
+      with {:ok, result} <- DeliveryCloseout.record_in_transaction(repo, work_request_id, work_package_id, attrs),
+           {:ok, _revision} <- record_close_revision(repo, work_request_id, terminal.display_address) do
+        {:ok, result}
+      end
     end)
   end
 
@@ -272,20 +275,9 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorDeliveryTools do
     end
   end
 
-  defp terminal_name(%Terminal{display_address: address}), do: address
-
-  defp mutate_product_tree(repo, work_request_id, tool, created_by, mutation_fun) do
-    Repository.write(repo, fn ->
-      with {:ok, result} <- mutation_fun.(),
-           {:ok, _revision} <- record_current_product_tree_revision(repo, work_request_id, tool, created_by) do
-        {:ok, result}
-      end
-    end)
-  end
-
-  defp record_current_product_tree_revision(repo, work_request_id, tool, created_by) do
+  defp record_close_revision(repo, work_request_id, created_by) do
     case Dashboard.work_request_detail(repo, work_request_id, include_live_signals?: false) do
-      {:ok, detail} -> record_product_tree_revision(repo, work_request_id, tool, created_by, detail)
+      {:ok, detail} -> record_product_tree_revision(repo, work_request_id, "close_work_package", created_by, detail)
       {:error, reason} = error -> if missing_product_tree_schema_error?(reason), do: {:ok, nil}, else: error
     end
   end
@@ -341,6 +333,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.OrchestratorDeliveryTools do
   defp close_error(:idempotency_key_conflict),
     do: {:error, -32_602, "Invalid params", %{"tool" => "close_work_package", "reason" => "idempotency_key_conflict"}}
 
+  defp close_error(:worktree_cleanup_failed), do: ErrorDetails.cleanup_failed("close_work_package")
   defp close_error(reason), do: orchestrator_error(reason, "close_work_package")
 
   defp close_refused(reason, state, outcome, next_action) do

@@ -35,6 +35,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.DeliveryCloseout do
           | WorkPackageRepository.error()
           | PlanningRepository.error()
           | :active_runtime
+          | :worktree_cleanup_failed
           | :idempotency_key_conflict
           | :malformed_pr_evidence
           | :missing_strong_pr_evidence
@@ -148,7 +149,10 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.DeliveryCloseout do
         :ok
 
       :new_or_unclosed_replay ->
-        validate_new_closeout_pre_cleanup(repo, work_package, delivery)
+        with :ok <- validate_new_closeout_pre_cleanup(repo, work_package, delivery),
+             {:ok, _packages} <- WorktreeCleanupQueue.record_legacy_roots(repo, [work_package]) do
+          :ok
+        end
 
       {:error, reason} ->
         {:error, reason}

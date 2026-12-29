@@ -42,6 +42,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.Completion do
           deleted_ids: [String.t()]
         }
   @type delete_error :: Repository.error() | {:worktree_cleanup_failed, term()}
+  @type cleanup_error :: Repository.error() | :worktree_cleanup_failed
   @type retention_error ::
           delete_error()
           | :invalid_archive_after_days
@@ -57,15 +58,16 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.Completion do
   packages' worktrees. Ends planned work as skipped and in-flight work as
   abandoned. Refused on an archived WorkRequest.
   """
-  @spec complete(Repository.repo(), String.t()) :: {:ok, WorkRequest.t()} | {:error, Repository.error() | :work_request_archived}
+  @spec complete(Repository.repo(), String.t()) :: {:ok, WorkRequest.t()} | {:error, cleanup_error() | :work_request_archived}
   @spec complete(Repository.repo(), String.t(), Terminal.t() | nil) ::
-          {:ok, WorkRequest.t()} | {:error, Repository.error() | :work_request_archived | :work_request_owner_required}
+          {:ok, WorkRequest.t()} | {:error, cleanup_error() | :work_request_archived | :work_request_owner_required}
   def complete(repo, work_request_id, terminal \\ nil) when is_atom(repo) and is_binary(work_request_id) do
     WorktreeCleanupQueue.write_with_cleanup(repo, {:work_request_id, work_request_id}, fn ->
       with {:ok, %WorkRequest{} = work_request} <- Repository.get(repo, work_request_id),
            :ok <- Phase.require_writable(work_request),
            :ok <- authorize_completion(repo, work_request_id, terminal),
            {:ok, work_packages} <- Repository.list_work_packages(repo, work_request_id),
+           {:ok, work_packages} <- WorktreeCleanupQueue.record_legacy_roots(repo, work_packages),
            :ok <- end_open_packages(repo, work_request.id, work_packages, terminal),
            :ok <- clear_completed_attention(repo, work_request.id, Enum.filter(work_packages, &Lifecycle.ended?/1)) do
         mark_operator_completed(repo, work_request)
@@ -83,7 +85,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.Completion do
   end
 
   @doc "Operator archive of a `done` or `unresolved` WorkRequest. Archiving again is a no-op."
-  @spec archive(Repository.repo(), String.t()) :: {:ok, WorkRequest.t()} | {:error, Repository.error() | :not_completed}
+  @spec archive(Repository.repo(), String.t()) :: {:ok, WorkRequest.t()} | {:error, cleanup_error() | :not_completed}
   def archive(repo, work_request_id) when is_atom(repo) and is_binary(work_request_id) do
     repo.transaction(fn ->
       with {:ok, %WorkRequest{} = work_request} <- Repository.get(repo, work_request_id),
@@ -298,6 +300,8 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.Completion do
       with {:ok, %WorkRequest{archived_at: nil} = current} <- Repository.get(repo, id),
            {:ok, summary} <- Phase.load_one(repo, current),
            true <- eligible?.(current, summary),
+           ended = Enum.filter(linked_work_packages(repo, id), &Lifecycle.ended?/1),
+           {:ok, ended} <- WorktreeCleanupQueue.record_legacy_roots(repo, ended),
            {1, _rows} <-
              repo.update_all(
                from(work_request in WorkRequest, where: work_request.id == ^id and is_nil(work_request.archived_at)),
@@ -306,7 +310,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.Completion do
            # An archived WorkRequest has no live owner and no open asks.
            :ok <- Ownership.end_subject(repo, "work_request", id),
            :ok <- Asks.withdraw_for_work_requests(repo, [id]),
-           :ok <- WorktreeCleanupQueue.enqueue_terminal(repo, linked_work_packages(repo, id)),
+           :ok <- WorktreeCleanupQueue.enqueue_terminal(repo, ended),
            {:ok, archived} <- Repository.get(repo, id) do
         archived
       else
@@ -454,6 +458,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.Completion do
   defp enqueue_worktrees_for_deletion(repo, work_packages) do
     case WorktreeCleanupQueue.enqueue_for_deletion(repo, work_packages) do
       :ok -> :ok
+      {:error, %Exqlite.Error{} = error} -> normalize_exqlite_error(error)
       {:error, reason} -> {:error, {:worktree_cleanup_failed, reason}}
     end
   end

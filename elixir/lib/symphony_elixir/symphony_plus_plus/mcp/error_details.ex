@@ -5,6 +5,17 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.ErrorDetails do
 
   @lifecycle_detail_fields ["state", "allowed_authoring_states", "current_contract_revision"]
 
+  @spec cleanup_failed(String.t()) :: {:error, integer(), String.t(), map()}
+  def cleanup_failed(tool) do
+    {:error, -32_009, "Precondition Failed",
+     %{
+       "tool" => tool,
+       "reason" => "worktree_cleanup_failed",
+       "message" => "Check the worktree and its repository before retrying cleanup.",
+       "next_action" => "read_work_request"
+     }}
+  end
+
   @spec ledger_busy(String.t()) :: {:error, integer(), String.t(), map()}
   def ledger_busy(tool),
     do: {:error, -32_000, "Ledger busy", %{"tool" => tool, "reason" => "database_busy", "remediation" => "Another ledger writer held the lock. Retry the call."}}

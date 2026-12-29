@@ -1040,11 +1040,8 @@ defmodule SymphonyElixirWeb.SymppDashboardApiController do
       else: error_response(conn, 503, "storage_failed", "Dashboard ledger storage failed")
   end
 
-  defp error_response(conn, {:worktree_cleanup_failed, %Exqlite.Error{message: reason}}) do
-    if sqlite_busy?(reason),
-      do: error_response(conn, :database_busy),
-      else: error_response(conn, 409, "request_delete_cleanup_failed", "Request could not be deleted safely")
-  end
+  defp error_response(conn, :worktree_cleanup_failed),
+    do: error_response(conn, 409, "worktree_cleanup_failed", "Check the worktree and its repository before retrying cleanup.")
 
   defp error_response(conn, {:worktree_cleanup_failed, _reason}) do
     error_response(conn, 409, "request_delete_cleanup_failed", "Request could not be deleted safely")
