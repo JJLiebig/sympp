@@ -300,15 +300,15 @@ for (const scenario of [
     let connected = false;
     let connections = 0;
     const firstEvent = Promise.withResolvers<'closed' | 'retried'>();
-    const server = createServer((_req, res) => {
+    const server = createServer((_req, res) => res.flushHeaders());
+    server.on('connection', (socket) => {
       connections++;
       if (connections > 1) firstEvent.resolve('retried');
       connected = true;
-      res.once('close', () => {
+      socket.once('close', () => {
         connected = false;
         firstEvent.resolve('closed');
       });
-      res.flushHeaders();
     });
     await new Promise<void>((ready) => server.listen(0, '127.0.0.1', ready));
     try {
