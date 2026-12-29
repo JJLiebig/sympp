@@ -68,9 +68,11 @@ defmodule SymphonyElixir.Codex.AppServer do
     end
   end
 
-  @spec run_turn(session(), String.t(), map(), keyword()) :: {:ok, map()} | {:error, term()}
+  @spec run_turn(session(), String.t() | (-> String.t()), map(), keyword()) :: {:ok, map()} | {:error, term()}
   def run_turn(session, prompt, issue, opts \\ []) do
     with_failure_cleanup(session.port, session.worker_host, fn ->
+      # Strict template rendering can fail after the local process group has started.
+      prompt = if is_function(prompt, 0), do: prompt.(), else: prompt
       do_run_turn(session, prompt, issue, opts)
     end)
   end
