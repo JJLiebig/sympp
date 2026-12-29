@@ -34,6 +34,29 @@ test "a deployment badge needs a run that contains every merged revision" {
     }
 }
 
+test "repository workers share the refresh budget and can still use cached replies" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sympp.db.Sqlite, sympp.domain.Pcre } {
+        let db = start()?
+        defer db.close()
+        let _ = db.exec("INSERT INTO claims(id, until, remaining) VALUES(1, 0, 1)", [])?
+        reply(db, "repos/acme/cached", "{\"default_branch\":\"trunk\"}")?
+
+        // Exercise the workers directly. A refused lookup spends its slot without contacting a provider.
+        let ctx = sympp.Context { db: db.clone(), offline: true }
+        let env = std.sys.Env.snapshot()
+        let repos: Vec<str> = ["acme/one", "acme/two", "acme/three", "acme/cached"]
+        let results = std.tasks.for_n_bounded(repos.len(), 4) { index =>
+            let key = signal_key("default_branch", repos[index], "", [])
+            try refresh_repo(ctx, [key], env)
+        }
+        for result in results { assert result.is_ok() }
+        assert db.rows("SELECT path FROM replies", [])?.len() == 2
+        assert db.rows("SELECT key FROM signals", [])?.len() == 2
+        let cached = signal_key("default_branch", "acme/cached", "", [])
+        assert sympp.text(db.one("SELECT value FROM signals WHERE key=?", [sympp.s(cached)])?, "value") == "\"trunk\""
+    }
+}
+
 test "a package that still needs closeout keeps a finished request open" {
     let request = sympp.obj([("id", .Str("wr"))])
     let merged = sympp.obj([("key", .Str("delivered")), ("label", .Str("Delivered")), ("delivery_outcome", .Str("pr_merged"))])
