@@ -171,7 +171,7 @@ function liveBoard(fail: (error: unknown) => void = (error) => { throw error; })
   const disconnect = listen("/events", { read, changed });
   const stop = () => { disconnect(); cancel(); };
   const openAsks = () => (shown ? project(shown, pendingActions()).asks.filter((ask) => openAt(ask, Infinity)).map((ask) => ask.id) : []);
-  return { read, show, stop, openAsks, stream: () => FakeStream.opened.at(-1)! };
+  return { read, show, stop, openAsks, visible: () => project(shown!, pendingActions()), stream: () => FakeStream.opened.at(-1)! };
 }
 
 const NOW = Date.parse("2026-11-10T12:00:00Z");
@@ -242,6 +242,78 @@ it("retains the old shelf and saved action until a newer read supersedes a slow 
   release();
   await stalled;
   expect(board.show.mock.lastCall![0]!.fetched!.archived?.etag).toBe('"v2"');
+  board.stop();
+});
+
+it("keeps a goal on the shelf after Archive when only the live response arrives", async () => {
+  vi.useFakeTimers();
+  const server = factory(demoLedger(NOW));
+  const board = liveBoard();
+  await board.read();
+  const move: OperatorAction = { kind: "archive", goalIds: ["wr-qr", "wr-recap"] };
+  const written = deferred<void>();
+  const saving = operate(move, async () => {
+    const moved = applyDemo(server.ledger, move, NOW);
+    server.change(applyDemo(moved, { kind: "answer", askId: "ask-slack", answer: { text: "Added." } }, NOW));
+    await written.promise;
+  }, () => {});
+  // One GET reached the server before the move, the other afterwards. Neither reports pending.
+  const respond = server.fetch.getMockImplementation()!;
+  server.fetch.mockImplementationOnce(respond).mockResolvedValueOnce(new Response(null, { status: 304 }));
+  await board.read();
+  const split = project(board.show.mock.lastCall![0]!.loaded.board, pendingActions());
+  written.resolve();
+  await saving;
+  server.fetch.mockImplementationOnce(server.fetch.getMockImplementation()!).mockRejectedValueOnce(new TypeError("offline"));
+  await board.read();
+  const shown = board.visible;
+  const shelf = () => shown().goals.filter((goal) => goal.phase === "archived").map((goal) => goal.id);
+  const during = shelf();
+  expect(board.openAsks()).not.toContain("ask-slack");
+  expect(pendingActions()).toContainEqual(move);
+  await vi.advanceTimersByTimeAsync(1000);
+  expect(pendingActions()).not.toContainEqual(move);
+  expect(shelf().sort()).toEqual(["wr-qr", "wr-recap", "wr-vod"]);
+  expect(split.goals.filter((goal) => goal.phase === "archived").map((goal) => goal.id).sort()).toEqual(shelf().sort());
+  expect(during.sort()).toEqual(shelf().sort());
+  board.stop();
+});
+
+it("replays Complete before Archive so an immediate Restore returns the goal to Done", async () => {
+  vi.useFakeTimers();
+  const server = factory(demoLedger(NOW));
+  const board = liveBoard();
+  await board.read();
+  const step = (step: "complete" | "archive" | "restore") => operate(
+    { kind: "goal", goalId: "wr-recap", step },
+    async (action) => server.change(applyDemo(server.ledger, action, NOW)),
+    () => {},
+  );
+  await Promise.all([step("complete"), step("archive")]);
+  server.fetch.mockImplementationOnce(server.fetch.getMockImplementation()!).mockRejectedValueOnce(new TypeError("offline"));
+  await board.read();
+  await step("restore");
+  const projected = project(board.show.mock.lastCall![0]!.loaded.board, pendingActions());
+  await board.read();
+  expect(projected.goals.find((goal) => goal.id === "wr-recap")?.phase).toBe("done");
+  board.stop();
+});
+
+it("keeps Restore visible while the live route still serves its previous snapshot", async () => {
+  vi.useFakeTimers();
+  const server = factory(demoLedger(NOW));
+  const board = liveBoard();
+  await board.read();
+  const restore: OperatorAction = { kind: "goal", goalId: "wr-vod", step: "restore" };
+  await operate(restore, async () => server.change(applyDemo(server.ledger, restore, NOW)), () => {});
+  server.fetch.mockResolvedValueOnce(new Response(null, { status: 304, headers: { "x-sympp-board-refresh": "pending" } }));
+  await board.read();
+  const partial = board.show.mock.lastCall![0]!.loaded.board;
+  const projected = project(partial, pendingActions());
+  expect(pendingActions()).toContainEqual(restore);
+  await board.read();
+  expect(pendingActions()).not.toContainEqual(restore);
+  expect(projected.goals.find((goal) => goal.id === "wr-vod")?.phase).toBe("done");
   board.stop();
 });
 

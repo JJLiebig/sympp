@@ -1,7 +1,7 @@
 import { coalescedRead } from "../coalesced-read";
 import { api } from "./api";
 import type { Archived, Board, Hydrated } from "./model";
-import { settle } from "./pending";
+import { movingGoals, settle } from "./pending";
 
 // What a route last answered, with its ETag. The board asks with that ETag, and HTTP 304 hands back this same
 // object, so a read that changed nothing is told apart by identity.
@@ -85,6 +85,13 @@ export async function readBoard(shown: Fetched | null, signal: AbortSignal, prev
 // A board read, and the routes it was read from, which the next read asks with.
 export type Read<L extends { board: Board }> = { loaded: L; fetched: Fetched | null };
 
+function withMoves<L extends { board: Board }>(fresh: Read<L>, previous: Read<L> | null): Read<L> {
+  if (!previous || !fresh.fetched) return fresh;
+  const moving = movingGoals(previous.loaded.board, fresh.loaded.board);
+  if (!moving.length) return fresh;
+  return { ...fresh, loaded: { ...fresh.loaded, board: { ...fresh.loaded.board, moving } } };
+}
+
 // The board's reads, each against what it shows: `show` gets each read, or null when nothing changed. A settled
 // snapshot can confirm an action even on a 304 if the stream saw the outcome before the action returned.
 export function boardReads<L extends { board: Board }>(load: (shown: Fetched | null, signal: AbortSignal, preview: (partial: Read<L>) => void) => Promise<Read<L> | null>, show: (fresh: Read<L> | null) => void, fail: (error: unknown) => void) {
@@ -124,12 +131,12 @@ export function boardReads<L extends { board: Board }>(load: (shown: Fetched | n
     });
   }, (fresh: Read<L> | null) => {
     const before = shown?.fetched;
-    if (fresh) shown = fresh;
+    if (fresh) shown = withMoves(fresh, shown);
     afterRead();
     if (shown && (!shown.fetched || shown.fetched.state === "settled")) settle(shown.loaded.board);
     // Recovery alone must not reset the board clock to the cached snapshot's generation time.
     const same = fresh?.fetched && sameSnapshots(before, fresh.fetched);
-    show(same ? null : fresh);
+    show(!fresh || same ? null : shown);
   }, (error) => {
     recover();
     fail(error);

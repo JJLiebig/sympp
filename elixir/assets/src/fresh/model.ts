@@ -79,7 +79,7 @@ export type CardState = "working" | "review_ci" | "merged" | "done" | "dismissed
 // `from` is when the card first appeared.
 export type Card = { id: string; task: string; repo: string; area: string[]; branch: string; by: Terminal | null; pr: Pr | null; ci: Ci | null; review: Review | null; state: CardState; from: number; since: number; stale: Stale[] };
 // `readAt` is when the backend was read: the goals' phases describe that moment.
-export type Board = { goals: Goal[]; cards: Card[]; asks: Ask[]; decisions: Decision[]; readAt: number };
+export type Board = { goals: Goal[]; moving?: Goal[]; cards: Card[]; asks: Ask[]; decisions: Decision[]; readAt: number };
 
 export type PkgView = { pkg: Pkg; stage: Stage; since: number; untimed: boolean; failed: boolean };
 export type GoalView = { goal: Goal; live: PkgView[]; queued: Pkg[]; done: Pkg[]; asks: Ask[]; ask: Ask | null; phase: Phase; lastMoveAt: number };
