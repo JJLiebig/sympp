@@ -72,6 +72,20 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorktreeLifecycleCompatTest do
     assert {:ok, %{status: "prepared"}} = Task.await(existing, 10_000)
   end
 
+  test "a missing checkout cannot reserve a deleted branch against a new dispatch", %{repo: repo} do
+    fixture = TestSupport.git_repo_fixture!("main")
+    missing = Path.join(fixture.root, "missing")
+    branch = "feat/reuse"
+    TestSupport.git_output!(fixture.repo_root, ["worktree", "add", "-b", branch, missing, "main"])
+    File.rm_rf!(missing)
+    TestSupport.git_output!(fixture.repo_root, ["update-ref", "-d", "refs/heads/" <> branch])
+
+    {:ok, package} = Repository.create(repo, WorkPackageFactory.attrs(id: "WP-REUSE"))
+    attrs = %{"repo_root" => fixture.repo_root, "base_branch" => "main", "branch" => branch}
+
+    assert {:ok, %{status: "prepared"}} = WorktreeLifecycle.prepare(repo, package.id, attrs, codex_home: fixture.root)
+  end
+
   @tag skip: match?({:win32, _}, :os.type())
   test "source checkout permissions survive a private factory umask" do
     fixture = TestSupport.git_repo_fixture!("main", prefix: "sympp-checkout-modes")

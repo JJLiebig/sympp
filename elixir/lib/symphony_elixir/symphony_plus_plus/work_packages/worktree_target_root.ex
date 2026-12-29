@@ -95,13 +95,23 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorktreeTargetRoot do
   def with_worktree_lock(root, opts, run) do
     key =
       case lock_directory(root, opts) do
-        {:ok, path} -> path
+        {:ok, path} -> directory_key(path)
         # Let the requested Git command report its own failure.
         {:error, _reason} -> root
       end
 
-    key = if match?({:win32, _}, :os.type()), do: String.downcase(key), else: key
     with_lock({:global, {__MODULE__, node(), key}}, run)
+  end
+
+  # Bind mounts give the same Git directory different absolute paths.
+  defp directory_key(path) do
+    case File.stat(path) do
+      {:ok, %{inode: inode, major_device: device}} when is_integer(inode) and inode > 0 ->
+        {device, inode}
+
+      _ ->
+        if match?({:win32, _}, :os.type()), do: String.downcase(path), else: path
+    end
   end
 
   # Avoid a separate Git process for every command in a regular checkout.
@@ -111,7 +121,9 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorktreeTargetRoot do
     if File.dir?(dot_git) and not File.exists?(Path.join(dot_git, "commondir")) do
       canonicalize(dot_git)
     else
-      git_common_dir(root, opts)
+      # Historical checkout candidates may not exist. Keep diagnostics for
+      # those probes private while reading only stdout for linked checkouts.
+      git_common_dir(root, opts, stderr_to_stdout: not File.dir?(root))
     end
   end
 
@@ -149,8 +161,8 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorktreeTargetRoot do
     |> Enum.any?(fn "worktree " <> path -> WorktreePath.same_existing_path?(path, expected_path) end)
   end
 
-  defp git_common_dir(path, opts) do
-    with {:ok, common_dir} <- git_output(path, ["rev-parse", "--path-format=absolute", "--git-common-dir"], opts),
+  defp git_common_dir(path, opts, cmd_opts \\ [stderr_to_stdout: true]) do
+    with {:ok, common_dir} <- git_output(path, ["rev-parse", "--path-format=absolute", "--git-common-dir"], opts, cmd_opts),
          common_dir <- common_dir |> String.trim() |> first_line() do
       canonicalize(common_dir)
     end
@@ -200,9 +212,9 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorktreeTargetRoot do
 
   defp sibling_checkout(_repo_root, _repo_name), do: nil
 
-  defp git_output(repo_root, args, opts) do
+  defp git_output(repo_root, args, opts, cmd_opts \\ [stderr_to_stdout: true]) do
     with {:ok, git} <- git_executable(opts) do
-      {output, status} = System.cmd(git, ["-C", repo_root | args], stderr_to_stdout: true)
+      {output, status} = System.cmd(git, ["-C", repo_root | args], cmd_opts)
       if status == 0, do: {:ok, output}, else: {:error, :invalid_target_repo_root}
     end
   end
