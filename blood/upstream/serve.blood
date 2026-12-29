@@ -1,84 +1,12 @@
-/// The upstream command: its options, its HTTP routes, and the loop that ties workers together.
+/// The upstream command: its options, and the loop that ties workers together.
 namespace sympp.upstream
 
 /// How long a request to end may wait for the loop.
 priv const SIGNAL_MS: u64 = 200
 priv const DRAIN_NS: u64 = 5000000000
 priv const PAINT_NS: u64 = 500000000
-priv const ANSWER_NS: u64 = 15000000000
 priv const USAGE: str = "Usage: symphony [--logs-root <path>] [--port <port>] [path-to-WORKFLOW.md]"
 priv const ACKNOWLEDGE: str = "--i-understand-that-this-will-be-running-without-the-usual-guardrails"
-
-pub enum Answer {
-    Snap { ticket: u64, snap: Snap }
-    Refresh { ticket: u64, coalesced: bool, at: i64 }
-}
-
-priv fn reply(status: u16, body: std.json.Value) -> http.Response {
-    http.Response.with_content_type(http.Response.text(status, body.encode()), "application/json; charset=utf-8")
-}
-
-priv fn refuse(status: u16, code: str, message: str) -> http.Response {
-    reply(status, jobj([("error", jobj([("code", js(code)), ("message", js(message))]))]))
-}
-
-/// The answer to `ticket`; answers to requests that gave up before are dropped.
-priv fn answer_to(answers: std.sync.Channel<Answer>, ticket: u64) -> Option<Answer> {
-    loop {
-        match std.sync.Channel.recv_timeout(answers, ANSWER_NS) {
-            .Ok(a) => {
-                let id = match a { .Snap { ticket: t, .. } => t, .Refresh { ticket: t, .. } => t }
-                if id == ticket { return .Some(a) }
-            }
-            .Err(_) => return .None
-        }
-    }
-}
-
-layer Routes(asks: std.sync.Sink<Msg>, answers: std.sync.Channel<Answer>, tickets: std.sync.Shared<std.sync.Atomic<u64>>): http.App needs { std.sys.Clock, std.sys.Env, Daemon } {
-    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {}
-
-    fn handle(mut req: http.Request) -> http.Response {
-        let path: Vec<str> = []
-        for part in std.text.from_utf8_lossy(req.path()).split("/") {
-            if part.is_empty() { continue }
-            let name = ""
-            std.enc.push_percent_decode_lossy(mut name, part)
-            path.push(name)
-        }
-        let reads = req.method() == .Get || req.method() == .Head
-        let method = "Method not allowed"
-        if path.is_empty() && !reads { return refuse(405, "method_not_allowed", method) }
-        if path.len() != 3 || path[0] != "api" || path[1] != "v1" { return refuse(404, "not_found", "Route not found") }
-        let ticket = std.sync.Shared.with(tickets, { t => t.fetch_add(1, .AcqRel) })
-        let now = std.sys.Clock.wall().ns / 1000
-        if path[2] == "refresh" && req.method() == .Post {
-            let _ = asks.send(.Refresh { ticket })
-            return match answer_to(answers, ticket) {
-                .Some(.Refresh { coalesced, at, .. }) => reply(202, jobj([
-                    ("queued", std.json.Value.Bool(true)), ("coalesced", std.json.Value.Bool(coalesced)),
-                    ("requested_at", js(std.time.format_rfc3339(std.time.Timestamp { ns: at * 1000 }))), ("operations", jlist([js("poll"), js("reconcile")])),
-                ]))
-                _ => refuse(503, "orchestrator_unavailable", "Orchestrator is unavailable")
-            }
-        }
-        if path[2] == "refresh" || !reads { return refuse(405, "method_not_allowed", method) }
-        let _ = asks.send(.Snapshot { ticket })
-        let got = answer_to(answers, ticket)
-        if path[2] == "state" {
-            return match got {
-                .Some(.Snap { snap, .. }) => reply(200, state_view(snap, now))
-                _ => reply(200, jobj([("generated_at", js(second_text(now))), ("error", jobj([("code", js("snapshot_timeout")), ("message", js("Snapshot timed out"))]))]))
-            }
-        }
-        let root = try { settings()?.root } catch { Fault { text } => {
-            oops("Invalid WORKFLOW.md config: $text")
-            return refuse(500, "invalid_workflow", "Workflow configuration is invalid")
-        } }
-        let view: Option<std.json.Value> = match got { .Some(.Snap { snap, .. }) => issue_view(snap, path[2], root, now), _ => Option.None }
-        match view { .Some(v) => reply(200, v), .None => refuse(404, "issue_not_found", "Issue not found") }
-    }
-}
 
 priv struct Options { port: Option<i64>, logs: str, workflow: str }
 
@@ -150,7 +78,7 @@ priv fn banner() -> str {
 }
 
 /// `sympp upstream …`: runs Symphony until it is told to stop.
-pub fn main(args: Vec<str>) -> u8 needs { sympp.Runtime, std.sys.Tty } {
+pub fn main(args: Vec<str>) -> u8 needs { sympp.Runtime, std.os.Libc, std.sys.Tty } {
     try {
         let o = read_options(args)?
         let path = expand_path(o.workflow)
@@ -169,29 +97,45 @@ pub fn main(args: Vec<str>) -> u8 needs { sympp.Runtime, std.sys.Tty } {
     0
 }
 
-/// Listens on `host`, an address or a name.
-priv fn listen(host: str, port: i64) -> std.os.Fd needs { std.sys.Net, std.sys.Dns } fails { Fault } {
-    if port > 65535 { fail fault(":einval") }
-    let literal = try { let _ = std.sys.SocketAddr.parse_ip(host, 0)?; true } catch { std.Malformed { .. } => false }
-    let names: Vec<str> = if literal { [host.clone()] } else { std.sys.Dns.resolve(host) catch { _ => fail fault(":nxdomain") } }
-    let found: Option<str> = .None
-    for n in names { if found is .None && !n.contains(":") { found = .Some(n.clone()) } }
-    let ip = found ?? (if names.is_empty() { fail fault(":nxdomain") } else { names[0].clone() })
-    let addr = std.sys.SocketAddr.parse_ip(ip, port.to_u16()) catch { std.Malformed { .. } => fail fault(":einval") }
-    std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 1024 }) catch { std.sys.IoError { kind, .. } => fail fault(":${posix(kind)}") }
+/// Opens the signals before any task starts, so that every thread leaves them to one owner: the HTTP
+/// server if there is one, otherwise this thread.
+priv fn run(s: Settings, port: Option<i64>) needs { sympp.Runtime, std.os.Libc, std.sys.Tty, Daemon } fails { Fault } {
+    let failure = ""
+    if port is .Some(p) {
+        if p > 65535 { fail fault(":einval") }
+        let core = sympp.transport.core() catch { sympp.Error { code, .. } => fail fault(":$code") }
+        let server: Option<std.sync.Shared<sympp.transport.Core>> = .Some(core.share())
+        let signals: Option<std.sys.SignalWatcher> = .None
+        failure = watch(s, p.to_u64(), server, signals)
+        match move signals { .Some(w) => std.sys.Signals.close(move w) ?? (), .None => () }
+        match move server { .Some(c) => sympp.transport.release(move c), .None => () }
+        sympp.transport.release(move core)
+    } else {
+        let watcher = std.sys.Signals.open([.Term, .Int]) catch { std.sys.IoError { kind, .. } => fail fault(":${posix(kind)}") }
+        let signals: Option<std.sys.SignalWatcher> = .Some(move watcher)
+        let server: Option<std.sync.Shared<sympp.transport.Core>> = .None
+        failure = watch(s, 0, server, signals)
+        match move server { .Some(c) => sympp.transport.release(move c), .None => () }
+        match move signals { .Some(w) => std.sys.Signals.close(move w) ?? (), .None => () }
+    }
+    fail fault(failure)
 }
 
-/// Owns the terminal and the signals, and waits for nothing else, so that a stop is never held up.
-priv fn run(s: Settings, port: Option<i64>) needs { sympp.Runtime, std.sys.Tty, Daemon } fails { Fault } {
+/// Whether the program was told to stop. With a server, the signals are the server's.
+priv fn stopped(server: Option<std.sync.Shared<sympp.transport.Core>>, signals: Option<std.sys.SignalWatcher>) -> bool needs { std.sys.Signals } {
+    if server is .Some(core) { return sympp.transport.stopped(core) }
+    match signals { .Some(w) => (std.sys.Signals.try_recv(w) ?? .None) is .Some(_), .None => false }
+}
+
+/// Owns the terminal and waits for nothing else, so that a stop is never held up. Returns why serving
+/// failed; a stop ends the program here.
+priv fn watch(s: Settings, port: u64, server: Option<std.sync.Shared<sympp.transport.Core>>, signals: Option<std.sys.SignalWatcher>) -> str needs { sympp.Runtime, std.os.Libc, std.sys.Tty, Daemon } {
     let board = new_board()
-    // Opened before any task starts, so that every thread leaves these signals to this one.
-    let signals = std.sys.Signals.open([.Term, .Int]) catch { std.sys.IoError { kind, .. } => fail fault(":${posix(kind)}") }
     let inbox = std.sync.Channel.unbounded<Msg>()
-    let answers = std.sync.Channel.unbounded<Answer>()
+    let desk = new_desk()
     let jobs = std.sync.Channel.unbounded<Job>()
     let news = std.sync.Channel.unbounded<News>()
     let frames = std.sync.Channel.new<str>(1)
-    let tickets = std.sync.Shared.new_atomic<u64>(1)
     let out = inbox.sink()
     let tell = news.sink()
     let failure = ""
@@ -199,58 +143,62 @@ priv fn run(s: Settings, port: Option<i64>) needs { sympp.Runtime, std.sys.Tty, 
         let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         let starter = fork { provide { std.sys.Env.Snapshot, std.tasks.PoolTasks } { launcher(jobs, out, tell) } }
         tasks.push_linear(move starter)
-        let conductor = fork { provide { std.sys.Env.Snapshot, std.tasks.PoolTasks } { conduct(s, inbox, answers, jobs, tell) } }
+        let conductor = fork { provide { std.sys.Env.Snapshot, std.tasks.PoolTasks } { conduct(s, inbox, desk, jobs, tell) } }
         tasks.push_linear(move conductor)
         let painter = fork { paint_frames(frames, tell) }
         tasks.push_linear(move painter)
         let view: Option<Snap> = .None
+        let serving = false
         loop {
-            if (std.sys.Signals.try_recv(signals) ?? .None) is .Some(_) {
+            if stopped(server, signals) {
                 let deadline = std.sys.Clock.now() + DRAIN_NS
                 stop_all(jobs)
-                wait_drained(news, deadline)
+                close_desk(desk)
+                // The server may end the program two seconds after a stop, so the terminal comes first.
                 let _ = std.sync.Channel.try_send(frames, offline_frame())
                 std.sync.Channel.close(frames)
-                wait_painted(news, deadline)
+                wind_down(news, deadline, serving)
                 std.sys.Process.exit(0)
             }
             if view is .Some(snap) { draw(mut board, snap, frames) }
             match std.sync.Channel.recv_timeout(news, frame_ms(board, SIGNAL_MS) * 1000000) {
                 .Err(_) => {}
                 .Ok(n) => match n {
-                    .Ready => if port is .Some(p) {
-                        let web = fork { provide { std.sys.Env.Snapshot } { web(s.host, p, out, answers, tickets, tell) } }
+                    .Ready => if server is .Some(_) {
+                        let web = fork { provide { std.sys.Env.Snapshot, std.tasks.PoolTasks } { web(server, s.host, port, desk, out, tell) } }
                         tasks.push_linear(move web)
+                        serving = true
                     }
                     .View { snap } => view = .Some(snap)
                     .Listening { port: bound } => board.port = .Some(bound)
-                    .WebFailed { reason } => {
-                        failure = reason
-                        break
+                    .Served { reason } => {
+                        serving = false
+                        if !reason.is_empty() || !stopped(server, signals) {
+                            failure = if reason.is_empty() { ":closed" } else { reason }
+                            break
+                        }
                     }
-                    .Drained => ()
-                    .Painted => ()
+                    .Drained | .Painted => ()
                 }
             }
         }
         stop_all(jobs)
+        close_desk(desk)
         std.sync.Channel.close(frames)
         Vec.drain_with(move tasks, { move t => std.tasks.Task.join_ok(move t) })
     }
-    std.sys.Signals.close(move signals) ?? ()
     std.sync.Sink.release(move out)
     std.sync.Sink.release(move tell)
     std.sync.Channel.release(move inbox)
-    std.sync.Channel.release(move answers)
+    release_desk(move desk)
     std.sync.Channel.release(move jobs)
     std.sync.Channel.release(move news)
     std.sync.Channel.release(move frames)
-    std.sync.Shared.release_atomic(move tickets)
-    fail fault(failure)
+    failure
 }
 
 /// The orchestrator loop: runs what is due, then books what workers and the HTTP side tell it.
-priv fn conduct(s: Settings, inbox: std.sync.Channel<Msg>, answers: std.sync.Channel<Answer>, jobs: std.sync.Channel<Job>, tell: std.sync.Sink<News>) needs { sympp.Runtime, Daemon } {
+priv fn conduct(s: Settings, inbox: std.sync.Channel<Msg>, desk: std.sync.Shared<Desk>, jobs: std.sync.Channel<Job>, tell: std.sync.Sink<News>) needs { sympp.Runtime, Daemon } {
     let core = new_core(s)
     startup_cleanup()
     let _ = tell.send(.Ready)
@@ -265,27 +213,27 @@ priv fn conduct(s: Settings, inbox: std.sync.Channel<Msg>, answers: std.sync.Cha
                 .Runtime { run, host, workspace, .. } => on_runtime(mut core, run, host, workspace)
                 .Update { run, event, at, data, .. } => on_update(mut core, run, event, at, data)
                 .Exit { run, issue, failure } => on_exit(mut core, run, issue, failure)
-                .Snapshot { ticket } => { let _ = std.sync.Channel.send(answers, .Snap { ticket, snap: snapshot(core) }) }
-                .Refresh { ticket } => { let _ = std.sync.Channel.send(answers, .Refresh { ticket, coalesced: request_poll(mut core), at: wall_us() }) }
+                .Snapshot { ticket } => give(desk, ticket, .Snap { ticket, snap: snapshot(core) })
+                .Refresh { ticket } => give(desk, ticket, .Refresh { ticket, coalesced: request_poll(mut core), at: wall_us() })
             }
         }
     }
     let _ = tell.send(.Drained)
 }
 
-priv fn web(host: str, port: i64, out: std.sync.Sink<Msg>, answers: std.sync.Channel<Answer>, tickets: std.sync.Shared<std.sync.Atomic<u64>>, tell: std.sync.Sink<News>) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Env, Daemon } {
-    let reason = try {
-        let listener = listen(host, port)?
-        let bound = std.sys.Net.local_port(listener) ?? 0
-        let _ = tell.send(.Listening { port: bound.to_i64() })
-        info("Running SymphonyElixirWeb.Endpoint at ${if host.contains(":") { "[$host]" } else { host.clone() }}:$bound (http)")
-        provide { Routes(out, answers, tickets) } {
-            http.serve_on(listener, http.ServeOptions {}, { _ => .Continue }) ?? ()
+/// Serves the board, MCP and the orchestrator's routes until the program stops.
+priv fn web(server: Option<std.sync.Shared<sympp.transport.Core>>, host: str, port: u64, desk: std.sync.Shared<Desk>, out: std.sync.Sink<Msg>, tell: std.sync.Sink<News>) needs { sympp.Runtime, std.os.Libc, Daemon } {
+    let reason = ""
+    if server is .Some(core) {
+        provide { Observed(desk, out) } {
+            let served = try sympp.host((host.clone(), port), SEATS, core) { ports =>
+                let _ = tell.send(.Listening { port: ports[0].to_i64() })
+                info("Running SymphonyElixirWeb.Endpoint at ${if host.contains(":") { "[$host]" } else { host.clone() }}:${ports[0]} (http)")
+            }
+            if served is .Err(e) { reason = match e.internal { "Address already in use" => ":eaddrinuse", "Permission denied" => ":eacces", _ => ":${e.code}" } }
         }
-        std.sys.Net.close_quiet(move listener)
-        ":closed"
-    } catch { Fault { text } => text }
-    let _ = tell.send(.WebFailed { reason })
+    }
+    let _ = tell.send(.Served { reason })
 }
 
 /// Starts a worker for each job as it comes, and answers `Drained` once `jobs` is closed and all have ended.
@@ -323,18 +271,19 @@ priv fn stop_all(jobs: std.sync.Channel<Job>) needs { Daemon } {
     std.sync.Channel.close(jobs)
 }
 
-/// Gives stopped workers and the loop a moment to end their hooks and Codex processes.
-priv fn wait_drained(news: std.sync.Channel<News>, deadline: u64) needs { std.sys.Clock } {
-    let left: u64 = 2
-    while left > 0 && std.sys.Clock.now() < deadline {
-        if std.sync.Channel.recv_timeout(news, deadline - std.sys.Clock.now()) is .Ok(.Drained) { left -= 1 }
-    }
-}
-
-priv fn wait_painted(news: std.sync.Channel<News>, last: u64) needs { std.sys.Clock } {
-    let deadline = std.num.min(last, std.sys.Clock.now() + PAINT_NS)
-    while std.sys.Clock.now() < deadline {
-        if std.sync.Channel.recv_timeout(news, deadline - std.sys.Clock.now()) is .Ok(.Painted) { return }
+/// Gives stopped workers, the loop and the server a moment to end what they run, and the last frame a
+/// shorter one to be written.
+priv fn wind_down(news: std.sync.Channel<News>, deadline: u64, serving: bool) needs { std.sys.Clock } {
+    let left: u64 = if serving { 3 } else { 2 }
+    let painted = false
+    let paint_by = std.num.min(deadline, std.sys.Clock.now() + PAINT_NS)
+    loop {
+        let until = if left > 0 { deadline } else if painted { 0 } else { paint_by }
+        let now = std.sys.Clock.now()
+        if now >= until { return }
+        if std.sync.Channel.recv_timeout(news, until - now) is .Ok(n) {
+            match n { .Drained | .Served { .. } => left = left.saturating_sub(1), .Painted => painted = true, _ => () }
+        }
     }
 }
 

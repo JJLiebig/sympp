@@ -11,9 +11,13 @@ pub bundle Runtime = {
 pub struct Context {
     pub db: sympp.db.Db
     pub database: str = ""
+    /// Which file `database` was when `db` was opened, where another may take its place.
+    pub file: str = ""
     pub home: str = ""
     pub root: str = ""
     pub offline: bool = false
+    /// Whether `db` cannot write, so nothing that would be stored may be asked for.
+    pub read_only: bool = false
     pub terminal: std.json.Value = .Null
     pub session: str = ""
     pub http: bool = false

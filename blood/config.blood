@@ -67,10 +67,7 @@ priv fn ledger_path(configured: str) -> str needs { std.sys.Fs, std.sys.Env } fa
         }
         return sympp.tasks.prepared(configured)?
     }
-    let roots: Vec<str> = [env("HOME"), std.sys.Env.var("TMPDIR") ?? "/tmp", "."]
-    for root in roots {
-        if root.is_empty() { continue }
-        let path = std.path.join(root, ".agents/splusplus/symphony_plus_plus.sqlite3")
+    for path in default_ledgers() {
         if (try sympp.tasks.prepared(path)) is .Ok(full) { return full }
     }
     fail sympp.tasks.refuse("Cannot create the default ledger directory.")
@@ -100,4 +97,13 @@ priv fn source_revision(root: str) -> str needs { std.sys.Env, std.sys.Process, 
     let result = try sympp.process.run("git", ["-C", root.clone(), "rev-parse", "--verify", "HEAD"], "", [], "", 5000)
     if result is .Ok(out) && out.status == 0 { return revision(out.stdout) }
     ""
+}
+
+/// Where the default ledger may be, best place first.
+priv fn default_ledgers() -> Vec<str> needs { std.sys.Env } {
+    let paths: Vec<str> = []
+    for root in [env("HOME"), std.sys.Env.var("TMPDIR") ?? "/tmp", "."] {
+        if !root.is_empty() { paths.push(std.path.join(root, ".agents/splusplus/symphony_plus_plus.sqlite3")) }
+    }
+    paths
 }

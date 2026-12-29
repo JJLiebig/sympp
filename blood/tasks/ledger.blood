@@ -48,6 +48,27 @@ pub fn prepared(database: str) -> str needs { std.sys.Fs, std.sys.Env } fails { 
     path
 }
 
+/// Whether `prepared` would succeed, found without making anything: the ledger's directory is there, or the
+/// nearest thing above it that exists is a directory in which this process may make one.
+pub fn can_prepare(path: str) -> bool needs { std.sys.Fs, std.os.Libc } {
+    let dir = std.path.parent(path) ?? "/"
+    if kind_at(dir) is .Some(kind) { return kind == .Dir }
+    loop {
+        // A dangling link is in the way, although nothing is found behind it.
+        if std.sys.Fs.exists(dir) ?? true { return false }
+        if dir == "/" { return false }
+        dir = std.path.parent(dir) ?? "/"
+        if kind_at(dir) is .Some(kind) { return kind == .Dir && writable(dir) }
+    }
+}
+
+priv fn writable(dir: str) -> bool needs { std.os.Libc } {
+    let handle = std.os.DirFd.open_dir(dir) catch { std.os.Errno { .. } => return false }
+    defer std.os.DirFd.close_quiet(move handle)
+    // W_OK | X_OK
+    handle.access_bytes(std.bytes.of_str("."), 3)
+}
+
 pub fn kind_at(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } {
     let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { std.sys.IoError { .. } => return .None }
     .Some(st.kind)

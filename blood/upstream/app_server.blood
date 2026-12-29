@@ -15,7 +15,7 @@ pub enum News {
     Ready
     View { snap: Snap }
     Listening { port: i64 }
-    WebFailed { reason: str }
+    Served { reason: str }
     Drained
     Painted
 }
