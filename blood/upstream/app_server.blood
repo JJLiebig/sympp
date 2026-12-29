@@ -33,6 +33,8 @@ pub linear struct Session {
     run: u64
     patience_ms: i64
     thread: str
+    /// Completion belongs to the latest turn. A later tracker failure cannot undo it.
+    completed: bool = false
     workspace: str
     approval: std.json.Value
     sandbox: std.json.Value
@@ -88,10 +90,7 @@ pub fn start_session(workspace: str, host: str, run: u64) -> Session needs { sym
     let group = std.sync.Shared.new_mutex(pid.clone())
     let session = Session { child, group, buf: std.bytes.Bytes.new(), scanned: 0, pid, run, patience_ms: s.read_timeout_ms, thread: "", workspace: cwd, approval: s.approval_policy.clone(), sandbox }
     let opened = try { open_thread(mut session, s)? } catch { Fault { text } => {
-        // A failed startup has no completed run whose services should survive a retry.
-        let Session { child: failed, group: closed, .. } = session
-        std.sync.Shared.release_mutex(move closed)
-        failed.abort()
+        end_session(move session)
         fail fault(text)
     } }
     session.thread = opened
@@ -121,10 +120,11 @@ priv fn open_thread(mut session: Session, s: Settings) -> str needs { sympp.Runt
     fail fault("{:invalid_thread_payload, ${inspect(thread)}}")
 }
 
-/// Closes stdin and, unless its run was stopped, gives Codex a moment to finish before ending it.
+/// Only a completed turn can leave services running in the workspace.
 pub fn end_session(move session: Session) needs { std.sys.Process, std.sys.Clock, Daemon } {
-    let Session { child, group, run, .. } = session
+    let Session { child, group, run, completed, .. } = session
     std.sync.Shared.release_mutex(move group)
+    if !completed { child.abort(); return }
     child.close_stdin()
     let deadline = std.sys.Clock.now() + 2000000000
     while !Daemon.stopped(run) {
@@ -271,6 +271,7 @@ priv fn emit(session: Session, issue: Issue, event: str, details: Vec<(str, std.
 
 /// Runs one turn to its end. Answers the session id.
 pub fn run_turn(mut session: Session, prompt: str, issue: Issue, out: std.sync.Sink<Msg>) -> str needs { sympp.Runtime, Daemon } fails { Fault } {
+    session.completed = false
     let who = "issue_id=${issue.id} issue_identifier=${issue.identifier}"
     let turn = try { start_turn(mut session, prompt, issue)? } catch { Fault { text } => {
         if text != ":stopped" {
@@ -289,6 +290,7 @@ pub fn run_turn(mut session: Session, prompt: str, issue: Issue, out: std.sync.S
         }
         fail fault(text)
     } }
+    session.completed = true
     info("Codex session completed for $who session_id=$id")
     id
 }
@@ -321,9 +323,16 @@ priv fn finish_turn(mut session: Session, issue: Issue, out: std.sync.Sink<Msg>)
         let method = text_of(v, "method")
         let params = field(v, "params")
         if method == "turn/completed" {
-            body.push(("details", v.clone()))
-            emit(session, issue, "turn_completed", body, out)
-            return ()
+            // The app-server can report a terminal error in the completed notification.
+            match dig(params, ["turn", "status"]).as_str() {
+                .Some("failed") => { method = "turn/failed" },
+                .Some("interrupted") => { method = "turn/cancelled" },
+                _ => {
+                    body.push(("details", v.clone()))
+                    emit(session, issue, "turn_completed", body, out)
+                    return ()
+                },
+            }
         }
         if (method == "turn/failed" || method == "turn/cancelled") && has_key(v, "params") {
             let event = if method == "turn/failed" { "turn_failed" } else { "turn_cancelled" }
