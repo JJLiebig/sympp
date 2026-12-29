@@ -299,10 +299,15 @@ for (const scenario of [
     // The peer waits for its child to open a connection before the scenario starts.
     let connected = false;
     let connections = 0;
+    const firstEvent = Promise.withResolvers<'closed' | 'retried'>();
     const server = createServer((_req, res) => {
       connections++;
+      if (connections > 1) firstEvent.resolve('retried');
       connected = true;
-      res.once('close', () => { connected = false; });
+      res.once('close', () => {
+        connected = false;
+        firstEvent.resolve('closed');
+      });
       res.flushHeaders();
     });
     await new Promise<void>((ready) => server.listen(0, '127.0.0.1', ready));
@@ -351,8 +356,14 @@ for (const scenario of [
         }
       }
       await expect.poll(async () => (await u.state()).counts.retrying).toBe(1);
+      // The retry can be queued before this peer receives the socket close.
+      // A failed attempt must lose its helper before the next attempt connects.
+      if (scenario === 'completed then exit 17' || scenario === 'missing status') {
+        expect(connected).toBe(true);
+      } else {
+        expect(await firstEvent.promise).toBe('closed');
+      }
       expect(connections).toBe(1);
-      expect(connected).toBe(scenario === 'completed then exit 17' || scenario === 'missing status');
       expect(await u.lifecycle('START-1')).toContain('after');
     } finally {
       server.closeAllConnections();
