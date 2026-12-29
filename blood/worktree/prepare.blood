@@ -31,12 +31,15 @@ priv fn choose_path(pkg: std.json.Value, repo: str, branch: str, reserved: str) 
     fail sympp.err("worktree_path_already_recorded")
 }
 
-priv fn materialize(c: Checkout, reserved: str) -> bool needs { sympp.Runtime } fails { sympp.Error } {
+priv fn materialize(ctx: sympp.Context, c: Checkout, reserved: str) -> bool needs { sympp.Runtime } fails { sympp.Error } {
     if exists(c.path) { fail sympp.err("worktree_path_exists") }
     std.sys.Fs.make_dir_all(parent(c.path)) catch { std.sys.IoError { .. } => fail sympp.err("invalid_worktree_path") }
     let fetch: Vec<str> = ["fetch","origin","+refs/heads/${c.base}:refs/remotes/origin/${c.base}"]
     // A competing fetch can win Git's compare-and-swap on origin.
-    if run_git(c.repo, fetch).code != 0 { let _ = checked(c, fetch)? }
+    if transfer(ctx, c.repo, fetch).code != 0 {
+        let retried = transfer(ctx, c.repo, fetch)
+        if retried.code != 0 { fail git_failure(c, fetch, retried) }
+    }
     let probe: Vec<str> = ["show-ref","--verify","--quiet","refs/heads/${c.branch}"]
     let result = run_git(c.repo, probe)
     // A stale registration can reserve the branch even after its ref was deleted.
@@ -112,7 +115,7 @@ pub fn prepare(ctx: sympp.Context, package: std.json.Value, explicit_root: str) 
         if !directory(c.path) { fail sympp.err("recorded_worktree_missing") }
         verify_worktree(c.path, c.repo)?
     } else {
-        created = materialize(c, reserved)?
+        created = materialize(ctx, c, reserved)?
     }
     let updated = record(ctx, pkg, c, replay) catch {
         sympp.Error { code, .. } => {

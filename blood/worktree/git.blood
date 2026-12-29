@@ -23,7 +23,7 @@ priv fn lock_failed() -> Output {
     Output { code: 1, out: "", error: "Could not lock the Git worktree registry." }
 }
 
-priv fn execute_git(repo: str, args: Vec<str>) -> Output needs { std.sys.Process } {
+priv fn git_command(repo: str, args: Vec<str>) -> std.sys.Command {
     // Only checkout materialization should relax the factory's private umask.
     let materialize = args[0] == "clone" || (args[0] == "worktree" && args.len() > 1 && args[1] == "add")
     let cmd = std.sys.command(if materialize { "sh" } else { "git" })
@@ -35,10 +35,51 @@ priv fn execute_git(repo: str, args: Vec<str>) -> Output needs { std.sys.Process
         cmd.args.push(repo.clone())
     }
     for arg in args { cmd.args.push(arg.clone()) }
-    let result = std.sys.Process.run(cmd) catch {
+    cmd
+}
+
+priv fn execute_git(repo: str, args: Vec<str>) -> Output needs { std.sys.Process } {
+    let result = std.sys.Process.run(git_command(repo, args)) catch {
         std.sys.Nonzero { output } => output
         std.sys.IoError { .. } => return Output { code: 127, out: "", error: "" }
     }
+    captured(result)
+}
+
+// Transfers can take minutes on a new checkout. Stop their process groups
+// when the service is shutting down, without imposing a transfer deadline.
+priv fn transfer(ctx: sympp.Context, repo: str, args: Vec<str>) -> Output needs { std.sys.Process, std.sys.Clock } {
+    if !ctx.http { return execute_git(repo, args) }
+    if std.tasks.scope_cancelled() { return interrupted() }
+    let child = std.sys.spawn_io(git_command(repo, args), std.sys.SpawnOptions.piped()) catch {
+        std.sys.IoError { .. } => return Output { code: 127, out: "", error: "" }
+    }
+    child.close_stdin()
+    while !std.tasks.scope_cancelled() {
+        let status = child.wait_within(50_000_000) catch {
+            std.sys.IoError { .. } => { child.abort(); return interrupted() }
+        }
+        if status.is_some() {
+            let output = child.close() ?? return interrupted()
+            return captured(output)
+        }
+    }
+    // Give Git up to half a second of the server's two-second drain to remove
+    // partial clones. wait_within returns immediately on cancellation.
+    std.sys.Process.kill(child.pid().to_u64(), 15) ?? ()
+    for _ in 0..100 {
+        if (child.try_wait() ?? .None).is_some() { break }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    child.abort()
+    interrupted()
+}
+
+priv fn interrupted() -> Output {
+    Output { code: 143, out: "", error: "Git transfer interrupted." }
+}
+
+priv fn captured(result: std.sys.Output) -> Output {
     let code = match result.status {
         .Code { code } => code.to_u64()
         .Signal { number } => 128 + number.to_u64()

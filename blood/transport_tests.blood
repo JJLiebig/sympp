@@ -105,3 +105,76 @@ test "every server connection sees one in-memory ledger and files keep their add
         first.close()
     }
 }
+
+priv struct Calls {
+    entered: std.sync.Channel<str>
+    resume: std.sync.Channel<()>
+}
+
+priv layer Held(calls: std.sync.Shared<Calls>): App {
+    fn handle(ctx: sympp.Context, req: Request) -> Reply {
+        std.sync.Shared.with(calls) { c =>
+            let _ = c.entered.send(req.query.clone())
+            let _ = try c.resume.recv()
+        }
+        Reply {}
+    }
+    fn body_limit(req: Request) -> u64 { MCP_BODY }
+    fn jobs(ctx: sympp.Context) -> Vec<str> { [] }
+    fn job(ctx: sympp.Context, name: str) {}
+    fn after(ctx: sympp.Context, work: std.json.Value) {}
+    fn refresh(ctx: sympp.Context, key: std.json.Value) {}
+}
+
+test "a list reaches a handler while a checkout is blocked and another waits its turn" {
+    provide { std.sys.Host, sympp.db.Sqlite, std.tasks.PoolTasks } {
+        let calls = std.sync.Shared.new(Calls {
+            entered: std.sync.Channel.unbounded<str>(), resume: std.sync.Channel.unbounded<()>(),
+        })
+        defer std.sync.Shared.release_with(move calls) { move c =>
+            let Calls { entered, resume } = move c
+            entered.release()
+            resume.release()
+        }
+        let service = core()?
+        defer release(move service)
+        let ctx = sympp.Context { database: ":memory:", db: sympp.db.open(":memory:")? }
+        defer ctx.db.close()
+        let cfg = Config { context: ctx.clone(), binds: [] }
+        let bodies: Vec<str> = [
+            r#"{"jsonrpc":"2.0","method":"tools/call","id":1,"params":{"name":"dispatch_work_package"}}"#,
+            r#"{"jsonrpc":"2.0","method":"tools/call","id":2,"params":{"name":"dispatch_work_p\u0061ckage"}}"#,
+            r#"{"jsonrpc":"2.0","method":"tools/call","id":3,"params":{"name":"list_work_requests","_meta":{"label":"dispatch_work_package"}}}"#,
+        ]
+        provide { Held(calls) } {
+            let (reached, completed) = std.sync.Shared.with(service) { c =>
+                for i in 0..bodies.len() {
+                    let query = if i == 2 { "read" } else { "dispatch" }
+                    let req = Request { method: "POST", path: "/mcp", query, body: bodies[i].clone() }
+                    let _ = c.work.send(Work { id: i, req })
+                }
+                c.work.close()
+                let _ = c.running.fetch_add(2, .AcqRel)
+                scope {
+                    let jobs = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+                    for _ in 0..2 {
+                        jobs.push_linear(fork {
+                            worker(c, cfg, 2)
+                            // A worker that found no runnable request must also unblock the test.
+                            std.sync.Shared.with(calls) { held => held.entered.close() }
+                        })
+                    }
+                    let first = std.sync.Shared.with(calls) { held =>
+                        let seen: Vec<str> = [held.entered.recv() ?? "", held.entered.recv() ?? ""]
+                        held.resume.close()
+                        seen
+                    }
+                    jobs.drain_with { move t => std.tasks.Task.join_ok(move t) }
+                    (first, std.sync.Mutex.with(c.state) { mut st => st.done.len_linear() })
+                }
+            }
+            assert reached.contains("read") && reached.contains("dispatch")
+            assert completed == 3
+        }
+    }
+}

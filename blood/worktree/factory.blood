@@ -129,8 +129,9 @@ priv fn discover(mut found: Index, root: str, dir: str, owner: str, depth: u64) 
     }
 }
 
-priv fn lookup_factory(expected: Remote, clone_missing: bool) -> str needs { sympp.Runtime } fails { sympp.Error } {
+priv fn lookup_factory(expected: Remote, clone_for: Option<sympp.Context>) -> str needs { sympp.Runtime } fails { sympp.Error } {
     let root = factory_root()
+    let clone_missing = clone_for.is_some()
     if root.is_empty() || expected.key.is_empty() {
         if clone_missing { fail sympp.err("invalid_target_repo_root") }
         return ""
@@ -142,7 +143,7 @@ priv fn lookup_factory(expected: Remote, clone_missing: bool) -> str needs { sym
         if path.is_empty() && clone_missing { fail sympp.err("ambiguous_factory_repo_checkout") }
         return path
     }
-    if !clone_missing { return "" }
+    let .Some(ctx) = clone_for else { return "" }
     let dir = if found.parents.len() == 1 { found.parents[0].clone() } else { root.clone() }
     let path = canonical(std.path.join(dir, expected.name))
     if !inside(path, root) { fail sympp.err("invalid_target_repo_root") }
@@ -151,7 +152,7 @@ priv fn lookup_factory(expected: Remote, clone_missing: bool) -> str needs { sym
         fail sympp.detail("target_repo_root_scope_mismatch", sympp.obj([("target_repo_root", sympp.s(path))]))
     }
     std.sys.Fs.make_dir_all(parent(path)) catch { std.sys.IoError { .. } => fail sympp.err("factory_clone_failed") }
-    if run_git("", ["clone","--", expected.url.clone(), path.clone()]).code != 0 { fail sympp.err("factory_clone_failed") }
+    if transfer(ctx, "", ["clone","--", expected.url.clone(), path.clone()]).code != 0 { fail sympp.err("factory_clone_failed") }
     path
 }
 

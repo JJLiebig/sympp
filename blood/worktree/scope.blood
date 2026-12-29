@@ -57,7 +57,7 @@ priv fn matches(ctx: sympp.Context, path: str, repo: str) -> bool needs { sympp.
 
 pub fn existing_checkout(ctx: sympp.Context, repo: str) -> str needs { sympp.Runtime } fails { sympp.Error } {
     if ctx.offline { return "" }
-    if enabled()? { return lookup_factory(remote(repo, false), false)? }
+    if enabled()? { return lookup_factory(remote(repo, false), .None)? }
     for raw in candidates(repo, ctx.root) {
         let path = canonical(raw)
         if metadata(path) && matches(ctx, path, repo)? { return path }
@@ -98,7 +98,7 @@ priv fn target(ctx: sympp.Context, pkg: std.json.Value, explicit: str) -> str ne
         std.sys.Fs.make_dir_all(root) catch { std.sys.IoError { .. } => fail sympp.err("factory_clone_failed") }
         let lock = std.sys.Fs.lock_path("${root}/.sympp-clone-${compact(expected.key)}") catch { std.sys.IoError { .. } => fail sympp.err("factory_clone_failed") }
         defer lock.release()
-        let path = lookup_factory(expected, true) catch {
+        let path = lookup_factory(expected, .Some(ctx.clone())) catch {
             sympp.Error { code, data, .. } => {
                 if code == "target_repo_root_scope_mismatch" { fail scope_error(code, repo, sympp.text(data,"target_repo_root"), true) }
                 fail sympp.detail(code, data)
