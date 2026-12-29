@@ -41,16 +41,16 @@ priv fn update_leases(client: str, target: str, action: str) -> (std.json.Value,
     db.script("BEGIN IMMEDIATE")?
     errdefer sympp.rollback(db)
     let _ = db.exec("DELETE FROM leases WHERE expires<?",[sympp.n(now)])?
-    let _ = db.exec("DELETE FROM pending_detach WHERE expires<?",[sympp.n(now)])?
     let work: std.json.Value = .Null
     if action == "detach" {
         let _ = db.exec("DELETE FROM leases WHERE client_id=?",[sympp.s(client)])?
         if target != "" {
             // Serialise the last departure with renewals. A new departure
             // gets a distinct id even if the terminal already left once.
-            // Bound the idle-shutdown delay if the queue drops the job.
+            // The deadline bounds idle shutdown only. Slow deliveries
+            // ahead of the retry may occupy the queue for longer.
             let ticket = db.one("""
-                INSERT OR REPLACE INTO pending_detach(terminal,expires)
+                INSERT OR REPLACE INTO pending_detach(terminal,hold_until)
                 SELECT ?1,?2 WHERE NOT EXISTS(SELECT 1 FROM leases WHERE terminal=?1)
                 RETURNING id
                 """,[sympp.s(target),sympp.n(now+30000)])?
@@ -101,7 +101,7 @@ pub fn shutdown_due() -> bool needs { sympp.Runtime } fails { sympp.Error } {
     defer db.close()
     let now = now_ms()
     let _ = db.exec("UPDATE activity SET idle=? WHERE seen=1 AND idle IS NULL AND NOT EXISTS(SELECT 1 FROM leases WHERE expires>=?)",[sympp.n(now),sympp.n(now)])?
-    let row = db.one("SELECT idle FROM activity WHERE idle IS NOT NULL AND NOT EXISTS(SELECT 1 FROM pending_detach WHERE expires>=?)",[sympp.n(now)])?
+    let row = db.one("SELECT idle FROM activity WHERE idle IS NOT NULL AND NOT EXISTS(SELECT 1 FROM pending_detach WHERE hold_until>=?)",[sympp.n(now)])?
     !row.is_null() && now >= stamp(row,"idle") + 1000
 }
 

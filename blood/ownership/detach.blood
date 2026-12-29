@@ -41,8 +41,8 @@ priv fn finish_detached(ctx: sympp.Context, work: std.json.Value, retry: bool) n
     defer db.close()
     cache_attempt() { try db.script("BEGIN IMMEDIATE") }?
     defer sympp.rollback(db)
-    let active = db.one("SELECT 1 FROM pending_detach WHERE id=? AND terminal=? AND expires>=?",
-        [sympp.get(work,"id"),sympp.s(target),sympp.n(now_ms())])?
+    let active = db.one("SELECT 1 FROM pending_detach WHERE id=? AND terminal=?",
+        [sympp.get(work,"id"),sympp.s(target)])?
     if !active.is_null() {
         let at = sympp.now()
         let _ = ctx.db.exec("""

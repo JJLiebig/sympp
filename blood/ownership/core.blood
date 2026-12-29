@@ -11,7 +11,7 @@ pub fn start() -> sympp.db.Db needs { sympp.db.Sqlite } fails { sympp.Error } {
             CREATE TABLE IF NOT EXISTS roster(id INTEGER PRIMARY KEY, sampled INTEGER, good INTEGER, snapshot TEXT);
             CREATE TABLE IF NOT EXISTS operator_retention(scope TEXT PRIMARY KEY, swept_at INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS leases(client_id TEXT PRIMARY KEY, terminal TEXT, expires INTEGER);
-            CREATE TABLE IF NOT EXISTS pending_detach(id INTEGER PRIMARY KEY AUTOINCREMENT, terminal TEXT UNIQUE, expires INTEGER);
+            CREATE TABLE IF NOT EXISTS pending_detach(id INTEGER PRIMARY KEY AUTOINCREMENT, terminal TEXT UNIQUE, hold_until INTEGER);
             CREATE TABLE IF NOT EXISTS activity(id INTEGER PRIMARY KEY, seen INTEGER, idle INTEGER, rev INTEGER);
             INSERT OR IGNORE INTO activity VALUES(1,0,NULL,0);
             CREATE TRIGGER IF NOT EXISTS connected AFTER INSERT ON leases WHEN NEW.terminal IS NOT NULL

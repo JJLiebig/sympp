@@ -179,9 +179,13 @@ test "a blocked last detach waits through idle shutdown and a later lease cancel
             std.sys.Clock.Test.advance(std.time.millis(1001))
             assert !shutdown_due()?
             writer.script("ROLLBACK")?
+            // A delivery ahead of this job can outlast the shutdown guard.
+            std.sys.Clock.Test.advance(std.time.millis(30000))
+            assert shutdown_due()?
+            let _ = lease(ctx,sympp.parse(r#"{"action":"heartbeat","client_id":"other"}"#))?
             retry_detach(ctx,pending)
             assert owner(ctx,"work")?.is_null()
-            assert shutdown_due()?
+            assert anchor.one("SELECT 1 FROM pending_detach",[])?.is_null()
         }
     }
 }
