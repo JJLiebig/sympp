@@ -52,6 +52,11 @@ test "only a request with the authority to do so creates or migrates the ledger,
                 for path in [DETAIL, HERDR_EVENTS, OPERATOR_EVENTS, "/%61pi/v1/sympp/herdr/events", "/$HERDR_EVENTS"] {
                     assert sent(base, "GET", path, "", "").status == 503
                 }
+                let shelf = sympp.transport.Request {
+                    method: "GET", path: "/api/v1/sympp/herdr/dashboard", query: "archived=summary",
+                    peer: "127.0.0.1", host: "127.0.0.1", port: 4000,
+                }
+                assert sympp.transport.request(base, shelf).status == 503
                 assert sent(base, "POST", "/mcp", "unknown", CALL).status == 404
                 assert sent(base, "POST", "/mcp", session, CALL.replace("\"jsonrpc\":\"2.0\",", "")).status == 200
                 assert sent(base, "POST", "/mcp", session, CALL.replace("\"arguments\":{}", "\"arguments\":[]")).body.to_str()?.contains("invalid_tool_arguments")

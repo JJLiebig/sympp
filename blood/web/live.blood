@@ -184,7 +184,7 @@ priv fn dispatch(state: State, ctx: sympp.Context, req: sympp.transport.Request,
         },
         .Board(surface) => {
             let allowed = if surface == "herdr" { consumer(req, remote) } else { browser(state.factory, req, remote) }
-            if allowed { board_reply(state, ctx, req, surface) } else { unauthorized() }
+            if allowed { board_reply(state, ctx, req, surface, representation(surface, input, req)) } else { unauthorized() }
         },
         .BoardEvents => {
             if !browser(state.factory, req, remote) { return unauthorized() }
@@ -218,9 +218,8 @@ priv fn stream(topic: str, first: str, review: Option<str>) -> sympp.transport.R
     }
 }
 
-priv fn board_reply(state: State, ctx: sympp.Context, req: sympp.transport.Request, surface: str) -> sympp.transport.Reply needs { sympp.Runtime, sympp.transport.Hub } {
-    let coding = if surface == "herdr" { Coding.Identity } else { browser_coding(req) }
-    if coding == .Unacceptable {
+priv fn board_reply(state: State, ctx: sympp.Context, req: sympp.transport.Request, surface: str, requested: Representation) -> sympp.transport.Reply needs { sympp.Runtime, sympp.transport.Hub } {
+    if requested == .Unacceptable {
         return sympp.transport.Reply { status: 406, headers: [("vary", "accept-encoding"), ("cache-control", "private, no-cache, no-transform")] }
     }
     let reviewed = surface == "deferred" || surface == "hydrated" || surface == "herdr"
@@ -228,7 +227,7 @@ priv fn board_reply(state: State, ctx: sympp.Context, req: sympp.transport.Reque
     if reviewed { sympp.observer.refresh(ctx, "", "", true) catch { e => warn("review refresh", e) } }
     // The observer waits up to its two second budget and returns early once every review is read.
     let waiting = reviewed && std.sys.Clock.now() >= started + READ_BUDGET_NS
-    let reply = view_reply(read_view(state, ctx, surface_index(surface), coding), surface, req)
+    let reply = view_reply(read_view(state, ctx, surface_index(surface), requested), surface, req)
     if waiting && !has_header(reply, "retry-after") { reply.headers.push(("retry-after", "1")) }
     reply
 }

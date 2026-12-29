@@ -93,6 +93,30 @@ test "board replies validate by etag and say when a refresh is pending" {
     assert captured(.Failed { code: "database_busy" }, "priority", "").status == 503
 }
 
+priv fn archived_review(status: str) -> Entry {
+    let detail = sympp.parse("{\"work_request\":{\"phase\":\"archived\"},\"work_packages\":[{\"id\":\"p\",\"review_signal\":{\"status\":\"$status\"}}]}")
+    let payload = sympp.obj([("work_request_details", sympp.arr([detail]))])
+    entry_of("herdr", status, sympp.board.Snapshot { payload })
+}
+
+test "Herdr summaries signal pending refreshes and invalidate an open archive on a hidden review change" {
+    let slot = Slot {}
+    assert slot.start("old", 0) && slot.succeed(archived_review("old"))
+    let summary = captured(offer(slot, false, .ArchiveSummary), "herdr", "")
+    let tag = value(summary, "etag")
+    let stale = offer(slot, true, .ArchiveSummary)
+    assert captured(offer(slot, true, .ArchiveSummary), "herdr", tag).status == 202
+    assert slot.start("new", 1) && slot.succeed(archived_review("new"))
+    let fresh = captured(offer(slot, false, .ArchiveSummary), "herdr", tag)
+    slot.release()
+    let prior = captured(move stale, "herdr", "")
+    assert value(prior, "etag") == tag && value(prior, "x-sympp-board-refresh") == "pending"
+    assert prior.body.to_str()?.contains("\"refresh_pending\":true")
+    assert fresh.status == 200 && value(fresh, "etag") != tag
+    assert !fresh.body.to_str()?.contains("review_signal")
+    assert sympp.get(sympp.parse(fresh.body.to_str()?), "work_request_details") == sympp.get(sympp.parse(summary.body.to_str()?), "work_request_details")
+}
+
 test "a negotiated browser download survives a rebuild and revalidates across encodings" {
     let req = sympp.transport.Request { headers: [("accept-encoding", "br, *;q=0"), ("accept-encoding", "GZIP; q=0.8")] }
     assert browser_coding(req) == .Gzip
@@ -117,7 +141,7 @@ test "a negotiated browser download survives a rebuild and revalidates across en
 
 test "browser snapshots honor explicit preferences and refusals" {
     for (field, expected) in [
-        ("", Coding.Identity), (", gzip", .Gzip), ("gzip;q=0, *", .Identity),
+        ("", Representation.Identity), (", gzip", .Gzip), ("gzip;q=0, *", .Identity),
         ("*;q=0", .Unacceptable), ("br, identity;q=0", .Unacceptable), ("*;q=0, identity", .Identity),
         ("gzip;q=0.5, identity", .Identity), ("gzip, identity;q=0", .Gzip),
     ] {

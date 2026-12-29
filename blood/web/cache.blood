@@ -13,10 +13,16 @@ priv fn surface_index(name: str) -> u64 {
     0
 }
 
+priv struct Alternate {
+    kind: Representation
+    body: std.sync.Shared<std.bytes.Bytes>
+    etag: str
+}
+
 pub struct Entry {
     generation: str
     body: std.sync.Shared<std.bytes.Bytes>
-    gzip: Option<std.sync.Shared<std.bytes.Bytes>> = .None
+    alternate: Option<Alternate> = .None
     etag: str
     /// Unix microseconds after which time alone changes the view. 0 is never.
     expires_us: i64 = 0
@@ -53,9 +59,9 @@ pub fn Slot.fresh(slot: Slot, generation: str, now_us: i64) -> bool {
 priv fn release_entry(move entry: Option<Entry>) {
     match move entry {
         .Some(e) => {
-            let Entry { body, gzip, .. } = move e
+            let Entry { body, alternate, .. } = move e
             body.release()
-            match move gzip { .Some(buffer) => buffer.release(), .None => () }
+            match move alternate { .Some(Alternate { body: buffer, .. }) => buffer.release(), .None => () }
         },
         .None => (),
     }
@@ -67,10 +73,10 @@ pub fn Slot.release(move slot: Slot) {
 }
 
 /// Pin the encoded version until this reader finishes, even if a build replaces it.
-priv fn offer(slot: Slot, stale: bool, coding: Coding = .Identity) -> Answer {
+priv fn offer(slot: Slot, stale: bool, requested: Representation = .Identity) -> Answer {
     if slot.entry is .Some(entry) {
-        if coding == .Gzip && entry.gzip is .Some(buffer) {
-            return .Ready { body: buffer.share(), etag: entry.etag.clone(), stale, gzip: true }
+        if entry.alternate is .Some(alt) && alt.kind == requested {
+            return .Ready { body: alt.body.share(), etag: alt.etag.clone(), stale, gzip: requested == .Gzip }
         }
         return .Ready { body: entry.body.share(), etag: entry.etag.clone(), stale, gzip: false }
     }
@@ -134,16 +140,25 @@ priv fn build_view(state: State, ctx: sympp.Context, surface: str) -> sympp.boar
 }
 
 priv fn entry_of(surface: str, generation: str, move built: sympp.board.Snapshot) -> Entry {
-    let etag = "\"${std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(identity(built.payload).encode())))}\""
+    let digest = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(identity(built.payload).encode())))
+    let etag = "\"$digest\""
     let payload = built.payload
     if surface == "herdr" { sympp.put(mut payload, "etag", sympp.s(etag)) }
-    // Encode once per snapshot, outside the cache lock. Herdr adds a pending field to stale JSON.
+    // Encode each representation once outside the cache lock. Herdr adds a pending field to stale JSON.
     let bytes = std.text.into_bytes(payload.encode())
-    let gzip: Option<std.sync.Shared<std.bytes.Bytes>> = if surface == "herdr" { .None } else {
-        .Some(std.sync.Shared.new(std.bytes.Bytes.from_vec(std.compress.gzip.compress_level(bytes.view_of(), 7))))
+    let alternate = if surface == "herdr" {
+        // An open archive needs refetching even when only fields omitted from the shelf have changed.
+        let tag = "\"summary-$digest\""
+        let rows = summary_rows(payload)
+        sympp.put(mut payload, "work_request_details", move rows)
+        sympp.put(mut payload, "etag", sympp.s(tag))
+        Alternate { kind: .ArchiveSummary, body: std.sync.Shared.new(std.text.into_bytes(payload.encode())), etag: tag }
+    } else {
+        let gzip = std.bytes.Bytes.from_vec(std.compress.gzip.compress_level(bytes.view_of(), 7))
+        Alternate { kind: .Gzip, body: std.sync.Shared.new(move gzip), etag: etag.clone() }
     }
     let body = std.sync.Shared.new(move bytes)
-    Entry { generation: generation.clone(), body, gzip, etag, expires_us: built.expires_us, inputs: built.inputs }
+    Entry { generation: generation.clone(), body, alternate: .Some(move alternate), etag, expires_us: built.expires_us, inputs: built.inputs }
 }
 
 /// The payload without values that change on every read, so an unchanged board keeps its ETag.
@@ -219,11 +234,11 @@ priv fn turn_to(mut cells: Cells, ledger: str) {
 }
 
 /// Reads a view, waiting up to two seconds for a build before offering the last one.
-priv fn read_view(state: State, ctx: sympp.Context, index: u64, coding: Coding) -> Answer needs { sympp.Runtime, sympp.transport.Hub } {
+priv fn read_view(state: State, ctx: sympp.Context, index: u64, requested: Representation) -> Answer needs { sympp.Runtime, sympp.transport.Hub } {
     std.sync.Mutex.with(state.cells) { mut c => turn_to(mut c, ledger_of(ctx)) }
     let known = revisions(ctx) catch { e => {
         // Without revisions no build starts, so only a busy ledger is worth asking again.
-        let last = std.sync.Mutex.with(state.cells) { mut c => if c.ledger == ledger_of(ctx) { offer(c.slots[index], true, coding) } else { Answer.Building } }
+        let last = std.sync.Mutex.with(state.cells) { mut c => if c.ledger == ledger_of(ctx) { offer(c.slots[index], true, requested) } else { Answer.Building } }
         return match move last {
             .Building => if e.code == "database_busy" { .Building } else { .Failed { code: "storage_failed" } },
             other => other,
@@ -233,7 +248,7 @@ priv fn read_view(state: State, ctx: sympp.Context, index: u64, coding: Coding) 
     if view_current(state, ctx, index, generation) {
         return std.sync.Mutex.with(state.cells) { mut c =>
             if c.ledger != ledger_of(ctx) { return Answer.Building }
-            offer(c.slots[index], false, coding)
+            offer(c.slots[index], false, requested)
         }
     }
     let now = std.sys.Clock.now()
@@ -243,7 +258,7 @@ priv fn read_view(state: State, ctx: sympp.Context, index: u64, coding: Coding) 
         let claimed = c.slots[index].start(generation, now)
         let failed = c.slots[index].entry is .None && !c.slots[index].error.is_empty()
         let wait = !failed && c.slots[index].joinable(generation, now)
-        (claimed, c.slots[index].serial, if wait { Option.None } else { Option.Some(offer(c.slots[index], true, coding)) })
+        (claimed, c.slots[index].serial, if wait { Option.None } else { Option.Some(offer(c.slots[index], true, requested)) })
     }
     if started { let _ = state.builds.send(index) }
     match move refused { .Some(view) => return view, .None => () }
@@ -252,7 +267,7 @@ priv fn read_view(state: State, ctx: sympp.Context, index: u64, coding: Coding) 
             if c.ledger != ledger_of(ctx) { return Option.Some(Answer.Building) }
             let slot = c.slots[index]
             if slot.serial == before && slot.joinable(generation, std.sys.Clock.now()) { return Option.None }
-            Option.Some(offer(slot, slot.serial == before || !slot.error.is_empty(), coding))
+            Option.Some(offer(slot, slot.serial == before || !slot.error.is_empty(), requested))
         }
         match move done { .Some(view) => return view, .None => () }
         if sympp.transport.Hub.wait(10) { return .Building }
