@@ -26,6 +26,7 @@ priv struct View {
     packages: Map<str, std.json.Value>
     deliveries: Map<str, std.json.Value>
     events: Map<str, Vec<std.json.Value>>
+    progress: Map<str, Progress>
     activity: Map<str, std.json.Value>
     metadata: Map<str, std.json.Value>
     observations: Map<str, std.json.Value>
@@ -166,17 +167,23 @@ priv fn context_ids(packages: Vec<std.json.Value>, deliveries: Map<str, std.json
     out
 }
 
+/// Board projections have already processed the full event history.
+pub struct Progress {
+    pub last: std.json.Value = .Null
+    pub blockers: Vec<std.json.Value> = []
+}
+
 /// Evidence already read for a package, keyed by its id in the projection.
 pub struct Evidence {
     pub package: std.json.Value
-    pub events: Vec<std.json.Value>
+    pub progress: Progress
     pub activity: std.json.Value = .Null
     pub metadata: std.json.Value = .Null
 }
 
 priv fn load_view(ctx: sympp.Context, packages: Vec<std.json.Value>, known: Map<str, std.json.Value>, move deliveries: Map<str, std.json.Value>, graphs: Map<str, std.json.Value>, move inputs: Map<str, Evidence>, opts: Options) -> View needs { sympp.Runtime } fails { sympp.Error } {
     let view = View {
-        packages: Map.new(), deliveries, events: Map.new(), activity: Map.new(), metadata: Map.new(),
+        packages: Map.new(), deliveries, events: Map.new(), progress: Map.new(), activity: Map.new(), metadata: Map.new(),
         observations: Map.new(), workers: Map.new(), repos: .Null, hidden: Set.new(), eligibility: Map.new(), incoming: Map.new(), unmet: Map.new(),
         now_ns: std.time.wall_ns()
     }
@@ -202,13 +209,13 @@ priv fn load_view(ctx: sympp.Context, packages: Vec<std.json.Value>, known: Map<
         let package: std.json.Value = .Null
         if inputs.remove(id) is .Some(input) {
             package = input.package
-            view.events.insert(id.clone(), input.events)
+            view.progress.insert(id.clone(), input.progress)
             if !input.activity.is_null() { view.activity.insert(id.clone(), input.activity) }
             if input.metadata.is_object() && input.metadata.len() > 0 { view.metadata.insert(id.clone(), input.metadata) }
         }
         if !package.is_object() { package = found_in(known, id) }
         if package.is_object() { view.packages.insert(id.clone(), package) } else { unknown.push(id.clone()) }
-        if !view.events.contains(id) { silent.push(id.clone()) }
+        if !view.progress.contains(id) { silent.push(id.clone()) }
         if !view.activity.contains(id) { idle.push(id.clone()) }
     }
     if !unknown.is_empty() {
@@ -381,7 +388,9 @@ priv fn dependency_signal(view: View, id: str) -> std.json.Value {
 /// Recorded blockers, then one for each dependency.
 priv fn blockers_of(view: View, package: std.json.Value, events: Vec<std.json.Value>) -> Vec<std.json.Value> {
     if sympp.text(package, "status") == "ended" { return [] }
-    let out = sympp.board.blockers(events)
+    let out = if view.progress.get_view(sympp.text(package, "id")) is .Some(progress) {
+        progress.blockers.clone()
+    } else { sympp.board.blockers(events) }
     for edge in view.incoming.lookup(sympp.text(package, "id")) ?? [] {
         let target = sympp.obj([("kind", .Str("work_package")), ("id", sympp.get(edge, "prerequisite_work_package_id"))])
         let waiting = sympp.items(sympp.get(edge, "waiting_for"))
@@ -588,7 +597,10 @@ priv fn row_with_events(view: View, package: std.json.Value, siblings: Map<str, 
     let eligibility = merge_eligibility(view, package, key, blockers, sympp.get(summary, "pr_signal"))
     let facts = if summary.is_null() { sympp.obj([]) } else { summary.clone() }
     sympp.put(mut facts, "merge_eligibility", eligibility.clone())
-    let activity = activity_signal(package, facts, key, events, view.now_ns)
+    let last: std.json.Value = if view.progress.get_view(id) is .Some(progress) {
+        progress.last.clone()
+    } else if events.is_empty() { .Null } else { events[events.len() - 1].clone() }
+    let activity = activity_signal(package, facts, key, last, view.now_ns)
     sympp.put(mut state, "activity_signal", activity.clone())
     let codes = texts(state, "attention_reason_codes")
     if texts(eligibility, "reason_codes").contains("delivery_order_violation") { codes.push("delivery_order_violation") }
@@ -695,7 +707,7 @@ pub fn live(ctx: sympp.Context, request: std.json.Value) -> Vec<std.json.Value> 
     for package in packages {
         let id = sympp.text(package, "id")
         if sympp.text(package, "status") == "ended" {
-            ended.insert(id, Evidence { package: package.clone(), events: [] })
+            ended.insert(id, Evidence { package: package.clone(), progress: Progress {} })
         } else {
             known.insert(id.clone(), package.clone())
             open.push(id)
