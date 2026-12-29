@@ -66,7 +66,7 @@ priv fn project(ctx: sympp.Context, move loaded: Loaded, live: bool) -> Projecte
     let boards: Map<str, std.json.Value> = Map.new()
     for requests in scopes.values() {
         let visible: Vec<str> = []
-        let shown = std.json.object()
+        let shown: Map<str, sympp.signals.Evidence> = Map.new()
         let deliveries: Vec<std.json.Value> = []
         let successors = std.json.object()
         for request in requests {
@@ -74,7 +74,7 @@ priv fn project(ctx: sympp.Context, move loaded: Loaded, live: bool) -> Projecte
             let .Some(packages) = loaded.packages.get_view(rid) else { continue }
             for package in packages {
                 let id = sympp.text(package, "id")
-                if contexts.get_view(id) is .Some(context) { shown.push(id, board_context(context)) }
+                if contexts.get_view(id) is .Some(context) { shown.insert(id.clone(), board_context(context)) }
                 visible.push(id.clone())
                 // Match the request ownership check in the delivery board's SQL join.
                 if loaded.deliveries.get_view(id) is .Some(row) {
@@ -92,16 +92,17 @@ priv fn project(ctx: sympp.Context, move loaded: Loaded, live: bool) -> Projecte
             let more = package_contexts(ctx, outside, links)?
             more.for_each { id, context =>
                 visible.push(id.clone())
-                shown.push(id, board_context(context))
+                shown.insert(id.clone(), board_context(context))
             }
         }
-        let projected = sympp.signals.project_many(ctx, requests, rows_by_request(requests, loaded.packages), sympp.signals.Options {
-            include_graph: true, live_signals: live, visible: .Some(visible), contexts: shown.finish(), repos: repos.clone(),
+        let projected = sympp.signals.project_many(ctx, requests, loaded.packages, shown, sympp.signals.Options {
+            include_graph: true, live_signals: live, visible: .Some(visible), repos: repos.clone(),
             edges: rows_by_request(requests, plans.edges), deliveries: sympp.arr(move deliveries), lineage: successors.finish()
         })?
         for request in requests {
             let id = sympp.text(request, "id")
-            boards.insert(id.clone(), sympp.get(projected, id))
+            let board = projected.remove(id) ?? .Null
+            boards.insert(id, board)
         }
     }
     Projected { loaded, contexts, boards, plans }

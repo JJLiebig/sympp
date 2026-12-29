@@ -164,8 +164,8 @@ priv fn full_cards(ctx: sympp.Context, loaded: Loaded, catalog: std.json.Value) 
     let asks = open_ask_counts(ctx, ids)?
     let decisions = counts(ctx, "SELECT work_request_id AS id, count(*) AS n FROM sympp_work_request_decision_logs WHERE work_request_id IN (SELECT value FROM json_each(?)) GROUP BY work_request_id", ids)?
     let contexts = package_contexts(ctx, all_packages(loaded), loaded.lineage)?
-    let boards = sympp.signals.project_many(ctx, loaded.requests, rows_by_request(loaded.requests, loaded.packages), sympp.signals.Options {
-        operational: true, visible: .Some(contexts.keys()), contexts: contexts_value(contexts)
+    let boards = sympp.signals.project_many(ctx, loaded.requests, loaded.packages, contexts_value(contexts), sympp.signals.Options {
+        operational: true, visible: .Some(contexts.keys())
     })?
     for request in loaded.requests {
         let id = sympp.text(request, "id")
@@ -189,10 +189,10 @@ priv fn rows_by_request(requests: Vec<std.json.Value>, rows: Map<str, Vec<std.js
     out.finish()
 }
 
-priv fn contexts_value(contexts: Map<str, PackageContext>) -> std.json.Value {
-    let out = std.json.object()
-    contexts.for_each { id, context => out.push(id.clone(), board_context(context)) }
-    out.finish()
+priv fn contexts_value(contexts: Map<str, PackageContext>) -> Map<str, sympp.signals.Evidence> {
+    let out: Map<str, sympp.signals.Evidence> = Map.new()
+    contexts.for_each { id, context => out.insert(id.clone(), board_context(context)) }
+    out
 }
 
 /// The delivery board's rows by package id.
