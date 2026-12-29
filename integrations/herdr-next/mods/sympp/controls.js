@@ -1,3 +1,5 @@
+import { boardUrl } from "./model.js";
+
 // Native JSON actions share the backend's persisted operator contracts.
 // Operator actions (answers, decisions, Finish, Release, task phase, cards) live under this path.
 export const OPERATOR = "/api/v1/sympp/herdr";
@@ -62,10 +64,16 @@ export async function postAction(endpoint, path, body, fetcher = fetch) {
 
 // A copied ledger can retain live WR IDs and terminal addresses; focusing or typing into a terminal
 // belongs to the currently connected factory.
-export async function requireAgentAccess(endpoint, fetcher = fetch) {
-  const response = await fetcher(`${endpoint}/api/v1/sympp/herdr/dashboard`, { headers: { accept: "application/json" } });
+export async function requireAgentAccess(endpoint, fetcher = fetch, onlineTag = () => null) {
+  const url = boardUrl(endpoint);
+  const headers = { accept: "application/json" };
+  const tag = onlineTag();
+  let response = await fetcher(url, { headers: tag ? { ...headers, "If-None-Match": tag } : headers });
+  if (tag && response.status === 304 && onlineTag() === tag) return;
+  // A pending refresh can hide the runtime on a conditional GET. Ask for the full snapshot once.
+  if (tag && response.status === 202 && onlineTag() === tag) response = await fetcher(url, { headers });
   const payload = await response.json().catch(() => null);
-  if (!response.ok || payload?.runtime?.offline !== false) {
+  if (!response.ok || response.status === 202 || payload?.runtime?.offline !== false) {
     throw new Error(payload?.runtime?.offline === true ? "Agent access is disabled in an offline copy." : "Couldn't verify agent access. Refresh sympp and try again.");
   }
 }

@@ -23,11 +23,11 @@ const hostModules = {
     export const appHome = () => homePath;
     let host = {};
     export const useHost = (next) => { host = next; };
-    export const spaces = () => [], panes = () => [], terminals = () => host.terminals ?? [];
+    export const spaces = () => [], panes = () => host.panes ?? [], terminals = () => host.terminals ?? [];
     export const exec = (...args) => host.exec(...args);
     export const window = () => ({ active: true });
     export const hc = async () => ({ stdout: '{}' });
-    export const props = null, theme = null, focused = null, notify = null, run = null,
+    export const props = null, theme = null, focused = null, notify = null, run = (...args) => host.run(...args),
       watchFolder = null, closeOverlay = null, openOverlay = null, knownAgents = null,
       machines = null, home = null, readTextFile = null, layout = null, settings = null;
   `,
@@ -296,6 +296,51 @@ test('remote recovery revalidates the retained board and waits for confirmation 
   assert.equal(panel.view.net.receivedAt, Date.now());
   assert.ok(panel.view.readSince > since);
   assert.deepEqual(leases, ['attach', 'heartbeat']);
+});
+
+test('focus checks the authenticated online board on every click and stops on denial or changed credentials', async (t) => {
+  const home = await mkdtemp(join(tmpdir(), 'sympp-focus-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  setAppHome(home);
+  const endpoint = 'https://focus.invalid';
+  const configure = (token) => writeFile(join(home, 'sympp-remote.json'), JSON.stringify({ endpoint, token }));
+  await configure('sample');
+  const address = 'jj/t5';
+  const actions = [], tags = [];
+  useHost({ terminals: [{ address, state: 'live' }], panes: [{ terminal: address, pane: 5 }],
+    run: (...args) => actions.push(args) });
+  t.after(() => useHost({}));
+  const payload = { ...boardPayload(), etag: '"online"' };
+  let status = 200;
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    tags.push(options.headers['If-None-Match']);
+    if (options.headers.Authorization !== 'Bearer sample') throw new Error('unexpected credentials');
+    if (!status) throw new Error('offline');
+    if (status === 200) return { ...response(url), json: async () => payload };
+    return { url, status, ok: false, json: async () => ({}) };
+  });
+  const panel = open({ endpoint, role: 'panel', remote: true });
+  await panel.finish();
+  async function focus() {
+    panel.view.focusTerminal(address, panel.cx);
+    await panel.finish();
+  }
+  status = 304;
+  await focus();
+  assert.deepEqual(tags, [undefined, payload.etag]);
+  assert.deepEqual(actions, [['pane.focus', { pane: 5 }]]);
+  status = 403;
+  await focus();
+  status = 0;
+  panel.view.retry(panel.cx);
+  await panel.finish();
+  status = 304;
+  await focus();
+  assert.equal(tags.at(-1), undefined, 'a disconnected board cannot authorize focus with a 304');
+  await configure('replacement');
+  await focus();
+  assert.equal(tags.length, 5, 'changed credentials stop the request');
+  assert.equal(actions.length, 1);
 });
 
 test('credential rotation starts a separate read and a refusal invalidates the authenticated board', async (t) => {
