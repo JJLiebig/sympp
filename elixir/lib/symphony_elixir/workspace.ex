@@ -244,6 +244,10 @@ defmodule SymphonyElixir.Workspace do
   end
 
   defp run_after_create_hook(command, workspace, issue_context, nil) do
+    LocalWorker.on_cancel(fn ->
+      File.rename(after_create_marker_path(workspace, "running"), after_create_marker_path(workspace, "failed"))
+    end)
+
     write_after_create_marker!(workspace, "running")
 
     case run_hook(command, workspace, issue_context, "after_create", nil) do
@@ -255,6 +259,8 @@ defmodule SymphonyElixir.Workspace do
         write_after_create_marker!(workspace, "failed")
         error
     end
+  after
+    LocalWorker.on_cancel(nil)
   end
 
   defp run_after_create_hook(nil, _workspace, _issue_context, _worker_host), do: :ok

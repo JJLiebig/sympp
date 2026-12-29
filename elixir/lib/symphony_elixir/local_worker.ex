@@ -16,11 +16,24 @@ defmodule SymphonyElixir.LocalWorker do
         fun.()
       end)
 
-    supervise(runner, nil, nil)
+    supervise(runner, nil, nil, nil)
   end
 
   @spec owner() :: pid() | nil
   def owner, do: Process.get(__MODULE__)
+
+  @spec on_cancel((-> term()) | nil) :: :ok
+  def on_cancel(callback) do
+    if owner = owner() do
+      send(owner, {:on_cancel, self(), callback})
+
+      receive do
+        {:registered, ^owner} -> :ok
+      end
+    else
+      :ok
+    end
+  end
 
   @spec open(pid() | nil, tuple(), list()) :: port()
   def open(nil, name, options), do: Port.open(name, options)
@@ -30,27 +43,37 @@ defmodule SymphonyElixir.LocalWorker do
 
     receive do
       {:opened, port} -> port
+      {:open_failed, exception, stack} -> reraise exception, stack
     end
   end
 
   # The attempt runs one command at a time. Open and shutdown are serialized
   # here, so no command can start in the gap between cancellation and cleanup.
-  defp supervise(runner, port, recipient) do
+  defp supervise(runner, port, recipient, on_cancel) do
     receive do
+      {:on_cancel, ^runner, callback} ->
+        send(runner, {:registered, self()})
+        supervise(runner, port, recipient, callback)
+
       {:open, caller, name, options} ->
-        next = Port.open(name, options)
-        send(caller, {:opened, next})
-        supervise(runner, next, caller)
+        result = open_port(name, options)
+        send(caller, result)
+
+        case result do
+          {:opened, next} -> supervise(runner, next, caller, on_cancel)
+          {:open_failed, _, _} -> supervise(runner, port, recipient, on_cancel)
+        end
 
       {^port, _} = message when is_port(port) ->
         send(recipient, message)
-        supervise(runner, port, recipient)
+        supervise(runner, port, recipient, on_cancel)
 
       {:EXIT, ^runner, :normal} ->
         :ok
 
       {:EXIT, ^runner, reason} ->
         stop(port)
+        if on_cancel, do: on_cancel.()
         exit(reason)
 
       {:EXIT, parent, reason} when is_pid(parent) ->
@@ -58,9 +81,18 @@ defmodule SymphonyElixir.LocalWorker do
         stop(port)
 
         receive do
-          {:EXIT, ^runner, _} -> exit(reason)
+          {:EXIT, ^runner, _} ->
+            if on_cancel, do: on_cancel.()
+            exit(reason)
         end
     end
+  end
+
+  # Preserve the caller's exception handling, including after_run on launch errors.
+  defp open_port(name, options) do
+    {:opened, Port.open(name, options)}
+  rescue
+    error -> {:open_failed, error, __STACKTRACE__}
   end
 
   @spec stop(port() | nil) :: :ok

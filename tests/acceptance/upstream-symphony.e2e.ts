@@ -240,7 +240,14 @@ test('upstream stops only the cancelled worker group before workspace removal', 
     const peer = `${quote(process.execPath)} ${quote(resolve('tests/support/upstream-worker.mjs'))}`;
     await u.configure({
       agent: { max_concurrent_agents: 4, max_turns: 1 },
-      hooks: { before_run: `case "$PWD" in */HOOK-1) ${hold} ;; esac`, before_remove: request('remove') },
+      hooks: {
+        after_create: `case "$PWD" in */HOOK-1)
+          if [ ! -e started ]; then : > started; ${hold}; fi ;;
+          esac
+          echo created >> lifecycle.txt`,
+        before_run: `case "$PWD" in */HOOK-1) ${hold} ;; esac`,
+        before_remove: request('remove'),
+      },
       codex: { read_timeout_ms: 30000, command: `
         ${hold} </dev/null >/dev/null 2>&1 &
         case "$PWD" in */INIT-1) wait ;; *) exec ${peer} ;; esac` },
@@ -255,6 +262,12 @@ test('upstream stops only the cancelled worker group before workspace removal', 
 
     p.issues[0].state.name = 'Done';
     await expect.poll(() => atRemoval.get('DONE-1')).toEqual(['HOOK-1', 'INIT-1', 'KEEP-1']);
+    // Returning immediately must retry the interrupted bootstrap before before_run.
+    p.issues[1].assignee = { id: 'other' };
+    await expect.poll(() => [...active].sort()).toEqual(['INIT-1', 'KEEP-1']);
+    p.issues[1].assignee = { id: 'worker' };
+    await expect.poll(() => active.has('HOOK-1')).toBe(true);
+    expect(await u.lifecycle('HOOK-1')).toBe('created\n');
     p.issues[1].state.name = 'Done';
     await expect.poll(() => atRemoval.get('HOOK-1')).toEqual(['INIT-1', 'KEEP-1']);
     p.issues[2].assignee = { id: 'other' };
