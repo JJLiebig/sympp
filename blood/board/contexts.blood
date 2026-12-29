@@ -57,12 +57,13 @@ priv fn package_runs(ctx: sympp.Context, ids: Vec<str>) -> Map<str, Vec<std.json
 
 priv fn rows_of(all: Map<str, Vec<std.json.Value>>, id: str) -> Vec<std.json.Value> { all.get(id) ?? [] }
 
-priv fn package_contexts(ctx: sympp.Context, packages: Vec<std.json.Value>, lineage: Lineage, move history: History = History {}) -> Map<str, PackageContext> needs { sympp.Runtime } fails { sympp.Error } {
+priv fn package_contexts(ctx: sympp.Context, packages: Vec<std.json.Value>, lineage: Lineage, move history: History = History {}, visible_ids: Vec<str> = []) -> Map<str, PackageContext> needs { sympp.Runtime } fails { sympp.Error } {
     let out: Map<str, PackageContext> = Map.new()
     if packages.is_empty() { return out }
     let ids = ids_in(packages)
     let shown: Set<str> = Set.new()
     for id in ids { let _ = shown.insert(id.clone()) }
+    for id in visible_ids { let _ = shown.insert(id.clone()) }
     let visible: Option<Set<str>> = .Some(shown)
     let all_events = if history.events.is_empty() { package_events(ctx, ids)? } else {
         let missing: Vec<str> = []

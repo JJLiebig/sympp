@@ -53,8 +53,8 @@ priv fn repos_of(loaded: Loaded) -> Vec<str> {
 }
 
 /// Projects requests that share a repository and base branch together.
-priv fn project(ctx: sympp.Context, move loaded: Loaded, live: bool, move history: History = History {}) -> Projected needs { sympp.Runtime } fails { sympp.Error } {
-    let contexts = package_contexts(ctx, all_packages(loaded), loaded.lineage, history)?
+priv fn project(ctx: sympp.Context, move loaded: Loaded, live: bool, move history: History = History {}, signals: std.json.Value = .Null) -> Projected needs { sympp.Runtime } fails { sympp.Error } {
+    let contexts = package_contexts(ctx, all_packages(loaded), loaded.lineage, history, loaded.package_ids)?
     let plans = load_plans(ctx, ids_in(loaded.requests))?
     let scopes: Map<str, Vec<std.json.Value>> = Map.new()
     for request in loaded.requests {
@@ -62,7 +62,7 @@ priv fn project(ctx: sympp.Context, move loaded: Loaded, live: bool, move histor
         scopes.push_entry(scope, request.clone())
     }
     // Read once for the whole board: scopes often share a repository.
-    let repos: std.json.Value = if live { sympp.worktree.repo_signals(repos_of(loaded))? } else { .Null }
+    let repos: std.json.Value = if signals.is_object() { signals.clone() } else if live { sympp.worktree.repo_signals(repos_of(loaded))? } else { .Null }
     let boards: Map<str, std.json.Value> = Map.new()
     for requests in scopes.values() {
         let visible: Vec<str> = []
@@ -394,17 +394,27 @@ priv fn open_count(asks: Vec<std.json.Value>) -> std.json.Value {
 }
 
 /// Requests as the boards show them, in the order given.
-priv fn board_details(ctx: sympp.Context, all: Projected, catalog: std.json.Value, config: std.json.Value, owners: Map<str, std.json.Value>) -> Vec<std.json.Value> needs { sympp.Runtime } fails { sympp.Error } {
+priv fn board_details(ctx: sympp.Context, all: Projected, catalog: std.json.Value, config: std.json.Value, owners: Map<str, std.json.Value>, move cached: Map<str, std.json.Value> = Map.new()) -> Vec<std.json.Value> needs { sympp.Runtime } fails { sympp.Error } {
     let ids = ids_in(all.loaded.requests)
     let asks = asks_by_request(ctx, ids)?
     let reviews = decisions_to_review(ctx, ids)?
     let out: Vec<std.json.Value> = []
     for request in all.loaded.requests {
         let id = sympp.text(request, "id")
-        let shown = shown_of(all, id, true)
         let own_asks = rows_of(asks, id)
         let ask_payloads: Vec<std.json.Value> = []
         for row in own_asks { ask_payloads.push(ask(row)?) }
+        // An open question's text and an owner's lease can both change
+        // without changing the archive revision.
+        if cached.remove(id) is .Some(detail) {
+            let payload = sympp.get(detail, "work_request")
+            put_labels(mut payload, config, owners)
+            sympp.put(mut detail, "work_request", payload)
+            sympp.put(mut detail, "asks", sympp.arr(move ask_payloads))
+            out.push(detail)
+            continue
+        }
+        let shown = shown_of(all, id, true)
         let review_payloads: Vec<std.json.Value> = []
         for row in rows_of(reviews, id) { review_payloads.push(sympp.asks.review(row)?) }
         let summary = package_counts(shown.rows)

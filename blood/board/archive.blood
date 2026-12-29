@@ -1,6 +1,6 @@
 namespace sympp.board
 
-pub struct Archive { key: str = "", history: History = History {} }
+pub struct Archive { key: str = "", history: History = History {}, panel: Panel = Panel {} }
 
 priv struct History {
     events: Map<str, Vec<std.json.Value>> = Map.new()

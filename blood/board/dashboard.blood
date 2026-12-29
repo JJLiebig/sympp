@@ -178,9 +178,7 @@ priv fn payload(ctx: sympp.Context, view: str, archive: Option<view std.sync.Mut
     if view == "priority" { return Built { payload: priority(ctx, loaded, names, config, Map.new())? } }
     let working = owners(ctx, ids)?
     if view == "herdr" {
-        let history = archive_rows(ctx, loaded, archive)?
-        let all = project(ctx, loaded, true, history)?
-        let details = board_details(ctx, all, names, config, working)?
+        let details = panel_details(ctx, loaded, names, config, working, archive)?
         let deployments: std.json.Value = if ctx.offline { .Null } else { put_deployments(mut details, config)? }
         let root = std.sys.Env.var("SYMPP_REPOS_ROOT")
         let out = sympp.obj([

@@ -13,13 +13,14 @@ priv fn native_pr(pr: std.json.Value) -> std.json.Value {
     out
 }
 
-priv fn native_package(package: std.json.Value) -> std.json.Value {
+priv fn native_package(package: std.json.Value, for_badges: bool) -> std.json.Value {
     let out = only(package, [
         "id", "title", "repo", "repo_display", "sequence", "group", "status", "dispatched_at", "inserted_at",
         "dispatched_by", "repo_signal", "blockers", "session_location", "observation_stale", "progress",
     ])
     sympp.put(mut out, "operational_state", only(sympp.get(package, "operational_state"), ["key"]))
-    sympp.put(mut out, "delivery", fields_of(sympp.get(package, "delivery"), ["outcome", "legacy_status", "recorded_at"]))
+    let delivery = sympp.get(package, "delivery")
+    sympp.put(mut out, "delivery", if for_badges { delivery } else { fields_of(delivery, ["outcome", "legacy_status", "recorded_at"]) })
     sympp.put(mut out, "board_state", fields_of(sympp.get(package, "board_state"), ["entered_at"]))
     sympp.put(mut out, "worker_terminal", fields_of(sympp.get(package, "worker_terminal"), ["address", "state", "status"]))
     sympp.put(mut out, "dependency_signal", fields_of(sympp.get(package, "dependency_signal"), ["unmet_work_package_ids"]))
@@ -83,11 +84,11 @@ priv fn native_decision(decision: std.json.Value) -> std.json.Value {
     out
 }
 
-priv fn native_detail(detail: std.json.Value) -> std.json.Value {
+priv fn native_detail(detail: std.json.Value, for_badges: bool = false) -> std.json.Value {
     let packages: Vec<std.json.Value> = []
     if detail.get_view("work_packages") is .Some(list) {
         if list is .List { items } {
-            for i in 0..items.len() { packages.push(native_package(items.get(i))) }
+            for i in 0..items.len() { packages.push(native_package(items.get(i), for_badges)) }
         }
     }
     let asks: Vec<std.json.Value> = []
