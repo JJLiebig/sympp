@@ -516,8 +516,11 @@ defmodule SymphonyElixir.SymphonyPlusPlus.DashboardFixtureDatabase do
   end
 
   defp normalize_timestamps!(repo) do
+    # Raw SQLite parameters drop the UTC suffix that Ecto includes in list cursors.
+    stamp = DateTime.to_iso8601(@timestamp)
+
     Enum.each(@timestamp_tables, fn table ->
-      repo.query!("UPDATE #{table} SET inserted_at = ?, updated_at = ?", [@timestamp, @timestamp])
+      repo.query!("UPDATE #{table} SET inserted_at = ?, updated_at = ?", [stamp, stamp])
     end)
   end
 
@@ -529,10 +532,10 @@ defmodule SymphonyElixir.SymphonyPlusPlus.DashboardFixtureDatabase do
 
     Enum.each(plan_nodes, fn [id, position] ->
       deterministic_id = "PLAN-FANOUT-PLAYTEST-#{String.pad_leading(to_string(position), 2, "0")}"
-      repo.query!("UPDATE sympp_plan_nodes SET id = ?, created_at = ? WHERE id = ?", [deterministic_id, at(position), id])
+      repo.query!("UPDATE sympp_plan_nodes SET id = ?, created_at = ? WHERE id = ?", [deterministic_id, DateTime.to_iso8601(at(position)), id])
     end)
 
-    repo.query!("UPDATE sympp_work_packages SET dispatched_at = ? WHERE id = ?", [at(6), "WP-FANOUT-PLAYTEST"])
+    repo.query!("UPDATE sympp_work_packages SET dispatched_at = ? WHERE id = ?", [DateTime.to_iso8601(at(6)), "WP-FANOUT-PLAYTEST"])
   end
 
   defp at(offset), do: DateTime.add(@timestamp, offset, :second)
