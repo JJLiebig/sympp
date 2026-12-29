@@ -10,17 +10,7 @@ priv fn cutoff(now_us: i64, count: u64) -> i64 {
     now_us - count.to_i64() * 86400000000
 }
 
-// Make all archive decisions in the same transaction as their effects.
-// Old checkouts require Git discovery before even the first archive writes.
-priv fn archive_history(ctx: sympp.Context, now: str, completed: i64, unstarted: i64) needs { sympp.Runtime } fails { sympp.Error } {
-    let legacy = !ctx.offline && !ctx.db.one("""
-        SELECT 1 FROM sympp_work_packages p JOIN sympp_work_requests r ON r.id=p.work_request_id
-        WHERE r.archived_at IS NULL AND p.status='ended'
-          AND coalesce(p.worktree_path, '') <> '' AND coalesce(p.worktree_target_repo_root, '') = ''
-        LIMIT 1
-        """, [])?.is_null()
-    ctx.db.script(if legacy { "BEGIN" } else { "BEGIN IMMEDIATE" })?
-    errdefer sympp.rollback(ctx.db)
+priv fn archive_candidates(ctx: sympp.Context, completed: i64, unstarted: i64) -> Vec<(str,str)> needs { sympp.Runtime } fails { sympp.Error } {
     let archives: Vec<(str,str)> = []
     let sql = """
         SELECT r.id, r.restored_at, coalesce(r.restored_at, r.inserted_at) AS started_at,
@@ -65,19 +55,35 @@ priv fn archive_history(ctx: sympp.Context, now: str, completed: i64, unstarted:
     for row in ctx.db.rows(overflow, [sympp.s(std.json.encode(clocks))])? {
         archives.push((sympp.text(row, "id"), "limit"))
     }
+    archives
+}
+
+priv fn legacy_archives(ctx: sympp.Context, archives: Vec<(str,str)>) -> Vec<std.json.Value> needs { sympp.Runtime } fails { sympp.Error } {
+    if ctx.offline { return [] }
+    let ids = Vec.new<std.json.Value>()
+    for (id, reason) in archives {
+        if reason != "never_started" { ids.push(sympp.s(id)) }
+    }
+    if ids.is_empty() { return [] }
+    ctx.db.rows("""
+        SELECT * FROM sympp_work_packages WHERE status='ended'
+          AND work_request_id IN (SELECT value FROM json_each(?))
+          AND coalesce(worktree_path, '') <> '' AND coalesce(worktree_target_repo_root, '') = ''
+        ORDER BY work_request_id, sequence, id
+        """, [sympp.s(sympp.arr(ids).encode())])?
+}
+
+priv fn archive_history(ctx: sympp.Context, now: str, completed: i64, unstarted: i64) needs { sympp.Runtime } fails { sympp.Error } {
+    ctx.db.script("BEGIN IMMEDIATE")?
+    errdefer sympp.rollback(ctx.db)
+    let archives = archive_candidates(ctx, completed, unstarted)?
     let blocked = Vec.new<str>()
-    if legacy && !archives.is_empty() {
-        let ids = Vec.new<std.json.Value>()
-        for (id, reason) in archives {
-            if reason != "never_started" { ids.push(sympp.s(id)) }
-        }
-        let ended = ctx.db.rows("""
-            SELECT * FROM sympp_work_packages WHERE status='ended'
-              AND work_request_id IN (SELECT value FROM json_each(?))
-              AND coalesce(worktree_path, '') <> '' AND coalesce(worktree_target_repo_root, '') = ''
-            ORDER BY work_request_id, sequence, id
-            """, [sympp.s(sympp.arr(ids).encode())])?
-        blocked = sympp.worktree.backfill_archives(ctx, ended)?
+    if !legacy_archives(ctx, archives)?.is_empty() {
+        // Only selected old checkouts need Git. Release the writer first,
+        // then recheck every decision against the new transaction snapshot.
+        ctx.db.script("ROLLBACK; BEGIN")?
+        archives = archive_candidates(ctx, completed, unstarted)?
+        blocked = sympp.worktree.backfill_archives(ctx, legacy_archives(ctx, archives)?)?
     }
     for (id, reason) in archives {
         if blocked.contains(id) { continue }
