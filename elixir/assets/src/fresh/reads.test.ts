@@ -245,6 +245,48 @@ it("retains the old shelf and saved action until a newer read supersedes a slow 
   board.stop();
 });
 
+it("keeps a goal on the shelf after Archive when only the live response arrives", async () => {
+  vi.useFakeTimers();
+  const server = factory(demoLedger(NOW));
+  const board = liveBoard();
+  await board.read();
+  const move: OperatorAction = { kind: "archive", goalIds: ["wr-qr", "wr-recap"] };
+  await operate(move, async () => {
+    const moved = applyDemo(server.ledger, move, NOW);
+    server.change(applyDemo(moved, { kind: "answer", askId: "ask-slack", answer: { text: "Added." } }, NOW));
+  }, () => {});
+  server.fetch.mockImplementationOnce(server.fetch.getMockImplementation()!).mockRejectedValueOnce(new TypeError("offline"));
+  await board.read();
+  const shown = () => project(board.show.mock.lastCall![0]!.loaded.board, pendingActions());
+  const shelf = () => shown().goals.filter((goal) => goal.phase === "archived").map((goal) => goal.id);
+  const during = shelf();
+  expect(board.openAsks()).not.toContain("ask-slack");
+  expect(pendingActions()).toContainEqual(move);
+  await vi.advanceTimersByTimeAsync(1000);
+  expect(pendingActions()).not.toContainEqual(move);
+  expect(shelf().sort()).toEqual(["wr-qr", "wr-recap", "wr-vod"]);
+  expect(during.sort()).toEqual(shelf().sort());
+  board.stop();
+});
+
+it("keeps Restore visible while the live route still serves its previous snapshot", async () => {
+  vi.useFakeTimers();
+  const server = factory(demoLedger(NOW));
+  const board = liveBoard();
+  await board.read();
+  const restore: OperatorAction = { kind: "goal", goalId: "wr-vod", step: "restore" };
+  await operate(restore, async () => server.change(applyDemo(server.ledger, restore, NOW)), () => {});
+  server.fetch.mockResolvedValueOnce(new Response(null, { status: 304, headers: { "x-sympp-board-refresh": "pending" } }));
+  await board.read();
+  const partial = board.show.mock.lastCall![0]!.loaded.board;
+  const projected = project(partial, pendingActions());
+  expect(pendingActions()).toContainEqual(restore);
+  await board.read();
+  expect(pendingActions()).not.toContainEqual(restore);
+  expect(projected.goals.find((goal) => goal.id === "wr-vod")?.phase).toBe("done");
+  board.stop();
+});
+
 it("keeps the shelf and an agreed action through a dropped archive response until conditional recovery", async () => {
   vi.useFakeTimers();
   const server = factory(demoLedger(NOW));
