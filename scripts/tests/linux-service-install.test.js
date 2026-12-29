@@ -212,8 +212,7 @@ test('Linux factory keeps the chosen engine across builds, failures and a switch
   git('add', '.'); git('commit', '-qm', 'Linux service');
   const original = git('rev-parse', 'HEAD');
   const executable = (file, body) => fs.writeFileSync(file, '#!/bin/sh\nset -eu\n' + body + '\n', { mode: 0o755 });
-  // Advance only the fixture's Python clock. A trial process can die when its
-  // first background sweep starts, after a healthy initial readiness response.
+  // Reproduce a process dying just after its first sweep starts at five seconds.
   fs.writeFileSync(root + '/sitecustomize.py', `
 import time
 from pathlib import Path
@@ -222,7 +221,7 @@ elapsed = 0
 def advance(seconds):
     global elapsed
     elapsed += seconds
-    if elapsed >= 5 and (Path.home() / 'crash-on-sweep').exists():
+    if elapsed >= 5.2 and (Path.home() / 'crash-on-sweep').exists():
         (Path.home() / 'crashed').touch()
 time.sleep = advance
 time.monotonic = lambda: real_clock() + elapsed
