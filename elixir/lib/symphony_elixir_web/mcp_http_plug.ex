@@ -71,7 +71,30 @@ defmodule SymphonyElixirWeb.MCPHTTPPlug do
 
   # The last bridge in a Herdr terminal exited cleanly: end that terminal's
   # ownership, unless the factory's own herdr-core still sees it live.
-  defp end_detached_ownership(terminal_key), do: Runtime.with_dashboard_repo(&Ownership.detached(&1, terminal_key))
+  defp end_detached_ownership(terminal_key) do
+    detached_at = DateTime.utc_now(:microsecond)
+
+    Runtime.with_dashboard_repo_and_path(fn repo, path ->
+      case Ownership.detached(repo, terminal_key, detached_at) do
+        {:error, :database_busy} when is_binary(path) ->
+          {:retry, &retry_detached_ownership(&1, detached_at, path)}
+
+        result ->
+          result
+      end
+    end)
+  end
+
+  defp retry_detached_ownership(terminal_key, detached_at, path) do
+    # A change in the default ledger must not release owners in a different factory.
+    Runtime.with_dashboard_repo_and_path(
+      fn
+        repo, ^path -> Ownership.detached(repo, terminal_key, detached_at)
+        _repo, _changed -> :ok
+      end,
+      migrate?: false
+    )
+  end
 
   defp dispatch(%Conn{method: "POST"} = conn, local_daemon_trusted?) do
     case read_json_body(conn) do
