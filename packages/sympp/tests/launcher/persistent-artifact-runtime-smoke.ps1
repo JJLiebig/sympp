@@ -311,8 +311,9 @@ try {
     }
     $floatingManifest = Join-Path $tempRoot "floating-channel.json"
     $manifest | ConvertTo-Json -Depth 16 | Set-Content -LiteralPath $floatingManifest
-    @{ schema_version = 1; channels = @{ stable = @{ manifest = @{ path = $floatingManifest } } } } |
-      ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $installedRoot '.sympp-runtime-artifacts.json')
+    $channelPath = Join-Path $installedRoot '.sympp-runtime-artifacts.json'
+    $channel = @{ schema_version = 1; channels = @{ stable = @{ manifest = @{ path = $floatingManifest } } } } | ConvertTo-Json -Depth 8
+    Set-Content -LiteralPath $channelPath -Value $channel
     $codexHome = Join-Path $tempRoot "selected codex home"
     New-Item -ItemType Directory -Path (Join-Path $tempRoot "profile") -Force | Out-Null
     $localHome = Join-Path $skillsWorkspace '.sympp-local'
@@ -438,6 +439,8 @@ try {
     if (-not ($trace -match "backend_recovery_leader")) { throw "Second wave did not exercise backend recovery." }
     if (-not (Test-Path -LiteralPath $database -PathType Leaf)) { throw "Explicit packaged database was not created." }
     if (Test-Path -LiteralPath (Join-Path $environment.USERPROFILE ".agents/splusplus/symphony_plus_plus.sqlite3")) { throw "Packaged runtime used the default database." }
+    # Checkout installation removes the local channel. The offline home has no factory pin.
+    Set-Content -LiteralPath $channelPath -Value $channel
     $offlineEnvironment = $environment.Clone()
     if ($HostedProcessCreation) {
       # The executable-shadow fixture belongs to the MCP startup checks above.
