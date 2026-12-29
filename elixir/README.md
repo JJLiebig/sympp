@@ -185,8 +185,10 @@ Notes:
   `git clone ... .` there, along with any other setup commands you need.
 - When a local hook exceeds `hooks.timeout_ms` (default 60 seconds), Symphony stops its process
   group on Unix or uses `taskkill /T /F` on Windows. Detached processes may survive.
-- When reconciliation cancels a local worker, Symphony stops its active app-server or hook
-  process group before removing a terminal issue's workspace. Reassignment keeps the workspace.
+- When a tracker issue enters a terminal state such as `Cancelled`, Symphony stops the active
+  local worker and its command group, runs `hooks.before_remove` and removes the workspace.
+  Reassignment stops the worker and keeps the workspace. Neither stop starts `hooks.after_run`.
+  That hook also runs on failed attempts, so it cannot establish that work succeeded.
 - If app-server startup or a turn fails, the worker stops the local command group. A completed
   turn can leave background services running. On Unix, the reported process ID identifies the
   launch shell, which stays alive until the worker handles the result. On Windows, process tree

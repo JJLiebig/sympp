@@ -1,4 +1,4 @@
-import { mkdir, readFile, stat, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { join, resolve } from 'node:path';
 import { expect } from 'e2e';
@@ -219,9 +219,13 @@ test('upstream stops only the cancelled worker group before workspace removal', 
   // connections still open when it runs, independently of the candidate's worker bookkeeping.
   const active = new Set<string>();
   const atRemoval = new Map<string, string[]>();
+  const afterRuns: string[] = [];
   const server = createServer((req, res) => {
     const [, action, id] = req.url!.split('/');
-    if (action === 'remove') {
+    if (action === 'after') {
+      afterRuns.push(id);
+      res.end();
+    } else if (action === 'remove') {
       atRemoval.set(id, [...active].sort());
       res.end();
     } else {
@@ -239,6 +243,7 @@ test('upstream stops only the cancelled worker group before workspace removal', 
     const hold = request('hold');
     const peer = `${quote(process.execPath)} ${quote(resolve('tests/support/upstream-worker.mjs'))}`;
     await u.configure({
+      tracker: { terminal_states: ['Done', 'Cancelled'] },
       agent: { max_concurrent_agents: 4, max_turns: 1 },
       hooks: {
         after_create: `case "$PWD" in */HOOK-1)
@@ -246,6 +251,7 @@ test('upstream stops only the cancelled worker group before workspace removal', 
           esac
           echo created >> lifecycle.txt`,
         before_run: `case "$PWD" in */HOOK-1) ${hold} ;; esac`,
+        after_run: request('after'),
         before_remove: request('remove'),
       },
       codex: { read_timeout_ms: 30000, command: `
@@ -253,15 +259,16 @@ test('upstream stops only the cancelled worker group before workspace removal', 
         case "$PWD" in */INIT-1) wait ;; *) exec ${peer} ;; esac` },
     });
     const p = u.provider;
-    const ids = ['DONE-1', 'HOOK-1', 'INIT-1', 'KEEP-1'];
+    const ids = ['CANCEL-1', 'HOOK-1', 'INIT-1', 'KEEP-1'];
     p.issues = ids.map((id) => issue(id));
     await u.start();
     const keep = await u.worker('KEEP-1');
-    await u.worker('DONE-1');
+    await u.worker('CANCEL-1');
     await expect.poll(() => [...active].sort()).toEqual(ids);
 
-    p.issues[0].state.name = 'Done';
-    await expect.poll(() => atRemoval.get('DONE-1')).toEqual(['HOOK-1', 'INIT-1', 'KEEP-1']);
+    p.issues[0].state.name = 'Cancelled';
+    await expect.poll(() => atRemoval.get('CANCEL-1')).toEqual(['HOOK-1', 'INIT-1', 'KEEP-1']);
+    await expect.poll(() => readdir(u.workspaces)).not.toContain('CANCEL-1');
     // Returning immediately must retry the interrupted bootstrap before before_run.
     p.issues[1].assignee = { id: 'other' };
     await expect.poll(() => [...active].sort()).toEqual(['INIT-1', 'KEEP-1']);
@@ -276,7 +283,7 @@ test('upstream stops only the cancelled worker group before workspace removal', 
     expect(await u.lifecycle('INIT-1')).toContain('created');
 
     p.send(keep, { method: 'turn/completed', params: { turn: { id: 'turn-1', status: 'completed' } } });
-    await expect.poll(() => u.lifecycle('KEEP-1')).toContain('after');
+    await expect.poll(() => afterRuns).toEqual(['KEEP-1']);
     expect([...active]).toEqual(['KEEP-1']);
   } finally {
     server.closeAllConnections();
