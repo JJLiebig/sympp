@@ -15,7 +15,7 @@ priv fn surface_index(name: str) -> u64 {
 
 pub struct Entry {
     generation: str
-    body: str
+    body: std.sync.Shared<std.bytes.Bytes>
     etag: str
     /// Unix microseconds after which time alone changes the view. 0 is never.
     expires_us: i64 = 0
@@ -38,10 +38,8 @@ pub struct Slot {
     delay: u64 = 0
 }
 
-@derive(Eq, Show)
 pub enum Answer {
-    Fresh { body: str, etag: str }
-    Stale { body: str, etag: str }
+    Ready { body: std.sync.Shared<std.bytes.Bytes>, etag: str, stale: bool }
     Building
     Failed { code: str }
 }
@@ -51,9 +49,24 @@ pub fn Slot.fresh(slot: Slot, generation: str, now_us: i64) -> bool {
     entry.generation == generation && (entry.expires_us == 0 || entry.expires_us > now_us)
 }
 
-/// What a reader gets while the current view is not available.
-pub fn Slot.pending(slot: Slot) -> Answer {
-    if slot.entry is .Some(entry) { return .Stale { body: entry.body.clone(), etag: entry.etag.clone() } }
+priv fn release_entry(move entry: Option<Entry>) {
+    match move entry {
+        .Some(e) => {
+            let Entry { body, .. } = move e
+            body.release()
+        },
+        .None => (),
+    }
+}
+
+pub fn Slot.release(move slot: Slot) {
+    let Slot { entry, .. } = move slot
+    release_entry(move entry)
+}
+
+/// Pin the encoded version until this reader finishes, even if a build replaces it.
+priv fn offer(slot: Slot, stale: bool) -> Answer {
+    if slot.entry is .Some(entry) { return .Ready { body: entry.body.share(), etag: entry.etag.clone(), stale } }
     if slot.error.is_empty() { .Building } else { .Failed { code: slot.error.clone() } }
 }
 
@@ -79,7 +92,7 @@ pub fn Slot.succeed(mut slot: Slot, move entry: Entry) -> bool {
     slot.error = ""
     slot.retry_at = 0
     slot.delay = 0
-    slot.entry = .Some(entry)
+    release_entry(std.mem.replace(mut slot.entry, .Some(move entry)))
     changed
 }
 
@@ -117,7 +130,8 @@ priv fn entry_of(surface: str, generation: str, move built: sympp.board.Snapshot
     let etag = "\"${std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(identity(built.payload).encode())))}\""
     let payload = built.payload
     if surface == "herdr" { sympp.put(mut payload, "etag", sympp.s(etag)) }
-    Entry { generation: generation.clone(), body: payload.encode(), etag, expires_us: built.expires_us, inputs: built.inputs }
+    let body = std.sync.Shared.new(std.text.into_bytes(payload.encode()))
+    Entry { generation: generation.clone(), body, etag, expires_us: built.expires_us, inputs: built.inputs }
 }
 
 /// The payload without values that change on every read, so an unchanged board keeps its ETag.
@@ -183,35 +197,31 @@ priv fn badge_signal(badge: std.json.Value) -> std.json.Value {
 
 priv fn now_us() -> i64 needs { std.sys.Clock } { std.time.wall_ns() / 1000 }
 
-/// The stored view as pending() gives it, but without its body when the client already holds it.
-priv fn offer(slot: Slot, held: Vec<str>) -> Answer {
-    if slot.entry is .Some(entry) && held.contains(entry.etag) { return .Stale { body: "", etag: entry.etag.clone() } }
-    slot.pending()
-}
-
 priv fn ledger_of(ctx: sympp.Context) -> str { "${ctx.file} ${ctx.database}" }
 
 /// The views of one ledger only. A reader of another ledger starts them afresh.
 priv fn turn_to(mut cells: Cells, ledger: str) {
     if cells.ledger == ledger { return }
     cells.ledger = ledger.clone()
-    for i in 0..cells.slots.len() { cells.slots[i] = Slot {} }
+    for i in 0..cells.slots.len_linear() { std.mem.replace(mut cells.slots[i], Slot {}).release() }
 }
 
 /// Reads a view, waiting up to two seconds for a build before offering the last one.
-/// `held` lists the client's ETags.
-priv fn read_view(state: State, ctx: sympp.Context, index: u64, held: Vec<str>) -> Answer needs { sympp.Runtime, sympp.transport.Hub } {
+priv fn read_view(state: State, ctx: sympp.Context, index: u64) -> Answer needs { sympp.Runtime, sympp.transport.Hub } {
     std.sync.Mutex.with(state.cells) { mut c => turn_to(mut c, ledger_of(ctx)) }
     let known = revisions(ctx) catch { e => {
         // Without revisions no build starts, so only a busy ledger is worth asking again.
-        let last = std.sync.Mutex.with(state.cells) { mut c => if c.ledger == ledger_of(ctx) { offer(c.slots[index], held) } else { Answer.Building } }
-        return if last is .Building && e.code != "database_busy" { Answer.Failed { code: "storage_failed" } } else { last }
+        let last = std.sync.Mutex.with(state.cells) { mut c => if c.ledger == ledger_of(ctx) { offer(c.slots[index], true) } else { Answer.Building } }
+        return match move last {
+            .Building => if e.code == "database_busy" { .Building } else { .Failed { code: "storage_failed" } },
+            other => other,
+        }
     } }
     let generation = known[index].clone()
     if view_current(state, ctx, index, generation) {
         return std.sync.Mutex.with(state.cells) { mut c =>
             if c.ledger != ledger_of(ctx) { return Answer.Building }
-            match offer(c.slots[index], held) { .Stale { body, etag } => Answer.Fresh { body, etag }, other => other }
+            offer(c.slots[index], false)
         }
     }
     let now = std.sys.Clock.now()
@@ -221,21 +231,18 @@ priv fn read_view(state: State, ctx: sympp.Context, index: u64, held: Vec<str>) 
         let claimed = c.slots[index].start(generation, now)
         let failed = c.slots[index].entry is .None && !c.slots[index].error.is_empty()
         let wait = !failed && c.slots[index].joinable(generation, now)
-        (claimed, c.slots[index].serial, if wait { Option.None } else { Option.Some(offer(c.slots[index], held)) })
+        (claimed, c.slots[index].serial, if wait { Option.None } else { Option.Some(offer(c.slots[index], true)) })
     }
     if started { let _ = state.builds.send(index) }
-    match move refused { .Some(answer) => return answer, .None => () }
+    match move refused { .Some(view) => return view, .None => () }
     loop {
         let done: Option<Answer> = std.sync.Mutex.with(state.cells) { mut c =>
             if c.ledger != ledger_of(ctx) { return Option.Some(Answer.Building) }
             let slot = c.slots[index]
             if slot.serial == before && slot.joinable(generation, std.sys.Clock.now()) { return Option.None }
-            match offer(slot, held) {
-                .Stale { body, etag } => Option.Some(if slot.serial != before && slot.error.is_empty() { Answer.Fresh { body, etag } } else { Answer.Stale { body, etag } }),
-                other => Option.Some(other),
-            }
+            Option.Some(offer(slot, slot.serial == before || !slot.error.is_empty()))
         }
-        match move done { .Some(answer) => return answer, .None => () }
+        match move done { .Some(view) => return view, .None => () }
         if sympp.transport.Hub.wait(10) { return .Building }
     }
 }
@@ -287,7 +294,13 @@ priv fn build(state: State, ctx: sympp.Context, index: u64) needs { sympp.Runtim
     let news = match try build_view(ctx, surface) {
         .Ok(built) => {
             let entry = entry_of(surface, generation, built)
-            let changed = std.sync.Mutex.with(state.cells) { mut c => c.ledger == ledger_of(ctx) && c.slots[index].succeed(entry) }
+            let changed = std.sync.Mutex.with(state.cells) { mut c =>
+                if c.ledger != ledger_of(ctx) {
+                    release_entry(.Some(move entry))
+                    return false
+                }
+                c.slots[index].succeed(move entry)
+            }
             if changed { publish_invalidated() }
             changed
         },

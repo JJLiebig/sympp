@@ -105,7 +105,6 @@ priv fn respond(state: State, ctx: sympp.Context, req: sympp.transport.Request) 
         .SignIn => sympp.transport.Reply {
             status: 204,
             headers: [("cache-control", "no-store"), ("set-cookie", session_cookie(state.factory.board_key, req.scheme == "https", now))],
-            body: std.bytes.Bytes.new(),
         },
         .Local => routed(state, ctx, req, false),
         .Remote => routed(state, ctx, req, true),
@@ -176,7 +175,7 @@ priv fn storage_failure(code: str) -> sympp.transport.Reply {
 priv fn dispatch(state: State, ctx: sympp.Context, req: sympp.transport.Request, route: Route, parts: Vec<str>, input: std.json.Value, remote: bool) -> sympp.transport.Reply needs { sympp.Runtime, sympp.transport.Hub, Orchestrator } {
     match route {
         .Shell => shell(state.options, req),
-        .Preflight => sympp.transport.Reply { status: 204, body: std.bytes.Bytes.new() },
+        .Preflight => sympp.transport.Reply { status: 204 },
         .Config => {
             if !browser(state.factory, req, remote) { return unauthorized() }
             let config = runtime_config()
@@ -215,7 +214,6 @@ const READY: str = "event: ready\ndata: {}\n\nevent: invalidated\ndata: {}\n\n"
 priv fn stream(topic: str, first: str, review: Option<str>) -> sympp.transport.Reply {
     let refresh: std.json.Value = match review { .Some(scope) => sympp.obj([("scope", sympp.s(scope))]), .None => .Null }
     sympp.transport.Reply {
-        body: std.bytes.Bytes.new(),
         stream: .Some(sympp.transport.Stream { first: first.clone(), topics: [topic.clone()], refresh, refresh_ms: 60000 }),
     }
 }
@@ -226,7 +224,7 @@ priv fn board_reply(state: State, ctx: sympp.Context, req: sympp.transport.Reque
     if reviewed { sympp.observer.refresh(ctx, "", "", true) catch { e => warn("review refresh", e) } }
     // The observer waits up to its two second budget and returns early once every review is read.
     let waiting = reviewed && std.sys.Clock.now() >= started + READ_BUDGET_NS
-    let reply = view_reply(read_view(state, ctx, surface_index(surface), sympp.transport.header_values(req, "if-none-match")), surface, req)
+    let reply = view_reply(read_view(state, ctx, surface_index(surface)), surface, req)
     if waiting && !has_header(reply, "retry-after") { reply.headers.push(("retry-after", "1")) }
     reply
 }
@@ -238,19 +236,29 @@ priv fn has_header(reply: sympp.transport.Reply, name: str) -> bool {
 
 priv fn view_reply(move answer: Answer, surface: str, req: sympp.transport.Request) -> sympp.transport.Reply {
     let (body, etag, stale) = match move answer {
-        .Fresh { body, etag } => (body, etag, false),
-        .Stale { body, etag } => (body, etag, true),
+        .Ready { body, etag, stale } => (body, etag, stale),
         .Building => return building(),
         .Failed(code) => return storage_failure(code),
     }
-    let same = false
-    for value in sympp.transport.header_values(req, "if-none-match") { if value == etag { same = true } }
-    // Herdr sees bodies but no headers, so a 304 would hide that a refresh is pending.
-    if stale && same && surface == "herdr" { return building() }
-    let reply = if same { sympp.transport.Reply { status: 304, body: std.bytes.Bytes.new() } } else {
-        let text = if stale && surface == "herdr" { "{\"refresh_pending\":true,${body[1..]}" } else { body }
-        // A board can be several megabytes, so it moves into the reply.
-        sympp.transport.Reply { headers: [("content-type", "application/json; charset=utf-8")], body: std.text.into_bytes(move text) }
+    let same = sympp.transport.header_values(req, "if-none-match").contains(etag)
+    let reply = if same {
+        body.release()
+        // Herdr sees bodies but no headers, so a 304 would hide that a refresh is pending.
+        if stale && surface == "herdr" { return building() }
+        sympp.transport.Reply { status: 304 }
+    } else {
+        let payload: sympp.transport.Body = if stale && surface == "herdr" {
+            let updated = std.sync.Shared.with(body) { bytes =>
+                let prefix = "{\"refresh_pending\":true,"
+                let out = std.bytes.Bytes.with_capacity(bytes.len() + prefix.len())
+                out.push_str(prefix)
+                out.push_bytes(bytes.view_range(1, bytes.len()))
+                out
+            }
+            body.release()
+            .Owned(updated)
+        } else { .Shared(move body) }
+        sympp.transport.Reply { headers: [("content-type", "application/json; charset=utf-8")], body: payload }
     }
     reply.headers.push(("etag", etag))
     reply.headers.push(("cache-control", "private, no-cache"))
