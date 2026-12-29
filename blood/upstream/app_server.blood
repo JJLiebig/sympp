@@ -85,7 +85,9 @@ pub fn start_session(workspace: str, host: str, run: u64) -> Session needs { sym
     let sandbox = if s.turn_sandbox_policy.is_object() { s.turn_sandbox_policy.clone() } else { default_sandbox(cwd) }
     let session = Session { child, buf: std.bytes.Bytes.new(), scanned: 0, pid, run, patience_ms: s.read_timeout_ms, thread: "", workspace: cwd, approval: s.approval_policy.clone(), sandbox }
     let opened = try { open_thread(mut session, s)? } catch { Fault { text } => {
-        end_session(move session)
+        // A failed startup has no completed run whose services should survive a retry.
+        let Session { child: failed, .. } = session
+        failed.abort()
         fail fault(text)
     } }
     session.thread = opened
@@ -116,12 +118,21 @@ priv fn open_thread(mut session: Session, s: Settings) -> str needs { sympp.Runt
 }
 
 /// Closes stdin and, unless its run was stopped, gives Codex a moment to finish before ending it.
-pub fn end_session(move session: Session) needs { std.sys.Process, Daemon } {
+pub fn end_session(move session: Session) needs { std.sys.Process, std.sys.Clock, Daemon } {
     let Session { child, run, .. } = session
     child.close_stdin()
-    let ended: Option<std.sys.Exit> = if Daemon.stopped(run) { Option.None } else { child.wait_within(2000000000) ?? .None }
-    // What Codex left running on purpose stays.
-    if ended is .Some(_) { leave(move child) } else { child.abort() }
+    let deadline = std.sys.Clock.now() + 2000000000
+    while !Daemon.stopped(run) {
+        let now = std.sys.Clock.now()
+        if now >= deadline { break }
+        let ended = child.wait_within(std.num.min(WINDOW_NS, deadline - now)) catch { std.sys.IoError { .. } => break }
+        if ended.is_some() {
+            // Reconciliation can request a stop while Codex is closing.
+            if !Daemon.stopped(run) { leave(move child); return }
+            break
+        }
+    }
+    child.abort()
 }
 
 /// A process that has gone is reported when its output is read, so a failed write is ignored here.
