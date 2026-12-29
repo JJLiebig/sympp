@@ -83,6 +83,7 @@ export function boardReads<L extends { board: Board }>(load: (shown: Fetched | n
   };
   const afterRead = () => {
     if (shown?.fetched?.state === "incomplete") return recover();
+    failures = 0;
     // Either first snapshot can return 202 with Retry-After 1. Only spend a retry when the stream stays quiet.
     if (!shown || (shown.fetched && !shown.fetched.archived)) {
       const delay = [1000, 5000, 15000, 30000][builds];
@@ -92,7 +93,6 @@ export function boardReads<L extends { board: Board }>(load: (shown: Fetched | n
       }, delay);
       return;
     }
-    failures = 0;
     builds = 0;
   };
   const reads = coalescedRead((signal) => {

@@ -290,6 +290,27 @@ it("bounds retries during an outage, recovers on a signal and stops retrying aft
   expect(failed).toHaveBeenCalledTimes(4);
 });
 
+it("recovers a lost ready response after reconnecting to a board still building", async () => {
+  vi.useFakeTimers();
+  const server = factory(demoLedger(NOW));
+  const respond = server.fetch.getMockImplementation()!;
+  const board = liveBoard(vi.fn());
+  server.fetch.mockRejectedValue(new TypeError("offline"));
+  await board.read();
+  await vi.advanceTimersByTimeAsync(10_000);
+
+  server.fetch.mockImplementation(respond);
+  server.building("live");
+  board.stream().emit("open");
+  await vi.advanceTimersByTimeAsync(0);
+  server.building(null);
+  server.fetch.mockRejectedValueOnce(new TypeError("lost ready read"));
+  board.stream().emit("dashboard_changed");
+  await vi.advanceTimersByTimeAsync(1000);
+  expect(board.openAsks()).toContain("ask-slack");
+  board.stop();
+});
+
 it("retries a first snapshot still building when the stream goes quiet", async () => {
   vi.useFakeTimers();
   const server = factory(demoLedger(NOW));
