@@ -611,3 +611,20 @@ test("the panel keeps a Claude chief's process-file conversation only for that p
   assert.equal(record().session, null, 'the replacement inherits neither the saved session nor the stale file');
   assert.deepEqual(reads, [['sh', 'sessions/40.json', 'jj'], ['sh', 'sessions/41.json', 'jj']]);
 });
+
+test('projecting a pending delete reuses the right jobs and a refusal restores the shared board', async (t) => {
+  const payload = boardPayload();
+  const post = Promise.withResolvers();
+  t.mock.method(globalThis, 'fetch', async (url, options) => options.method === 'POST'
+    ? post.promise : { ...response(url), json: async () => payload });
+  const panel = open({ endpoint: 'http://127.0.0.1:40173', role: 'panel' });
+  await panel.finish();
+  const before = panel.view.net.data;
+  const deleting = panel.view.send('/api/v1/sympp/herdr/work-requests/wr-pr/delete', {}, panel.cx);
+  assert.equal(panel.view.net.data.jobs[0], before.jobs[1]);
+  assert.equal(before.jobs[0].id, 'wr-pr');
+  post.resolve({ ok: false, status: 409, json: async () => ({ error: { message: 'Still open.' } }) });
+  await assert.rejects(deleting);
+  assert.equal(panel.view.net.data, before);
+  assert.deepEqual(payload, boardPayload());
+});
