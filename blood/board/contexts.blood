@@ -86,12 +86,11 @@ priv fn package_contexts(ctx: sympp.Context, packages: Vec<std.json.Value>, line
 }
 
 /// What the delivery board reads from a package context.
-priv fn board_context(context: PackageContext) -> std.json.Value {
-    let out = context.activity.clone()
-    sympp.put(mut out, "work_package", context.package.clone())
-    sympp.put(mut out, "progress_events", sympp.arr(context.events.clone()))
-    sympp.put(mut out, "metadata", context.metadata.clone())
-    out
+priv fn board_context(context: PackageContext) -> sympp.signals.Evidence {
+    sympp.signals.Evidence {
+        package: context.package.clone(), events: context.events.clone()
+        activity: context.activity.clone(), metadata: context.metadata.clone()
+    }
 }
 
 /// What each package's runs and blocker events say about it now, by package id.
