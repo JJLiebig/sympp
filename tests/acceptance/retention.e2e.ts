@@ -1,4 +1,6 @@
 import { expect } from 'e2e';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { test, packages } from '../support/authority.js';
 import { contract } from '../support/factory.js';
 import { ageHistory, archives, detail, requestPath, retention, unstarted } from '../support/retention-history.js';
@@ -53,6 +55,33 @@ test('retention archives never-started and done goals without losing history or 
   expect((await client.operator(`${requestPath(old)}/restore`, {})).status).toBe(404);
   expect((await detail(client, fresh)).id).toBe(fresh);
   expect((await detail(client, active)).phase).toBe('active');
+});
+
+test('a missing checkout holds its own archive without blocking other retention', async ({ processes }) => {
+  const env = { SYMPP_REPOS_ROOT: processes.root };
+  const factory = processes.factory('retention', { env });
+  const client = await factory.client();
+  const blocked = await client.request('Needs a checkout');
+  const [id] = await client.addPackages([contract('Legacy package')]);
+  expect((await client.operator(`${requestPath(blocked)}/complete`, {})).status).toBe(200);
+  const expired = await unstarted(await factory.client(), 'Expired archive');
+  expect((await client.operator(`${requestPath(expired)}/complete`, {})).status).toBe(200);
+  expect((await client.operator(`${requestPath(expired)}/archive`, {})).status).toBe(200);
+
+  await ageHistory(factory, [
+    { table: 'sympp_work_requests', id: blocked, column: 'operator_completed_at', days: 4 },
+    { table: 'sympp_work_requests', id: expired, column: 'archived_at', days: 31 },
+  ]);
+  const db = new DatabaseSync(factory.database);
+  try {
+    db.prepare('UPDATE sympp_work_packages SET worktree_path = ? WHERE id = ?')
+      .run(join(processes.root, '.worktrees', 'legacy', 'missing'), id);
+  } finally { db.close(); }
+
+  const resumed = await processes.factory('retention', { env }).client();
+  await retention(resumed);
+  expect((await detail(resumed, blocked)).phase).toBe('done');
+  await resumed.reject('read_work_request', { work_request_id: expired }, 'not_found');
 });
 
 test('superseded scope stays unresolved if its successor never delivers', async ({ processes }) => {

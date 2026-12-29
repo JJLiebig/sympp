@@ -260,7 +260,9 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.Completion do
 
       case archive_work_request(repo, work_request, "limit", eligible?) do
         {:ok, %WorkRequest{id: id}} -> {:cont, {:ok, [id | archived_ids]}}
-        {:error, :not_completed} -> {:cont, {:ok, archived_ids}}
+        # A missing checkout leaves this request visible for repair. Other
+        # requests must still reach their archive and deletion windows.
+        {:error, reason} when reason in [:not_completed, :worktree_cleanup_failed] -> {:cont, {:ok, archived_ids}}
         {:error, reason} -> {:halt, {:error, reason}}
       end
     end)
