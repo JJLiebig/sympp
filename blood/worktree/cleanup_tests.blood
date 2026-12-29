@@ -234,6 +234,7 @@ test "cleanup removes nested read-only residue without changing linked files or 
         }
         std.os.fchmod(inner.borrow().raw_fd(), 0o555)?
         std.os.fchmod(outer.borrow().raw_fd(), 0)?
+        assert blocked_directory(build)? == build
         remove_residue(path)?
         assert !exists(path)
         assert std.sys.Fs.read_text(keep)? == "kept"
@@ -258,6 +259,26 @@ test "residue repair rejects an owner mismatch and a redirected directory" {
         assert std.sys.Fs.stat(cache)?.mode == before
         assert restore_access(cache, owner)
         assert std.sys.Fs.stat(cache)?.mode == (before | 0o700)
+    }
+}
+
+test "residue cleanup leaves a readable empty child unchanged when its parent denies removal" {
+    provide { std.sys.Host, std.os.Libc, sympp.FileMode } {
+        let tmp = std.r#test.TempDir.with_prefix("sympp-empty")?
+        defer tmp.close_quiet()
+        let path = canonical(tmp.join("cache")?)
+        let child = "${path}/empty"
+        std.sys.Fs.make_dir_all(path)?
+        std.sys.Fs.create_dir_mode(child, 0o400)?
+        let held = std.os.open(child, std.os.o_directory(), 0)?
+        defer std.os.close_quiet(move held)
+        let parent_fd = std.os.open(path, std.os.o_directory(), 0)?
+        defer std.os.close_quiet(move parent_fd)
+        defer { let _ = try std.os.fchmod(parent_fd.borrow().raw_fd(), 0o700) }
+        std.os.fchmod(parent_fd.borrow().raw_fd(), 0o555)?
+        remove_residue(path)?
+        assert !exists(path)
+        assert std.sys.stat_mode(held.fstat()?) & 0o777 == 0o400
     }
 }
 

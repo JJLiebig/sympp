@@ -118,18 +118,37 @@ priv fn clear_empty(path: str) needs { std.sys.Fs } fails { sympp.Error } {
     std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => fail sympp.err("invalid_worktree_path") }
 }
 
+// Removing an entry needs access to its parent. A directory that we
+// can't open for enumeration needs access itself, even if the parent is
+// also read-only. Owner mode bits alone don't tell us which operation failed.
+priv fn blocked_directory(failed: str) -> str needs { std.sys.Fs, std.os.Libc } fails { sympp.Error } {
+    if directory(failed) {
+        let probe = std.os.DirFd.open_dir_nofollow(failed) catch {
+            std.os.Errno { code } => {
+                if code == std.os.EACCES { return failed.clone() }
+                fail sympp.err("worktree_cleanup_failed")
+            }
+        }
+        std.os.DirFd.close_quiet(move probe)
+    }
+    parent(failed)
+}
+
 // Linux O_PATH pins even a mode-000 directory. Recheck its exact location
 // before restoring owner access through that descriptor, never a leaf name.
 priv fn restore_access(path: str, owner: u32) -> bool needs { std.sys.Fs, std.os.Libc, sympp.FileMode } {
     let flags = 0x0020_0000i32 | std.os.o_directory() | std.os.o_nofollow()
-    let fd = std.os.open(path, flags, 0) catch { _ => return false }
+    let fd = std.os.open(path, flags, 0) catch { std.os.Errno { .. } => return false }
     defer std.os.close_quiet(move fd)
-    let stat = fd.fstat() catch { _ => return false }
+    let stat = fd.fstat() catch { std.os.Errno { .. } => return false }
     let mode = std.sys.stat_mode(stat).to_u32() & 0o7777
     if std.sys.stat_uid(stat) != owner || mode & 0o700 == 0o700 { return false }
     let pinned = "/proc/self/fd/${fd.borrow().raw_fd()}"
     if (std.sys.Fs.read_link(pinned) ?? "") != path { return false }
-    sympp.set_mode(pinned, mode | 0o700) catch { _ => return false }
+    sympp.set_mode(pinned, mode | 0o700) catch {
+        std.os.Errno { .. } => return false,
+        std.Malformed { .. } => return false,
+    }
     true
 }
 
@@ -141,12 +160,7 @@ priv fn remove_residue(path: str) needs { std.sys.Fs, std.sys.Env, std.os.Libc, 
         if canonical(path) != path { fail sympp.err("unsafe_worktree_path") }
         std.sys.Fs.remove_tree(path) catch {
             std.sys.IoError { kind: .Denied, path: failed } => {
-                // Unlink needs write/search on the parent. A directory we
-                // cannot even enumerate must itself become accessible first.
-                let dir = parent(failed)
-                if (try std.sys.Fs.lstat(failed)) is .Ok(st) {
-                    if st.kind == .Dir && st.mode & 0o500 != 0o500 { dir = failed.clone() }
-                }
+                let dir = blocked_directory(failed)?
                 let owner = std.os.current_euid() ?? fail sympp.err("worktree_cleanup_failed")
                 if (dir != path && !inside(dir, path)) || !repaired.insert(dir.clone()) || !restore_access(dir, owner) {
                     fail sympp.err("worktree_cleanup_failed")
