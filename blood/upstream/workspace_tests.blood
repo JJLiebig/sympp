@@ -231,8 +231,8 @@ test "folded and diffed records keep the name of their credential" {
             "   - name: DB_PASS\n-    value: opaque\n+    value: opaque",
             " \t\"name\": \"DB_PASS\",\n-\t\"value\": \"opaque\",\n+\t\"value\": \"opaque\",",
         ] { assert(!scrub_hook(record, .None).contains("opaque")) }
-        let cause = "level=error value=3 err=\"connection refused\""
-        assert(scrub_hook("value=opaque name=SMTP_PASS\n$cause", .None).ends_with(cause))
+        let cause = "level=error value=3 err=\"can't connect\""
+        assert(scrub_hook("value='opaque name=SMTP_PASS\n$cause", .None).ends_with(cause))
         assert(scrub_hook("- name: DB_PASS\n  value: opaque\n- name: MODE\n  value: ci", .None) == "- name: DB_PASS\n  value: [REDACTED]\n- name: MODE\n  value: ci")
     }
 }
