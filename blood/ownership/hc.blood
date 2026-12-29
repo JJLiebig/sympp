@@ -62,6 +62,7 @@ priv fn roster(core: std.json.Value, records: std.json.Value) -> std.json.Value 
 }
 
 priv fn load(timeout: u64) -> std.json.Value needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, sympp.db.Sqlite } fails { sympp.Error } {
+    if sympp.tasks.offline() { return .Null }
     let path = command_path()?
     if path == "" { return .Null }
     let core = sympp.get(run(path,["server","status","--json"],2000),"core")
