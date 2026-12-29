@@ -100,7 +100,7 @@ test "a sign-in code works once, within a minute" {
 }
 
 test "a remote browser signs in with a one-time code and then reads the board" {
-    provide { std.sys.Host, sympp.db.Sqlite, sympp.domain.Pcre } { provide { std.sys.Env.Snapshot, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, sympp.FileMode, sympp.db.Sqlite, sympp.domain.Pcre } { provide { std.sys.Env.Snapshot, std.tasks.PoolTasks } {
         let core = sympp.transport.core()?
         defer sympp.transport.release(move core)
         let shared = state(Options { service: true, token_hash: std.crypto.sha256(std.bytes.of_str("synthetic-token")).to_vec() })
@@ -142,7 +142,7 @@ priv fn remote(method: str, path: str, name: str, content: str) -> sympp.transpo
 }
 
 test "a board on an unreadable ledger reports the failure instead of building forever" {
-    provide { std.sys.Host, sympp.db.Sqlite, sympp.domain.Pcre } { provide { std.sys.Env.Snapshot, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, sympp.FileMode, sympp.db.Sqlite, sympp.domain.Pcre } { provide { std.sys.Env.Snapshot, std.tasks.PoolTasks } {
         let core = sympp.transport.core()?
         defer sympp.transport.release(move core)
         let shared = state(Options {})
@@ -157,7 +157,7 @@ test "a board on an unreadable ledger reports the failure instead of building fo
 }
 
 test "only a local write wakes the watcher, once however many there are" {
-    provide { std.sys.Host, sympp.db.Sqlite, sympp.domain.Pcre } { provide { std.sys.Env.Snapshot, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, sympp.FileMode, sympp.db.Sqlite, sympp.domain.Pcre } { provide { std.sys.Env.Snapshot, std.tasks.PoolTasks } {
         let core = sympp.transport.core()?
         defer sympp.transport.release(move core)
         let shared = state(Options {})
@@ -207,7 +207,7 @@ priv fn operator_request(method: str, path: str, body: str) -> sympp.transport.R
 }
 
 test "an open board hears of a committed change and then reads it" {
-    provide { std.sys.Host, sympp.db.Sqlite, sympp.domain.Pcre } { provide { std.sys.Env.Snapshot, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, sympp.FileMode, sympp.db.Sqlite, sympp.domain.Pcre } { provide { std.sys.Env.Snapshot, std.tasks.PoolTasks } {
         let dir = std.test.TempDir.new()?
         defer dir.close_quiet()
         let path = dir.join("ledger.db")?

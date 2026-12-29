@@ -29,7 +29,7 @@ priv fn versions(path: str) -> i64 needs { sympp.db.Sqlite } fails { Error } {
 }
 
 test "only a request with the authority to do so creates or migrates the ledger, and Herdr reads leave its file alone" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, sympp.db.Sqlite, sympp.domain.Pcre } {
+    provide { std.sys.Host, std.os.Libc, FileMode, std.tasks.PoolTasks, sympp.db.Sqlite, sympp.domain.Pcre } {
         let tmp = std.test.TempDir.new()?
         defer tmp.close_quiet()
         let env = std.sys.EnvMap.from([("HOME", tmp.path())])?
@@ -126,7 +126,7 @@ test "only a request with the authority to do so creates or migrates the ledger,
 }
 
 test "an offline snapshot refuses a bridge's exit and stays unchanged" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, sympp.db.Sqlite, sympp.domain.Pcre } {
+    provide { std.sys.Host, std.os.Libc, FileMode, std.tasks.PoolTasks, sympp.db.Sqlite, sympp.domain.Pcre } {
         let tmp = std.test.TempDir.new()?
         defer tmp.close_quiet()
         let env = std.sys.EnvMap.from([("HOME", tmp.path()), ("SYMPP_OFFLINE_SANDBOX", "1")])?
@@ -174,7 +174,7 @@ priv fn dashboard(ctx: Context) -> str needs { sympp.transport.App, sympp.transp
 }
 
 test "a Herdr board never shows one ledger's requests as another's when the default place changes" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, sympp.db.Sqlite, sympp.domain.Pcre } {
+    provide { std.sys.Host, std.os.Libc, FileMode, std.tasks.PoolTasks, sympp.db.Sqlite, sympp.domain.Pcre } {
         let tmp = std.test.TempDir.new()?
         defer tmp.close_quiet()
         let env = std.sys.EnvMap.from([("HOME", tmp.path())])?
@@ -234,7 +234,7 @@ test "a Herdr board never shows one ledger's requests as another's when the defa
 }
 
 test "a place whose directory cannot be made after all gives way to the next one" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, sympp.db.Sqlite, sympp.domain.Pcre } {
+    provide { std.sys.Host, std.os.Libc, FileMode, std.tasks.PoolTasks, sympp.db.Sqlite, sympp.domain.Pcre } {
         let tmp = std.test.TempDir.new()?
         defer tmp.close_quiet()
         let env = std.sys.EnvMap.from([("HOME", tmp.path())])?

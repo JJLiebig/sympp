@@ -3,7 +3,7 @@ namespace sympp
 priv const USAGE: str = "Usage: sympp start | sympp.mcp | sympp.cockpit | sympp.demo_ledger | sympp.offline_migrate | workspace.before_remove | upstream | provider-api | watcher"
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.os.Libc, sympp.db.Sqlite, sympp.domain.Pcre, sympp.tasks.TokenMode } {
+    provide { std.sys.Host, std.os.Libc, sympp.db.Sqlite, sympp.domain.Pcre, FileMode } {
         let _ = sympp.db.initialize()
         // Environment reads on worker threads must use one immutable snapshot.
         provide { std.sys.Env.Snapshot, std.tasks.PoolTasks } {
@@ -21,7 +21,7 @@ pub fn main() -> u8 {
     }
 }
 
-priv fn run(argv: Vec<str>) -> u8 needs { Runtime, std.os.Libc, std.sys.Tty, sympp.tasks.TokenMode } fails { Error, sympp.tasks.Raise } {
+priv fn run(argv: Vec<str>) -> u8 needs { Runtime, std.os.Libc, std.sys.Tty, FileMode } fails { Error, sympp.tasks.Raise } {
     if argv.is_empty() { fail sympp.tasks.refuse(USAGE) }
     let command = argv[0]
     let args = argv.slice(1, argv.len())
@@ -114,7 +114,7 @@ priv fn migrated(database: str, shared: bool) -> sympp.db.Db needs { Runtime } f
     db
 }
 
-priv fn launch(opts: Launch) -> u8 needs { Runtime, std.os.Libc } fails { Error, sympp.tasks.Raise } {
+priv fn launch(opts: Launch) -> u8 needs { Runtime, std.os.Libc, FileMode } fails { Error, sympp.tasks.Raise } {
     let root = source_root()?
     let database = ledger_path(opts.database.clone() ?? "")?
     sympp.tasks.verify_snapshot(database)?
@@ -146,7 +146,7 @@ priv fn launch(opts: Launch) -> u8 needs { Runtime, std.os.Libc } fails { Error,
     0
 }
 
-priv fn on_ledger(opts: Launch, root: str, database: str) needs { Runtime, std.os.Libc } fails { Error, sympp.tasks.Raise } {
+priv fn on_ledger(opts: Launch, root: str, database: str) needs { Runtime, std.os.Libc, FileMode } fails { Error, sympp.tasks.Raise } {
     // The signal watcher must be installed before migration spawns its
     // heartbeat thread. STDIO clients control lifetime through EOF instead.
     let core: Option<std.sync.Shared<sympp.transport.Core>> = if opts.http { .Some(sympp.transport.core()?) } else { .None }
@@ -187,7 +187,7 @@ priv fn on_ledger(opts: Launch, root: str, database: str) needs { Runtime, std.o
     }
 }
 
-priv fn serve(ctx: Context, opts: Launch, root: str, core: std.sync.Shared<sympp.transport.Core>) needs { Runtime, std.os.Libc } fails { Error, sympp.tasks.Raise } {
+priv fn serve(ctx: Context, opts: Launch, root: str, core: std.sync.Shared<sympp.transport.Core>) needs { Runtime, std.os.Libc, FileMode } fails { Error, sympp.tasks.Raise } {
     let host = "127.0.0.1"
     let web = sympp.web.Options { static_dir: std.path.join(root, "elixir/priv/static") }
     let opens = false

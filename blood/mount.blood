@@ -27,7 +27,7 @@ priv const END: str = "mount:end"
 priv const PATIENCE_MS: u64 = 3000
 
 /// Serves on `bind` until the server is told to stop. The caller opened `core` before any task started.
-pub fn host(bind: (str, u64), workers: u64, core: std.sync.Shared<sympp.transport.Core>, ready: Vec<u64> -> ()) needs { Runtime, std.os.Libc, sympp.web.Orchestrator } fails { Error } {
+pub fn host(bind: (str, u64), workers: u64, core: std.sync.Shared<sympp.transport.Core>, ready: Vec<u64> -> ()) needs { Runtime, std.os.Libc, FileMode, sympp.web.Orchestrator } fails { Error } {
     let root = source_root()?
     let leases = sympp.ownership.start()?
     defer leases.close()
@@ -74,7 +74,7 @@ priv fn release_ledger(move ledger: std.sync.Shared<Ledger>) {
     }
 }
 
-layer Mounted(web: std.sync.Shared<sympp.web.State>, ledger: std.sync.Shared<Ledger>, places: Vec<str>, base: Context): sympp.transport.App needs { Runtime, std.os.Libc, sympp.transport.Hub, sympp.web.Orchestrator } {
+layer Mounted(web: std.sync.Shared<sympp.web.State>, ledger: std.sync.Shared<Ledger>, places: Vec<str>, base: Context): sympp.transport.App needs { Runtime, std.os.Libc, FileMode, sympp.transport.Hub, sympp.web.Orchestrator } {
     fn body_limit(req: sympp.transport.Request) -> u64 {
         provide { sympp.web.Live(web) } { sympp.transport.App.body_limit(req) }
     }

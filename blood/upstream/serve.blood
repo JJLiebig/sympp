@@ -78,7 +78,7 @@ priv fn banner() -> str {
 }
 
 /// `sympp upstream …`: runs Symphony until it is told to stop.
-pub fn main(args: Vec<str>) -> u8 needs { sympp.Runtime, std.os.Libc, std.sys.Tty } {
+pub fn main(args: Vec<str>) -> u8 needs { sympp.Runtime, std.os.Libc, sympp.FileMode, std.sys.Tty } {
     try {
         let o = read_options(args)?
         let path = expand_path(o.workflow)
@@ -99,7 +99,7 @@ pub fn main(args: Vec<str>) -> u8 needs { sympp.Runtime, std.os.Libc, std.sys.Tt
 
 /// Opens the signals before any task starts, so that every thread leaves them to one owner: the HTTP
 /// server if there is one, otherwise this thread.
-priv fn run(s: Settings, port: Option<i64>) needs { sympp.Runtime, std.os.Libc, std.sys.Tty, Daemon } fails { Fault } {
+priv fn run(s: Settings, port: Option<i64>) needs { sympp.Runtime, std.os.Libc, sympp.FileMode, std.sys.Tty, Daemon } fails { Fault } {
     let failure = ""
     if port is .Some(p) {
         if p > 65535 { fail fault(":einval") }
@@ -129,7 +129,7 @@ priv fn stopped(server: Option<std.sync.Shared<sympp.transport.Core>>, signals: 
 
 /// Owns the terminal and waits for nothing else, so that a stop is never held up. Returns why serving
 /// failed; a stop ends the program here.
-priv fn watch(s: Settings, port: u64, server: Option<std.sync.Shared<sympp.transport.Core>>, signals: Option<std.sys.SignalWatcher>) -> str needs { sympp.Runtime, std.os.Libc, std.sys.Tty, Daemon } {
+priv fn watch(s: Settings, port: u64, server: Option<std.sync.Shared<sympp.transport.Core>>, signals: Option<std.sys.SignalWatcher>) -> str needs { sympp.Runtime, std.os.Libc, sympp.FileMode, std.sys.Tty, Daemon } {
     let board = new_board()
     let inbox = std.sync.Channel.unbounded<Msg>()
     let desk = new_desk()
@@ -222,7 +222,7 @@ priv fn conduct(s: Settings, inbox: std.sync.Channel<Msg>, desk: std.sync.Shared
 }
 
 /// Serves the board, MCP and the orchestrator's routes until the program stops.
-priv fn web(server: Option<std.sync.Shared<sympp.transport.Core>>, host: str, port: u64, desk: std.sync.Shared<Desk>, out: std.sync.Sink<Msg>, tell: std.sync.Sink<News>) needs { sympp.Runtime, std.os.Libc, Daemon } {
+priv fn web(server: Option<std.sync.Shared<sympp.transport.Core>>, host: str, port: u64, desk: std.sync.Shared<Desk>, out: std.sync.Sink<Msg>, tell: std.sync.Sink<News>) needs { sympp.Runtime, std.os.Libc, sympp.FileMode, Daemon } {
     let reason = ""
     if server is .Some(core) {
         provide { Observed(desk, out) } {
