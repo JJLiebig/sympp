@@ -98,7 +98,7 @@ const stays = <T,>(entries: Array<Entry<T>>) => entries.filter((entry) => !entry
 export class Presence<T> extends Component<PresenceProps<T>, PresenceState<T>> {
   private nodes = new Map<string, HTMLElement>();
   private handles = new Map<string, (node: HTMLElement | null) => void>();
-  private closing = new Set<string>();
+  private closing = new Map<string, Promise<unknown>>();
   private grown = new WeakSet<Entry<T>>();
 
   constructor(props: PresenceProps<T>) {
@@ -138,12 +138,17 @@ export class Presence<T> extends Component<PresenceProps<T>, PresenceState<T>> {
 
   private close(key: string, node: HTMLElement | undefined, waits: string[]) {
     if (this.closing.has(key)) return;
-    this.closing.add(key);
-    void Promise.all(waits.map((wait) => holds.get(wait)))
-      .catch(() => undefined)
-      .then(() => (node && this.closing.has(key) ? collapseOut(node) : undefined))
+    // A refused save can reopen the row and cancel its animation. A retry may already be closing it again.
+    const exit = Promise.all(waits.map((wait) => holds.get(wait))).catch(() => undefined);
+    this.closing.set(key, exit);
+    void exit
+      .then(() => (node && this.closing.get(key) === exit ? collapseOut(node) : undefined))
+      .catch((error: unknown) => {
+        if (!(error instanceof DOMException && error.name === "AbortError")) throw error;
+      })
       .then(() => {
-        if (!this.closing.delete(key)) return;
+        if (this.closing.get(key) !== exit) return;
+        this.closing.delete(key);
         this.setState((state) => ({ entries: state.entries.filter((entry) => !(entry.key === key && entry.leaving)) }));
       });
   }
