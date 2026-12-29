@@ -450,6 +450,13 @@ until their dependency is removed. Repeating the call returns the same result.
 A package that is still `planned` returns `ending_not_allowed`; one that already
 ended another way returns `already_ended` (409).
 
+Some older packages record a worktree path without its repository. If sympp
+cannot identify that checkout for cleanup, completion, archive and finish
+return `worktree_cleanup_failed` (409). Delete returns
+`request_delete_cleanup_failed` (409). The action rolls back. Restore the
+checkout and its Git registration before retrying. Automatic retention leaves
+the affected request in place and continues with other requests.
+
 `POST /api/v1/sympp/operator/asks/:id/answer` answers an open ask with the
 answer fields and `delivery` result described under
 [Native human actions](#native-human-actions).

@@ -1,6 +1,7 @@
 import { expect } from 'e2e';
 import { access, mkdir, readFile, realpath, rename, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { test, snapshot } from '../support/authority.js';
 import { installReviewSuite } from '../support/delivery.js';
 import { Client, contract, unknownRequest } from '../support/factory.js';
@@ -236,6 +237,34 @@ for (const mode of ['factory', 'local']) {
     expect(retry.worktree).toMatchObject({ path: replay.worktree.path });
   });
 }
+
+test('a chief can retry completion after restoring a legacy checkout without losing work', async ({ processes }) => {
+  const root = await realpath(processes.root);
+  const { checkout } = await repository(root, 'source');
+  const factory = processes.factory('legacy', { env: { SYMPP_REPOS_ROOT: root } });
+  const client = await factory.client();
+  const chief = await factory.client(undefined, { 'sympp.role': 'chief' });
+  const request = await client.request('Finish older work', 'beta', checkout);
+  const ids = await client.addPackages([contract('First feature'), contract('Second feature')]);
+  const paths = ids.map((id) => join(root, '.worktrees', 'previous', id));
+  await git(root, checkout, 'worktree', 'add', '--detach', paths[0], 'beta');
+
+  // Older ledgers recorded the worktree path without its owning checkout.
+  const db = new DatabaseSync(factory.database);
+  try {
+    const legacy = db.prepare("UPDATE sympp_work_packages SET status='dispatched', worktree_path=? WHERE id=?");
+    ids.forEach((id, index) => legacy.run(paths[index], id));
+  } finally { db.close(); }
+
+  const finish = { work_request_id: request, then: 'delete' };
+  const failure = await chief.tool('complete_work_request', finish);
+  expect(failure.error).toMatchObject({ code: -32009, data: { code: 'worktree_cleanup_failed', next_action: 'read_work_request' } });
+  for (const id of ids) expect((await client.readPackage(request, id)).status).toBe('dispatched');
+
+  await git(root, checkout, 'worktree', 'add', '--detach', paths[1], 'beta');
+  expect(await chief.call('complete_work_request', finish)).toEqual({ work_request_id: request, phase: 'deleted' });
+  await client.reject('read_work_request', { work_request_id: request }, 'not_found');
+});
 
 test('dispatch can prepare a new branch while another writer holds the shared Git config lock', async ({ processes }) => {
   const { root } = processes;
