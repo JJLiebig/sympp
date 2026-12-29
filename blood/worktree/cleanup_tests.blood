@@ -64,7 +64,7 @@ test "worker checkout avoids tracking writes and cleanup waits for inactive, onl
             let third = prepare(ctx, fresh, checkout)?
             assert std.sys.Fs.read_text(config)? == tracked
             let other = sympp.text(third,"worktree_path")
-            enqueue_for_deletion(ctx, sympp.get(third,"work_package"))?
+            enqueue_for_deletion(ctx, [sympp.get(third,"work_package")])?
             db.script("DELETE FROM sympp_work_packages")?
             reconcile(ctx)?
             assert !exists(other)
@@ -92,7 +92,7 @@ test "a replaced cleanup path cannot authorize removal outside the worktree root
                 ("id", sympp.s("wp1")), ("worktree_path", sympp.s(path)),
                 ("worktree_target_repo_root", sympp.s(tmp.path()))
             ])
-            enqueue_for_deletion(ctx, pkg)?
+            enqueue_for_deletion(ctx, [pkg])?
             std.sys.Fs.symlink(outside, path)?
             reconcile(ctx)?
             assert std.sys.Fs.read_text("${outside}/keep")? == "private"

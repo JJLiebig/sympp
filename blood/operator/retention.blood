@@ -63,7 +63,7 @@ priv fn archive_history(ctx: sympp.Context, now: str, completed: i64, unstarted:
 }
 
 priv fn remove_expired(ctx: sympp.Context, id: str, expiry: i64) needs { sympp.Runtime } fails { sympp.Error } {
-    ctx.db.script("BEGIN IMMEDIATE")?
+    sympp.worktree.begin_cleanup(ctx, "work_request", id)?
     errdefer sympp.rollback(ctx.db)
     let row = ctx.db.one("SELECT archived_at, archive_reason FROM sympp_work_requests WHERE id=?", [sympp.s(id)])?
     let at = sympp.board.time_us(sympp.get(row, "archived_at"))

@@ -77,7 +77,10 @@ priv fn request_action(ctx: sympp.Context, id: str, action: str) -> std.json.Val
         "archive" => sympp.requests.archive(ctx, id)?
         "complete" => sympp.requests.complete(ctx, id)?
         "restore" => sympp.requests.restore(ctx, id)?
-        "delete" => sympp.requests.delete(ctx, id)?
+        "delete" => sympp.requests.delete(ctx, id) catch { err => {
+            if err.code == "worktree_cleanup_failed" { fail sympp.err("request_delete_cleanup_failed") }
+            fail err
+        } }
         "release" => {
             let released = sympp.ownership.release_in_transaction(ctx, id)?
             return sympp.obj([("work_request_id", sympp.s(id)), ("released", sympp.ownership.public_owner(ctx, released)?)])
@@ -169,17 +172,10 @@ priv struct Target {
 }
 
 priv fn audited(ctx: sympp.Context, target: Target, params: std.json.Value, metadata: std.json.Value) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
-    // Reserve the writer before reading. A deferred SQLite snapshot cannot
-    // wait for a competing commit and then upgrade to a write transaction.
-    // Older checkouts without a recorded root can require Git discovery
-    // before deletion. Keep that lookup outside the writer reservation,
-    // accepting a retryable busy response if the snapshot changes there.
-    let legacy_delete = target.action == "delete" && !ctx.offline && !ctx.db.one("""
-        SELECT 1 FROM sympp_work_packages WHERE work_request_id=?
-          AND coalesce(worktree_path, '') <> '' AND coalesce(worktree_target_repo_root, '') = ''
-        LIMIT 1
-        """, [sympp.s(target.id)])?.is_null()
-    ctx.db.script(if legacy_delete { "BEGIN" } else { "BEGIN IMMEDIATE" })?
+    let cleanup: Vec<str> = ["delete", "complete", "archive"]
+    if target.action == "finish" || (target.kind == "work_request" && cleanup.contains(target.action)) {
+        sympp.worktree.begin_cleanup(ctx, target.kind, target.id)?
+    } else { ctx.db.script("BEGIN IMMEDIATE")? }
     errdefer sympp.rollback(ctx.db)
     let result = match target.kind {
         "ledger" => sympp.obj([("settings", update_settings(ctx, params)?)])

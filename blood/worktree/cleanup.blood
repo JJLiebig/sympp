@@ -19,14 +19,58 @@ priv fn cleanup_repo(pkg: std.json.Value, path: str) -> str needs { sympp.Runtim
     fail sympp.err("invalid_target_repo_root")
 }
 
-pub fn enqueue_for_deletion(ctx: sympp.Context, pkg: std.json.Value) needs { sympp.Runtime } fails { sympp.Error } {
+// Defer only when Git discovery may be necessary. If a competing writer
+// commits during discovery, SQLite will reject the stale snapshot as busy.
+pub fn begin_cleanup(ctx: sympp.Context, kind: str, id: str) needs { sympp.Runtime } fails { sympp.Error } {
+    let column = if kind == "work_package" { "id" } else { "work_request_id" }
+    let legacy = !ctx.offline && !ctx.db.one("""
+        SELECT 1 FROM sympp_work_packages WHERE $column=?
+          AND coalesce(worktree_path, '') <> '' AND coalesce(worktree_target_repo_root, '') = ''
+        LIMIT 1
+        """, [sympp.s(id)])?.is_null()
+    ctx.db.script(if legacy { "BEGIN" } else { "BEGIN IMMEDIATE" })?
+}
+
+priv struct CleanupTarget { pkg: std.json.Value, path: str, repo: str }
+
+priv fn cleanup_target(pkg: std.json.Value) -> Option<CleanupTarget> needs { sympp.Runtime } fails { sympp.Error } {
     let recorded = sympp.text(pkg,"worktree_path")
-    if ctx.offline || recorded.is_empty() { return }
+    if recorded.is_empty() { return .None }
     let root = worktree_root()?
     let path = canonical(recorded)
     if root.is_empty() || path.is_empty() { fail sympp.err("path_canonicalize_failed") }
-    if !inside(path, root) { return }
+    if !inside(path, root) { return .None }
     let repo = cleanup_repo(pkg, path)?
+    .Some(CleanupTarget { pkg: pkg.clone(), path, repo })
+}
+
+// Finish every Git lookup before the first backfill or queue insert.
+priv fn cleanup_targets(packages: Vec<std.json.Value>) -> Vec<CleanupTarget> needs { sympp.Runtime } fails { sympp.Error } {
+    let targets = Vec.new<CleanupTarget>()
+    for pkg in packages {
+        let target = cleanup_target(pkg) catch { _ => fail sympp.err("worktree_cleanup_failed") }
+        if target is .Some(entry) { targets.push(entry) }
+    }
+    targets
+}
+
+/// Completion and archival read the package again when it becomes terminal.
+pub fn backfill_roots(ctx: sympp.Context, packages: Vec<std.json.Value>) needs { sympp.Runtime } fails { sympp.Error } {
+    if ctx.offline { return }
+    let legacy = packages.filter({ p => !sympp.text(p,"worktree_path").is_empty() && sympp.text(p,"worktree_target_repo_root").is_empty() })
+    for entry in cleanup_targets(legacy)? {
+        let _ = record_checkout(ctx, entry.pkg, sympp.text(entry.pkg,"worktree_path"), entry.repo)?
+    }
+}
+
+pub fn enqueue_for_deletion(ctx: sympp.Context, packages: Vec<std.json.Value>) needs { sympp.Runtime } fails { sympp.Error } {
+    if ctx.offline { return }
+    for entry in cleanup_targets(packages)? { enqueue(ctx, entry)? }
+}
+
+priv fn enqueue(ctx: sympp.Context, target: CleanupTarget) needs { sympp.Runtime } fails { sympp.Error } {
+    let CleanupTarget { pkg, path, repo } = target
+    let recorded = sympp.text(pkg,"worktree_path")
     let now = sympp.now()
     let _ = ctx.db.exec("INSERT INTO sympp_worktree_cleanup_queue (worktree_path,work_package_id,target_repo_root,cleanup_proof,attempts,inserted_at,updated_at) VALUES (?,?,?,?,0,?,?) ON CONFLICT(worktree_path) DO NOTHING", [
         sympp.s(path), sympp.get(pkg,"id"), sympp.s(repo), sympp.s(proof(recorded, path, repo)), sympp.s(now), sympp.s(now)
@@ -34,7 +78,8 @@ pub fn enqueue_for_deletion(ctx: sympp.Context, pkg: std.json.Value) needs { sym
 }
 
 pub fn enqueue_terminal(ctx: sympp.Context, pkg: std.json.Value) needs { sympp.Runtime } fails { sympp.Error } {
-    if sympp.text(pkg,"status") == "ended" { enqueue_for_deletion(ctx, pkg)? }
+    if ctx.offline || sympp.text(pkg,"status") != "ended" { return }
+    if cleanup_target(pkg)? is .Some(entry) { enqueue(ctx, entry)? }
 }
 
 priv fn clear_empty(path: str) needs { std.sys.Fs } fails { sympp.Error } {

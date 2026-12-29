@@ -77,6 +77,44 @@ test "release takes its target from the route and rolls back a failed audit" {
     }
 }
 
+test "delete proves every old checkout before queueing and a blocked expiry does not prevent the next" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sympp.db.Sqlite, sympp.domain.Pcre } {
+        let tmp = std.r#test.TempDir.with_prefix("sympp-old")?
+        defer tmp.close_quiet()
+        let env = std.sys.EnvMap.from([("HOME", tmp.path()), ("SYMPP_REPOS_ROOT", tmp.path())])?
+        provide { std.sys.Env.Fixed(move env) } {
+            let ctx = sympp.Context { db: sympp.db.open(":memory:")? }
+            defer ctx.db.close()
+            sympp.schema.migrate(ctx.db)?
+            let missing = "${tmp.path()}/gone"
+            let trees = "${tmp.path()}/.worktrees"
+            std.sys.Fs.make_dir_all("$trees/old")?
+            for id in ["first", "later"] {
+                let attrs = create_attrs(sympp.parse(r#"{"title":"History","repo":"team/repo","base_branch":"main","human_description":"Archived work"}"#))
+                sympp.put(mut attrs, "id", sympp.s(id))
+                let _ = sympp.requests.create(ctx, attrs)?
+            }
+            let _ = ctx.db.exec("""
+                INSERT INTO sympp_work_packages(id,sequence,kind,title,repo,base_branch,status,work_request_id,
+                    worktree_path,worktree_target_repo_root,inserted_at,updated_at)
+                VALUES ('ready',1,'feature','First',?1,'main','planned','first',?2,?3,?4,?4),
+                       ('legacy',2,'feature','Second',?1,'main','planned','first',?5,NULL,?4,?4)
+                """, [sympp.s(missing), sympp.s("$trees/ready"), sympp.s(tmp.path()), sympp.s(sympp.now()), sympp.s("$trees/old")])?
+            let changes = "SELECT total_changes() AS total"
+            let before = ctx.db.one(changes, [])?
+            let (status, reply) = route(ctx, "POST", ["operator", "work-requests", "first", "delete"], .Null, .Null)?
+            assert status == 409
+            assert sympp.text(sympp.get(reply, "error"), "code") == "request_delete_cleanup_failed"
+            // SQLite counts even rolled-back inserts. The first checkout must still be unqueued.
+            assert ctx.db.one(changes, [])? == before
+            let expired = sympp.datetime(cutoff(sympp.timestamp(sympp.now()), 31))
+            let _ = ctx.db.exec("UPDATE sympp_work_requests SET archive_reason='age', archived_at=?", [sympp.s(expired)])?
+            retention(ctx, true)?
+            assert ctx.db.rows("SELECT id FROM sympp_work_requests", [])? == [sympp.obj([("id", sympp.s("first"))])]
+        }
+    }
+}
+
 test "expiry rechecks restores and preserves never-started history at deletion time" {
     provide { std.sys.Host, std.tasks.PoolTasks, sympp.db.Sqlite, sympp.domain.Pcre } {
         let ctx = sympp.Context { db: sympp.db.open(":memory:")? }
