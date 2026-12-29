@@ -2,7 +2,9 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorktreeCleanupQueueTest do
   use ExUnit.Case, async: false
 
   alias SymphonyElixir.GitHubPullRequestFixtures
+  alias SymphonyElixir.SymphonyPlusPlus.AgentRuns.AgentRun
   alias SymphonyElixir.SymphonyPlusPlus.GitHub.{DryClient, MergeReconciler}
+  alias SymphonyElixir.SymphonyPlusPlus.Observer
   alias SymphonyElixir.SymphonyPlusPlus.Planning.Repository, as: PlanningRepository
   alias SymphonyElixir.SymphonyPlusPlus.Repo
   alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.Lifecycle
@@ -36,20 +38,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorktreeCleanupQueueTest do
   test "a cleanup batch retains only the checkout of an exact live dispatched worker", %{repo: repo} do
     fixture = TestSupport.git_repo_fixture!("main", prefix: "sympp-cleanup-worker")
     home = use_codex_home!(fixture.root)
-    command = Path.join(fixture.root, "hc")
-    previous = Application.get_env(:symphony_elixir, :sympp_herdr_core)
-    on_exit(fn -> Application.put_env(:symphony_elixir, :sympp_herdr_core, previous) end)
-    Application.put_env(:symphony_elixir, :sympp_herdr_core, command)
-
-    File.write!(command, """
-    #!/bin/sh
-    case "$1" in
-      server) echo scan >> "$0.calls"; echo '{"core":{"id":"test-core"}}' ;;
-      connect) read -r request && exec cat "$0.reply" ;;
-    esac
-    """)
-
-    File.chmod!(command, 0o755)
+    command = install_herdr_stub!(fixture.root)
     assert :ok = WorktreeCleanupQueue.reconcile(repo)
     refute File.exists?(command <> ".calls")
 
@@ -80,6 +69,44 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorktreeCleanupQueueTest do
     assert :ok = WorktreeCleanupQueue.reconcile(repo)
     assert repo.all(Entry) == []
     refute File.exists?(live.worktree_path)
+  end
+
+  @tag skip: match?({:win32, _}, :os.type())
+  test "only failed stops start a five-minute limit and a fresh heartbeat still protects the checkout", %{repo: repo} do
+    fixture = TestSupport.git_repo_fixture!("main", prefix: "sympp-cleanup-limit")
+    home = use_codex_home!(fixture.root)
+    command = install_herdr_stub!(fixture.root)
+    package = prepared_package!(repo, fixture.repo_root, home, "stuck", "fix/cleanup-limit")
+    ended = repo.update!(Ecto.Changeset.change(package, status: "ended", launch_machine: "machine"))
+    assert :ok = Lifecycle.apply_terminal_effects(repo, ended)
+    terminal = %{address: "machine/stuck", name: package.id, state: "live", labels: %{"sympp.role" => "worker", "sympp.work_package_id" => package.id}}
+    File.write!(command <> ".reply", Jason.encode!(%{id: 1, result: %{terminals: [terminal]}}) <> "\n")
+
+    assert :ok = Observer.observe_terminals(repo, :unavailable)
+    refute File.exists?(command <> ".stops")
+    assert is_nil(repo.one!(Entry).first_stop_failed_at)
+
+    File.write!(command <> ".get", Jason.encode!(terminal))
+    assert :ok = Observer.observe_terminals(repo, :unavailable)
+    assert %DateTime{} = first = repo.one!(Entry).first_stop_failed_at
+    assert :ok = Observer.observe_terminals(repo, :unavailable)
+    assert File.read!(command <> ".stops") == "machine/stuck\nmachine/stuck\n"
+    assert repo.one!(Entry).first_stop_failed_at == first
+
+    deadline = DateTime.add(first, 300, :second)
+    assert :ok = WorktreeCleanupQueue.reconcile(repo, now: DateTime.add(deadline, -1, :microsecond), base_backoff_ms: 60_000)
+    assert repo.one!(Entry).next_attempt_at == deadline
+    assert File.dir?(package.worktree_path)
+
+    run = repo.insert!(AgentRun.create_changeset(%{work_package_id: package.id, status: "running"}))
+    assert :ok = WorktreeCleanupQueue.reconcile(repo, now: deadline)
+    assert File.dir?(package.worktree_path)
+    assert DateTime.after?(repo.one!(Entry).next_attempt_at, deadline)
+
+    repo.update!(Ecto.Changeset.change(run, status: "stopped"))
+    assert :ok = WorktreeCleanupQueue.reconcile(repo, now: repo.one!(Entry).next_attempt_at)
+    assert repo.all(Entry) == []
+    refute File.exists?(package.worktree_path)
   end
 
   test "a merge wakes cleanup after the delivery transaction commits", %{repo: repo} do
@@ -263,6 +290,26 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorktreeCleanupQueueTest do
       constraints: %{},
       desired_dispatch_shape: "single_package"
     }
+  end
+
+  defp install_herdr_stub!(root) do
+    command = Path.join(root, "hc")
+    previous = Application.get_env(:symphony_elixir, :sympp_herdr_core)
+    on_exit(fn -> Application.put_env(:symphony_elixir, :sympp_herdr_core, previous) end)
+    Application.put_env(:symphony_elixir, :sympp_herdr_core, command)
+
+    File.write!(command, """
+    #!/bin/sh
+    case "$1" in
+      server) echo scan >> "$0.calls"; echo '{"core":{"id":"test-core"}}' ;;
+      connect) read -r request && exec cat "$0.reply" ;;
+      get) test -f "$0.get" && exec cat "$0.get" || exit 1 ;;
+      kill) echo "$2" >> "$0.stops"; exit 1 ;;
+    esac
+    """)
+
+    File.chmod!(command, 0o755)
+    command
   end
 
   defp use_codex_home!(root) do
