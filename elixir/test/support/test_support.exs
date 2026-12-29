@@ -155,13 +155,16 @@ defmodule SymphonyElixir.TestSupport do
 
   defp workflow_content(overrides) do
     config = %{
-      tracker: %{kind: "memory"},
+      tracker: %{kind: "memory", api_key: Keyword.get(overrides, :tracker_api_key)},
       workspace: %{root: Keyword.get(overrides, :workspace_root, Path.join(System.tmp_dir!(), "symphony_workspaces"))},
       hooks: %{
         after_create: Keyword.get(overrides, :hook_after_create),
+        before_run: Keyword.get(overrides, :hook_before_run),
+        after_run: Keyword.get(overrides, :hook_after_run),
         before_remove: Keyword.get(overrides, :hook_before_remove),
         timeout_ms: Keyword.get(overrides, :hook_timeout_ms, 60_000)
-      }
+      },
+      codex: Map.new(Keyword.take(overrides, [:codex_command]), fn {:codex_command, command} -> {:command, command} end)
     }
 
     "---\n#{Jason.encode!(config)}\n---\n#{@workflow_prompt}\n"

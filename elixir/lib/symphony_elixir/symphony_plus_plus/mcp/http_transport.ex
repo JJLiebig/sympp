@@ -102,7 +102,9 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.HTTPTransport do
     end
   end
 
-  defp handle_missing_state(%Config{}, payload, client_key, state_key, live_handle) when is_function(live_handle, 3) do
+  # A configured key already identifies the ledger. A stale request must not
+  # open or migrate that ledger just to look up the same key again.
+  defp handle_missing_state(%Config{database: nil}, payload, client_key, state_key, live_handle) when is_function(live_handle, 3) do
     case handle_with_live_repo(payload, client_key, state_key, live_handle) do
       {:error, :ledger_unavailable, ^payload} -> {:ok, result(unknown_state_key_error(payload), nil)}
       result -> result
