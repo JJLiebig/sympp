@@ -89,8 +89,54 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorktreeTargetRoot do
       WorktreePath.current_worktree_path?(candidate, work_package.id, work_package.branch_pattern, worktree_path)
   end
 
+  # Git creates each worktree directory before writing locked and commondir.
+  # Other worktree commands can prune the directory or read it half-written.
+  @spec with_worktree_lock(Path.t(), keyword(), (-> result)) :: result when result: var
+  def with_worktree_lock(root, opts, run) do
+    key =
+      case lock_directory(root, opts) do
+        {:ok, path} -> path
+        # Let the requested Git command report its own failure.
+        {:error, _reason} -> root
+      end
+
+    key = if match?({:win32, _}, :os.type()), do: String.downcase(key), else: key
+    with_lock({:global, {__MODULE__, node(), key}}, run)
+  end
+
+  # Avoid a separate Git process for every command in a regular checkout.
+  defp lock_directory(root, opts) do
+    dot_git = Path.join(root, ".git")
+
+    if File.dir?(dot_git) and not File.exists?(Path.join(dot_git, "commondir")) do
+      canonicalize(dot_git)
+    else
+      git_common_dir(root, opts)
+    end
+  end
+
+  # Monitor a short-lived owner instead of waiting for the calling client to
+  # exit or incurring :global.trans's randomized backoff between local commands.
+  defp with_lock(name, run) do
+    case Agent.start_link(fn -> :ok end, name: name) do
+      {:ok, owner} ->
+        try do
+          run.()
+        after
+          Agent.stop(owner)
+        end
+
+      {:error, {:already_started, owner}} ->
+        ref = Process.monitor(owner)
+
+        receive do
+          {:DOWN, ^ref, :process, _, _} -> with_lock(name, run)
+        end
+    end
+  end
+
   defp candidate_worktree_list_includes?(candidate, worktree_path) do
-    case git_output(candidate, ["worktree", "list", "--porcelain"], []) do
+    case with_worktree_lock(candidate, [], fn -> git_output(candidate, ["worktree", "list", "--porcelain"], []) end) do
       {:ok, output} -> worktree_list_includes?(output, worktree_path)
       {:error, _reason} -> false
     end

@@ -1218,7 +1218,13 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorktreeLifecycle do
     end
   end
 
-  defp git_output(repo_root, args, opts) do
+  defp git_output(repo_root, [command | _] = args, opts) when command in ["worktree", "branch"] do
+    WorktreeTargetRoot.with_worktree_lock(repo_root, opts, fn -> execute_git(repo_root, args, opts) end)
+  end
+
+  defp git_output(repo_root, args, opts), do: execute_git(repo_root, args, opts)
+
+  defp execute_git(repo_root, args, opts) do
     with {:ok, git} <- git_executable(opts) do
       {output, status} = run_git(git, repo_root, args)
 

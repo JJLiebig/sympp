@@ -26,6 +26,52 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorktreeLifecycleCompatTest do
     :ok
   end
 
+  test "worktree adds protect registrations across linked checkouts without blocking other repositories", %{repo: repo} do
+    fixture = TestSupport.git_repo_fixture!("main")
+    other = TestSupport.git_repo_fixture!("main")
+    linked = Path.join(fixture.root, "linked")
+    TestSupport.git_output!(fixture.repo_root, ["worktree", "add", "--detach", linked, "main"])
+    TestSupport.git_output!(linked, ["branch", "feat/linked", "main"])
+    parent = self()
+
+    # Pause one checkout between Git's mkdir and creation of its locked file.
+    pending = Path.join([fixture.repo_root, ".git", "worktrees", "pending"])
+
+    git = fn name, root, args ->
+      if match?(["worktree", "add" | _], args) and name == "new" do
+        File.mkdir!(pending)
+        send(parent, :registering)
+        assert_receive :finish, 10_000
+        File.rmdir!(pending)
+      end
+
+      result = System.cmd("git", ["-C", root | args], stderr_to_stdout: true)
+
+      if match?(["fetch" | _], args) and name == "linked" do
+        send(parent, :fetched)
+        assert_receive :continue, 10_000
+      end
+
+      result
+    end
+
+    prepare = fn root, name ->
+      {:ok, package} = Repository.create(repo, WorkPackageFactory.attrs(id: "WP-#{name}"))
+      attrs = %{"repo_root" => root, "base_branch" => "main", "branch" => "feat/#{name}"}
+      Task.async(fn -> WorktreeLifecycle.prepare(repo, package.id, attrs, codex_home: fixture.root, git: &git.(name, &1, &2)) end)
+    end
+
+    existing = prepare.(linked, "linked")
+    assert_receive :fetched, 10_000
+    fresh = prepare.(fixture.repo_root, "new")
+    assert_receive :registering, 10_000
+    send(existing.pid, :continue)
+    assert {:ok, %{status: "prepared"}} = Task.await(prepare.(other.repo_root, "other"), 10_000)
+    send(fresh.pid, :finish)
+    assert {:ok, %{status: "prepared"}} = Task.await(fresh, 10_000)
+    assert {:ok, %{status: "prepared"}} = Task.await(existing, 10_000)
+  end
+
   @tag skip: match?({:win32, _}, :os.type())
   test "source checkout permissions survive a private factory umask" do
     fixture = TestSupport.git_repo_fixture!("main", prefix: "sympp-checkout-modes")
