@@ -65,6 +65,40 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorktreeCleanupQueue do
     )
   end
 
+  # Completion writes deliveries before terminal cleanup. Resolve every legacy
+  # checkout first so no Git lookup runs while holding SQLite's writer. Keep
+  # the backfill in the caller's transaction with the deliveries and audit.
+  @spec record_legacy_roots(module(), [WorkPackage.t()]) :: {:ok, [WorkPackage.t()]} | {:error, term()}
+  def record_legacy_roots(repo, packages) do
+    legacy = Enum.filter(packages, &(is_binary(&1.worktree_path) and is_nil(&1.worktree_target_repo_root)))
+
+    if legacy == [] or OfflineSandbox.enabled?() do
+      {:ok, packages}
+    else
+      case deletion_obligations(legacy, []) do
+        {:ok, obligations} -> record_roots(repo, packages, obligations)
+        {:error, _reason} -> {:error, :worktree_cleanup_failed}
+      end
+    end
+  end
+
+  defp record_roots(repo, packages, obligations) do
+    originals = Map.new(packages, &{&1.id, &1})
+
+    result =
+      Enum.reduce_while(obligations, {:ok, originals}, fn obligation, {:ok, updated} ->
+        package = Map.fetch!(originals, obligation.work_package_id)
+        attrs = %{worktree_target_repo_root: obligation.target_repo_root, worktree_cleanup_proof: nil}
+
+        case Repository.record_prepared_worktree(repo, package, attrs) do
+          {:ok, saved} -> {:cont, {:ok, Map.put(updated, saved.id, saved)}}
+          {:error, _reason} = error -> {:halt, error}
+        end
+      end)
+
+    with {:ok, updated} <- result, do: {:ok, Enum.map(packages, &Map.fetch!(updated, &1.id))}
+  end
+
   @spec enqueue_terminal(module(), WorkPackage.t() | [WorkPackage.t()], keyword()) :: :ok | {:error, term()}
   def enqueue_terminal(repo, work_packages, opts \\ []) do
     cond do
