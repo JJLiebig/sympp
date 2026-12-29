@@ -9,6 +9,20 @@ Unlike the browser board, it also lists archived requests in
 `work_request_details`, with `phase: "archived"`, `archived_at` and their
 packages, so the panel can show them and offer Restore.
 
+`GET /api/v1/sympp/herdr/dashboard?archived=summary` keeps the same request
+and package order, live details, cards and runtime. Each archived entry in
+`work_request_details` has `archived_summary: true` and retains `work_request`,
+`asks` and `decisions_to_review`. It omits `product_tree`. Its `work_packages`
+include only the non-null native values of `id`, `title`, `repo`, `repo_display`,
+`sequence`, `group`, `status`, `dispatched_at`, `inserted_at` and `delivery`.
+When the user opens an archived request, fetch its full graph and package
+signals from `GET /api/v1/sympp/herdr/work-requests/:work_request_id`.
+
+Omitting `archived` or passing any other value returns the full board. Keep
+the ETag for each variant separately. Each board carries its own validator
+in both the header and body, even when the archive is empty. After Restore,
+the summary route includes the restored request in full.
+
 ## Access
 
 In factory service mode, direct Tailscale peers (`100.64.0.0/10` and
