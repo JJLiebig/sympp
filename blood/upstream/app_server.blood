@@ -25,6 +25,8 @@ priv const CHUNK: u64 = 1048576
 
 pub linear struct Session {
     child: std.sys.IoChild
+    /// The cancellation guard may signal the group only until the leader is reaped.
+    group: std.sync.Shared<std.sync.Mutex<str>>
     buf: std.bytes.Bytes
     scanned: u64
     pid: str
@@ -83,9 +85,13 @@ pub fn start_session(workspace: str, host: str, run: u64) -> Session needs { sym
     let child = std.sys.spawn_io(cmd, opts) catch { std.sys.IoError { kind, .. } => fail fault(":${posix(kind)}") }
     let pid = "${child.pid()}"
     let sandbox = if s.turn_sandbox_policy.is_object() { s.turn_sandbox_policy.clone() } else { default_sandbox(cwd) }
-    let session = Session { child, buf: std.bytes.Bytes.new(), scanned: 0, pid, run, patience_ms: s.read_timeout_ms, thread: "", workspace: cwd, approval: s.approval_policy.clone(), sandbox }
+    let group = std.sync.Shared.new_mutex(pid.clone())
+    let session = Session { child, group, buf: std.bytes.Bytes.new(), scanned: 0, pid, run, patience_ms: s.read_timeout_ms, thread: "", workspace: cwd, approval: s.approval_policy.clone(), sandbox }
     let opened = try { open_thread(mut session, s)? } catch { Fault { text } => {
-        end_session(move session)
+        // A failed startup has no completed run whose services should survive a retry.
+        let Session { child: failed, group: closed, .. } = session
+        std.sync.Shared.release_mutex(move closed)
+        failed.abort()
         fail fault(text)
     } }
     session.thread = opened
@@ -116,12 +122,22 @@ priv fn open_thread(mut session: Session, s: Settings) -> str needs { sympp.Runt
 }
 
 /// Closes stdin and, unless its run was stopped, gives Codex a moment to finish before ending it.
-pub fn end_session(move session: Session) needs { std.sys.Process, Daemon } {
-    let Session { child, run, .. } = session
+pub fn end_session(move session: Session) needs { std.sys.Process, std.sys.Clock, Daemon } {
+    let Session { child, group, run, .. } = session
+    std.sync.Shared.release_mutex(move group)
     child.close_stdin()
-    let ended: Option<std.sys.Exit> = if Daemon.stopped(run) { Option.None } else { child.wait_within(2000000000) ?? .None }
-    // What Codex left running on purpose stays.
-    if ended is .Some(_) { leave(move child) } else { child.abort() }
+    let deadline = std.sys.Clock.now() + 2000000000
+    while !Daemon.stopped(run) {
+        let now = std.sys.Clock.now()
+        if now >= deadline { break }
+        let ended = child.wait_within(std.num.min(WINDOW_NS, deadline - now)) catch { std.sys.IoError { .. } => break }
+        if ended.is_some() {
+            // Reconciliation can request a stop while Codex is closing.
+            if !Daemon.stopped(run) { leave(move child); return }
+            break
+        }
+    }
+    child.abort()
 }
 
 /// A process that has gone is reported when its output is read, so a failed write is ignored here.
@@ -147,11 +163,11 @@ priv fn end_when_late(pid: str, limit_ms: i64, done: std.sync.Channel<bool>) nee
     if std.sync.Channel.recv_timeout(done, limit_ms.to_u64() * 1000000) is .Err(_) { kill_group(pid) }
 }
 
-/// Kills process group `pid` as soon as `run` is stopped, whatever its worker waits for. Ends when `done` arrives.
-pub fn end_when_stopped(pid: str, run: u64, done: std.sync.Channel<bool>) needs { sympp.Runtime, Daemon } {
+/// Also stops a worker blocked on a tracker call. The leader may exit while we wait.
+pub fn end_when_stopped(group: std.sync.Shared<std.sync.Mutex<str>>, run: u64, done: std.sync.Channel<bool>) needs { sympp.Runtime, Daemon } {
     while std.sync.Channel.recv_timeout(done, WINDOW_NS) is .Err(_) {
         if Daemon.stopped(run) {
-            kill_group(pid)
+            std.sync.Shared.with_mutex(group) { mut pid => if !pid.is_empty() { kill_group(pid) } }
             return
         }
     }
@@ -186,7 +202,12 @@ priv fn next_line(mut session: Session, timeout_ms: i64, late: str) -> str needs
             }
         }
         if got > 0 { continue }
-        if (session.child.try_wait() ?? .None) is .Some(e) { fail fault("{:port_exit, ${exit_status(e)}}") }
+        let ended = std.sync.Shared.with_mutex(session.group) { mut pid =>
+            let status = session.child.try_wait() ?? .None
+            if status.is_some() { pid = "" }
+            status
+        }
+        if ended is .Some(e) { fail fault("{:port_exit, ${exit_status(e)}}") }
         if !quiet { std.sys.Clock.sleep(std.time.Duration { ns: 5000000 }) }
     }
 }

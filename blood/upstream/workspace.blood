@@ -62,6 +62,12 @@ pub fn exec(argv: Vec<str>, cwd: str, timeout_ms: i64, run: u64) -> Ran needs { 
         // stays, and may go on writing, so only what is there at the end is read.
         if ended is .Some(e) {
             if got == 0 || std.sys.Clock.now() >= last {
+                // A child holding stdout open may outlive the shell. A stop
+                // during the final read still applies to that group.
+                if Daemon.stopped(run) {
+                    child.abort()
+                    fail .Stopped
+                }
                 leave(move child)
                 return Ran { status: exit_status(e), output: buf.into_str_lossy() }
             }

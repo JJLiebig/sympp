@@ -1,0 +1,23 @@
+namespace sympp.upstream
+
+test "a stalled worker keeps its slot and claim until exit and gets exactly one retry" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sympp.db.Sqlite, sympp.domain.Pcre } {
+        let flow = parse_workflow("---\ntracker: {kind: memory}\nagent: {max_concurrent_agents: 1}\ncodex: {stall_timeout_ms: 1}\n---\nLocal\n")?
+        provide { std.sys.Clock.Test, Daemon.Live("none.md", "", flow, std.sys.EnvMap.empty()) } {
+            let s = settings()?
+            let core = new_core(s)
+            let jobs = std.sync.Channel.unbounded<Job>()
+            defer std.sync.Channel.release(move jobs)
+            let issue = read_issue(sympp.parse(r#"{"id":"i","identifier":"JOB-1","state":{"name":"Todo"}}"#), .None)
+            launch(mut core, s, issue, .None, "", jobs)
+            let job = std.sync.Channel.recv(jobs)?
+            std.sys.Clock.Test.advance(std.time.millis(2))
+            stop_stalled(mut core, s)
+            assert(Daemon.stopped(job.run))
+            assert(free_slots(core) == 0 && core.claimed.contains("i") && core.retries.is_empty())
+            on_exit(mut core, job.run, "i", .Some(":stopped"))
+            assert(free_slots(core) == 1 && core.claimed.contains("i"))
+            assert(core.retries.len() == 1 && core.retries[0].error.starts_with("stalled for "))
+        }
+    }
+}

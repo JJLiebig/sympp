@@ -263,7 +263,6 @@ priv fn launcher(jobs: std.sync.Channel<Job>, out: std.sync.Sink<Msg>, tell: std
 priv fn worker(taken: std.sync.Channel<Job>, out: std.sync.Sink<Msg>) needs { sympp.Runtime, Daemon } {
     let job = std.sync.Channel.recv(taken) catch { std.sync.ChannelClosed {} => return }
     work(job, out)
-    Daemon.forget(job.run)
 }
 
 priv fn stop_all(jobs: std.sync.Channel<Job>) needs { Daemon } {
