@@ -333,12 +333,19 @@ priv fn prepare_remote(workspace: str, issue: IssueRef, host: str, run: u64, s: 
 }
 
 /// Runs the before_remove hook if there is one; its failure never keeps a workspace.
-pub fn run_before_remove(workspace: str, host: str) needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs, Daemon } {
+pub fn run_before_remove(workspace: str, host: str) needs { std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs, Daemon } {
     let s = settings() catch { Fault { .. } => return () }
-    let command = match s.before_remove { .Some(c) => if host.is_empty() { native_hook(c) } else { c.clone() }, .None => return () }
+    let .Some(command) = s.before_remove else { return () }
     let who = IssueRef { id: .None, identifier: std.path.file_name(workspace) ?? "" }
     if host.is_empty() {
-        if dir_at(workspace) { run_hook(command, workspace, who, "before_remove", "", 0) ?? () }
+        if !dir_at(workspace) { return () }
+        let .Some(local) = native_hook(command, std.sys.Process.self_path() ?? "") else {
+            let message = "Skipping before_remove hook: cannot locate the running sympp executable"
+            warn(message)
+            std.sys.Stdio.eprintln(message)
+            return ()
+        }
+        run_hook(local, workspace, who, "before_remove", "", 0) ?? ()
         return ()
     }
     let script = "${remote_assign("root", s.root)}\n${remote_assign("workspace", workspace)}\nif [ -d \"$$workspace\" ]; then\n$REMOTE_ENTER\n  $command\nfi"
@@ -347,14 +354,14 @@ pub fn run_before_remove(workspace: str, host: str) needs { std.sys.Process, std
 }
 
 /// The shipped hook names a Mix task that this program carries itself; any other hook, and any hook on an SSH host, runs as written.
-priv fn native_hook(command: str) -> str needs { std.sys.Process } {
-    if command.trim() != "cd elixir && mise exec -- mix workspace.before_remove" { return command.clone() }
-    let me = std.sys.Process.self_path() catch { std.sys.IoError { .. } => return command.clone() }
-    "cd elixir && ${shell_quote(me)} workspace.before_remove"
+priv fn native_hook(command: str, executable: str) -> Option<str> {
+    if command.trim() != "cd elixir && mise exec -- mix workspace.before_remove" { return .Some(command.clone()) }
+    if executable.is_empty() { return .None }
+    .Some("cd elixir && ${shell_quote(executable)} workspace.before_remove")
 }
 
 /// Removes an issue's workspace here, or on every SSH host unless one is named.
-pub fn remove_workspaces(identifier: str, host: str) needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs, Daemon } {
+pub fn remove_workspaces(identifier: str, host: str) needs { std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs, Daemon } {
     let s = settings() catch { Fault { .. } => return () }
     let hosts: Vec<str> = if host.is_empty() { s.ssh_hosts.clone() } else { [host.clone()] }
     if hosts.is_empty() {
