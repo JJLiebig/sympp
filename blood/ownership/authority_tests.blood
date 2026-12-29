@@ -136,3 +136,52 @@ test "board owners use the latest lease per terminal and recheck expiry and rost
         }
     }
 }
+
+test "a blocked last detach waits through idle shutdown and a later lease cancels obsolete work" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sympp.db.Sqlite, sympp.domain.Pcre } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("ledger.db")?
+        let ctx = sympp.Context { db: sympp.db.open(path)? }
+        defer ctx.db.close()
+        sympp.schema.migrate(ctx.db)?
+        ctx.db.script("""
+            PRAGMA busy_timeout=0;
+            INSERT INTO sympp_work_requests(id,title,repo,base_branch,work_type,human_description,
+                desired_dispatch_shape,inserted_at,updated_at)
+            VALUES ('work','Test','repo','main','task','description','shape','now','now');
+        """)?
+        let writer = sympp.db.open(path)?
+        defer writer.close()
+        let anchor = start()?
+        defer anchor.close()
+        provide { std.sys.Clock.Test, std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH","")
+            std.sys.Env.Test.set("SYMPP_MCP_SHUTDOWN_ON_IDLE","1")
+            let attach = r#"{"action":"attach","client_id":"one","terminal":{"core_id":"c","terminal_id":"a"}}"#
+            let detach = sympp.parse(attach.replace("attach","detach"))
+            ctx.terminal = sympp.get(detach,"terminal")
+            let _ = lease(ctx,sympp.parse(attach))?
+            acquire(ctx,"work")?
+            writer.script("BEGIN IMMEDIATE")?
+            let stale = sympp.get(lease(ctx,detach)?,"retry")
+            assert !stale.is_null()
+            let _ = lease(ctx,sympp.parse(attach.replace("attach","heartbeat")))?
+            writer.script("ROLLBACK")?
+            anchor.script("UPDATE leases SET expires=0")?
+            std.sys.Clock.Test.advance(std.time.millis(1))
+            retry_detach(ctx,stale)
+            assert !owner(ctx,"work")?.is_null()
+
+            let _ = lease(ctx,sympp.parse(attach))?
+            writer.script("BEGIN IMMEDIATE")?
+            let pending = sympp.get(lease(ctx,detach)?,"retry")
+            std.sys.Clock.Test.advance(std.time.millis(1001))
+            assert !shutdown_due()?
+            writer.script("ROLLBACK")?
+            retry_detach(ctx,pending)
+            assert owner(ctx,"work")?.is_null()
+            assert shutdown_due()?
+        }
+    }
+}
