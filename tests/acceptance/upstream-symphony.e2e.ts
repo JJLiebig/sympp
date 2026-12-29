@@ -285,7 +285,7 @@ test('upstream stops only the cancelled worker group before workspace removal', 
 });
 
 for (const scenario of [
-  'initialize error', 'startup exit', 'failed turn', 'exit 0', 'exit 17',
+  'initialize error', 'startup exit', 'invalid prompt', 'failed turn', 'exit 0', 'exit 17',
   'failed', 'interrupted', 'missing status', 'completed then exit 17',
 ]) {
   test(`upstream local helper lifetime on ${scenario}`, async ({ upstream: u }) => {
@@ -326,10 +326,11 @@ for (const scenario of [
         }
       `);
       const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
-      await u.configure({ agent: { max_turns: 1 }, codex: { command: `${quote(process.execPath)} ${quote(launch)}` } });
+      const prompt = scenario === 'invalid prompt' ? '{{ unknown_contract_variable }}' : undefined;
+      await u.configure({ agent: { max_turns: 1 }, codex: { command: `${quote(process.execPath)} ${quote(launch)}` } }, prompt);
       u.provider.issues = [issue('START-1')];
       await u.start();
-      if (scenario !== 'initialize error' && scenario !== 'startup exit') {
+      if (!['initialize error', 'startup exit', 'invalid prompt'].includes(scenario)) {
         const worker = await u.worker('START-1');
         if (scenario === 'failed turn') {
           u.provider.send(worker, { method: 'turn/failed', params: { turn: { id: 'turn-1', status: 'failed' } } });
