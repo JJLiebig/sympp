@@ -833,6 +833,13 @@ test('a failed archived read says so, waits for Retry and leaves Restore usable'
   assert.ok(failed.has('restore-wr-old'));
   assert.equal(served.details.length, 1, 'redrawing does not repeat the failed read');
 
+  // The board already says a studio's package ended, so clearing its preview waits for no other read.
+  const studio = open({ endpoint: 'http://127.0.0.1:4024', studio: { job: 'wr-old', pkg: 'p-wr-old' } });
+  await studio.finish();
+  assert.match(studio.draw().text, /Opening the studio/);
+  await studio.finish();
+  assert.equal(served.details.length, 1);
+
   served.detailStatus = 200;
   failed.click('retry-detail-wr-old');
   assert.match(tab.draw().text, /Loading packages/);

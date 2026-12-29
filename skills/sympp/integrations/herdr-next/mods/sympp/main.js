@@ -1126,11 +1126,7 @@ export default class Lens extends View {
   }
 
   studioLevel(t, board, now, cx) {
-    const { job, partial, error } = this.openedJob(board, this.studio.job, cx);
-    if (partial) {
-      return this.root(t, [error ? message(t, "Couldn't load this package", error, [button(t, "retry-detail", "Retry", (cx) => this.retry(cx), { strong: true })])
-        : message(t, "Loading this package…", null), O.floatingStatus(this, t, now)]);
-    }
+    const job = board.jobs.find((j) => j.id === this.studio.job);
     const pkg = job?.packages.find((p) => p.id === this.studio.pkg);
     if (!pkg) {
       return this.root(t, [message(t, "This package isn't here", "It isn't on this sympp board. It may have been archived, or this studio belongs to another factory.", [
