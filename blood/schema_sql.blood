@@ -1639,6 +1639,9 @@ priv fn migrations() -> Vec<(str, str)> {
             ALTER TABLE "sympp_asks" ADD COLUMN "scope_base" BLOB;
             ALTER TABLE "sympp_asks" ADD COLUMN "assignment_refresh_failed" TEXT;
             """),
+        ("20261229190000", """
+            ALTER TABLE "sympp_worktree_cleanup_queue" ADD COLUMN "first_stop_failed_at" TEXT;
+            """),
     ]
 }
 

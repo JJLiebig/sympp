@@ -140,11 +140,29 @@ priv fn require_git(repo: str, args: Vec<str>) -> str needs { std.sys.Process, s
     result.out
 }
 
+pub fn record_stop_failure(ctx: sympp.Context, id: str, at: str) needs { sympp.db.Sqlite } fails { sympp.Error } {
+    let _ = ctx.db.exec("""
+        UPDATE sympp_worktree_cleanup_queue SET first_stop_failed_at=?1, updated_at=?1
+        WHERE work_package_id=?2 AND first_stop_failed_at IS NULL AND worktree_path=(
+            SELECT worktree_path FROM sympp_work_packages WHERE id=?2 AND status='ended' AND launch_machine IS NOT NULL
+        )
+        """, [sympp.s(at),sympp.s(id)])?
+}
+
+// Until a stop has actually failed there is no deadline for a live worker.
+priv fn stop_deadline(entry: std.json.Value) -> i64 {
+    let at = sympp.text(entry,"first_stop_failed_at")
+    if at.is_empty() { return std.i64.MAX }
+    let first = std.time.parse_rfc3339(at) ?? (std.time.parse_rfc3339("${at}Z") ?? return std.i64.MAX)
+    first.ns / 1000 + 300_000_000
+}
+
 // Only a positive match in this pass can defer cleanup. An unavailable
 // roster or a missing worker leaves the agent-run check in force.
 priv fn live_workers(due: Vec<std.json.Value>) -> Set<str> needs { sympp.Runtime } {
     let live = Set.new<str>()
-    if !due.any({ entry => !sympp.get(entry,"closeout_id").is_null() }) { return live }
+    let now = std.time.wall_ns() / 1000
+    if !due.any({ entry => !sympp.get(entry,"closeout_id").is_null() && now < stop_deadline(entry) }) { return live }
     let roster = sympp.ownership.closeout_terminals() ?? .Null
     if roster is .Object { keys: _, values } {
         for i in 0..values.len() {
@@ -155,7 +173,7 @@ priv fn live_workers(due: Vec<std.json.Value>) -> Set<str> needs { sympp.Runtime
     live
 }
 
-priv fn cleanup(ctx: sympp.Context, entry: std.json.Value, live: Set<str>) needs { sympp.Runtime } fails { sympp.Error } {
+priv fn cleanup(ctx: sympp.Context, entry: std.json.Value, wait_for_worker: bool) needs { sympp.Runtime } fails { sympp.Error } {
     let id = sympp.get(entry,"work_package_id")
     let recorded = sympp.text(entry,"worktree_path")
     let path = canonical(recorded)
@@ -163,7 +181,7 @@ priv fn cleanup(ctx: sympp.Context, entry: std.json.Value, live: Set<str>) needs
     let pkg = ctx.db.one("SELECT * FROM sympp_work_packages WHERE id=?", [id.clone()])?
     let attached = sympp.text(pkg,"worktree_path") == path
     if attached {
-        if live.contains(sympp.text(entry,"closeout_id")) { fail sympp.err("active_runtime") }
+        if wait_for_worker { fail sympp.err("active_runtime") }
         let active = ctx.db.one("SELECT 1 AS active FROM sympp_agent_runs WHERE work_package_id=? AND status IN ('starting','running','retrying') AND julianday(last_seen_at)>julianday(?)-300.0/86400 LIMIT 1", [id.clone(), sympp.s(sympp.now())])?
         if !(active is .Null) { fail sympp.err("active_runtime") }
     }
@@ -212,12 +230,15 @@ pub fn reconcile(ctx: sympp.Context) needs { sympp.Runtime } fails { sympp.Error
     let live = live_workers(due)
     for entry in due {
         let path = sympp.get(entry,"worktree_path")
-        cleanup(ctx, entry, live) catch {
+        let deadline = stop_deadline(entry)
+        let waiting = live.contains(sympp.text(entry,"closeout_id")) && std.time.wall_ns() / 1000 < deadline
+        cleanup(ctx, entry, waiting) catch {
             sympp.Error { code, .. } => {
                 let now = sympp.now()
                 let attempts = sympp.get(entry,"attempts").as_i64() ?? 0
                 let delay = (std.num.clamp(attempts, 0, 59) + 1) * 1000000
-                let next = sympp.datetime(sympp.timestamp(now) + delay)
+                let retry = sympp.timestamp(now) + delay
+                let next = sympp.datetime(if waiting && code == "active_runtime" { std.num.min(retry, deadline) } else { retry })
                 let _ = ctx.db.exec("UPDATE sympp_worktree_cleanup_queue SET attempts=attempts+1,next_attempt_at=?,last_error=?,updated_at=? WHERE worktree_path=?", [
                     sympp.s(next), sympp.s(":${code}"), sympp.s(now), path.clone()
                 ])?

@@ -168,13 +168,20 @@ priv fn route(address: str) -> str {
     address[0..slash].clone()
 }
 
-priv fn close_route(name: str, jobs: Vec<std.json.Value>, env: std.sys.EnvMap)
+priv enum Closeout {
+    StopFailed { id: str, at: str }
+    Finished { name: str, rows: Vec<std.json.Value> }
+}
+
+priv fn close_route(name: str, jobs: Vec<std.json.Value>, env: std.sys.EnvMap, events: std.sync.Channel<Closeout>)
     needs { std.sys.Clock, std.sys.Process, std.sys.Fs, sympp.db.Sqlite } {
     provide { std.sys.Env.Fixed(env.clone()) } {
         for job in jobs {
             let address = sympp.text(job,"address")
-            if route(address) == name {
-                let _ = sympp.ownership.close_worker(address, sympp.text(job,"pid")) ?? false
+            let id = sympp.text(job,"pid")
+            if route(address) == name && (try sympp.ownership.close_worker(address, id)) is .Ok(false) {
+                // Persist on the ledger owner before waiting for the rest of this route.
+                let _ = events.send(.StopFailed { id, at: sympp.now() })
             }
         }
     }
@@ -191,7 +198,7 @@ pub fn closeouts(ctx: sympp.Context) needs { sympp.Runtime } fails { sympp.Error
     let active = Set.new<str>()
     let env = std.sys.Env.snapshot()
     let queue = std.sync.Channel.new<(str,Vec<std.json.Value>)>(0)
-    let done = std.sync.Channel.new<(str,Vec<std.json.Value>)>(0)
+    let events = std.sync.Channel.new<Closeout>(0)
     scope {
         let tasks = Vec.new_linear<std.tasks.Task<(),std.tasks.NoError>>()
         loop {
@@ -203,18 +210,26 @@ pub fn closeouts(ctx: sympp.Context) needs { sympp.Runtime } fails { sympp.Error
                 let task = fork {
                     if (try queue.recv()) is .Ok(batch) {
                         let (key, rows) = batch
-                        close_route(key, rows, env)
-                        let _ = done.send((key,rows))
+                        close_route(key, rows, env, events)
+                        let _ = events.send(.Finished { name: key, rows })
                     }
                 }
                 tasks.push_linear(move task)
             }
             if active.is_empty() { break }
-            if done.recv_timeout(100000000) is .Ok(message) {
-                let (name,rows) = message
-                let _ = active.remove(name)
-                for row in rows {
-                    let _ = db.exec("DELETE FROM closeouts WHERE ledger=? AND address=? AND pid=?", [sympp.s(ctx.database),sympp.get(row,"address"),sympp.get(row,"pid")]) ?? 0
+            if events.recv_timeout(100000000) is .Ok(message) {
+                match message {
+                    .StopFailed { id, at } => {
+                        sympp.worktree.record_stop_failure(ctx, id, at) catch {
+                            e => std.sys.Stdio.eprintln("sympp recording failed worker stop: ${e.code}")
+                        }
+                    },
+                    .Finished { name, rows } => {
+                        let _ = active.remove(name)
+                        for row in rows {
+                            let _ = db.exec("DELETE FROM closeouts WHERE ledger=? AND address=? AND pid=?", [sympp.s(ctx.database),sympp.get(row,"address"),sympp.get(row,"pid")]) ?? 0
+                        }
+                    },
                 }
             }
             jobs = db.rows("SELECT * FROM closeouts WHERE ledger=? ORDER BY rowid", [sympp.s(ctx.database)]) ?? []
@@ -222,5 +237,5 @@ pub fn closeouts(ctx: sympp.Context) needs { sympp.Runtime } fails { sympp.Error
         tasks.drain_with { move task => std.tasks.Task.join_ok(move task) }
     }
     std.sync.Channel.release(move queue)
-    std.sync.Channel.release(move done)
+    std.sync.Channel.release(move events)
 }
