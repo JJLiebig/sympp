@@ -99,7 +99,9 @@ function Invoke-CheckoutInstallQualification([hashtable]$Environment, $Bridge, $
   $failed = Read-IsolatedCommand $pwsh $failedArgs $Environment
   if ($failed.exit -eq 0 -or $failed.stderr -notmatch 'previous runtime is serving again') { throw 'A failed native install did not restore the previous runtime.' }
   $restored = Get-Content -LiteralPath $Environment.SYMPP_RUNTIME_FILE -Raw | ConvertFrom-Json
-  if ($restored.artifact.sha256 -ne $goodSha) { throw 'Rollback did not retain the last serving artifact.' }
+  if ($restored.artifact.sha256 -ne $goodSha -or $restored.artifact.manifest_path -ne $pinFile) {
+    throw 'Native install rollback did not restore the last serving artifact from the factory pin.'
+  }
   [void](Send-BridgeRequest $Bridge @{ jsonrpc = '2.0'; id = 81; method = 'tools/list'; params = @{} })
   # Process creation can fail before the launcher publishes any backend PID.
   $zip = [IO.Compression.ZipFile]::Open($archive, [IO.Compression.ZipArchiveMode]::Update)
@@ -114,7 +116,9 @@ function Invoke-CheckoutInstallQualification([hashtable]$Environment, $Bridge, $
   $startupFailed = Read-IsolatedCommand $pwsh $arguments $Environment
   if ($startupFailed.exit -eq 0 -or $startupFailed.stderr -notmatch 'previous runtime is serving again') { throw 'Process-creation failure did not restore the previous runtime.' }
   $restored = Get-Content -LiteralPath $Environment.SYMPP_RUNTIME_FILE -Raw | ConvertFrom-Json
-  if ($restored.artifact.sha256 -ne $goodSha) { throw 'Startup failure restored the wrong artifact.' }
+  if ($restored.artifact.sha256 -ne $goodSha -or $restored.artifact.manifest_path -ne $pinFile) {
+    throw 'Startup rollback did not restore the last serving artifact from the factory pin.'
+  }
   [void](Send-BridgeRequest $Bridge @{ jsonrpc = '2.0'; id = 83; method = 'tools/list'; params = @{} })
   $script:backendProcessId = [int]$restored.backend.pid
   $script:backendStartTicks = (Get-Process -Id $script:backendProcessId).StartTime.ToUniversalTime().Ticks

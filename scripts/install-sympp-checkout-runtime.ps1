@@ -275,8 +275,15 @@ try {
       Move-Item -LiteralPath $bundleBackup -Destination $pluginRoot
     }
     if (-not $rollbackManifest.checkout) { $rollbackManifest.checkout = [pscustomobject]@{ revision = $original.backend.source_revision } }
-    Write-InstallJson $legacyPin $rollbackManifest
-    if (Test-Path -LiteralPath $pinFile) { Remove-Item -LiteralPath $pinFile -Force }
+    if ($bundleChanged) {
+      # The restored launcher may predate the current checkout pin format.
+      Write-InstallJson $legacyPin $rollbackManifest
+      if (Test-Path -LiteralPath $pinFile) { Remove-Item -LiteralPath $pinFile -Force }
+    } else {
+      # A connected bridge watches the unchanged Skills directory during recovery.
+      $rollbackManifest.factory_plugin_root = $pluginRoot
+      Write-InstallJson $pinFile $rollbackManifest
+    }
     Write-InstallJson $runtimeFile $original
     $startupLock.Dispose(); $startupLock = $null
     Start-InstallBackend
