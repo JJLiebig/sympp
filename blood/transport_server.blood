@@ -6,6 +6,7 @@ priv const LISTENER: u64 = 1 << 62
 priv const SIGNAL: u64 = (1 << 62) + 1000
 priv const WAKE: u64 = (1 << 62) + 1001
 priv const READ_SIZE: u64 = 65536
+priv const WRITE_SIZE: u64 = 524288
 priv const PIPELINE_CAP: u64 = 262144
 priv const STREAM_CAP: u64 = 1048576
 priv const IDLE_MS: u64 = 60000
@@ -209,8 +210,10 @@ priv fn write_bytes(c: Conn, payload: std.bytes.Bytes) -> Io needs { std.sys.Net
     defer { let _ = std.os.into_raw(move f) }
     try {
         if payload.len() == 0 { return Io.Moved(std.sys.Net.send_from(f, c.tx, c.sent)?) }
-        if c.sent >= c.tx.len() { return Io.Moved(std.sys.Net.send_from(f, payload, c.sent - c.tx.len())?) }
-        Io.Moved(std.sys.Net.send_vectored2(f, c.tx.view_range(c.sent, c.tx.len()), payload.view_of())?)
+        let start = std.num.min(c.sent, c.tx.len())
+        let offset = c.sent - start
+        let until = std.num.min(offset + WRITE_SIZE, payload.len())
+        Io.Moved(std.sys.Net.send_vectored2(f, c.tx.view_range(start, c.tx.len()), payload.view_range(offset, until))?)
     } catch { err => io_of(err) }
 }
 
@@ -255,6 +258,11 @@ priv fn flush(mut r: Reactor, mut c: Conn) -> bool needs { std.sys.Poll, std.sys
             .Moved(n) => {
                 c.sent += n
                 c.deadline = r.now + WRITE_MS
+                // Let the reactor serve other replies between chunks of a large board.
+                if c.phase is .Send && pending(c) {
+                    watch(mut r, mut c, false, true)
+                    return true
+                }
             },
             .Blocked => {
                 // An idle stream has no deadline. A reader that stops must not stay subscribed.
