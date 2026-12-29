@@ -152,12 +152,19 @@ unit = os.environ['SYMPP_SERVICE_NAME'] + '.service'
 addresses = {'127.0.0.1:' + port, os.environ['SYMPP_SERVICE_HOST'] + ':' + port}
 url = 'http://127.0.0.1:' + port + '/mcp/readiness'
 blood = os.environ['SYMPP_SERVICE_ENGINE'] == 'blood'
+first_pid = None
+
+def service_property(name):
+    return subprocess.check_output(['systemctl', '--user', 'show', unit, '-p', name, '--value'], text=True).strip()
+
 deadline = time.monotonic() + 60
 while time.monotonic() < deadline:
     try:
         with urllib.request.urlopen(url, timeout=2) as response:
             health = json.load(response)
-        pid = subprocess.check_output(['systemctl', '--user', 'show', unit, '-p', 'MainPID', '--value'], text=True).strip()
+        pid = service_property('MainPID')
+        if blood and (service_property('NRestarts') != '0' or (first_pid and pid != first_pid)):
+            raise SystemExit('Blood restarted during activation. Inspect journalctl --user -u ' + unit)
         sockets = subprocess.check_output(['ss', '-H', '-ltnp', 'sport = :' + port], text=True).splitlines()
         owned = {line.split()[3] for line in sockets if 'pid=' + pid + ',' in line}
         if (pid != '0' and addresses <= owned and health.get('status') == 'ok'
@@ -165,7 +172,13 @@ while time.monotonic() < deadline:
                 and (not blood or (health.get('dashboard', {}).get('ready') is True and
                      os.path.samefile('/proc/' + pid + '/exe', os.environ['SYMPP_HOME'] + '/service/current/blood/bin/sympp')))
                 and health.get('source', {}).get('revision') == os.environ['SYMPP_SOURCE_REVISION']):
-            break
+            if not blood or first_pid:
+                break
+            # The first observer sweep starts after five seconds. Check that
+            # the same process still owns both listeners once that work starts.
+            first_pid = pid
+            time.sleep(6)
+            continue
     except (OSError, ValueError, urllib.error.URLError):
         pass
     time.sleep(0.2)
