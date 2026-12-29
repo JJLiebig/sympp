@@ -1,5 +1,6 @@
 import { expect } from 'e2e';
 import { realpath } from 'node:fs/promises';
+import { DatabaseSync } from 'node:sqlite';
 import { Client, herdr, unknownRequest } from '../support/factory.js';
 import { initialize, packages, snapshot, test, tool } from '../support/authority.js';
 import { test as coreTest } from '../support/herdr-core.js';
@@ -173,6 +174,31 @@ test('HTTP client leases preserve local request boundaries and a clean detach en
   expect((await client.raw({ client_id: 'owner-second-bridge', action: 'detach', terminal }, {}, 'POST', '/mcp/client-lease')).status).toBe(200);
   await successor.call('set_report', { work_request_id: request, brief: 'Taken after a clean detach' });
   await owner.reject('set_report', { work_request_id: request, brief: 'Gone' }, 'owned_by_other_terminal');
+});
+
+test('a clean last detach releases ownership when a competing ledger writer finishes after the reply', async ({ processes }) => {
+  const factory = processes.factory();
+  const owner = await factory.client();
+  const successor = await factory.client();
+  const work_request_id = await owner.request('Busy detach');
+  const terminal = { core_id: 'acceptance-core', terminal_id: owner.terminal };
+  const lease = (action: string) => owner.raw({ client_id: 'busy-bridge', action, terminal }, {}, 'POST', '/mcp/client-lease');
+  expect((await lease('attach')).status).toBe(200);
+  await owner.call('set_report', { brief: 'Owned before exit' });
+  await successor.reject('set_report', { work_request_id, brief: 'Too early' }, 'owned_by_other_terminal');
+
+  const writer = new DatabaseSync(factory.database);
+  try {
+    writer.exec('BEGIN IMMEDIATE');
+    const detached = await lease('detach');
+    expect(detached.status).toBe(200);
+    expect(detached.body.active_client_count).toBe(0);
+  } finally {
+    writer.close();
+  }
+
+  await expect.poll(async () => (await owner.call('sympp.health')).caller.owns).toEqual([]);
+  await successor.call('set_report', { work_request_id, brief: 'Taken after exit' });
 });
 
 

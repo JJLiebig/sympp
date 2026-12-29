@@ -19,6 +19,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.ClientLeases do
   @default_ttl_ms 3 * 60 * 1_000
   @default_sweep_ms 30 * 1_000
   @default_shutdown_delay_ms 1_000
+  @detach_retry_ms 100
   @dashboard_deadlines :sympp_dashboard_lease_deadlines
   @actions ["attach", "heartbeat", "detach"]
 
@@ -118,6 +119,8 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.ClientLeases do
   Detaches a bridge that names a Herdr terminal. When no other bridge in that
   terminal still holds a fresh lease, `on_last` runs with the terminal key
   inside this process, so attaches and heartbeats are ordered around it.
+  A busy writer may return `{:retry, callback}` for one more attempt after
+  the reply. A fresh lease in that terminal cancels the pending detach.
   """
   @spec detach_terminal(binary(), String.t(), (String.t() -> term()), GenServer.server()) :: {:ok, summary()} | {:error, :unavailable}
   def detach_terminal(client_id, terminal_key, on_last, server \\ __MODULE__) when is_function(on_last, 1),
@@ -138,6 +141,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.ClientLeases do
 
     state = %{
       leases: %{},
+      pending_detaches: %{},
       dashboard_deadlines: init_dashboard_deadlines(),
       bridge_lease_dir: Keyword.get(opts, :bridge_lease_dir, System.get_env("SYMPP_MCP_BRIDGE_LEASE_DIR")),
       bridge_probe: Keyword.get(opts, :bridge_probe, System.get_env("SYMPP_MCP_BRIDGE_PROBE")),
@@ -191,11 +195,8 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.ClientLeases do
       state
       |> prune_and_notify_idle(now)
       |> delete_lease(client_id)
+      |> maybe_end_ownership(terminal_key, on_last)
       |> maybe_schedule_shutdown()
-
-    if is_function(on_last, 1) and not Enum.any?(state.leases, fn {_id, lease} -> lease.terminal == terminal_key end) do
-      run_detached(on_last, terminal_key)
-    end
 
     {:reply, {:ok, summary(state)}, state}
   end
@@ -206,6 +207,15 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.ClientLeases do
   end
 
   @impl true
+  def handle_info({:timeout, ref, {:retry_detach, terminal_key, retry}}, state) do
+    if state.pending_detaches[terminal_key] == ref do
+      run_detached(retry, terminal_key)
+      {:noreply, maybe_schedule_shutdown(drop_detach(state, terminal_key))}
+    else
+      {:noreply, state}
+    end
+  end
+
   def handle_info(:sweep, state) do
     state = prune_and_notify_idle(state, now_ms(), true)
 
@@ -289,6 +299,19 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.ClientLeases do
 
   defp apply_lease_action("detach", client_id, _terminal_key, _on_detached), do: normalize_lease_result(detach(client_id))
 
+  defp maybe_end_ownership(state, terminal_key, on_last) do
+    with true <- is_function(on_last, 1),
+         false <- Enum.any?(state.leases, fn {_id, lease} -> lease.terminal == terminal_key end),
+         {:retry, retry} when is_function(retry, 1) <- run_detached(on_last, terminal_key) do
+      ref = :erlang.start_timer(@detach_retry_ms, self(), {:retry_detach, terminal_key, retry})
+      %{cancel_shutdown(state) | pending_detaches: Map.put(state.pending_detaches, terminal_key, ref)}
+    else
+      _ -> state
+    end
+  end
+
+  defp drop_detach(state, terminal_key), do: %{state | pending_detaches: Map.delete(state.pending_detaches, terminal_key)}
+
   defp run_detached(on_last, terminal_key) do
     on_last.(terminal_key)
   rescue
@@ -332,6 +355,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.ClientLeases do
 
     state =
       state
+      |> drop_detach(terminal_key || previous_terminal)
       |> Map.put(:lease_seen?, true)
       |> Map.update!(:leases, fn leases ->
         bridge = get_in(leases, [client_id, :bridge]) || local_bridge(state.bridge_lease_dir, client_id)
@@ -471,6 +495,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.MCP.ClientLeases do
 
   defp maybe_schedule_shutdown(%{shutdown_on_idle?: false} = state), do: state
   defp maybe_schedule_shutdown(%{lease_seen?: false} = state), do: state
+  defp maybe_schedule_shutdown(%{pending_detaches: pending} = state) when map_size(pending) > 0, do: state
   defp maybe_schedule_shutdown(%{shutdown_timer: timer} = state) when is_reference(timer), do: state
   defp maybe_schedule_shutdown(%{leases: leases} = state) when map_size(leases) > 0, do: state
 
