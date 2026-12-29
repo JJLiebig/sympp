@@ -23,6 +23,11 @@ test "worker checkout avoids tracking writes and cleanup waits for inactive, onl
             let refused = try prepare(ctx, row, foreign)
             assert refused.err().unwrap_or(sympp.err("unexpected")).code == "target_repo_root_scope_mismatch"
             let _ = require_git(checkout, ["config","branch.autoSetupMerge","true"])?
+            // A moved checkout still reserves the unborn branch until pruned.
+            let stale = tmp.join("stale")?
+            let _ = require_git(checkout, ["worktree","add","--detach",stale.clone(),"beta"])?
+            let _ = require_git(stale, ["symbolic-ref","HEAD","refs/heads/feat/one"])?
+            std.sys.Fs.rename(stale, tmp.join("moved")?)?
             let config = "${checkout}/.git/config"
             let initial = std.sys.Fs.read_text(config)?
             std.sys.write_text("${config}.lock","held")?

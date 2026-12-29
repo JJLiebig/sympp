@@ -6,7 +6,24 @@ priv struct Output {
     error: str,
 }
 
-priv fn run_git(repo: str, args: Vec<str>) -> Output needs { std.sys.Process } {
+// Git creates the registration directory before its locked and commondir
+// files. A concurrent prune can delete it, and list/add can read it halfway
+// through creation. Coordinate only registry commands across linked checkouts.
+priv fn run_git(repo: str, args: Vec<str>) -> Output needs { std.sys.Process, std.sys.Fs } {
+    if args[0] != "worktree" && args[0] != "branch" { return execute_git(repo, args) }
+    let dir = execute_git(repo, ["rev-parse","--path-format=absolute","--git-common-dir"])
+    if dir.code != 0 { return dir }
+    let lock = std.sys.Fs.open(dir.out, .Read) ?? return lock_failed()
+    defer std.sys.Fs.close_quiet(move lock)
+    std.sys.Fs.lock(lock, if args[1] == "list" { .Shared } else { .Exclusive }) ?? return lock_failed()
+    execute_git(repo, args)
+}
+
+priv fn lock_failed() -> Output {
+    Output { code: 1, out: "", error: "Could not lock the Git worktree registry." }
+}
+
+priv fn execute_git(repo: str, args: Vec<str>) -> Output needs { std.sys.Process } {
     // Only checkout materialization should relax the factory's private umask.
     let materialize = args[0] == "clone" || (args[0] == "worktree" && args.len() > 1 && args[1] == "add")
     let cmd = std.sys.command(if materialize { "sh" } else { "git" })
@@ -30,7 +47,7 @@ priv fn run_git(repo: str, args: Vec<str>) -> Output needs { std.sys.Process } {
     Output { code, out: result.stdout.trim(), error: result.stderr.trim() }
 }
 
-priv fn read_git(repo: str, args: Vec<str>) -> str needs { std.sys.Process } {
+priv fn read_git(repo: str, args: Vec<str>) -> str needs { std.sys.Process, std.sys.Fs } {
     if repo.is_empty() { return "" }
     let result = run_git(repo, args)
     if result.code == 0 { result.out } else { "" }
@@ -105,6 +122,6 @@ priv fn listed(list: str, path: str) -> bool needs { sympp.Runtime } {
     false
 }
 
-priv fn worktrees(repo: str) -> str needs { std.sys.Process } {
+priv fn worktrees(repo: str) -> str needs { std.sys.Process, std.sys.Fs } {
     read_git(repo, ["worktree","list","--porcelain"])
 }
