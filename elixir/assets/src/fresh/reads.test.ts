@@ -89,7 +89,7 @@ it("explicit refreshes recover from stalled reads and reject pre-save data and e
 function factory(start: DemoLedger) {
   let ledger = start;
   let version = 1;
-  let building = false;
+  let building: "live" | "archive" | null = null;
   let refreshing = false;
   let hold: Promise<void> | null = null;
   const asked: Array<string | null> = [];
@@ -98,7 +98,7 @@ function factory(start: DemoLedger) {
     const tag = (init?.headers as Record<string, string> | undefined)?.["if-none-match"] ?? null;
     const archivedRoute = url.includes("archived");
     if (!archivedRoute) asked.push(tag);
-    if (!archivedRoute && building) return new Response(JSON.stringify({ status: "building" }), { status: 202 });
+    if (building === (archivedRoute ? "archive" : "live")) return new Response(JSON.stringify({ status: "building" }), { status: 202, headers: { "retry-after": "1" } });
     // What the read answers is fixed when it reaches the factory, however long it then takes to arrive.
     const [body, current] = [archivedRoute ? ledger.archived : ledger.hydrated, etag()];
     if (!archivedRoute && hold) await hold;
@@ -115,7 +115,7 @@ function factory(start: DemoLedger) {
       ledger = next;
       version += 1;
     },
-    building(pending: boolean) {
+    building(pending: "live" | "archive" | null) {
       building = pending;
     },
     refreshing(pending: boolean) {
@@ -290,17 +290,67 @@ it("bounds retries during an outage, recovers on a signal and stops retrying aft
   expect(failed).toHaveBeenCalledTimes(4);
 });
 
-it("a first read still building leaves the board waiting for its first snapshot", async () => {
+it("retries a first snapshot still building when the stream goes quiet", async () => {
+  vi.useFakeTimers();
   const server = factory(demoLedger(NOW));
   const board = liveBoard();
-
-  server.building(true);
+  server.building("live");
   await board.read();
   expect(board.show).toHaveBeenCalledExactlyOnceWith(null);
+  await vi.advanceTimersByTimeAsync(999);
+  expect(server.asked).toEqual([null]);
 
-  server.building(false);
+  // A large snapshot can take longer than the first two attempts.
+  await vi.advanceTimersByTimeAsync(12_000);
+  server.building(null);
+  await vi.advanceTimersByTimeAsync(60_000);
+  expect(board.openAsks()).toContain("ask-slack");
+  expect(server.asked).toEqual([null, null, null, null]);
+  board.stop();
+});
+
+it("fills a late first archive while keeping the live board visible", async () => {
+  vi.useFakeTimers();
+  const server = factory(demoLedger(NOW));
+  const board = liveBoard();
+  server.building("archive");
   await board.read();
+  expect(board.openAsks()).toContain("ask-slack");
+  expect(board.show.mock.lastCall![0]!.fetched!.archived).toBeNull();
+
+  server.building(null);
+  await vi.advanceTimersByTimeAsync(60_000);
+  expect(server.asked).toEqual([null, '"v1"']);
+  expect(board.show.mock.lastCall![0]!.fetched!.archived?.body).toEqual(server.ledger.archived);
+  board.stop();
+});
+
+it("takes a ready signal immediately instead of retrying a completed first build", async () => {
+  vi.useFakeTimers();
+  const server = factory(demoLedger(NOW));
+  const board = liveBoard();
+  server.building("live");
+  await board.read();
+  server.building(null);
+  board.stream().emit("dashboard_changed");
+  await vi.advanceTimersByTimeAsync(0);
+  expect(board.openAsks()).toContain("ask-slack");
+  await vi.advanceTimersByTimeAsync(120_000);
   expect(server.asked).toEqual([null, null]);
+  board.stop();
+});
+
+it("stops checking a stuck first build but still responds to a later change", async () => {
+  vi.useFakeTimers();
+  const server = factory(demoLedger(NOW));
+  const board = liveBoard();
+  server.building("live");
+  await board.read();
+  await vi.advanceTimersByTimeAsync(240_000);
+  expect(server.asked).toHaveLength(5);
+  server.building(null);
+  board.stream().emit("dashboard_changed");
+  await vi.advanceTimersByTimeAsync(0);
   expect(board.openAsks()).toContain("ask-slack");
   board.stop();
 });

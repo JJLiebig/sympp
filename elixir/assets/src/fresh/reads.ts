@@ -73,12 +73,27 @@ export type Read<L extends { board: Board }> = { loaded: L; fetched: Fetched | n
 export function boardReads<L extends { board: Board }>(load: (shown: Fetched | null, signal: AbortSignal) => Promise<Read<L> | null>, show: (fresh: Read<L> | null) => void, fail: (error: unknown) => void) {
   let shown: Read<L> | null = null;
   // A lost response can leave an otherwise healthy event stream silent for the full five-minute fallback.
-  // Give reads two chances to recover. A change, save or reconnect takes the place of a scheduled retry.
+  // A change, save or reconnect takes the place of a scheduled retry.
   let retry: ReturnType<typeof setTimeout> | undefined;
   let failures = 0;
+  let builds = 0;
   const recover = () => {
     const delay = [1000, 5000][failures++];
     if (delay) retry = setTimeout(reads.changed, delay);
+  };
+  const afterRead = () => {
+    if (shown?.fetched?.state === "incomplete") return recover();
+    // Either first snapshot can return 202 with Retry-After 1. Only spend a retry when the stream stays quiet.
+    if (!shown || (shown.fetched && !shown.fetched.archived)) {
+      const delay = [1000, 5000, 15000, 30000][builds];
+      if (delay) retry = setTimeout(() => {
+        builds++;
+        reads.changed();
+      }, delay);
+      return;
+    }
+    failures = 0;
+    builds = 0;
   };
   const reads = coalescedRead((signal) => {
     clearTimeout(retry);
@@ -86,10 +101,8 @@ export function boardReads<L extends { board: Board }>(load: (shown: Fetched | n
   }, (fresh: Read<L> | null) => {
     const before = shown?.fetched;
     if (fresh) shown = fresh;
-    const state = shown?.fetched?.state ?? "settled";
-    if (state === "incomplete") recover();
-    else failures = 0;
-    if (shown && state === "settled") settle(shown.loaded.board);
+    afterRead();
+    if (shown && (!shown.fetched || shown.fetched.state === "settled")) settle(shown.loaded.board);
     // Recovery alone must not reset the board clock to the cached snapshot's generation time.
     const same = fresh?.fetched && sameSnapshots(before, fresh.fetched);
     show(same ? null : fresh);
