@@ -108,13 +108,13 @@ checkout, set `SYMPP_SERVICE_HOST` to that address and run the following.
 export SYMPP_HOME="$HOME/sympp-trial" SYMPP_SERVICE_NAME=sympp-trial SYMPP_BACKEND_PORT=19999
 export SYMPP_DATABASE="$SYMPP_HOME/trial.sqlite3" SYMPP_REPOS_ROOT="$SYMPP_HOME/repos"
 mkdir -p "$SYMPP_REPOS_ROOT"
-SYMPP_SERVICE_ENGINE=blood just install
+SYMPP_SERVICE_REF=blood SYMPP_SERVICE_ENGINE=blood just install
 ```
 
 With the Skills helper from this branch, set both `SYMPP_SERVICE_REF=blood` and
 `SYMPP_SERVICE_ENGINE=blood` on the setup command. Older helpers can install a
-fresh trial. Use `just install` to change an existing factory's engine. A checkout install follows
-its branch or pins a detached commit. Use a ref that contains the Blood installer.
+fresh trial. Use `just install` to change an existing trial's engine. It builds
+the current checkout. `SYMPP_SERVICE_REF` selects the ref for future updates.
 After client setup for this trial, `sympp update` keeps its engine and ref.
 Blood builds from source and checks the staged service and board on a temporary
 ledger before restarting. Six seconds after the first ready response, the
@@ -123,11 +123,24 @@ An automatic restart during activation triggers rollback.
 Keep `blood`, Node and npm on the installation PATH
 or in `~/.local/bin` for non-interactive updates.
 
-To switch back, repeat the install with the same settings and
-`SYMPP_SERVICE_ENGINE=elixir just install`. This reuses the trial ledger and
-token. A failed build leaves the running service alone. Failed activation
-restores the previous release and unit and reports whether they became ready.
-Switching engines does not undo database writes.
+Keep the trial settings above, including the host and port, in the shell for
+every checkout install. The installer takes these values from the shell.
+Back up the trial ledger before switching engines if you need to undo writes.
+
+To return to Elixir **and resume updates from main**, run this from a clean
+`main` checkout with the same trial settings.
+
+```sh
+SYMPP_SERVICE_REF=main SYMPP_SERVICE_ENGINE=elixir just install
+```
+
+To compare engines on the same code, run
+`SYMPP_SERVICE_REF=blood SYMPP_SERVICE_ENGINE=elixir just install` from the
+`blood` branch instead. Updates will still follow `blood`. Both routes
+reuse the trial ledger and token. A failed build leaves the service running.
+If activation fails, the installer tries to restore the previous release and
+unit and reports whether they became ready. After activation, systemd restarts
+the selected release on failure. Switching engines keeps all database writes.
 
 ## Client access and service lifecycle
 
