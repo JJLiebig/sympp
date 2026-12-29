@@ -289,8 +289,12 @@ defmodule SymphonyElixirWeb.SymppDashboardApiController do
       end
 
     case DashboardCache.json(repo, surface, fun) do
-      {status, body, etag} when surface == :herdr ->
-        herdr_snapshot(conn, status, body, etag)
+      {status, snapshot, etag} when surface == :herdr ->
+        if conn.query_params["archived"] == "summary" do
+          herdr_snapshot(conn, status, snapshot.summary, snapshot.summary_etag)
+        else
+          herdr_snapshot(conn, status, snapshot.full, etag)
+        end
 
       {status, snapshot, etag} ->
         BrowserSnapshot.respond(conn, status, snapshot, etag)

@@ -262,6 +262,16 @@ function card(id, title, repository, branch, workedOn, state, minutes, extra = {
 }
 const cardPr = (repository, number, ci, state = 'open') => ({ repository, number, url: `https://github.com/${repository}/pull/${number}`, state, draft: false, ci: { status: ci } });
 
+// The board as GET .../dashboard?archived=summary serves it: archived tasks keep their request, asks and
+// decisions, and only these fields of each package.
+const SUMMARY = ['id', 'title', 'repo', 'repo_display', 'sequence', 'group', 'status', 'dispatched_at', 'inserted_at', 'delivery'];
+export function summarised(payload) {
+  return { ...payload, work_request_details: payload.work_request_details.map((detail) => (detail.work_request.phase !== 'archived' ? detail : {
+    work_request: detail.work_request, asks: detail.asks ?? [], decisions_to_review: detail.decisions_to_review ?? [], archived_summary: true,
+    work_packages: (detail.work_packages ?? []).map((p) => Object.fromEntries(SUMMARY.filter((key) => key in p).map((key) => [key, p[key]]))),
+  })) };
+}
+
 // Herdr's own grouping for the board above: the web space under Herdr, a remote api space under
 // Personal Tools, an empty topic, and unsorted spaces with and without sympp work.
 export function deskFixture() {

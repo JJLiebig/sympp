@@ -4,14 +4,26 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { registerHooks } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { boardPayload, NOW } from './fixture.mjs';
+import { boardPayload, NOW, summarised } from './fixture.mjs';
 import { withCurrentLanes } from './mods/sympp/model.js';
 
-// Run the view's real init, timer and read paths without the native renderer.
+// Run the view's real init, timer, read and draw paths without the native renderer: an element only
+// records its id, children and click.
+const element = `const element = (id) => {
+  const node = { id, children: [], click: null };
+  const chain = new Proxy(node, { get: (_, key) => (key === 'node' ? node : (...args) => {
+    if (key === 'when') { if (args[0]) args[1](chain); }
+    else if (key === 'child' || key === 'children') node.children.push(...args.flat());
+    else if (key === 'on_click') node.click = args[0];
+    else if (key === 'id') node.id = args[0];
+    return chain;
+  }) });
+  return chain;
+};`;
 const hostModules = {
-  'gpui-kit': 'export class View {} export const div = null, svg = null, image = null;',
-  'gpui-base': `
-    export const v_flex = null, h_flex = null, Button = null, Input = null, Textarea = null, TextareaState = null;
+  'gpui-kit': `${element} export class View {} export const div = () => element(), svg = div, image = div;`,
+  'gpui-base': `${element}
+    export const v_flex = () => element(), h_flex = v_flex, Button = { new: element }, Input = Button, Textarea = Button, TextareaState = null;
     export const InputState = { new: () => ({ on() {}, focus() {} }) };
   `,
   herdr: `
@@ -23,13 +35,14 @@ const hostModules = {
     export const appHome = () => homePath;
     let host = {};
     export const useHost = (next) => { host = next; };
-    export const spaces = () => [], panes = () => [], terminals = () => host.terminals ?? [];
+    export const spaces = () => [], panes = () => host.panes ?? [], terminals = () => host.terminals ?? [];
     export const exec = (...args) => host.exec(...args);
     export const window = () => ({ active: true });
     export const hc = async () => ({ stdout: '{}' });
-    export const props = null, theme = null, focused = null, notify = null, run = null,
+    export const theme = () => ({}), focused = () => null, settings = () => null;
+    export const props = null, notify = null, run = (...args) => host.run(...args),
       watchFolder = null, closeOverlay = null, openOverlay = null, knownAgents = null,
-      machines = null, home = null, readTextFile = null, layout = null, settings = null;
+      machines = null, home = null, readTextFile = null, layout = null;
   `,
 };
 const hooks = registerHooks({
@@ -67,12 +80,25 @@ function open(props, { leases = false } = {}) {
       const owner = options?.owner === null ? null : view;
       tasks.push(Promise.resolve().then(() => owner?.closed ? undefined : call(task, owner)));
     } },
-    focus_handle: () => ({ focus() {} }),
+    focus_handle: () => ({ focus() {}, is_focused: () => false }),
     spawn: (task) => tasks.push(call(task, view)),
     notify() {},
   };
   view.init(props, cx);
-  return { view, cx, async finish() {
+  view.width = 400;
+  // What the view draws now: its text, and a click on one of its controls.
+  const draw = () => {
+    const text = [], controls = new Map();
+    const visit = (child) => {
+      if (typeof child === 'string') text.push(child);
+      if (!child?.node) return;
+      controls.set(child.node.id, child.node.click);
+      child.node.children.forEach(visit);
+    };
+    visit(view.render(cx));
+    return { text: text.join('\n'), click: (id) => controls.get(id)({}, { ...cx, stop_propagation() {} }), has: (id) => controls.has(id), ids: [...controls.keys()] };
+  };
+  return { view, cx, draw, async finish() {
     while (tasks.length) await Promise.all(tasks.splice(0));
   } };
 }
@@ -253,6 +279,27 @@ test('creating a job sends its intake and reads the saved job back through the s
   assert.ok(panel.view.net.data.jobs.some((job) => job.id === created));
 });
 
+test('a board over the Herdr response limit keeps its validator without starting the factory', async (t) => {
+  const tags = [];
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    tags.push(options.headers['If-None-Match']);
+    if (tags.length === 2) throw new Error(`response body from ${url}?private=value exceeded the 8388608 byte limit`);
+    return { ...response(url), json: async () => ({ ...boardPayload(), etag: '"stable"' }) };
+  });
+  const panel = open({ endpoint: 'http://127.0.0.1:4026', role: 'panel' });
+  const start = t.mock.method(panel.view, 'startServer', () => {});
+  await panel.finish();
+  panel.view.retry(panel.cx);
+  await panel.finish();
+  assert.match(panel.view.net.error, /too large for Herdr/);
+  assert.doesNotMatch(panel.view.net.error, /127\.0\.0\.1|private/);
+  assert.equal(start.mock.callCount(), 0);
+  panel.view.retry(panel.cx);
+  await panel.finish();
+  assert.deepEqual(tags, [undefined, '"stable"', '"stable"']);
+  assert.equal(panel.view.net.error, null);
+});
+
 test('remote recovery revalidates the retained board and waits for confirmation through a cold build', async (t) => {
   t.mock.timers.enable({ apis: ['Date'], now: NOW });
   const home = await mkdtemp(join(tmpdir(), 'sympp-panel-recovery-'));
@@ -296,6 +343,79 @@ test('remote recovery revalidates the retained board and waits for confirmation 
   assert.equal(panel.view.net.receivedAt, Date.now());
   assert.ok(panel.view.readSince > since);
   assert.deepEqual(leases, ['attach', 'heartbeat']);
+});
+
+function focusHost(t) {
+  const address = 'jj/t5';
+  const actions = [], tags = [];
+  useHost({ terminals: [{ address, state: 'live' }], panes: [{ terminal: address, pane: 5 }],
+    run: (...args) => actions.push(args) });
+  t.after(() => useHost({}));
+  const payload = { ...boardPayload(), etag: '"online"' };
+  return { address, actions, tags, payload };
+}
+
+test('a pending poll during focus still allows a full online check', async (t) => {
+  const { address, actions, tags, payload } = focusHost(t);
+  const hold = Promise.withResolvers();
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    const tag = options.headers['If-None-Match'];
+    tags.push(tag);
+    if (tags.length === 2) await hold.promise;
+    if (tag) return { url, status: 202, ok: true, json: async () => ({ status: 'building' }) };
+    return { ...response(url), json: async () => payload };
+  });
+  const panel = open({ endpoint: 'http://127.0.0.1:4025', role: 'panel' });
+  await panel.finish();
+  panel.view.focusTerminal(address, panel.cx);
+  const click = panel.finish();
+  panel.view.retry(panel.cx);
+  await panel.finish();
+  assert.equal(panel.view.net.building, true);
+  hold.resolve();
+  await click;
+  assert.deepEqual(tags, [undefined, payload.etag, payload.etag, undefined]);
+  assert.deepEqual(actions, [['pane.focus', { pane: 5 }]]);
+});
+
+test('focus checks the authenticated online board on every click and stops on denial or changed credentials', async (t) => {
+  const home = await mkdtemp(join(tmpdir(), 'sympp-focus-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  setAppHome(home);
+  const endpoint = 'https://focus.invalid';
+  const configure = (token) => writeFile(join(home, 'sympp-remote.json'), JSON.stringify({ endpoint, token }));
+  await configure('sample');
+  const { address, actions, tags, payload } = focusHost(t);
+  let status = 200;
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    tags.push(options.headers['If-None-Match']);
+    if (options.headers.Authorization !== 'Bearer sample') throw new Error('unexpected credentials');
+    if (!status) throw new Error('offline');
+    if (status === 200) return { ...response(url), json: async () => payload };
+    return { url, status, ok: false, json: async () => ({}) };
+  });
+  const panel = open({ endpoint, role: 'panel', remote: true });
+  await panel.finish();
+  async function focus() {
+    panel.view.focusTerminal(address, panel.cx);
+    await panel.finish();
+  }
+  status = 304;
+  await focus();
+  assert.deepEqual(tags, [undefined, payload.etag]);
+  assert.deepEqual(actions, [['pane.focus', { pane: 5 }]]);
+  status = 403;
+  await focus();
+  status = 0;
+  panel.view.retry(panel.cx);
+  await panel.finish();
+  status = 304;
+  await focus();
+  assert.equal(tags.at(-1), undefined, 'a disconnected board cannot authorize focus with a 304');
+  await configure('replacement');
+  await focus();
+  assert.equal(tags.length, 5, 'changed credentials stop the request');
+  assert.equal(actions.length, 1);
 });
 
 test('credential rotation starts a separate read and a refusal invalidates the authenticated board', async (t) => {
@@ -480,6 +600,255 @@ test('a failed refresh retains the board in the current view and the next one', 
   assert.equal(whilePending.view.needsControlRead(), false);
 });
 
+// ---------- Archived tasks ----------
+
+const archivedPath = (id) => `/api/v1/sympp/herdr/work-requests/${id}`;
+const openPackage = (id, number) => ({ id, title: `Package ${id}`, repo: 'owner/web', sequence: 1, status: 'dispatched', progress: 'review_ci', inserted_at: new Date(NOW).toISOString(),
+  pr_signal: { status: 'open', number, repository: 'owner/web', url: `https://github.com/owner/web/pull/${number}` } });
+function archivedBoard() {
+  const payload = boardPayload();
+  for (const [id, number] of [['wr-old', 71], ['wr-older', 72]]) payload.work_request_details.push({
+    work_request: { id, title: `Archived ${id}`, repo: 'owner/web', phase: 'archived', archived_at: new Date(NOW).toISOString(), inserted_at: new Date(NOW).toISOString() },
+    decisions_to_review: [{ id: `d-${id}`, decision: `Keep ${id}`, review_state: 'recorded', ack_route: `/api/v1/sympp/herdr/decisions/d-${id}/ack` }],
+    work_packages: [openPackage(`p-${id}`, number)],
+  });
+  return payload;
+}
+// A factory serving the summarised board and, for an opened task, its own read. `hold` keeps the next
+// detail response back; `detailStatus` refuses it.
+function factory(t, { full = false } = {}) {
+  const state = { payload: archivedBoard(), details: [], boards: [], posts: [], hold: null, detailStatus: 200 };
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    const { pathname, search } = new URL(url);
+    if (options.method === 'POST') {
+      state.posts.push(pathname);
+      const restored = state.payload.work_request_details.find((d) => pathname === `${archivedPath(d.work_request.id)}/restore`);
+      if (restored) Object.assign(restored.work_request, { phase: 'active', archived_at: null });
+      for (const detail of state.payload.work_request_details) detail.decisions_to_review = detail.decisions_to_review?.filter((d) => d.ack_route !== pathname);
+      return { ...response(url), json: async () => ({ ok: true }) };
+    }
+    if (pathname.endsWith('/dashboard')) {
+      state.boards.push(search);
+      const tag = JSON.stringify(state.payload).length.toString();
+      if (options.headers['If-None-Match'] === tag) return { ok: false, status: 304, url };
+      const board = structuredClone({ ...state.payload, etag: tag });
+      return { ...response(url), json: async () => (full ? board : summarised(board)) };
+    }
+    state.details.push([pathname, options.headers.Authorization]);
+    const { hold, detailStatus } = state;
+    state.hold = null;
+    const detail = structuredClone(state.payload.work_request_details.find((d) => archivedPath(d.work_request.id) === pathname));
+    if (hold) { hold.started.resolve(); await hold.release.promise; }
+    // This read words the task and its decisions its own way; the board's stay.
+    return { ...response(url), ok: detailStatus === 200, status: detailStatus,
+      json: async () => ({ ...detail, work_request: { id: 'other', title: 'Other wording' }, decisions_to_review: undefined, decisions: [] }) };
+  });
+  return state;
+}
+const gate = () => ({ started: Promise.withResolvers(), release: Promise.withResolvers() });
+
+test('an older factory sends archived tasks whole and opening one reads nothing more', async (t) => {
+  const served = factory(t, { full: true });
+  const tab = open({ endpoint: 'http://127.0.0.1:4021', job: 'wr-old' });
+  await tab.finish();
+  assert.match(tab.draw().text, /#71/);
+  await tab.finish();
+  assert.deepEqual(served.boards, ['?archived=summary']);
+  assert.deepEqual(served.details, []);
+});
+
+test('opening an archived task reads its packages once and again only when that task changes', async (t) => {
+  const served = factory(t);
+  const panel = open({ endpoint: 'http://127.0.0.1:4022', role: 'panel' });
+  await panel.finish();
+  panel.draw();
+  await panel.finish();
+  assert.deepEqual(served.details, [], 'the board alone reads no archived task');
+
+  panel.view.openJob({ id: 'wr-old' }, { pkg: 'p-wr-old' }, panel.cx);
+  const loading = panel.draw();
+  assert.match(loading.text, /Archived wr-old[\s\S]*Restore[\s\S]*Keep wr-old[\s\S]*Loading packages/);
+  assert.doesNotMatch(loading.text, /Package p-wr-old/, 'no guessed package state while loading');
+  await panel.finish();
+  const drawn = panel.draw();
+  assert.match(drawn.text, /Archived wr-old[\s\S]*Keep wr-old[\s\S]*Package p-wr-old[\s\S]*#71/);
+  assert.doesNotMatch(drawn.text, /Loading|Other wording/);
+  assert.equal(panel.view.pkgSel, 'p-wr-old', 'a link to a package keeps it selected');
+
+  const poll = async () => {
+    panel.view.net = { ...panel.view.net, attemptAt: null };
+    panel.view.connection.latest.receivedAt = 0;
+    panel.view.tick(panel.cx);
+    await panel.finish();
+    panel.draw();
+    await panel.finish();
+  };
+  await poll();
+  served.payload.work_request_details[0].work_request.title = 'Changed live task';
+  await poll();
+  assert.equal(jobTitle(panel.view), 'Changed live task');
+  assert.equal(served.boards.length, 3);
+  assert.equal(served.details.length, 1, 'redraws, a 304 and a change elsewhere keep what was read');
+
+  const own = served.payload.work_request_details.find((d) => d.work_request.id === 'wr-old');
+  Object.assign(own.work_packages[0], { status: 'ended', delivery: { outcome: 'pr_merged', recorded_at: new Date(NOW).toISOString() } });
+  await poll();
+  assert.deepEqual(served.details.map(([path]) => path), [archivedPath('wr-old'), archivedPath('wr-old')]);
+
+  // Back on the shelf the task is let go, so its next opening reads the signals the board leaves out.
+  own.work_packages[0].pr_signal.number = 73;
+  const left = served.hold = gate();
+  panel.view.goUp(panel.cx);
+  panel.draw();
+  panel.view.openJob({ id: 'wr-old' }, {}, panel.cx);
+  assert.match(panel.draw().text, /Loading packages/);
+  await left.started.promise;
+  own.work_packages[0].pr_signal.number = 74;
+  panel.view.goUp(panel.cx);
+  panel.view.openJob({ id: 'wr-old' }, {}, panel.cx);
+  panel.view.toggleExpanded('Landed:wr-old', panel.cx);
+  panel.draw();
+  left.release.resolve();
+  await panel.finish();
+  const returned = panel.draw().text;
+  assert.match(returned, /#74/);
+  assert.doesNotMatch(returned, /#7[13]/, 'the read left behind never lands');
+  assert.equal(served.details.length, 4);
+});
+
+test('the keys follow the rows on screen and never open a task on a closed shelf', async (t) => {
+  const served = factory(t);
+  const panel = open({ endpoint: 'http://127.0.0.1:4025', role: 'panel' });
+  await panel.finish();
+  panel.view.keys = { is_focused: () => true, focus() {} };
+  const press = (key) => { panel.view.onKey({ key }, { ...panel.cx, stop_propagation() {} }); return panel.draw(); };
+  // Every row the keys reach from the top, against the same rows in drawn order.
+  const reached = (drawn) => {
+    panel.view.cursor = null;
+    const keys = [];
+    for (let row = null; ; row = panel.view.cursor) {
+      press('down');
+      if (panel.view.cursor === row) break;
+      keys.push(panel.view.cursor);
+    }
+    const ids = keys.map((key) => key.replace(':', '-'));
+    assert.deepEqual(ids, drawn.ids.filter((id) => ids.includes(id)));
+    return keys;
+  };
+  panel.view.openTopic('nowhere', panel.cx);
+  const shelves = ['later:nowhere:', 'later:archived:nowhere:'];
+  const closed = reached(panel.draw());
+  assert.deepEqual(closed.slice(-2), shelves);
+  assert.ok(!closed.includes('task:wr-shaping') && !closed.includes('task:wr-old'));
+
+  // Enter on the last row opens the shelf, not a task behind it.
+  assert.ok(press('enter').has('task-wr-old'));
+  assert.equal(panel.view.path.job, null);
+  assert.deepEqual(reached(panel.draw()).slice(-4), [...shelves, 'task:wr-old', 'task:wr-older']);
+  panel.view.toggleExpanded('nowhere:', panel.cx);
+  assert.deepEqual(reached(panel.draw()).slice(-5), [shelves[0], 'task:wr-shaping', shelves[1], 'task:wr-old', 'task:wr-older']);
+  await panel.finish();
+  assert.deepEqual(served.details, [], 'moving through the shelves reads no archived task');
+});
+
+test('a late archived response never lands on another task, after a write, on a restored task or with replaced credentials', async (t) => {
+  const home = await mkdtemp(join(tmpdir(), 'sympp-panel-archived-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  setAppHome(home);
+  const endpoint = 'http://127.0.0.1:4023';
+  const configure = (token) => writeFile(join(home, 'sympp-remote.json'), JSON.stringify({ endpoint, token }));
+  await configure('sample-first');
+  const served = factory(t);
+  const panel = open({ endpoint, role: 'panel', remote: true });
+  await panel.finish();
+  const openHeld = async (id) => {
+    const held = served.hold = gate();
+    panel.view.openJob({ id }, {}, panel.cx);
+    panel.draw();
+    await held.started.promise;
+    return held;
+  };
+
+  const first = await openHeld('wr-old');
+  panel.view.openJob({ id: 'wr-older' }, {}, panel.cx);
+  panel.draw();
+  first.release.resolve();
+  await panel.finish();
+  const other = panel.draw().text;
+  assert.match(other, /#72/);
+  assert.doesNotMatch(other, /#71/);
+
+  const rotated = await openHeld('wr-old');
+  await configure('sample-second');
+  panel.view.retry(panel.cx);
+  while (panel.view.reading) await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(panel.view.detail, null, 'the replaced credentials take their task details with them');
+  rotated.release.resolve();
+  await panel.finish();
+  assert.equal(panel.view.detail, null);
+  panel.draw();
+  await panel.finish();
+  assert.match(panel.draw().text, /#71/);
+  assert.deepEqual(served.details.map(([, authorization]) => authorization),
+    ['Bearer sample-first', 'Bearer sample-first', 'Bearer sample-first', 'Bearer sample-second']);
+
+  // The view redraws throughout, as it does on every notify.
+  const settled = async (posts) => {
+    while (served.posts.length < posts || panel.view.reading || panel.view.taken.length) {
+      panel.draw();
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+  };
+  const overtaken = await openHeld('wr-older');
+  await panel.view.send('/api/v1/sympp/herdr/decisions/d-wr-older/ack', {}, panel.cx);
+  overtaken.release.resolve();
+  await panel.finish();
+  assert.match(panel.draw().text, /Loading packages/, 'a read the write overtook is not shown');
+  await panel.finish();
+  assert.match(panel.draw().text, /#72/);
+  assert.equal(served.details.length, 6);
+
+  const restored = await openHeld('wr-old');
+  panel.draw().click('restore-wr-old');
+  await settled(2);
+  restored.release.resolve();
+  await panel.finish();
+  const live = panel.draw();
+  assert.match(live.text, /#71/, 'the restored task draws from the board');
+  assert.ok(live.has('complete-wr-old') && !live.has('restore-wr-old'));
+  assert.equal(panel.view.detail, null);
+  assert.equal(served.details.length, 7, 'a restored task is not read again');
+});
+
+test('a failed archived read says so, waits for Retry and leaves Restore usable', async (t) => {
+  const served = factory(t);
+  served.detailStatus = 503;
+  const tab = open({ endpoint: 'http://127.0.0.1:4024', job: 'wr-old' });
+  await tab.finish();
+  tab.draw();
+  await tab.finish();
+  for (let i = 0; i < 3; i++) { tab.draw(); await tab.finish(); }
+  const failed = tab.draw();
+  assert.match(failed.text, /Couldn't load the packages\. sympp answered 503/);
+  assert.ok(failed.has('restore-wr-old'));
+  assert.equal(served.details.length, 1, 'redrawing does not repeat the failed read');
+
+  // The board already says a studio's package ended, so clearing its preview waits for no other read.
+  const studio = open({ endpoint: 'http://127.0.0.1:4024', studio: { job: 'wr-old', pkg: 'p-wr-old' } });
+  await studio.finish();
+  assert.match(studio.draw().text, /Opening the studio/);
+  await studio.finish();
+  assert.equal(served.details.length, 1);
+
+  served.detailStatus = 200;
+  failed.click('retry-detail-wr-old');
+  assert.match(tab.draw().text, /Loading packages/);
+  await tab.finish();
+  const loaded = tab.draw().text;
+  assert.match(loaded, /#71/);
+  assert.doesNotMatch(loaded, /Couldn't/);
+});
+
 test("the panel keeps a Claude chief's process-file conversation only for that process", async (t) => {
   const launched = '11111111-1111-4111-8111-111111111111';
   const current = '22222222-2222-4222-8222-222222222222';
@@ -516,4 +885,21 @@ test("the panel keeps a Claude chief's process-file conversation only for that p
   assert.equal(record().pid, 41);
   assert.equal(record().session, null, 'the replacement inherits neither the saved session nor the stale file');
   assert.deepEqual(reads, [['sh', 'sessions/40.json', 'jj'], ['sh', 'sessions/41.json', 'jj']]);
+});
+
+test('projecting a pending delete reuses the right jobs and a refusal restores the shared board', async (t) => {
+  const payload = boardPayload();
+  const post = Promise.withResolvers();
+  t.mock.method(globalThis, 'fetch', async (url, options) => options.method === 'POST'
+    ? post.promise : { ...response(url), json: async () => payload });
+  const panel = open({ endpoint: 'http://127.0.0.1:40173', role: 'panel' });
+  await panel.finish();
+  const before = panel.view.net.data;
+  const deleting = panel.view.send('/api/v1/sympp/herdr/work-requests/wr-pr/delete', {}, panel.cx);
+  assert.equal(panel.view.net.data.jobs[0], before.jobs[1]);
+  assert.equal(before.jobs[0].id, 'wr-pr');
+  post.resolve({ ok: false, status: 409, json: async () => ({ error: { message: 'Still open.' } }) });
+  await assert.rejects(deleting);
+  assert.equal(panel.view.net.data, before);
+  assert.deepEqual(payload, boardPayload());
 });
