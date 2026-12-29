@@ -4,7 +4,7 @@ defmodule SymphonyElixir.Codex.AppServer do
   """
 
   require Logger
-  alias SymphonyElixir.{Codex.DynamicTool, Config, PathSafety, Shell, SSH, Workspace}
+  alias SymphonyElixir.{Codex.DynamicTool, Config, LocalWorker, PathSafety, Shell, SSH, Workspace}
 
   @initialize_id 1
   @thread_start_id 2
@@ -193,7 +193,8 @@ defmodule SymphonyElixir.Codex.AppServer do
       {:error, :bash_not_found}
     else
       port =
-        Port.open(
+        LocalWorker.open(
+          LocalWorker.owner(),
           {:spawn_executable, String.to_charlist(executable)},
           [
             :binary,

@@ -1,5 +1,6 @@
 import { mkdir, readFile, stat, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { createServer } from 'node:http';
+import { join, resolve } from 'node:path';
 import { expect } from 'e2e';
 import { issue } from '../support/upstream-provider.js';
 import { test } from '../support/upstream-runtime.js';
@@ -211,4 +212,74 @@ test('upstream aborts failed bootstrap and run hooks, then recovers with safe cl
   await u.stop();
   await u.start();
   await expect.poll(async () => stat(worker.cwd).then(() => true, () => false)).toBe(false);
+});
+
+test('upstream stops only the cancelled worker group before workspace removal', async ({ upstream: u }) => {
+  // Hold a connection from each child until its process exits. The removal hook records the
+  // connections still open when it runs, independently of the candidate's worker bookkeeping.
+  const active = new Set<string>();
+  const atRemoval = new Map<string, string[]>();
+  const server = createServer((req, res) => {
+    const [, action, id] = req.url!.split('/');
+    if (action === 'remove') {
+      atRemoval.set(id, [...active].sort());
+      res.end();
+    } else {
+      active.add(id);
+      res.once('close', () => active.delete(id));
+    }
+  });
+  await new Promise<void>((ready) => server.listen(0, '127.0.0.1', ready));
+  try {
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('Missing peer address');
+    const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
+    const request = (action: string) =>
+      `${quote(process.execPath)} -e 'fetch("http://127.0.0.1:${address.port}/${action}/"+require("node:path").basename(process.cwd()))'`;
+    const hold = request('hold');
+    const peer = `${quote(process.execPath)} ${quote(resolve('tests/support/upstream-worker.mjs'))}`;
+    await u.configure({
+      agent: { max_concurrent_agents: 4, max_turns: 1 },
+      hooks: {
+        after_create: `case "$PWD" in */HOOK-1)
+          if [ ! -e started ]; then : > started; ${hold}; fi ;;
+          esac
+          echo created >> lifecycle.txt`,
+        before_run: `case "$PWD" in */HOOK-1) ${hold} ;; esac`,
+        before_remove: request('remove'),
+      },
+      codex: { read_timeout_ms: 30000, command: `
+        ${hold} </dev/null >/dev/null 2>&1 &
+        case "$PWD" in */INIT-1) wait ;; *) exec ${peer} ;; esac` },
+    });
+    const p = u.provider;
+    const ids = ['DONE-1', 'HOOK-1', 'INIT-1', 'KEEP-1'];
+    p.issues = ids.map((id) => issue(id));
+    await u.start();
+    const keep = await u.worker('KEEP-1');
+    await u.worker('DONE-1');
+    await expect.poll(() => [...active].sort()).toEqual(ids);
+
+    p.issues[0].state.name = 'Done';
+    await expect.poll(() => atRemoval.get('DONE-1')).toEqual(['HOOK-1', 'INIT-1', 'KEEP-1']);
+    // Returning immediately must retry the interrupted bootstrap before before_run.
+    p.issues[1].assignee = { id: 'other' };
+    await expect.poll(() => [...active].sort()).toEqual(['INIT-1', 'KEEP-1']);
+    p.issues[1].assignee = { id: 'worker' };
+    await expect.poll(() => active.has('HOOK-1')).toBe(true);
+    expect(await u.lifecycle('HOOK-1')).toBe('created\n');
+    p.issues[1].state.name = 'Done';
+    await expect.poll(() => atRemoval.get('HOOK-1')).toEqual(['INIT-1', 'KEEP-1']);
+    p.issues[2].assignee = { id: 'other' };
+    await expect.poll(() => [...active]).toEqual(['KEEP-1']);
+    expect(atRemoval.has('INIT-1')).toBe(false);
+    expect(await u.lifecycle('INIT-1')).toContain('created');
+
+    p.send(keep, { method: 'turn/completed', params: { turn: { id: 'turn-1', status: 'completed' } } });
+    await expect.poll(() => u.lifecycle('KEEP-1')).toContain('after');
+    expect([...active]).toEqual(['KEEP-1']);
+  } finally {
+    server.closeAllConnections();
+    server.close();
+  }
 });

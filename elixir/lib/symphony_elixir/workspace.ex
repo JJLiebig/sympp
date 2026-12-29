@@ -4,7 +4,7 @@ defmodule SymphonyElixir.Workspace do
   """
 
   require Logger
-  alias SymphonyElixir.{Config, PathSafety, Shell, SSH}
+  alias SymphonyElixir.{Config, LocalWorker, PathSafety, Shell, SSH}
   alias SymphonyElixir.SymphonyPlusPlus.Planning.Redactor
 
   @remote_workspace_marker "__SYMPHONY_WORKSPACE__"
@@ -244,6 +244,10 @@ defmodule SymphonyElixir.Workspace do
   end
 
   defp run_after_create_hook(command, workspace, issue_context, nil) do
+    LocalWorker.on_cancel(fn ->
+      File.rename(after_create_marker_path(workspace, "running"), after_create_marker_path(workspace, "failed"))
+    end)
+
     write_after_create_marker!(workspace, "running")
 
     case run_hook(command, workspace, issue_context, "after_create", nil) do
@@ -255,6 +259,8 @@ defmodule SymphonyElixir.Workspace do
         write_after_create_marker!(workspace, "failed")
         error
     end
+  after
+    LocalWorker.on_cancel(nil)
   end
 
   defp run_after_create_hook(nil, _workspace, _issue_context, _worker_host), do: :ok
@@ -399,7 +405,8 @@ defmodule SymphonyElixir.Workspace do
 
     Logger.info("Running workspace hook hook=#{hook_name} #{issue_log_context(issue_context)} workspace=#{workspace} worker_host=local")
 
-    task = Task.async(fn -> run_local_hook(command, workspace, timeout_ms) end)
+    owner = LocalWorker.owner()
+    task = Task.async(fn -> run_local_hook(command, workspace, timeout_ms, owner) end)
 
     case Task.await(task, :infinity) do
       :timeout ->
@@ -447,7 +454,7 @@ defmodule SymphonyElixir.Workspace do
     {:error, {:workspace_hook_failed, hook_name, status, output}}
   end
 
-  defp run_local_hook(command, workspace, timeout_ms) do
+  defp run_local_hook(command, workspace, timeout_ms, owner) do
     case local_hook_shell() do
       nil ->
         {:error, :shell_not_found}
@@ -456,7 +463,7 @@ defmodule SymphonyElixir.Workspace do
         Process.send_after(self(), :timeout, timeout_ms)
 
         port =
-          Port.open({:spawn_executable, shell}, [
+          LocalWorker.open(owner, {:spawn_executable, shell}, [
             :binary,
             :exit_status,
             :stderr_to_stdout,
@@ -478,34 +485,9 @@ defmodule SymphonyElixir.Workspace do
         {IO.iodata_to_binary(output), status}
 
       :timeout ->
-        case Port.info(port, :os_pid) do
-          nil ->
-            :ok
-
-          {:os_pid, pid} ->
-            stop_local_hook(Integer.to_string(pid))
-        end
-
+        LocalWorker.stop(port)
         :timeout
     end
-  end
-
-  # Closing a BEAM port alone leaves the shell and its children running.
-  # On Unix the port starts a new process group led by the shell.
-  defp stop_local_hook(pid) do
-    {program, args} =
-      case :os.type() do
-        {:unix, _} -> {"/bin/sh", ["-c", "kill -KILL -$1", "kill", pid]}
-        {:win32, _} -> {Path.join(System.fetch_env!("SystemRoot"), "System32/taskkill.exe"), ["/F", "/T", "/PID", pid]}
-      end
-
-    case System.cmd(program, args, stderr_to_stdout: true) do
-      {_, 0} -> :ok
-      {_, status} -> Logger.warning("Failed to stop local workspace hook pid=#{pid} status=#{status}")
-    end
-  rescue
-    error in [ErlangError, System.EnvError] ->
-      Logger.warning("Failed to stop local workspace hook pid=#{pid} error=#{Exception.message(error)}")
   end
 
   defp local_hook_shell do
