@@ -13,6 +13,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.GitHub.MergeReconciler do
   alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.Repository, as: WorkPackageRepository
   alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorkPackage
   alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorkPackageDelivery
+  alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorktreeCleanupQueue
   alias SymphonyElixir.SymphonyPlusPlus.WorkRequests.DeliveryReconciler
 
   @operator_source_tool "operator_sync_prs"
@@ -231,6 +232,10 @@ defmodule SymphonyElixir.SymphonyPlusPlus.GitHub.MergeReconciler do
   defp transition_merged(repo, %WorkPackage{} = work_package, payload, metadata) do
     case transition_merged_transaction(repo, work_package, payload, metadata) do
       {:ok, updated} ->
+        # Delivery closeout ran inside the merge transaction. Its earlier wake
+        # could reach the queue before the worktree obligation was visible.
+        if updated.worktree_path, do: WorktreeCleanupQueue.wake()
+
         work_package
         |> base_result(payload)
         |> Map.merge(%{

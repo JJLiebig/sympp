@@ -479,9 +479,14 @@ under [Cards](#cards).
 Finish and the five request actions above also have native routes under
 `/api/v1/sympp/herdr`, listed under [Native human actions](#native-human-actions).
 
-Worktree cleanup runs asynchronously and defers active workers while
-their package records exist. Deleting those records removes that activity check,
-so deletion must not be treated as a way to stop a running worker.
+Worktree cleanup runs asynchronously. While the package still points to the
+checkout, active agent runs defer removal. For an ended package with a recorded
+launch machine, cleanup also waits while Herdr reports a live terminal matching
+the worker's launch name, role and package ID. Cleanup retries as long as that
+match persists. An unavailable Herdr lookup does not by itself defer removal.
+
+Deleting the package or detaching the checkout removes these activity checks.
+Stop active workers before deleting a goal.
 
 ## Worked on by
 
