@@ -301,6 +301,8 @@ defmodule SymphonyElixirWeb.SymppDashboardApi.Runtime do
 
   defp call_unmigrated_repo(pid, owner, database_path, call_fun) do
     call_fun.()
+  rescue
+    error in Exqlite.Error -> normalize_exqlite_error(error)
   after
     stop_owned_repo(pid, owner, database_path)
   end
