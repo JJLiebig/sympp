@@ -10,11 +10,8 @@ priv fn cutoff(now_us: i64, count: u64) -> i64 {
     now_us - count.to_i64() * 86400000000
 }
 
-// The archive decision and side effects share a write transaction so that a
-// restore, dispatch or completion cannot race the phase and age checks.
-priv fn archive_history(ctx: sympp.Context, now: str, completed: i64, unstarted: i64) needs { sympp.Runtime } fails { sympp.Error } {
-    ctx.db.script("BEGIN IMMEDIATE")?
-    errdefer sympp.rollback(ctx.db)
+priv fn archive_candidates(ctx: sympp.Context, completed: i64, unstarted: i64) -> Vec<(str,str)> needs { sympp.Runtime } fails { sympp.Error } {
+    let archives: Vec<(str,str)> = []
     let sql = """
         SELECT r.id, r.restored_at, coalesce(r.restored_at, r.inserted_at) AS started_at,
             r.operator_completed_at IS NULL
@@ -34,15 +31,14 @@ priv fn archive_history(ctx: sympp.Context, now: str, completed: i64, unstarted:
             if end_us < 0 { continue }
             let clock = std.num.max(end_us, sympp.board.time_us(sympp.get(row, "restored_at")))
             if clock <= completed {
-                sympp.requests.archive_for(ctx, id, "age")?
+                archives.push((id, "age"))
             } else {
                 sympp.put(mut clocks, id, sympp.n(clock.to_u64()))
             }
         } else if (phase == "intake" || phase == "planned") && sympp.get(row, "never_started") == sympp.n(1) {
             let started = sympp.board.time_us(sympp.get(row, "started_at"))
             if started >= 0 && started <= unstarted {
-                let _ = ctx.db.exec("UPDATE sympp_work_requests SET archived_at=?, archive_reason='never_started', updated_at=? WHERE id=?", [sympp.s(now), sympp.s(now), sympp.s(id)])?
-                sympp.asks.withdraw(ctx, "work_request", id)?
+                archives.push((id, "never_started"))
             }
         }
     }
@@ -57,13 +53,52 @@ priv fn archive_history(ctx: sympp.Context, now: str, completed: i64, unstarted:
         ) WHERE position > 10 ORDER BY position DESC
         """
     for row in ctx.db.rows(overflow, [sympp.s(std.json.encode(clocks))])? {
-        sympp.requests.archive_for(ctx, sympp.text(row, "id"), "limit")?
+        archives.push((sympp.text(row, "id"), "limit"))
+    }
+    archives
+}
+
+priv fn legacy_archives(ctx: sympp.Context, archives: Vec<(str,str)>) -> Vec<std.json.Value> needs { sympp.Runtime } fails { sympp.Error } {
+    if ctx.offline { return [] }
+    let ids = Vec.new<std.json.Value>()
+    for (id, reason) in archives {
+        if reason != "never_started" { ids.push(sympp.s(id)) }
+    }
+    if ids.is_empty() { return [] }
+    ctx.db.rows("""
+        SELECT * FROM sympp_work_packages WHERE status='ended'
+          AND work_request_id IN (SELECT value FROM json_each(?))
+          AND coalesce(worktree_path, '') <> '' AND coalesce(worktree_target_repo_root, '') = ''
+        ORDER BY work_request_id, sequence, id
+        """, [sympp.s(sympp.arr(ids).encode())])?
+}
+
+priv fn archive_history(ctx: sympp.Context, now: str, completed: i64, unstarted: i64) needs { sympp.Runtime } fails { sympp.Error } {
+    ctx.db.script("BEGIN IMMEDIATE")?
+    errdefer sympp.rollback(ctx.db)
+    let archives = archive_candidates(ctx, completed, unstarted)?
+    let blocked = Vec.new<str>()
+    if !legacy_archives(ctx, archives)?.is_empty() {
+        // Only selected old checkouts need Git. Release the writer first,
+        // then recheck every decision against the new transaction snapshot.
+        ctx.db.script("ROLLBACK; BEGIN")?
+        archives = archive_candidates(ctx, completed, unstarted)?
+        blocked = sympp.worktree.backfill_archives(ctx, legacy_archives(ctx, archives)?)?
+    }
+    for (id, reason) in archives {
+        if blocked.contains(id) { continue }
+        if reason == "never_started" {
+            let _ = ctx.db.exec("UPDATE sympp_work_requests SET archived_at=?, archive_reason='never_started', updated_at=? WHERE id=?", [sympp.s(now), sympp.s(now), sympp.s(id)])?
+            sympp.asks.withdraw(ctx, "work_request", id)?
+        } else {
+            sympp.requests.archive_for(ctx, id, reason)?
+        }
     }
     ctx.db.script("COMMIT")?
 }
 
 priv fn remove_expired(ctx: sympp.Context, id: str, expiry: i64) needs { sympp.Runtime } fails { sympp.Error } {
-    ctx.db.script("BEGIN IMMEDIATE")?
+    sympp.worktree.begin_cleanup(ctx, "work_request", id)?
     errdefer sympp.rollback(ctx.db)
     let row = ctx.db.one("SELECT archived_at, archive_reason FROM sympp_work_requests WHERE id=?", [sympp.s(id)])?
     let at = sympp.board.time_us(sympp.get(row, "archived_at"))

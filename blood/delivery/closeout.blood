@@ -204,6 +204,9 @@ pub fn record(ctx: sympp.Context, id: str, pid: str, attrs: std.json.Value) -> s
     if !correction && !allowed(status,kind) { fail ending_error(status,kind) }
     let runs = ctx.db.rows("SELECT * FROM sympp_agent_runs WHERE work_package_id=?",[sympp.s(pid)])?
     let activity = sympp.board.activity(runs,events(ctx,pid)?,pkg,std.time.wall_ns()/1000)
+    if !correction && kind != "pr_merged" && !sympp.text(pkg,"worktree_path").is_empty() && sympp.text(pkg,"worktree_target_repo_root").is_empty() {
+        sympp.worktree.backfill_roots(ctx, [pkg.clone()])?
+    }
     if correction {
         let now = sympp.s(sympp.now())
         let _ = ctx.db.exec("UPDATE sympp_work_package_deliveries SET outcome=?, idempotency_key=?, recorded_by=?, no_pr_evidence=?, recorded_at=?, updated_at=? WHERE work_package_id=?",
@@ -240,7 +243,7 @@ priv fn persist_close(ctx: sympp.Context, request: std.json.Value, pid: str, att
 
 priv fn write_close(ctx: sympp.Context, request: std.json.Value, pid: str, attrs: std.json.Value) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
     let id = sympp.text(request,"id")
-    ctx.db.script("BEGIN IMMEDIATE")?
+    sympp.worktree.begin_cleanup(ctx,"work_package",pid)?
     errdefer { sympp.rollback(ctx.db) }
     let delivery = existing_delivery(ctx,pid)?
     if !same_delivery(delivery,attrs,true) {

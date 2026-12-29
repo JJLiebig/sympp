@@ -14,7 +14,7 @@ priv fn error_code(name: str, reason: str) -> i64 {
         "work_request_terminal", "work_request_completed", "work_package_ended", "ask_not_open", "no_open_card",
         "blocker_not_found", "delivery_outcome_conflict", "ending_not_allowed", "review_changed", "ci_failing",
         "stale_pr_snapshot", "attached_pull_requests", "ambiguous_source_repository", "work_request_scope_changed",
-        "review_in_progress", "unmet_work_package_dependencies"
+        "review_in_progress", "unmet_work_package_dependencies", "worktree_cleanup_failed"
     ]
     if unauthorized.contains(reason) { return -32001 }
     if forbidden.contains(reason) { return -32003 }
@@ -52,6 +52,7 @@ priv fn detail_message(name: str, code: i64, reason: str, data: std.json.Value) 
     match reason {
         "owned_by_other_terminal" => "Another terminal works on this WorkRequest."
         "work_request_archived" => "The WorkRequest is archived."
+        "worktree_cleanup_failed" => "Check the worktree and its repository before retrying cleanup."
         "work_request_unowned" => "This WorkRequest has no owner."
         "not_owned" => "This WorkRequest has no live owner."
         "read_only_outside_herdr" => "Writes need a Herdr terminal identity from the sympp bridge. Run this agent in a Herdr terminal; reads still work here."
@@ -151,7 +152,7 @@ priv fn default_action(name: str, code: i64, reason: str, action: str) -> str {
         "review_changed" => "sync_pr"
         "ci_failing" => "fix the failing checks, then sync_pr"
         "stale_pr_snapshot" => "sync_pr"
-        "contract_revision_conflict" => "read_work_request"
+        "contract_revision_conflict" | "worktree_cleanup_failed" => "read_work_request"
         "work_package_terminal" => "create_successor"
         "contract_frozen" => "supersede_with_successor"
         "work_request_terminal" => "no_change"

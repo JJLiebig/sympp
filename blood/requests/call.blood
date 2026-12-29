@@ -8,7 +8,9 @@ pub fn call(ctx: sympp.Context, name: str, args: std.json.Value) -> std.json.Val
         patch = normalize_patch(args,sympp.ownership.role(ctx.terminal) == "chief")?
         snapshots = initial_snapshot(ctx,sympp.items(sympp.get(sympp.get(patch,"parking"),"targets")))?
     }
-    ctx.db.script("BEGIN IMMEDIATE")?
+    if name == "complete_work_request" {
+        sympp.worktree.begin_cleanup(ctx, "work_request", sympp.text(args,"work_request_id").trim())?
+    } else { ctx.db.script("BEGIN IMMEDIATE")? }
     errdefer sympp.rollback(ctx.db)
     let result = match name {
         "create_work_request" => create_call(ctx,args)?,

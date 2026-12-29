@@ -70,10 +70,14 @@ priv fn materialize(c: Checkout, reserved: str) -> bool needs { sympp.Runtime } 
 
 priv fn record(ctx: sympp.Context, pkg: std.json.Value, c: Checkout, replay: bool) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
     if replay && sympp.text(pkg,"worktree_target_repo_root") == c.repo { return pkg.clone() }
+    record_checkout(ctx, pkg, c.path, c.repo)?
+}
+
+priv fn record_checkout(ctx: sympp.Context, pkg: std.json.Value, path: str, repo: str) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
     // Register only if the package still owns this dispatch. An earlier close
     // could not have queued cleanup for a worktree created after it.
     let row = ctx.db.one("UPDATE sympp_work_packages SET worktree_path=?,worktree_target_repo_root=?,worktree_cleanup_proof=NULL,updated_at=? WHERE id=? AND contract_revision=? AND worktree_path IS ? AND worktree_target_repo_root IS ? AND (worktree_path IS NOT NULL OR status IN ('dispatched','ready')) RETURNING *", [
-        sympp.s(c.path), sympp.s(c.repo), sympp.s(sympp.now()), sympp.get(pkg,"id"), sympp.get(pkg,"contract_revision"), sympp.get(pkg,"worktree_path"), sympp.get(pkg,"worktree_target_repo_root")
+        sympp.s(path), sympp.s(repo), sympp.s(sympp.now()), sympp.get(pkg,"id"), sympp.get(pkg,"contract_revision"), sympp.get(pkg,"worktree_path"), sympp.get(pkg,"worktree_target_repo_root")
     ])?
     if row is .Null { fail sympp.err("stale_dispatch") }
     row

@@ -20,6 +20,7 @@ pub fn complete(ctx: sympp.Context, id: str) needs { sympp.Runtime } fails { sym
         actor = sympp.text(terminal,"display_address")
     }
     let rows = packages(ctx,id)?
+    sympp.worktree.backfill_roots(ctx, rows)?
     for p in rows {
         let pid = sympp.text(p,"id")
         let status = sympp.text(p,"status")
@@ -51,6 +52,10 @@ pub fn archive_for(ctx: sympp.Context, id: str, reason: str) needs { sympp.Runti
     let current = phase(ctx,id)?
     if current == "archived" && reason == "manual" { return }
     if current != "done" && !(current == "unresolved" && reason == "manual") { fail sympp.err("not_completed") }
+    if reason == "manual" {
+        let ended = packages(ctx,id)?.filter({ p => sympp.text(p,"status") == "ended" })
+        sympp.worktree.backfill_roots(ctx, ended)?
+    }
     let count = ctx.db.exec("UPDATE sympp_work_requests SET archived_at=?1,updated_at=?1,archive_reason=?2 WHERE id=?3 AND archived_at IS NULL",
         [sympp.s(sympp.now()),sympp.s(reason),sympp.s(id)])?
     if count != 1 { fail sympp.err("not_completed") }
@@ -67,11 +72,9 @@ pub fn restore(ctx: sympp.Context, id: str) needs { sympp.Runtime } fails { symp
 
 pub fn delete(ctx: sympp.Context, id: str) needs { sympp.Runtime } fails { sympp.Error } {
     let _ = request(ctx,id)?
-    let ids = Vec.new<str>()
-    for p in packages(ctx,id)? {
-        sympp.worktree.enqueue_for_deletion(ctx,p)?
-        ids.push(sympp.text(p,"id"))
-    }
+    let rows = packages(ctx,id)?
+    sympp.worktree.enqueue_for_deletion(ctx,rows)?
+    let ids = rows.map({ p => sympp.text(p,"id") })
     if !ids.is_empty() { sympp.operator.hide_packages(ctx,ids)? }
     sympp.ownership.delete_subject(ctx,"work_request",id)?
     for pid in ids { sympp.ownership.delete_subject(ctx,"work_package",pid)? }

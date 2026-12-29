@@ -67,7 +67,8 @@ priv fn error_response(err: sympp.Error) -> (u64, std.json.Value) {
         "invalid_request" | "invalid_work_request" => failure(422, "invalid_request", validation_message(err.data))
         "invalid_work_package_status" => failure(422, code, "WorkPackage is not ready for this action")
         "database_error" | "storage_failed" => failure(503, "storage_failed", "Dashboard ledger storage failed")
-        "worktree_cleanup_failed" => failure(409, "request_delete_cleanup_failed", "Request could not be deleted safely")
+        "request_delete_cleanup_failed" => failure(409, code, "Request could not be deleted safely")
+        "worktree_cleanup_failed" => failure(409, code, "Check the worktree and its repository before retrying cleanup.")
         _ => failure(500, "dashboard_unavailable", "Dashboard API unavailable")
     }
 }
