@@ -103,13 +103,21 @@ export function isStale(state, now) {
 
 /// ---------- Board ----------
 
-export function parseBoard(payload) {
+const jobDetails = (payload) => payload.work_request_details.filter((detail) => detail?.work_request?.id);
+
+export function parseBoard(payload, base = null) {
   if (!payload || typeof payload !== "object" || !Array.isArray(payload.work_request_details)) {
     throw new Error("sympp answered with something other than a board.");
   }
   const now = ms(payload.generated_at) ?? Date.now();
-  const jobs = payload.work_request_details.filter((detail) => detail?.work_request?.id).map((detail) => buildJob(detail, now));
-  return { now, jobs, cards: cardsOf(payload.cards), offline: typeof payload.runtime?.offline === "boolean" ? payload.runtime.offline : null,
+  // Jobs depend only on their detail and the snapshot clock. Match by identity, not position
+  // (a pending delete shifts the list) or ID (a pending action can change that same job).
+  const cache = base?.board.now === now ? base : null;
+  if (cache?.payload === payload) return cache.board;
+  const previous = cache && new Map(jobDetails(cache.payload).map((detail, i) => [detail, cache.board.jobs[i]]));
+  const jobs = jobDetails(payload).map((detail) => previous?.get(detail) ?? buildJob(detail, now));
+  const cards = cache && cache.payload.cards === payload.cards ? cache.board.cards : cardsOf(payload.cards);
+  return { now, jobs, cards, offline: typeof payload.runtime?.offline === "boolean" ? payload.runtime.offline : null,
     reposRoot: typeof payload.runtime?.repos_root === "string" && payload.runtime.repos_root ? payload.runtime.repos_root : null };
 }
 

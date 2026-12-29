@@ -1196,7 +1196,9 @@ export default class Lens extends View {
     if (since !== null) C.settle(this.taken, payload, since);
     if (board && payload === this.payload && this.net.data && this.taken.length === pending) return this.net.data;
     this.payload = payload;
-    return this.taken.length || !board ? M.parseBoard(C.project(payload, this.taken)) : board;
+    if (!this.taken.length && board) return board;
+    const latest = this.connection?.latest;
+    return M.parseBoard(C.project(payload, this.taken), latest?.payload === payload ? latest : null);
   }
 
   redraw(cx) {
