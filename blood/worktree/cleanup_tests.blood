@@ -73,6 +73,17 @@ test "worker checkout avoids tracking writes and cleanup waits for inactive, onl
     }
 }
 
+priv fn queue_checkout(ctx: sympp.Context, repo: str, id: str, machine: std.json.Value) needs { sympp.Runtime } fails { sympp.Error } {
+    let path = "${worktree_root()?}/$id"
+    let _ = require_git(repo, ["worktree","add","--detach",path.clone(),"main"])?
+    let pkg = ctx.db.one("""
+        INSERT INTO sympp_work_packages (id,kind,title,repo,base_branch,status,worktree_path,
+            worktree_target_repo_root,launch_machine,inserted_at,updated_at)
+        VALUES (?,'feature','test','repo','main','ended',?,?,?,'now','now') RETURNING *
+        """, [sympp.s(id),sympp.s(path),sympp.s(repo),machine.clone()])?
+    enqueue_terminal(ctx, pkg)?
+}
+
 test "cleanup defers attached, launched checkouts while their Herdr workers are live" {
     provide { std.sys.Host, std.tasks.Tasks.Deterministic, sympp.db.Sqlite, sympp.domain.Pcre } {
         let tmp = std.test.TempDir.with_prefix("sympp-cleanup")?
@@ -105,14 +116,7 @@ esac
             sympp.schema.migrate(db)?
             let ctx = sympp.Context { db: db.clone() }
             for id in ["one", "two", "other"] {
-                let path = "$root/$id"
-                let _ = require_git(repo, ["worktree","add","--detach",path.clone(),"main"])?
-                let pkg = db.one("""
-                    INSERT INTO sympp_work_packages (id,kind,title,repo,base_branch,status,worktree_path,
-                        worktree_target_repo_root,launch_machine,inserted_at,updated_at)
-                    VALUES (?,'feature','test','repo','main','ended',?,?,?,'now','now') RETURNING *
-                    """, [sympp.s(id),sympp.s(path),sympp.s(repo),if id == "other" { .Null } else { sympp.s("local") }])?
-                enqueue_terminal(ctx, pkg)?
+                queue_checkout(ctx, repo, id, if id == "other" { .Null } else { sympp.s("local") })?
             }
             reconcile(ctx)?
             assert exists("$root/one") && exists("$root/two") && !exists("$root/other")
@@ -130,6 +134,74 @@ esac
             assert !exists("$root/two")
             assert db.one("SELECT * FROM sympp_worktree_cleanup_queue", [])?.is_null()
             assert std.sys.Fs.read_text("$hc.calls")? == "server\nconnect\nserver\nconnect\n"
+        }
+    }
+}
+
+test "cleanup counts five minutes from the first failed stop and still protects active agent runs" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sympp.db.Sqlite, sympp.domain.Pcre } {
+        let tmp = std.test.TempDir.with_prefix("sympp-stop")?
+        defer tmp.close_quiet()
+        let hc = tmp.join("hc")?
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(hc), .CreateNew, 0o755)?
+        std.sys.Fs.close(move fd)?
+        std.sys.write_text(hc, r#"#!/bin/sh
+worker() {
+    printf '{"address":"%s","name":"%s","state":"live","labels":{"sympp.role":"worker","sympp.work_package_id":"%s"}}' "$1" "$1" "$1"
+}
+case "$1" in
+  server) echo '{"core":{"id":"local"}}';;
+  connect)
+    read -r line
+    printf '{"id":1,"result":{"terminals":['
+    worker stuck
+    printf ','
+    worker running
+    echo ']}}';;
+  get) [ -f "$0.bound" ] && worker "$2";;
+  kill) exit 1;;
+esac
+"#)?
+        let env = std.sys.EnvMap.from([("CODEX_HOME", tmp.path()), ("PATH", tmp.path())])?
+        provide { std.sys.Env.Fixed(move env), std.sys.Clock.Test } {
+            let repo = tmp.join("repo")?
+            let root = worktree_root()?
+            let _ = require_git(tmp.path(), ["init", "-b", "main", repo.clone()])?
+            let _ = require_git(repo, ["-c","user.email=test@example.invalid","-c","user.name=Worker","commit","--allow-empty","-m","base"])?
+            let file = tmp.join("ledger.db")?
+            let db = sympp.db.open(file)?
+            sympp.schema.migrate(db)?
+            let ctx = sympp.Context { db: db.clone(), database: file.clone(), github_api: "http://127.0.0.1:1" }
+            for id in ["stuck", "running"] { queue_checkout(ctx, repo, id, sympp.s("local"))? }
+            // A failed binding check cannot start the deadline.
+            sympp.observer.terminals(ctx)?
+            std.sys.Clock.Test.advance(std.time.millis(301_000))
+            reconcile(ctx)?
+            assert exists("$root/stuck") && exists("$root/running")
+
+            std.sys.write_text("$hc.bound","")?
+            let first = sympp.now()
+            sympp.observer.terminals(ctx)?
+            db.close()
+            let reopened = sympp.db.open(file)?
+            defer reopened.close()
+            sympp.schema.migrate(reopened)?
+            ctx.db = reopened.clone()
+            std.sys.Clock.Test.advance(std.time.millis(299_999))
+            sympp.observer.terminals(ctx)?
+            reconcile(ctx)?
+            assert exists("$root/stuck") && exists("$root/running")
+            let pending = reopened.one("SELECT * FROM sympp_worktree_cleanup_queue WHERE work_package_id='stuck'", [])?
+            assert sympp.text(pending,"first_stop_failed_at") == first
+            assert sympp.text(pending,"next_attempt_at") == sympp.datetime(sympp.timestamp(first) + 300_000_000)
+
+            let _ = reopened.exec("""
+                INSERT INTO sympp_agent_runs (id,work_package_id,status,started_at,last_seen_at,inserted_at,updated_at)
+                VALUES ('run','running','running',?1,?1,?1,?1)
+                """, [sympp.s(sympp.now())])?
+            std.sys.Clock.Test.advance(std.time.millis(1))
+            reconcile(ctx)?
+            assert !exists("$root/stuck") && exists("$root/running")
         }
     }
 }

@@ -80,7 +80,13 @@ test "only a request with the authority to do so creates or migrates the ledger,
                     VALUES ('wr_read','Release','acme/app','main','task','Ship the build','one package',
                             '2026-12-01T12:00:00.000000Z','2026-12-01T12:00:00.000000Z');
                     """)?
-                old.script("ALTER TABLE sympp_asks DROP COLUMN scope_base; ALTER TABLE sympp_asks DROP COLUMN assignment_refresh_failed; DELETE FROM schema_migrations WHERE version = (SELECT max(version) FROM schema_migrations); PRAGMA journal_mode=DELETE")?
+                old.script("""
+                    ALTER TABLE sympp_worktree_cleanup_queue DROP COLUMN first_stop_failed_at;
+                    ALTER TABLE sympp_asks DROP COLUMN scope_base;
+                    ALTER TABLE sympp_asks DROP COLUMN assignment_refresh_failed;
+                    DELETE FROM schema_migrations WHERE version IN (20261215210000,20261229190000);
+                    PRAGMA journal_mode=DELETE;
+                    """)?
                 old.close()
                 let before = std.sys.Fs.read(path)?
                 assert sent(base, "GET", DETAIL, "", "").status == 404

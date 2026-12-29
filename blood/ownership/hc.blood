@@ -77,7 +77,8 @@ pub fn close_worker(address: str, id: str) -> bool needs { std.sys.Process, std.
     let path = command_path()?
     if path == "" { return true }
     let record = run(path,["get",address.clone(),"--json"],5000)
-    if record.is_null() { return false }
+    // Only a failed kill counts against the checkout grace period.
+    if record.is_null() { fail sympp.err("terminal_unreachable") }
     if sympp.text(record,"address") != address || live_worker_package_id(record) != id || id == "" { return true }
     sympp.text(run(path,["kill",address.clone(),"--json"],8000),"state") == "finished"
 }
