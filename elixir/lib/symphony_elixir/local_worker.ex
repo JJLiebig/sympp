@@ -35,11 +35,39 @@ defmodule SymphonyElixir.LocalWorker do
     end
   end
 
+  # Keep the Unix process group leader alive until the runner decides whether
+  # the protocol completed. The peer can exit with any status after its last
+  # message. Separate an unterminated line and drain pending input until close.
+  @launcher ~S"""
+  marker=$1
+  shift
+  "$@"
+  printf '\n%s:%d\n' "$marker" "$?"
+  while IFS= read -r line; do :; done
+  """
+
+  @spec open_app_server(String.t(), String.t(), list()) :: port()
+  def open_app_server(executable, command, options) do
+    args = [~c"-lc", String.to_charlist(command)]
+
+    case {owner(), :os.type()} do
+      {owner, {:unix, _}} when is_pid(owner) ->
+        marker = Base.encode16(:crypto.strong_rand_bytes(16))
+        launch = ["-c", @launcher, "app-server", marker, executable | args]
+        request_port(owner, {:spawn_executable, "/bin/sh"}, options ++ [args: launch], marker)
+
+      {owner, _} ->
+        open(owner, {:spawn_executable, String.to_charlist(executable)}, options ++ [args: args])
+    end
+  end
+
   @spec open(pid() | nil, tuple(), list()) :: port()
   def open(nil, name, options), do: Port.open(name, options)
 
-  def open(owner, name, options) do
-    send(owner, {:open, self(), name, options})
+  def open(owner, name, options), do: request_port(owner, name, options, nil)
+
+  defp request_port(owner, name, options, marker) do
+    send(owner, {:open, self(), name, options, marker})
 
     receive do
       {:opened, port} -> port
@@ -55,17 +83,17 @@ defmodule SymphonyElixir.LocalWorker do
         send(runner, {:registered, self()})
         supervise(runner, port, recipient, callback)
 
-      {:open, caller, name, options} ->
+      {:open, caller, name, options, marker} ->
         result = open_port(name, options)
         send(caller, result)
 
         case result do
-          {:opened, next} -> supervise(runner, next, caller, on_cancel)
+          {:opened, next} -> supervise(runner, next, {caller, marker}, on_cancel)
           {:open_failed, _, _} -> supervise(runner, port, recipient, on_cancel)
         end
 
       {^port, _} = message when is_port(port) ->
-        send(recipient, message)
+        forward(recipient, message)
         supervise(runner, port, recipient, on_cancel)
 
       {:EXIT, ^runner, :normal} ->
@@ -87,6 +115,15 @@ defmodule SymphonyElixir.LocalWorker do
         end
     end
   end
+
+  defp forward({recipient, marker}, {port, {:data, {:eol, <<marker::binary-size(32), ":", status::binary>>}}} = message) do
+    case Integer.parse(status) do
+      {code, ""} -> send(recipient, {port, {:exit_status, code}})
+      _ -> send(recipient, message)
+    end
+  end
+
+  defp forward({recipient, _}, message), do: send(recipient, message)
 
   # Preserve the caller's exception handling, including after_run on launch errors.
   defp open_port(name, options) do

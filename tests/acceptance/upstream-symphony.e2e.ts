@@ -283,3 +283,66 @@ test('upstream stops only the cancelled worker group before workspace removal', 
     server.close();
   }
 });
+
+for (const scenario of ['initialize error', 'startup exit', 'failed turn', 'exit 0', 'exit 17', 'completed then exit 17']) {
+  test(`upstream local helper lifetime on ${scenario}`, async ({ upstream: u }) => {
+    // The peer waits for its child to open a connection before the scenario starts.
+    let connected = false;
+    let connections = 0;
+    const server = createServer((_req, res) => {
+      connections++;
+      connected = true;
+      res.once('close', () => { connected = false; });
+      res.flushHeaders();
+    });
+    await new Promise<void>((ready) => server.listen(0, '127.0.0.1', ready));
+    try {
+      const address = server.address();
+      if (!address || typeof address === 'string') throw new Error('Missing peer address');
+      const launch = join(u.root, 'startup.mjs');
+      await writeFile(launch, `
+        import { spawn } from 'node:child_process';
+        import { once } from 'node:events';
+        const helper = spawn(process.execPath, ['-e', \`
+          fetch("http://127.0.0.1:${address.port}").then(response => {
+            process.send("ready");
+            return response.text();
+          });
+        \`], { stdio: ['ignore', 'ignore', 'ignore', 'ipc'] });
+        await once(helper, 'message');
+        helper.disconnect();
+        helper.unref();
+        const scenario = ${JSON.stringify(scenario)};
+        if (scenario === 'startup exit') process.exit(17);
+        if (scenario === 'initialize error') {
+          process.stdin.once('data', () => console.log(JSON.stringify({
+            id: 1, error: { code: -32000, message: 'Controlled initialization failure' },
+          })));
+        } else {
+          await import(${JSON.stringify(resolve('tests/support/upstream-worker.mjs'))});
+        }
+      `);
+      const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
+      await u.configure({ agent: { max_turns: 1 }, codex: { command: `${quote(process.execPath)} ${quote(launch)}` } });
+      u.provider.issues = [issue('START-1')];
+      await u.start();
+      if (scenario !== 'initialize error' && scenario !== 'startup exit') {
+        const worker = await u.worker('START-1');
+        if (scenario === 'failed turn') {
+          u.provider.send(worker, { method: 'turn/failed', params: { turn: { id: 'turn-1', status: 'failed' } } });
+        } else if (scenario === 'completed then exit 17') {
+          u.provider.send(worker, { method: 'turn/completed', params: { turn: { id: 'turn-1', status: 'completed' } } }, { exit: 17 });
+        } else {
+          u.provider.send(worker, { raw: 'unterminated output' }, { exit: scenario === 'exit 0' ? 0 : 17 });
+        }
+      }
+      await expect.poll(async () => (await u.state()).counts.retrying).toBe(1);
+      expect(connections).toBe(1);
+      expect(connected).toBe(scenario === 'completed then exit 17');
+      expect(await u.lifecycle('START-1')).toContain('after');
+    } finally {
+      server.closeAllConnections();
+      server.close();
+    }
+  });
+}

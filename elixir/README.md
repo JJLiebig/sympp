@@ -187,7 +187,10 @@ Notes:
   group on Unix or uses `taskkill /T /F` on Windows. Detached processes may survive.
 - When reconciliation cancels a local worker, Symphony stops its active app-server or hook
   process group before removing a terminal issue's workspace. Reassignment keeps the workspace.
-  Normal completion still leaves background processes running.
+- If app-server startup or a turn fails, the worker stops the local command group. A completed
+  turn can leave background services running. On Unix, the reported process ID identifies the
+  launch shell, which stays alive until the worker handles the result. On Windows, process tree
+  cleanup depends on the app-server process still being alive.
 - If a hook needs `mise exec` inside a freshly cloned workspace, trust the repo config and fetch
   the project dependencies in `hooks.after_create` before invoking `mise` later from other hooks.
 - Output of failed hooks and of failed SSH workspace preparation or checks is shortened, and common

@@ -60,6 +60,7 @@ defmodule SymphonyElixir.Codex.AppServer do
          }}
       else
         {:error, reason} ->
+          stop_failed_group(port, worker_host)
           stop_port(port)
           {:error, reason}
       end
@@ -76,7 +77,7 @@ defmodule SymphonyElixir.Codex.AppServer do
           turn_sandbox_policy: turn_sandbox_policy,
           thread_id: thread_id,
           workspace: workspace
-        },
+        } = session,
         prompt,
         issue,
         opts \\ []
@@ -117,6 +118,7 @@ defmodule SymphonyElixir.Codex.AppServer do
              }}
 
           {:error, reason} ->
+            stop_failed_group(port, session.worker_host)
             Logger.warning("Codex session ended with error for #{issue_context(issue)} session_id=#{session_id}: #{inspect(reason)}")
 
             emit_message(
@@ -133,6 +135,7 @@ defmodule SymphonyElixir.Codex.AppServer do
         end
 
       {:error, reason} ->
+        stop_failed_group(port, session.worker_host)
         Logger.error("Codex session failed for #{issue_context(issue)}: #{inspect(reason)}")
         emit_message(on_message, :startup_failed, %{reason: reason}, metadata)
         {:error, reason}
@@ -193,14 +196,13 @@ defmodule SymphonyElixir.Codex.AppServer do
       {:error, :bash_not_found}
     else
       port =
-        LocalWorker.open(
-          LocalWorker.owner(),
-          {:spawn_executable, String.to_charlist(executable)},
+        LocalWorker.open_app_server(
+          executable,
+          Config.settings!().codex.command,
           [
             :binary,
             :exit_status,
             :stderr_to_stdout,
-            args: [~c"-lc", String.to_charlist(Config.settings!().codex.command)],
             cd: String.to_charlist(workspace),
             line: @port_line_bytes
           ]
@@ -986,6 +988,9 @@ defmodule SymphonyElixir.Codex.AppServer do
   defp issue_context(%{id: issue_id, identifier: identifier}) do
     "issue_id=#{issue_id} issue_identifier=#{identifier}"
   end
+
+  defp stop_failed_group(port, nil), do: LocalWorker.stop(port)
+  defp stop_failed_group(_port, _worker_host), do: :ok
 
   defp stop_port(port) when is_port(port) do
     case :erlang.port_info(port) do
