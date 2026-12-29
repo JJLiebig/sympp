@@ -11,7 +11,7 @@ import { SinceChip } from "./since";
 
 // One goal's header in Outline and Briefing: the title and its flags on the left, the packages and the count
 // on the right, and the brief under the title across the whole width. Narrow, the right side wraps below the title.
-export function GoalHead({ at, area, big, open, report, toggle, view }: { at: number; area?: ReactNode; big?: boolean; open: boolean; report: Report; toggle: () => void; view: GoalView }) {
+export function GoalHead({ area, big, open, report, toggle, view }: { area?: ReactNode; big?: boolean; open: boolean; report: Report; toggle: () => void; view: GoalView }) {
   const total = view.live.length + view.queued.length + view.done.length;
 
   return (
@@ -36,7 +36,7 @@ export function GoalHead({ at, area, big, open, report, toggle, view }: { at: nu
         <span className="ml-auto flex max-w-full flex-wrap items-center justify-end gap-x-3 gap-y-1">
           <span className="flex max-w-[440px] flex-wrap items-center justify-end gap-y-1">
             <DotStrip view={view} />
-            <Deploy at={at} goal={view.goal} />
+            <Deploy goal={view.goal} />
           </span>
           <span className="shrink-0 font-mono text-xs text-dim">
             {view.live.length > 0 ? (
@@ -52,7 +52,7 @@ export function GoalHead({ at, area, big, open, report, toggle, view }: { at: nu
       </div>
       <GoalRefusal className="pl-7 pt-1" goalId={view.goal.id} />
       <Reveal show={Boolean(report.brief || report.eta)}>
-        <Brief at={at} className={`mt-1 pl-7 ${big ? "text-[15px] leading-relaxed text-ink/90" : "text-sm text-dim"}`} report={report}>
+        <Brief className={`mt-1 pl-7 ${big ? "text-[15px] leading-relaxed text-ink/90" : "text-sm text-dim"}`} report={report}>
           {report.sample ? <span className="ml-2 rounded border border-line px-1 font-mono text-[10px] uppercase text-faint">sample wording</span> : null}
         </Brief>
       </Reveal>

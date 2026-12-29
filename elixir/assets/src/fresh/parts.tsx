@@ -4,6 +4,7 @@ import { memo, useState, type ReactNode } from "react";
 import { GoalActions, GoalRefusal, ShelfCleanup } from "./actions";
 import { areaLabel } from "./areas";
 import { blockedOn, type BlockedOn, type BlockerTarget } from "./blocked";
+import { Since, useAt } from "./clock";
 import { deployAt, inRepos, span, type Ci, type DeployStep, type Goal, type GoalView, type Outcome, type Phase, type Pkg, type Pr, type PkgView, type Review, type Stage } from "./model";
 import { focusAsk, focusGoal, focusPkg, liftFilterFor, POP, Presence, useFlash } from "./motion";
 import { Reveal } from "./reveal";
@@ -202,7 +203,7 @@ function MarkIcon({ mark }: { mark: Mark }) {
 // the review's state icon, its mode and round, and while it runs how long the round has run: the icon at the
 // column's start and the time at its end, so both line up with the rows above and below. Narrow, the cell sits
 // under the title and keeps to its right edge.
-export function StageStatus({ at, still = false, view }: { at: number; still?: boolean; view: PkgView }) {
+export function StageStatus({ still = false, view }: { still?: boolean; view: PkgView }) {
   const { pkg } = view;
   const cell = "truncate whitespace-nowrap text-right font-mono text-[11px] tabular-nums";
   const blocked = blockedOn(pkg);
@@ -218,12 +219,12 @@ export function StageStatus({ at, still = false, view }: { at: number; still?: b
         <MarkIcon mark={mark} />
         <span className="sr-only">{mark.spoken}</span>
         <span className="truncate">{modeAndRound(review)}</span>
-        {review.state === "running" && from !== null ? <span className="text-right">{span(at - from)}</span> : null}
+        {review.state === "running" && from !== null ? <span className="text-right"><Since from={from} /></span> : null}
       </span>
     );
   }
   // Narrow, the plain time in stage drops out; the exceptions above stay.
-  return <span className={`${cell} text-dim max-[1000px]:hidden`}>{view.untimed ? "" : span(at - view.since)}</span>;
+  return <span className={`${cell} text-dim max-[1000px]:hidden`}>{view.untimed ? "" : <Since from={view.since} />}</span>;
 }
 
 // A blocked package says so in its status cell. Hover lists what it waits on; a click opens the first of them.
@@ -410,8 +411,8 @@ export function deployLabel(step: DeployStep) {
 
 // After the last merge: where the result is running. Shown only for goals whose repository has its
 // deploy workflows tagged, and faint until a deploy has reported.
-export function Deploy({ at, goal }: { at: number; goal: Goal }) {
-  const steps = deployAt(goal, at);
+export function Deploy({ goal }: { goal: Goal }) {
+  const steps = deployAt(goal, useAt());
   if (steps.length === 0) return null;
 
   return (

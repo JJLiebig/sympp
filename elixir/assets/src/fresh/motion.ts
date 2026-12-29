@@ -4,6 +4,8 @@
 import { Component, useCallback, useEffectEvent, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { flushSync } from "react-dom";
 
+import { drawAll, drawn, drawWhenIdle } from "./draw";
+
 export const EASE = "cubic-bezier(0.2, 0, 0, 1)";
 export const POP: Keyframe[] = [{ transform: "scale(2.6)", filter: "brightness(1.6)" }, { transform: "scale(1)", filter: "brightness(1)" }];
 export const GLOW: Keyframe[] = [{ backgroundColor: "rgb(255 255 255 / 0.16)" }, {}];
@@ -33,6 +35,8 @@ function clipped(node: HTMLElement, animation: Animation) {
 // A new row opens from nothing and pushes what is below it down; its content settles in a moment later.
 export function growIn(node: HTMLElement) {
   if (calm()) return void node.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 150 });
+  // It opens to its real height, so it is drawn now.
+  drawn(node);
   clipped(node, node.animate([FLAT, boxOf(node)], { duration: 280, easing: EASE }));
   node.animate([{ opacity: 0, transform: "translateY(-8px)" }, { opacity: 1, transform: "none" }], { duration: 300, delay: 60, easing: EASE, fill: "backwards" });
 }
@@ -112,10 +116,10 @@ export class Presence<T> extends Component<PresenceProps<T>, PresenceState<T>> {
 
   // Rows that change order are measured before the DOM moves them.
   getSnapshotBeforeUpdate(_: PresenceProps<T>, before: PresenceState<T>) {
-    const now = stays(this.state.entries);
-    const stayed = stays(before.entries).filter((key) => now.includes(key));
-    const order = now.filter((key) => stayed.includes(key));
-    if (order.join() === stayed.join()) return null;
+    const now = new Set(stays(this.state.entries));
+    const stayed = new Set(stays(before.entries).filter((key) => now.has(key)));
+    const order = [...now].filter((key) => stayed.has(key));
+    if (order.join() === [...stayed].join()) return null;
     return new Map(order.map((key) => [key, this.nodes.get(key)?.getBoundingClientRect().top ?? 0]));
   }
 
@@ -151,7 +155,11 @@ export class Presence<T> extends Component<PresenceProps<T>, PresenceState<T>> {
   private refOf(key: string) {
     let ref = this.handles.get(key);
     if (!ref) {
-      ref = (node) => (node ? this.nodes.set(key, node) : this.nodes.delete(key));
+      ref = (node) => {
+        if (!node) return void this.nodes.delete(key);
+        this.nodes.set(key, node);
+        if ("undrawn" in node.dataset) drawWhenIdle();
+      };
       this.handles.set(key, ref);
     }
     return ref;
@@ -280,7 +288,9 @@ export function useSwap<T>(value: T, key: string) {
   return { ref, shown: shown.key === key || calm() ? value : shown.value };
 }
 
-const OPEN = "fresh:open";
+// What opens each row, by the key that brings it up.
+const openers = new Map<string, Set<() => void>>();
+const open = (key: string) => flushSync(() => openers.get(key)?.forEach((opener) => opener()));
 
 // Bring one goal under the header, opened, and light it up. A goal on a closed shelf opens its shelf first.
 export function focusGoal(id: string) {
@@ -296,14 +306,15 @@ export function focusAsk(id: string) {
 // or the goal's when the row still isn't drawn. The goal's package list mounts on the first reveal and opens on the second.
 export function focusPkg(goalId: string, id: string) {
   const row = `[data-pkg="${CSS.escape(id)}"]`;
-  for (let tries = 0; tries < 2 && !document.querySelector(row); tries += 1) flushSync(() => window.dispatchEvent(new CustomEvent(OPEN, { detail: `all:${goalId}` })));
+  for (let tries = 0; tries < 2 && !document.querySelector(row); tries += 1) open(`all:${goalId}`);
   bringUp(`goal:${goalId}`, `[data-goal="${CSS.escape(goalId)}"]`, row);
 }
 
 // The row opens before it is scrolled to. Opening grows its height, so the scroll waits for that:
 // near the bottom of the page the row could not reach its place before.
 function bringUp(key: string, selector: string, inside?: string) {
-  flushSync(() => window.dispatchEvent(new CustomEvent(OPEN, { detail: key })));
+  drawAll();
+  open(key);
   const growing = document.querySelector(selector)?.getAnimations({ subtree: true }).filter((animation) => animation.effect instanceof KeyframeEffect && animation.effect.getKeyframes().some((frame) => "height" in frame)) ?? [];
   void Promise.all(growing.map((animation) => animation.finished.catch(() => undefined))).then(() => spotlight(inside && document.querySelector(inside) ? inside : selector));
 }
@@ -324,14 +335,15 @@ export function useLiftFilter(lift: () => void) {
 }
 
 // Opens a folded row when something brings it up: `goal:<id>`, `all:<goal id>` or `ask:<id>`.
-export function useOpenWhenBrought(key: string, open: () => void) {
-  const onOpen = useEffectEvent(open);
+export function useOpenWhenBrought(key: string, show: () => void) {
+  const onOpen = useEffectEvent(show);
   useLayoutEffect(() => {
-    const listen = (event: Event) => {
-      if ((event as CustomEvent<string>).detail === key) onOpen();
+    const opener = () => onOpen();
+    const listed = openers.get(key) ?? new Set();
+    openers.set(key, listed.add(opener));
+    return () => {
+      if (listed.delete(opener) && listed.size === 0 && openers.get(key) === listed) openers.delete(key);
     };
-    window.addEventListener(OPEN, listen);
-    return () => window.removeEventListener(OPEN, listen);
   }, [key]);
 }
 

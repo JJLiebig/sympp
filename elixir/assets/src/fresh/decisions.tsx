@@ -1,15 +1,17 @@
 import { X } from "lucide-react";
-import { useId, type MouseEvent } from "react";
+import { memo, useId, type MouseEvent } from "react";
 
 import { ActButton } from "./actions";
+import { Since } from "./clock";
 import { useKept } from "./kept";
-import { needsReview, span, type Board, type Decision, type Undelivered as Reason } from "./model";
+import { needsReview, type Board, type Decision, type Goal, type Undelivered as Reason } from "./model";
 import { Presence } from "./motion";
 import { useAct } from "./operator";
 import { Owner } from "./owner";
 import { GLYPH } from "./parts";
 import { useOperation } from "./pending";
 import { Reveal } from "./reveal";
+import { same } from "./steady";
 
 const ROW = "grid grid-cols-[minmax(0,1fr)_auto] gap-x-6 gap-y-2 py-3 pr-2";
 
@@ -21,8 +23,9 @@ export const feedbackKey = (decisionId: string) => `feedback:${decisionId}`;
 
 // Product calls chiefs and orchestrators flagged for review, and feedback that could not reach its terminal.
 // They follow the questions' layout, in neutral tones: these calls are made already and only want a reaction.
-export function Decisions({ at, board, decisions, onGoal }: { at: number; board: Board; decisions: Decision[]; onGoal: (goalId: string) => void }) {
+export function Decisions({ board, decisions, onGoal }: { board: Board; decisions: Decision[]; onGoal: (goalId: string) => void }) {
   const shown = decisions.filter(needsReview).sort((left, right) => right.at - left.at);
+  const goals = new Map(board.goals.map((goal) => [goal.id, goal]));
   const waiting = shown.filter((entry) => entry.state === "recorded").length;
 
   return (
@@ -31,7 +34,7 @@ export function Decisions({ at, board, decisions, onGoal }: { at: number; board:
         <h2 className="mb-2 text-[11px] font-semibold uppercase tracking-[0.14em] text-dim">Decisions to review{waiting > 0 ? ` · ${waiting}` : ""}</h2>
         <ul className="divide-y divide-line border-y border-line">
           <Presence items={shown} keyOf={(entry) => entry.id}>
-            {({ item, key, ref }) => <DecisionItem key={key} ref={ref} at={at} board={board} decision={item} onGoal={onGoal} />}
+            {({ item, key, ref }) => <Row key={key} ref={ref} decision={item} goal={goals.get(item.goalId)} onGoal={onGoal} />}
           </Presence>
         </ul>
       </section>
@@ -45,9 +48,10 @@ function rowClick(event: MouseEvent) {
   return !target.closest("button, a, input, textarea, label, form") && !window.getSelection()?.toString();
 }
 
-function DecisionItem({ at, board, decision, onGoal, ref }: { at: number; board: Board; decision: Decision; onGoal: (goalId: string) => void; ref: (node: HTMLElement | null) => void }) {
+const Row = memo(DecisionItem, same);
+
+function DecisionItem({ decision, goal, onGoal, ref }: { decision: Decision; goal: Goal | undefined; onGoal: (goalId: string) => void; ref: (node: HTMLElement | null) => void }) {
   const act = useAct();
-  const goal = board.goals.find((entry) => entry.id === decision.goalId);
   const [draft, update] = useKept(feedbackKey(decision.id), NO_FEEDBACK);
   const writing = draft.writing;
   const setWriting = (on: boolean) => update((was) => ({ ...was, writing: on }));
@@ -68,11 +72,11 @@ function DecisionItem({ at, board, decision, onGoal, ref }: { at: number; board:
   const clickable = undelivered ? !typing : !writing;
 
   return (
-    <li ref={ref} className={`${ROW} ${clickable ? "cursor-pointer hover:bg-white/[0.025]" : ""}`} onClick={onRow}>
+    <li ref={ref} data-undrawn className={`${ROW} ${clickable ? "cursor-pointer hover:bg-white/[0.025]" : ""}`} onClick={onRow}>
       <Subject goal={goal} onGoal={onGoal} />
       <p className="flex items-center justify-end gap-3">
         <Owner owner={decision.by} />
-        <span className="font-mono text-[11px] text-faint">{span(at - decision.at)} ago</span>
+        <span className="font-mono text-[11px] text-faint"><Since from={decision.at} /> ago</span>
       </p>
       <div className="col-span-2 max-w-[75ch]">
         <p className={`text-[15px] leading-snug ${undelivered ? "text-dim" : "text-ink"}`}>{decision.text}</p>
@@ -87,7 +91,7 @@ function DecisionItem({ at, board, decision, onGoal, ref }: { at: number; board:
 }
 
 // The goal's area, and the goal the decision belongs to.
-function Subject({ goal, onGoal }: { goal: Board["goals"][number] | undefined; onGoal: (goalId: string) => void }) {
+function Subject({ goal, onGoal }: { goal: Goal | undefined; onGoal: (goalId: string) => void }) {
   return (
     <p className="flex min-w-0 items-baseline gap-3 text-xs">
       <span className="shrink-0 uppercase tracking-[0.12em] text-faint">{goal?.area[0]}</span>

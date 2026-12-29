@@ -1,12 +1,15 @@
 import { X } from "lucide-react";
+import { memo } from "react";
 
 import { ActButton } from "./actions";
+import { useAt } from "./clock";
 import { span, type Card, type CardState } from "./model";
 import { Presence } from "./motion";
 import { useAct, type OperatorAction } from "./operator";
 import { useOperation } from "./pending";
 import { Owner } from "./owner";
 import { Reveal } from "./reveal";
+import { same } from "./steady";
 import { CARD_GRID, CARD_UNDER, CiCell, GLYPH, NARROW_HIDDEN, NARROW_WRAP, PKG_TITLE, PrLink, ReviewCell } from "./parts";
 
 const DAY = 24 * 3600e3;
@@ -31,7 +34,7 @@ export function visibleCards(cards: Card[], at: number): Array<Card & { state: S
 }
 
 // Small work a chief handed to a child terminal, with no WorkRequest behind it.
-export function Cards({ at, cards }: { at: number; cards: Array<Card & { state: Shown }> }) {
+export function Cards({ cards }: { cards: Array<Card & { state: Shown }> }) {
   const sorted = [...cards].sort((left, right) => ORDER[left.state] - ORDER[right.state] || right.since - left.since);
   const merged = cards.filter((card) => card.state === "merged");
 
@@ -44,7 +47,7 @@ export function Cards({ at, cards }: { at: number; cards: Array<Card & { state: 
         </div>
         <div className="border-y border-line py-1">
           <Presence items={sorted} keyOf={(card) => card.id}>
-            {({ item, key, ref }) => <CardRow key={key} ref={ref} at={at} card={item} />}
+            {({ item, key, ref }) => <Row key={key} ref={ref} card={item} />}
           </Presence>
         </div>
       </section>
@@ -52,7 +55,9 @@ export function Cards({ at, cards }: { at: number; cards: Array<Card & { state: 
   );
 }
 
-function CardRow({ at, card, ref }: { at: number; card: Card & { state: Shown }; ref: (node: HTMLElement | null) => void }) {
+const Row = memo(CardRow, same);
+
+function CardRow({ card, ref }: { card: Card & { state: Shown }; ref: (node: HTMLElement | null) => void }) {
   const meta = STATE[card.state];
   const ended = card.state === "merged" || card.state === "done";
 
@@ -68,7 +73,7 @@ function CardRow({ at, card, ref }: { at: number; card: Card & { state: Shown };
         <ReviewCell review={card.review} />
         <PrLink className={NARROW_WRAP} pr={card.pr} repos={[card.repo.toLowerCase()]} />
       </span>
-      <span className={`whitespace-nowrap font-mono text-[11px] font-semibold ${meta.tone}`} title={`${meta.label} for ${span(at - card.since)}`}>
+      <span className={`whitespace-nowrap font-mono text-[11px] font-semibold ${meta.tone}`} title={`${meta.label} for ${span(useAt() - card.since)}`}>
         {meta.label}
       </span>
       <span className={NARROW_HIDDEN}>

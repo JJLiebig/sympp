@@ -1,4 +1,4 @@
-import { Fragment, useCallback, useEffect, useMemo, useState } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 import { flushSync } from "react-dom";
 
 import { api } from "./api";
@@ -7,6 +7,7 @@ import { NeedsYou } from "./asks";
 import { lanesOf, Rest } from "./board";
 import { Briefing } from "./briefing";
 import { Cards, visibleCards } from "./cards";
+import { AtContext } from "./clock";
 import { Decisions } from "./decisions";
 import { Entrance } from "./entrance";
 import { answered, readDeliveriesWith, recheck, useUnarrived } from "./delivery";
@@ -91,10 +92,10 @@ export function App() {
   };
   // An ask can sit in an area that is filtered out, so the filter is lifted before jumping to its goal. The lift is
   // not the operator's pick, so the remembered area stays.
-  const goToGoal = (goalId: string) => {
+  const goToGoal = useCallback((goalId: string) => {
     flushSync(() => showArea(null));
     focusGoal(goalId);
-  };
+  }, [showArea]);
   useLiftFilter(() => showArea(null));
   const { views, changes, asks, areas, shown, cards, shownCards, lanes, grouped } = useShaped(data, at, since, area);
   const directions = DIRECTIONS.filter((entry) => entry.key !== "phases" || grouped);
@@ -110,12 +111,12 @@ export function App() {
   if (phone) {
     return (
       <>
-        <ActContext.Provider value={act}>
+        <Shared act={act} at={at}>
           <SinceContext.Provider value={changes.notes}>
             <PhoneBoard area={area} areas={areas} asks={asks} unarrived={unarrived} at={at} board={data.board} cards={cards} changes={changes} failure={failure} lanes={lanes} settings={data.settings} shownCards={shownCards} since={since} views={views} onArea={setArea} onSaved={read} onSeen={markSeen} />
           </SinceContext.Provider>
           <Toast className="left-4 right-4" note={note} />
-        </ActContext.Provider>
+        </Shared>
         {entrance}
       </>
     );
@@ -163,10 +164,10 @@ export function App() {
         </header>
         <main className="px-4 py-6 sm:px-8">
           <SinceLine at={at} changes={changes} since={since} width={current.width} onPick={goToGoal} onSeen={markSeen} />
-          <ActContext.Provider value={act}>
+          <Shared act={act} at={at}>
             <div className={`mx-auto ${current.width}`}>
-              <NeedsYou asks={asks} at={at} unarrived={unarrived} board={data.board} views={views} onGoal={goToGoal} />
-              <Decisions at={at} board={data.board} decisions={data.board.decisions.filter((entry) => entry.at <= at)} onGoal={goToGoal} />
+              <NeedsYou asks={asks} unarrived={unarrived} board={data.board} views={views} onGoal={goToGoal} />
+              <Decisions board={data.board} decisions={data.board.decisions.filter((entry) => entry.at <= at)} onGoal={goToGoal} />
             </div>
             {/* Switching the view, the area or the density draws the board afresh, so the switch itself never animates. */}
             <Fragment key={`${current.key}:${area ?? ""}:${density}`}>
@@ -176,17 +177,26 @@ export function App() {
                 </DensityContext.Provider>
               </SinceContext.Provider>
               <div className={`mx-auto ${current.width}`}>
-                <Cards at={at} cards={shownCards} />
+                <Cards cards={shownCards} />
                 <Rest at={at} lanes={lanes} />
               </div>
             </Fragment>
-          </ActContext.Provider>
+          </Shared>
         </main>
         {replay ? <Scrubber at={at} data={data} onChange={setAt} /> : null}
         <Toast className="left-1/2 max-w-xl -translate-x-1/2" note={note} />
       </div>
       {entrance}
     </>
+  );
+}
+
+// What rows anywhere on the board take from it directly: how to act, and what time it shows.
+function Shared({ act, at, children }: { act: ReturnType<typeof useOperator>; at: number; children: ReactNode }) {
+  return (
+    <ActContext.Provider value={act}>
+      <AtContext.Provider value={at}>{children}</AtContext.Provider>
+    </ActContext.Provider>
   );
 }
 

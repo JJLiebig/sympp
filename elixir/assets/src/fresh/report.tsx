@@ -3,7 +3,8 @@ import { createContext, useContext, useState, type MouseEvent, type ReactNode } 
 
 import { PkgActions } from "./actions";
 import { blockedOn } from "./blocked";
-import { span, waitsOnOthers, type Goal, type Phase as GoalPhase, type GoalView, type Pkg, type PkgView, type Stage } from "./model";
+import { Since } from "./clock";
+import { waitsOnOthers, type Goal, type Phase as GoalPhase, type GoalView, type Pkg, type PkgView, type Stage } from "./model";
 import { focusAsk, GLOW, Presence, useFlash, useOpenWhenBrought, useScramble, useSwap } from "./motion";
 import { Owner } from "./owner";
 import { BlockedLabel, CiCell, Lifecycle, NARROW_HIDDEN, slotOf, NARROW_STATUS, NARROW_UNDER, NARROW_WRAP, OUTCOME, Pip, PKG_GRID, PKG_TITLE, PR_AND_CI, PrLink, StageStatus } from "./parts";
@@ -102,7 +103,7 @@ export function reportFor(view: GoalView): Report {
 
 // The brief and its ETA, clamped to two lines; hovering shows the rest and a click opens it in full.
 // A new brief arrives with a letter scramble.
-export function Brief({ at, children, className = "", report }: { at: number; children?: ReactNode; className?: string; report: Report }) {
+export function Brief({ children, className = "", report }: { children?: ReactNode; className?: string; report: Report }) {
   const [full, setFull] = useState(false);
   const text = useScramble(report.brief);
   const said = `${report.brief}${report.eta ? ` ${etaText(report.eta)}` : ""}`.trim();
@@ -112,7 +113,7 @@ export function Brief({ at, children, className = "", report }: { at: number; ch
     <button className={`w-full text-left wrap-anywhere ${full ? "block" : "line-clamp-2"} ${className}`} title={full ? undefined : said} type="button" onClick={() => setFull(!full)}>
       <span ref={text} />
       {report.eta ? <span className="text-dim"> {etaText(report.eta)}</span> : null}
-      <BriefAge at={at} report={report} />
+      <BriefAge report={report} />
       {children}
     </button>
   );
@@ -124,9 +125,9 @@ export function etaText(eta: string) {
 }
 
 // How old the orchestrator's brief is, so a stale one is not read as news.
-export function BriefAge({ at, report }: { at: number; report: Report }) {
+export function BriefAge({ report }: { report: Report }) {
   if (report.briefAt === null) return null;
-  return <span className="ml-2 whitespace-nowrap font-mono text-[11px] text-faint" title="When the orchestrator wrote this">{span(at - report.briefAt)} ago</span>;
+  return <span className="ml-2 whitespace-nowrap font-mono text-[11px] text-faint" title="When the orchestrator wrote this"><Since from={report.briefAt} /> ago</span>;
 }
 
 function verdictFor(view: GoalView): Verdict {
@@ -229,7 +230,7 @@ const SECTIONS: Array<{ label: string; tone: string; keep: "first" | "last"; sta
 // A goal's work in three parts that never mix: what is done, what is moving now, and what is up next.
 // At the "now" level only the middle part shows, with the rest summed up on one line.
 // Done and up-next phases are one line each until opened; long lists fold behind "more".
-export function GoalPackages({ at, control, level, onFull, view }: { at: number; control?: PhaseControl; level: "now" | "full"; onFull: () => void; view: GoalView }) {
+export function GoalPackages({ control, level, onFull, view }: { control?: PhaseControl; level: "now" | "full"; onFull: () => void; view: GoalView }) {
   const own = usePhaseControl(view.goal.id);
   const phases = phaseStates(view);
   const states = phases.length > 0 ? phases : looseStates(view);
@@ -243,7 +244,7 @@ export function GoalPackages({ at, control, level, onFull, view }: { at: number;
   return (
     <div className="space-y-3">
       <Presence items={filled} keyOf={(entry) => entry.section.label}>
-        {(entry) => <Section key={entry.key} ref={entry.ref} at={at} control={use} section={entry.item.section} states={entry.item.states} />}
+        {(entry) => <Section key={entry.key} ref={entry.ref} control={use} section={entry.item.section} states={entry.item.states} />}
       </Presence>
       {level === "full" ? (
         <button className={link} type="button" onClick={() => use.setAll(!use.all)}>
@@ -259,7 +260,7 @@ export function GoalPackages({ at, control, level, onFull, view }: { at: number;
   );
 }
 
-function Section({ at, control, ref, section, states }: { at: number; control: PhaseControl; ref: (node: HTMLElement | null) => void; section: (typeof SECTIONS)[number]; states: PhaseState[] }) {
+function Section({ control, ref, section, states }: { control: PhaseControl; ref: (node: HTMLElement | null) => void; section: (typeof SECTIONS)[number]; states: PhaseState[] }) {
   const [unfolded, setUnfolded] = useState(false);
   const fold = section.label !== "Now" && !control.all && !unfolded && states.length > FOLD_AFTER;
   const kept = section.keep === "last" ? states.slice(-FOLD_AFTER) : states.slice(0, FOLD_AFTER);
@@ -281,7 +282,7 @@ function Section({ at, control, ref, section, states }: { at: number; control: P
           <div key={key} ref={row}>
             {state.phase.title ? <PhaseRow control={control} state={state} /> : null}
             <Reveal show={control.isOpen(state)}>
-              <PhasePackages at={at} state={state} all={control.all || state.status !== "active"} />
+              <PhasePackages state={state} all={control.all || state.status !== "active"} />
             </Reveal>
           </div>
         )}
@@ -314,14 +315,14 @@ export function PhaseRow({ control, state }: { control: PhaseControl; state: Pha
 
 // A phase's packages. Deeper group paths appear as captions inside it; while only moving work is shown,
 // a nested group is listed only if something in it is moving.
-export function PhasePackages({ all, at, state }: { all: boolean; at: number; state: PhaseState }) {
+export function PhasePackages({ all, state }: { all: boolean; state: PhaseState }) {
   const subs = state.phase.subs.map((sub) => ({ ...sub, ids: new Set(sub.pkgs.map((pkg) => pkg.id)) }));
   const nested = new Set(subs.flatMap((sub) => [...sub.ids]));
   const shown = subs.filter((sub) => all || state.live.some((live) => sub.ids.has(live.pkg.id)));
 
   return (
     <div className="pl-5">
-      <Lines all={all} at={at} keep={(id) => !nested.has(id)} state={state} />
+      <Lines all={all} keep={(id) => !nested.has(id)} state={state} />
       <Presence items={shown} keyOf={(sub) => sub.id}>
         {({ item: sub, key, ref }) => (
           <div key={key} ref={ref}>
@@ -330,7 +331,7 @@ export function PhasePackages({ all, at, state }: { all: boolean; at: number; st
               <span className="shrink-0 font-mono text-faint">{`${state.done.filter((pkg) => sub.ids.has(pkg.id)).length}/${sub.ids.size}`}</span>
             </p>
             <div className="pl-3">
-              <Lines all={all} at={at} keep={(id) => sub.ids.has(id)} state={state} />
+              <Lines all={all} keep={(id) => sub.ids.has(id)} state={state} />
             </div>
           </div>
         )}
@@ -342,7 +343,7 @@ export function PhasePackages({ all, at, state }: { all: boolean; at: number; st
 type Line = { id: string; live: PkgView | null; pkg: Pkg };
 
 // Moving packages first, then planned, then ended ones. A package keeps its row as it moves between them.
-function Lines({ all, at, keep, state }: { all: boolean; at: number; keep: (id: string) => boolean; state: PhaseState }) {
+function Lines({ all, keep, state }: { all: boolean; keep: (id: string) => boolean; state: PhaseState }) {
   const lines: Line[] = [
     ...state.live.map((live) => ({ id: live.pkg.id, live, pkg: live.pkg })),
     ...(all ? [...state.queued, ...state.done].map((pkg) => ({ id: pkg.id, live: null, pkg })) : []),
@@ -350,7 +351,7 @@ function Lines({ all, at, keep, state }: { all: boolean; at: number; keep: (id: 
 
   return (
     <Presence items={lines} keyOf={(line) => line.id}>
-      {({ item, key, ref }) => (item.live ? <PkgLine key={key} ref={ref} at={at} view={item.live} /> : <RestLine key={key} ref={ref} pkg={item.pkg} />)}
+      {({ item, key, ref }) => (item.live ? <PkgLine key={key} ref={ref} view={item.live} /> : <RestLine key={key} ref={ref} pkg={item.pkg} />)}
     </Presence>
   );
 }
@@ -403,7 +404,7 @@ export function NeedsYouFlag({ view }: { view: GoalView }) {
 
 // Status on the left, then the lifecycle and time in it, the PR and its checks, who works on it, and a menu to finish it where the PR waits on others.
 // The row glows whenever its place in the lifecycle changes.
-export function PkgLine({ at, ref, view }: { at: number; ref?: (node: HTMLElement | null) => void; view: PkgView }) {
+export function PkgLine({ ref, view }: { ref?: (node: HTMLElement | null) => void; view: PkgView }) {
   const flash = useFlash(`${slotOf(view)}${view.failed ? ":failed" : ""}`, GLOW, 1400);
   const pkg = view.pkg;
   return (
@@ -423,7 +424,7 @@ export function PkgLine({ at, ref, view }: { at: number; ref?: (node: HTMLElemen
         <Lifecycle view={view} />
       </span>
       <span className={`grid ${NARROW_STATUS}`}>
-        <StageStatus at={at} view={view} />
+        <StageStatus view={view} />
       </span>
       <span className={PR_AND_CI}>
         <PrLink className={NARROW_WRAP} pr={pkg.pr} repos={pkg.goalRepos} waits={waitsOnOthers(pkg)} />
