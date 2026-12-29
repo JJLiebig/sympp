@@ -198,13 +198,12 @@ test('Linux factory keeps the chosen engine across builds, failures and a switch
   };
   for (const dir of [bin, root + '/.local/bin', repo + '/scripts', repo + '/blood', repo + '/elixir']) fs.mkdirSync(dir, { recursive: true });
   git('init', '-b', 'main'); git('config', 'user.name', 'Fixture'); git('config', 'user.email', 'fixture@example.test');
-  fs.writeFileSync(repo + '/scripts/install-sympp-checkout.sh', 'exit 87\n');
-  git('add', '.'); git('commit', '-qm', 'Elixir only'); git('switch', '-c', 'blood');
-  for (const script of ['install-sympp-checkout.sh', 'install-sympp-blood.sh']) {
-    fs.copyFileSync(path.resolve(__dirname, '..', script), repo + '/scripts/' + script);
-  }
-  fs.writeFileSync(repo + '/.gitignore', 'blood/bin/\nelixir/_build/\n');
+  fs.copyFileSync(path.resolve(__dirname, '../install-sympp-checkout.sh'), repo + '/scripts/install-sympp-checkout.sh');
+  fs.writeFileSync(repo + '/.gitignore', 'elixir/_build/\n');
   fs.writeFileSync(repo + '/elixir/.keep', '');
+  git('add', '.'); git('commit', '-qm', 'Elixir only'); git('switch', '-c', 'blood');
+  fs.copyFileSync(path.resolve(__dirname, '../install-sympp-blood.sh'), repo + '/scripts/install-sympp-blood.sh');
+  fs.writeFileSync(repo + '/blood/.gitignore', '/bin/\n');
   fs.writeFileSync(repo + '/blood/Makefile', 'release:\n\tblood\n');
   fs.writeFileSync(repo + '/blood/check_release.mjs', `
     import { readFileSync } from 'node:fs';
@@ -216,11 +215,11 @@ test('Linux factory keeps the chosen engine across builds, failures and a switch
   // The non-interactive shell cannot see the compiler until the installer finds it.
   fs.symlinkSync(process.execPath, root + '/.local/bin/node');
   executable(root + '/.local/bin/blood', `
-    mkdir -p bin/staged/blood/bin
-    ln -sf "$NODE" bin/staged/blood/bin/sympp
-    git rev-parse HEAD > bin/staged/blood/SOURCE_REVISION
-    if [ -f "$HOME/stale" ]; then echo stale > bin/staged/blood/SOURCE_REVISION; fi
-    tar -czf bin/sympp-linux-x86_64.tar.gz -C bin/staged blood
+    mkdir -p bin/metadata/blood
+    ln -sf "$NODE" bin/sympp
+    git rev-parse HEAD > bin/metadata/blood/SOURCE_REVISION
+    if [ -f "$HOME/stale" ]; then echo stale > bin/metadata/blood/SOURCE_REVISION; fi
+    tar -czf bin/sympp-linux-x86_64.tar.gz -C .. blood/bin/sympp -C blood/bin/metadata blood/SOURCE_REVISION
   `);
   executable(bin + '/mise', 'mkdir -p _build/prod/rel/symphony_elixir/bin; touch _build/prod/rel/symphony_elixir/bin/symphony_elixir');
   executable(bin + '/systemctl', `
@@ -294,4 +293,8 @@ test('Linux factory keeps the chosen engine across builds, failures and a switch
   assert.match(read(unit), /SYMPP_SERVICE_ENGINE=elixir/);
   assert.match(read(unit), /ExecStart=.*\/bin\/symphony_elixir" start/);
   assert.ok(read(unit).includes('SYMPP_DATABASE=' + env.SYMPP_DATABASE));
+  // Only the Blood branch ignores its build products. Returning to main must
+  // leave the managed checkout clean enough for the next ordinary update.
+  await setup({ SYMPP_SERVICE_ENGINE: 'elixir' });
+  assert.match((await update()).stdout, /factory: already current/);
 });
