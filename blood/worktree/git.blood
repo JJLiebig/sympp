@@ -10,7 +10,7 @@ priv struct Output {
 // files. A concurrent prune can delete it, and list/add can read it halfway
 // through creation. Coordinate only registry commands across linked checkouts.
 priv fn run_git(repo: str, args: Vec<str>) -> Output needs { std.sys.Process, std.sys.Fs } {
-    if args[0] != "worktree" { return execute_git(repo, args) }
+    if args[0] != "worktree" && args[0] != "branch" { return execute_git(repo, args) }
     let dir = execute_git(repo, ["rev-parse","--path-format=absolute","--git-common-dir"])
     if dir.code != 0 { return dir }
     let lock = std.sys.Fs.open(dir.out, .Read) ?? return lock_failed()

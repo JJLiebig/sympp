@@ -1,6 +1,6 @@
 namespace sympp.worktree;
 
-priv fn choose_path(pkg: std.json.Value, repo: str, branch: str) -> str needs { sympp.Runtime } fails { sympp.Error } {
+priv fn choose_path(pkg: std.json.Value, repo: str, branch: str, reserved: str) -> str needs { sympp.Runtime } fails { sympp.Error } {
     let root = worktree_root()?
     let factory = enabled()?
     let dir = if factory { std.path.join(root, leaf(repo)) } else { root.clone() }
@@ -9,7 +9,6 @@ priv fn choose_path(pkg: std.json.Value, repo: str, branch: str) -> str needs { 
     if name.is_empty() || slug(id).is_empty() { fail sympp.err("invalid_worktree_path") }
     let prefix = if factory { "${name[0..std.num.min(name.len(),80)]}-" } else { "" }
     let hash = fingerprint(repo, id, branch)
-    let reserved = worktrees(repo)
     let record = sympp.text(pkg,"worktree_path")
     let path = ""
     let lengths: Vec<u64> = [8, 12, 16]
@@ -32,15 +31,19 @@ priv fn choose_path(pkg: std.json.Value, repo: str, branch: str) -> str needs { 
     fail sympp.err("worktree_path_already_recorded")
 }
 
-priv fn materialize(c: Checkout) -> bool needs { sympp.Runtime } fails { sympp.Error } {
+priv fn materialize(c: Checkout, reserved: str) -> bool needs { sympp.Runtime } fails { sympp.Error } {
     if exists(c.path) { fail sympp.err("worktree_path_exists") }
     std.sys.Fs.make_dir_all(parent(c.path)) catch { std.sys.IoError { .. } => fail sympp.err("invalid_worktree_path") }
     let fetch: Vec<str> = ["fetch","origin","+refs/heads/${c.base}:refs/remotes/origin/${c.base}"]
     // A competing fetch can win Git's compare-and-swap on origin.
     if run_git(c.repo, fetch).code != 0 { let _ = checked(c, fetch)? }
-    let _ = checked(c, ["worktree","prune"])?
     let probe: Vec<str> = ["show-ref","--verify","--quiet","refs/heads/${c.branch}"]
     let result = run_git(c.repo, probe)
+    // A stale registration can reserve the branch even after its ref was deleted.
+    // Skip the exclusive prune only for new branches with a clean listing.
+    if result.code == 0 || reserved.is_empty() || reserved.contains("\nprunable") {
+        let _ = checked(c, ["worktree","prune"])?
+    }
     let base = "origin/${c.base}"
     if result.code == 1 {
         // The remote base is a starting point. Avoid writing shared tracking
@@ -97,14 +100,15 @@ pub fn prepare(ctx: sympp.Context, package: std.json.Value, explicit_root: str) 
     let base = sympp.domain.base_branch(requested)
     if base != sympp.domain.base_branch(sympp.text(pkg,"base_branch")) { fail sympp.err("invalid_base_branch") }
     verify_ref(repo, branch,"invalid_branch")?
-    let path = choose_path(pkg, repo, branch)?
+    let reserved = worktrees(repo)
+    let path = choose_path(pkg, repo, branch, reserved)?
     let c = Checkout { repo, path, branch, base }
     let created = false
     if replay {
         if !directory(c.path) { fail sympp.err("recorded_worktree_missing") }
         verify_worktree(c.path, c.repo)?
     } else {
-        created = materialize(c)?
+        created = materialize(c, reserved)?
     }
     let updated = record(ctx, pkg, c, replay) catch {
         sympp.Error { code, .. } => {
