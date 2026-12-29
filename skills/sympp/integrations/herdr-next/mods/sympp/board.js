@@ -37,7 +37,10 @@ async function fetchBoard(connection, cached, since, stillCurrent) {
     return { error: caught.userMessage || networkError(endpoint), unreachable: caught.status === undefined };
   }
   if (!stillCurrent()) return null;
-  if (response.status === 202) return { ...cached, since, building: true };
+  if (response.status === 202) {
+    // A reconnect can reach a new server still building its first snapshot.
+    return connection.disconnected ? { since, building: true } : { ...cached, since, building: true };
+  }
   if (response.status === 304 && cached?.etag) return { ...cached, since, receivedAt: Date.now(), building: false };
   if (!response.ok) return { error: httpError(response.status), denied: response.status === 401 || response.status === 403 };
 
@@ -64,7 +67,9 @@ export function readBoard(connection, cx, { unconditional, after, needed }) {
       ? readBoard(connection, cx, { unconditional, after, needed }) : null);
   }
 
-  const cached = unconditional || connection.disconnected ? null : connection.latest;
+  // Remote reads have rechecked the configured origin and credentials. Local ports can be reassigned.
+  const cold = unconditional || (connection.disconnected && connection.scope === "local");
+  const cached = cold ? null : connection.latest;
   const stillCurrent = () => currentConnection(connection) && !factory.writes && factory.lastWrite === boundary;
   const pending = { boundary, since: null, promise: null };
   pending.promise = new Promise((resolve) => {
