@@ -21,7 +21,7 @@ test "one build runs at a time and readers join only the build they need" {
     assert slot.start("3", 0) && slot.succeed(entry("3", "b"))
     slot.release()
     let prior = captured(move held, "priority", "")
-    assert value(prior, "etag") == "a" && prior.body.to_str()? == "{\"v\":\"a\"}"
+    assert value(prior, "etag") == "W/a" && prior.body.to_str()? == "{\"v\":\"a\"}"
     assert value(prior, "x-sympp-board-refresh") == "pending"
 }
 
@@ -49,7 +49,7 @@ test "failures keep the last view, are announced once and back off to thirty sec
     assert slot.start("1", now) && slot.succeed(entry("1", "a"))
     assert slot.start("2", now) && !slot.fail_build("database_busy", now)
     let prior = captured(offer(slot, true), "priority", "")
-    assert value(prior, "etag") == "a" && prior.body.to_str()? == "{\"v\":\"a\"}"
+    assert value(prior, "etag") == "W/a" && prior.body.to_str()? == "{\"v\":\"a\"}"
     assert !slot.start("2", now + 2 * SECOND - 1) && slot.start("2", now + 2 * SECOND)
 }
 
@@ -77,13 +77,13 @@ priv fn captured(move view: Answer, surface: str, held: str) -> sympp.transport.
 }
 
 priv fn ready(stale: bool) -> Answer {
-    .Ready { body: std.sync.Shared.new(std.text.into_bytes("{\"a\":1}")), etag: "\"e\"", stale }
+    .Ready { body: std.sync.Shared.new(std.text.into_bytes("{\"a\":1}")), etag: "\"e\"", stale, gzip: false }
 }
 
 test "board replies validate by etag and say when a refresh is pending" {
     let full = captured(ready(false), "hydrated", "")
-    assert full.status == 200 && full.body.to_str()? == "{\"a\":1}" && value(full, "etag") == "\"e\""
-    assert value(full, "cache-control") == "private, no-cache" && value(full, "retry-after") == ""
+    assert full.status == 200 && full.body.to_str()? == "{\"a\":1}" && value(full, "etag") == "W/\"e\""
+    assert value(full, "cache-control") == "private, no-cache, no-transform" && value(full, "retry-after") == ""
     assert captured(ready(false), "hydrated", "\"e\"").status == 304
     let old = captured(ready(true), "hydrated", "\"e\"")
     assert old.status == 304 && value(old, "x-sympp-board-refresh") == "pending" && value(old, "retry-after") == "1"
@@ -91,4 +91,36 @@ test "board replies validate by etag and say when a refresh is pending" {
     assert captured(ready(true), "herdr", "\"e\"").status == 202
     assert captured(.Building, "priority", "").status == 202
     assert captured(.Failed { code: "database_busy" }, "priority", "").status == 503
+}
+
+test "a negotiated browser download survives a rebuild and revalidates across encodings" {
+    let req = sympp.transport.Request { headers: [("accept-encoding", "br, *;q=0"), ("accept-encoding", "GZIP; q=0.8")] }
+    assert browser_coding(req) == .Gzip
+    let slot = Slot {}
+    let snap = sympp.board.Snapshot { payload: sympp.parse("{\"v\":1}") }
+    assert slot.start("1", 0) && slot.succeed(entry_of("hydrated", "1", move snap))
+    let pending = offer(slot, true, browser_coding(req))
+    let plain = captured(offer(slot, false), "hydrated", "")
+    let tag = value(plain, "etag")
+    let confirmed = captured(offer(slot, true, .Gzip), "hydrated", "\"older\", $tag")
+    assert confirmed.status == 304 && confirmed.body.len() == 0
+    assert value(confirmed, "content-encoding") == "" && value(confirmed, "vary") == "accept-encoding"
+    assert value(confirmed, "retry-after") == "1" && value(confirmed, "etag") == tag
+    assert slot.start("2", 1) && slot.succeed(entry("2", "new"))
+    slot.release()
+    let zipped = captured(move pending, "hydrated", "")
+    assert value(zipped, "content-encoding") == "gzip" && value(zipped, "etag") == tag
+    assert value(zipped, "x-sympp-board-refresh") == "pending"
+    let restored = std.bytes.Bytes.from_vec(std.compress.gzip.decompress(zipped.body.view_of(), 64)?)
+    assert restored.to_str()? == plain.body.to_str()?
+}
+
+test "browser snapshots honor explicit preferences and refusals" {
+    for (field, expected) in [
+        ("", Coding.Identity), (", gzip", .Gzip), ("gzip;q=0, *", .Identity),
+        ("*;q=0", .Unacceptable), ("br, identity;q=0", .Unacceptable), ("*;q=0, identity", .Identity),
+        ("gzip;q=0.5, identity", .Identity), ("gzip, identity;q=0", .Gzip),
+    ] {
+        assert browser_coding(sympp.transport.Request { headers: [("accept-encoding", field.clone())] }) == expected
+    }
 }
