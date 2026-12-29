@@ -132,20 +132,29 @@ export function useGoalRefusal(goalId: string) {
   return useSyncExternalStore(subscribe, () => refusals.get(goalKey(goalId)) ?? null);
 }
 
-// The source can drop a goal before its destination has refreshed. Keep only those pending moves
-// available for projection, separate from the goals returned by the factory.
-export function movingGoals(previous: Board, next: Board): Goal[] {
-  const moving = new Set(pendingActions().flatMap((action) => {
+function moveIds(actions: readonly OperatorAction[]) {
+  return new Set(actions.flatMap((action) => {
     if (action.kind === "archive") return action.goalIds;
     if (action.kind === "goal" && (action.step === "archive" || action.step === "restore")) return [action.goalId];
     return [];
   }));
+}
+
+// The two GETs can straddle a move even if both report fresh. Keep its source available for
+// projection but separate from the goals returned by the factory.
+export function movingGoals(previous: Board, next: Board): Goal[] {
+  const moving = moveIds(pendingActions());
   if (!moving.size) return [];
   for (const goal of next.goals) moving.delete(goal.id);
   return [...previous.goals, ...previous.moving ?? []].filter((goal) => moving.has(goal.id));
 }
 
 export function project(board: Board, actions: readonly OperatorAction[]): Board {
+  if (board.moving) {
+    const ids = moveIds(actions);
+    const missing = board.moving.filter((goal) => ids.has(goal.id));
+    if (missing.length) board = { ...board, goals: [...board.goals, ...missing] };
+  }
   return actions.reduce((shownBoard, action) => outcome(shownBoard, action) ?? shownBoard, board);
 }
 
@@ -168,7 +177,7 @@ function outcome(board: Board, action: OperatorAction): Board | null {
     case "dismiss":
       return dismissed(board, action.cardIds);
     case "archive": {
-      const archived = project(board, action.goalIds.map((goalId) => ({ kind: "goal", goalId, step: "archive" })));
+      const archived = action.goalIds.reduce((current, id) => stepped(current, id, "archive") ?? current, board);
       return archived === board ? null : archived;
     }
     case "goal":
@@ -201,10 +210,6 @@ function finished(board: Board, pkgId: string): Board | null {
 
 // Completing or archiving a goal withdraws its questions; deleting it takes everything about it off the board.
 function stepped(board: Board, goalId: string, step: Extract<OperatorAction, { kind: "goal" }>["step"]): Board | null {
-  if (step === "archive" || step === "restore") {
-    const moving = board.moving?.find((goal) => goal.id === goalId);
-    if (moving && !board.goals.some((goal) => goal.id === goalId)) board = { ...board, goals: [...board.goals, moving] };
-  }
   const withdrawn = (next: Board | null) => (next ? { ...next, asks: next.asks.filter((ask) => ask.goalId !== goalId) } : null);
   switch (step) {
     case "complete":

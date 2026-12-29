@@ -86,7 +86,7 @@ export async function readBoard(shown: Fetched | null, signal: AbortSignal, prev
 export type Read<L extends { board: Board }> = { loaded: L; fetched: Fetched | null };
 
 function withMoves<L extends { board: Board }>(fresh: Read<L>, previous: Read<L> | null): Read<L> {
-  if (!previous || !fresh.fetched || fresh.fetched.state === "settled") return fresh;
+  if (!previous || !fresh.fetched) return fresh;
   const moving = movingGoals(previous.loaded.board, fresh.loaded.board);
   if (!moving.length) return fresh;
   return { ...fresh, loaded: { ...fresh.loaded, board: { ...fresh.loaded.board, moving } } };
