@@ -154,9 +154,10 @@ class FakeStream {
 }
 
 // The board's read path, as App wires it: change signals and reconnects read against what is shown.
-async function load(shown: Fetched | null, signal: AbortSignal) {
-  const fetched = await readBoard(shown, signal);
-  return fetched && { loaded: { board: buildBoard(fetched.hydrated.body, {}, fetched.archived?.body).board }, fetched };
+async function load(shown: Fetched | null, signal: AbortSignal, preview: (partial: Read<{ board: Board }>) => void) {
+  const prepare = (fetched: Fetched) => ({ loaded: { board: buildBoard(fetched.hydrated.body, {}, fetched.archived?.body).board }, fetched });
+  const fetched = await readBoard(shown, signal, (partial) => preview(prepare(partial)));
+  return fetched && prepare(fetched);
 }
 
 function liveBoard(fail: (error: unknown) => void = (error) => { throw error; }) {
@@ -174,6 +175,75 @@ function liveBoard(fail: (error: unknown) => void = (error) => { throw error; })
 }
 
 const NOW = Date.parse("2026-11-10T12:00:00Z");
+
+function holdArchive(server: ReturnType<typeof factory>) {
+  const archive = deferred<Response>();
+  server.fetch.mockImplementationOnce(server.fetch.getMockImplementation()!).mockReturnValueOnce(archive.promise);
+  return () => archive.resolve(new Response(JSON.stringify(server.ledger.archived), { headers: { etag: '"late"' } }));
+}
+
+it("lets a ready event through when a first 202 is paired with a stalled archive", async () => {
+  vi.useFakeTimers();
+  const server = factory(demoLedger(NOW));
+  const board = liveBoard();
+  server.building("live");
+  const release = holdArchive(server);
+  void board.read();
+  server.building(null);
+  board.stream().emit("dashboard_changed");
+  await vi.advanceTimersByTimeAsync(1000);
+  expect(board.openAsks()).toContain("ask-slack");
+  expect(server.asked).toEqual([null, null]);
+  release();
+  board.stop();
+});
+
+it("shows live data while the first archive is stalled, then adds it without another GET", async () => {
+  vi.useFakeTimers();
+  const server = factory(demoLedger(NOW));
+  const board = liveBoard();
+  const release = holdArchive(server);
+  const reading = board.read();
+  await vi.advanceTimersByTimeAsync(1000);
+  expect(board.openAsks()).toContain("ask-slack");
+  const first = board.show.mock.lastCall![0]!.fetched!;
+  expect(first.archived).toBeNull();
+  expect(first.state).toBe("pending");
+  await vi.advanceTimersByTimeAsync(10_000);
+  release();
+  await reading;
+  expect(server.fetch).toHaveBeenCalledTimes(2);
+  expect(board.show.mock.lastCall![0]!.fetched!.hydrated).toBe(first.hydrated);
+  expect(board.show.mock.lastCall![0]!.fetched!.archived?.body).toEqual(server.ledger.archived);
+  board.stop();
+});
+
+it("retains the old shelf and saved action until a newer read supersedes a slow archive", async () => {
+  vi.useFakeTimers();
+  const server = factory(demoLedger(NOW));
+  const board = liveBoard();
+  await board.read();
+  expect(board.show).toHaveBeenCalledTimes(1);
+  const first = board.show.mock.lastCall![0]!.fetched!;
+  const action: OperatorAction = { kind: "goal", goalId: "wr-qr", step: "archive" };
+  await operate(action, async () => server.change(applyDemo(server.ledger, action, NOW)), () => {});
+  const release = holdArchive(server);
+  const stalled = board.read();
+  await vi.advanceTimersByTimeAsync(1000);
+  expect(board.show.mock.lastCall![0]!.fetched!.archived).toBe(first.archived);
+  expect(pendingActions()).toContainEqual(action);
+  const visible = project(board.show.mock.lastCall![0]!.loaded.board, pendingActions());
+  expect(visible.goals.find((goal) => goal.id === "wr-qr")?.phase).toBe("archived");
+
+  await board.read();
+  expect(server.asked).toEqual([null, '"v1"', '"v1"']);
+  expect(server.fetch.mock.lastCall![1]?.headers).toMatchObject({ "if-none-match": '"v1"' });
+  expect(pendingActions()).not.toContainEqual(action);
+  release();
+  await stalled;
+  expect(board.show.mock.lastCall![0]!.fetched!.archived?.etag).toBe('"v2"');
+  board.stop();
+});
 
 it("keeps the shelf and an agreed action through a dropped archive response until conditional recovery", async () => {
   vi.useFakeTimers();

@@ -49,18 +49,35 @@ function sameSnapshots(before: Fetched | null | undefined, after: Fetched) {
   return before && after.hydrated === before.hydrated && after.archived === before.archived;
 }
 
+// Give normally paired responses a chance to paint together. This never cancels a slow archive.
+async function waitForArchive(request: Promise<SurfaceRead<Archived> | null>, preview: () => void) {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const grace = new Promise<undefined>((resolve) => { timer = setTimeout(() => resolve(undefined), 250); });
+    const early = await Promise.race([request, grace]);
+    if (early !== undefined) return early;
+    preview();
+    return request;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 // Reads the board against what it shows. Null when nothing changed. `shown` must be what the board shows, never a
 // read it threw away: that read's ETag would make the next one answer 304 for a board the operator never saw.
-export async function readBoard(shown: Fetched | null, signal: AbortSignal): Promise<Fetched | null> {
+export async function readBoard(shown: Fetched | null, signal: AbortSignal, preview: (partial: Fetched) => void): Promise<Fetched | null> {
   const previousArchive = shown?.archived ?? null;
-  const [live, archive] = await Promise.all([
-    conditional<Hydrated>(api("/dashboard/hydrated"), shown?.hydrated ?? null, signal),
-    // Archived goals are read separately. Without them the board still shows everything else.
-    conditional<Archived>(api("/dashboard?surface=archived"), previousArchive, signal).catch(() => null),
-  ]);
+  const current = conditional<Hydrated>(api("/dashboard/hydrated"), shown?.hydrated ?? null, signal);
+  const request = conditional<Archived>(api("/dashboard?surface=archived"), previousArchive, signal).catch(() => null);
+  const live = await current;
   const { snapshot: hydrated } = live;
-  const archived = archive?.snapshot ?? previousArchive;
+  // A 202 without a first live snapshot must release the queue for the ready signal.
   if (!hydrated) return null;
+  // Once visible, keep the pair together. A goal moving to the shelf can be absent from both halves mid-read.
+  const archive = shown ? await request : await waitForArchive(request, () => {
+    if (!signal.aborted) preview({ hydrated, archived: null, state: "pending" });
+  });
+  const archived = archive?.snapshot ?? previousArchive;
   const next = { hydrated, archived, state: readState(live, archive) };
   return shown?.state === next.state && sameSnapshots(shown, next) ? null : next;
 }
@@ -70,7 +87,7 @@ export type Read<L extends { board: Board }> = { loaded: L; fetched: Fetched | n
 
 // The board's reads, each against what it shows: `show` gets each read, or null when nothing changed. A settled
 // snapshot can confirm an action even on a 304 if the stream saw the outcome before the action returned.
-export function boardReads<L extends { board: Board }>(load: (shown: Fetched | null, signal: AbortSignal) => Promise<Read<L> | null>, show: (fresh: Read<L> | null) => void, fail: (error: unknown) => void) {
+export function boardReads<L extends { board: Board }>(load: (shown: Fetched | null, signal: AbortSignal, preview: (partial: Read<L>) => void) => Promise<Read<L> | null>, show: (fresh: Read<L> | null) => void, fail: (error: unknown) => void) {
   let shown: Read<L> | null = null;
   // A lost response can leave an otherwise healthy event stream silent for the full five-minute fallback.
   // A change, save or reconnect takes the place of a scheduled retry.
@@ -97,7 +114,10 @@ export function boardReads<L extends { board: Board }>(load: (shown: Fetched | n
   };
   const reads = coalescedRead((signal) => {
     clearTimeout(retry);
-    return load(shown?.fetched ?? null, signal);
+    return load(shown?.fetched ?? null, signal, (partial) => {
+      shown = partial;
+      show(partial);
+    });
   }, (fresh: Read<L> | null) => {
     const before = shown?.fetched;
     if (fresh) shown = fresh;
