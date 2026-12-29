@@ -116,7 +116,10 @@ fresh trial. Use `just install` to change an existing factory's engine. A checko
 its branch or pins a detached commit. Use a ref that contains the Blood installer.
 After client setup for this trial, `sympp update` keeps its engine and ref.
 Blood builds from source and checks the staged service and board on a temporary
-ledger before restarting. Keep `blood`, Node and npm on the installation PATH
+ledger before restarting. Six seconds after the first ready response, the
+installer checks the same Blood process again to catch crashes during startup.
+An automatic restart during activation triggers rollback.
+Keep `blood`, Node and npm on the installation PATH
 or in `~/.local/bin` for non-interactive updates.
 
 To switch back, repeat the install with the same settings and

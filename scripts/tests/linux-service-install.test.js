@@ -185,7 +185,7 @@ test('Linux factory keeps the chosen engine across builds, failures and a switch
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   t.after(() => server.close());
   const env = {
-    HOME: root, XDG_RUNTIME_DIR: root, PATH: bin + ':/usr/bin:/bin',
+    HOME: root, XDG_RUNTIME_DIR: root, PATH: bin + ':/usr/bin:/bin', PYTHONPATH: root,
     GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'url.' + repo + '.insteadOf', GIT_CONFIG_VALUE_0: 'https://github.com/JJLiebig/sympp.git',
     SYMPP_HOME: home, SYMPP_DATABASE: home + '/custom.sqlite3', SYMPP_REPOS_ROOT: root + '/projects',
     SYMPP_SERVICE_NAME: 'qa', SYMPP_SERVICE_HOST: '192.0.2.3', SYMPP_BACKEND_PORT: String(server.address().port),
@@ -212,6 +212,20 @@ test('Linux factory keeps the chosen engine across builds, failures and a switch
   git('add', '.'); git('commit', '-qm', 'Linux service');
   const original = git('rev-parse', 'HEAD');
   const executable = (file, body) => fs.writeFileSync(file, '#!/bin/sh\nset -eu\n' + body + '\n', { mode: 0o755 });
+  // Reproduce a process dying just after its first sweep starts at five seconds.
+  fs.writeFileSync(root + '/sitecustomize.py', `
+import time
+from pathlib import Path
+real_clock = time.monotonic
+elapsed = 0
+def advance(seconds):
+    global elapsed
+    elapsed += seconds
+    if elapsed >= 5.2 and (Path.home() / 'crash-on-sweep').exists():
+        (Path.home() / 'crashed').touch()
+time.sleep = advance
+time.monotonic = lambda: real_clock() + elapsed
+`);
   // The non-interactive shell cannot see the compiler until the installer finds it.
   fs.symlinkSync(process.execPath, root + '/.local/bin/node');
   executable(root + '/.local/bin/blood', `
@@ -226,7 +240,9 @@ test('Linux factory keeps the chosen engine across builds, failures and a switch
     case "$*" in
       *Environment*) sed -n 's/^Environment=//p' "$UNIT" | tr '\\n' ' ';;
       *FragmentPath*) echo "$UNIT";;
-      *MainPID*) echo "$LISTENER_PID";;
+      *MainPID*)
+        if [ -f "$HOME/crashed" ] && cmp -s "$HOME/running" "$HOME/crash-on-sweep"; then echo 0; else echo "$LISTENER_PID"; fi;;
+      *NRestarts*) if [ -f "$HOME/restarted" ]; then echo 1; else echo 0; fi;;
       *restart*) sed -n 's/^Environment="SYMPP_SOURCE_REVISION=\\([^"]*\\)"$/\\1/p' "$UNIT" | tr -d '\\n' > "$HOME/running";;
       *disable*) touch "$HOME/disabled";;
     esac
@@ -243,11 +259,11 @@ test('Linux factory keeps the chosen engine across builds, failures and a switch
   const install = options => exec('bash', [managed + '/scripts/install-sympp-checkout.sh'], { env: { ...env, ...options } });
   const blood = { SYMPP_SERVICE_ENGINE: 'blood' };
   await assert.rejects(setup({ ...blood, SYMPP_SERVICE_REF: 'main' }), /cannot install Blood/);
-  fs.writeFileSync(root + '/reject', original);
+  fs.writeFileSync(root + '/restarted', '');
   await assert.rejects(setup(blood), /failed during restarting\/readiness/);
   assert.ok(fs.existsSync(root + '/disabled'));
   assert.ok(!fs.existsSync(unit) && !fs.existsSync(current));
-  fs.unlinkSync(root + '/reject');
+  fs.unlinkSync(root + '/restarted');
   await setup(blood);
   const saved = read(unit), previous = fs.readlinkSync(current);
   assert.match(saved, /SYMPP_SERVICE_REF=blood/);
@@ -262,7 +278,7 @@ test('Linux factory keeps the chosen engine across builds, failures and a switch
   assert.equal(read(unit), saved);
   assert.equal(fs.readlinkSync(current), previous);
   fs.unlinkSync(root + '/stale');
-  fs.writeFileSync(root + '/reject', target);
+  fs.writeFileSync(root + '/crash-on-sweep', target);
   await assert.rejects(update(), error => {
     assert.match(error.stderr, /previous release restored and ready/);
     assert.doesNotMatch(error.stdout, /factory: ready/);
@@ -271,6 +287,9 @@ test('Linux factory keeps the chosen engine across builds, failures and a switch
   assert.equal(read(unit), saved);
   assert.equal(fs.readlinkSync(current), previous);
   assert.equal(read(root + '/running'), original);
+  assert.ok(fs.existsSync(root + '/crashed'));
+  fs.unlinkSync(root + '/crash-on-sweep');
+  fs.writeFileSync(root + '/reject', target);
   // A different home has no current link. The old unit still has its own release.
   const other = root + '/second-factory';
   await assert.rejects(install({ ...blood, SYMPP_HOME: other, SYMPP_DATABASE: other + '/new.sqlite3' }), /previous release restored and ready/);
