@@ -90,7 +90,7 @@ priv fn archive_history(ctx: sympp.Context, now: str, completed: i64, unstarted:
             let _ = ctx.db.exec("UPDATE sympp_work_requests SET archived_at=?, archive_reason='never_started', updated_at=? WHERE id=?", [sympp.s(now), sympp.s(now), sympp.s(id)])?
             sympp.asks.withdraw(ctx, "work_request", id)?
         } else {
-            sympp.requests.archive_for(ctx, id, reason)?
+            sympp.requests.archive_selected(ctx, id, reason)?
         }
     }
     ctx.db.script("COMMIT")?

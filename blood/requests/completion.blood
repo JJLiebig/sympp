@@ -45,17 +45,16 @@ pub fn complete(ctx: sympp.Context, id: str) needs { sympp.Runtime } fails { sym
 }
 
 pub fn archive(ctx: sympp.Context, id: str) needs { sympp.Runtime } fails { sympp.Error } {
-    archive_for(ctx,id,"manual")?
+    let current = phase(ctx,id)?
+    if current == "archived" { return }
+    if current != "done" && current != "unresolved" { fail sympp.err("not_completed") }
+    let ended = packages(ctx,id)?.filter({ p => sympp.text(p,"status") == "ended" })
+    sympp.worktree.backfill_roots(ctx, ended)?
+    archive_selected(ctx,id,"manual")?
 }
 
-pub fn archive_for(ctx: sympp.Context, id: str, reason: str) needs { sympp.Runtime } fails { sympp.Error } {
-    let current = phase(ctx,id)?
-    if current == "archived" && reason == "manual" { return }
-    if current != "done" && !(current == "unresolved" && reason == "manual") { fail sympp.err("not_completed") }
-    if reason == "manual" {
-        let ended = packages(ctx,id)?.filter({ p => sympp.text(p,"status") == "ended" })
-        sympp.worktree.backfill_roots(ctx, ended)?
-    }
+/// The caller verified eligibility and resolved checkout roots in this transaction.
+pub fn archive_selected(ctx: sympp.Context, id: str, reason: str) needs { sympp.Runtime } fails { sympp.Error } {
     let count = ctx.db.exec("UPDATE sympp_work_requests SET archived_at=?1,updated_at=?1,archive_reason=?2 WHERE id=?3 AND archived_at IS NULL",
         [sympp.s(sympp.now()),sympp.s(reason),sympp.s(id)])?
     if count != 1 { fail sympp.err("not_completed") }
