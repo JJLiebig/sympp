@@ -653,10 +653,8 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorktreeLifecycle do
       :ok ->
         :ok
 
-      {:error, _reason, failed_path} ->
-        _ = File.chmod(failed_path, 0o700)
-
-        with :ok <- remove_residue_symlinks(worktree_path),
+      {:error, _reason, _failed_path} ->
+        with :ok <- prepare_residue_retry(worktree_path, cleanup_uid()),
              :ok <- remove_residue(worktree_path) do
           :ok
         else
@@ -680,14 +678,31 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorktreeLifecycle do
     end
   end
 
-  defp remove_residue_symlinks(path) do
+  # The failed path can be a leaf or the root of a larger tree. Deletion
+  # needs write and search on the containing directory, not on the leaf.
+  defp cleanup_uid do
+    with {:unix, _} <- :os.type(),
+         id when is_binary(id) <- Enum.find(["/usr/bin/id", "/bin/id"], &File.regular?/1),
+         {output, 0} <- System.cmd(id, ["-u"]),
+         {uid, ""} <- Integer.parse(String.trim(output)) do
+      uid
+    else
+      _ -> nil
+    end
+  rescue
+    ErlangError -> nil
+  end
+
+  defp prepare_residue_retry(path, uid) do
     case File.lstat(path) do
       {:ok, %File.Stat{type: :symlink}} ->
         remove_residue_symlink(path)
 
-      {:ok, %File.Stat{type: :directory}} ->
-        case File.ls(path) do
-          {:ok, entries} -> remove_residue_symlink_entries(path, entries)
+      {:ok, %File.Stat{type: :directory} = stat} ->
+        with :ok <- ensure_residue_access(path, stat, uid),
+             {:ok, entries} <- File.ls(path) do
+          prepare_residue_entries(path, entries, uid)
+        else
           {:error, reason} -> {:error, reason, path}
         end
 
@@ -702,6 +717,12 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorktreeLifecycle do
     end
   end
 
+  defp ensure_residue_access(path, %File.Stat{uid: uid, mode: mode}, uid)
+       when is_integer(uid) and Bitwise.band(mode, 0o700) != 0o700,
+       do: File.chmod(path, Bitwise.bor(mode, 0o700))
+
+  defp ensure_residue_access(_path, _stat, _uid), do: :ok
+
   defp remove_residue_symlink(path) do
     case File.rmdir(path) do
       :ok -> :ok
@@ -710,9 +731,9 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorktreeLifecycle do
     end
   end
 
-  defp remove_residue_symlink_entries(path, entries) do
+  defp prepare_residue_entries(path, entries, uid) do
     Enum.reduce_while(entries, :ok, fn entry, :ok ->
-      case remove_residue_symlinks(Path.join(path, entry)) do
+      case prepare_residue_retry(Path.join(path, entry), uid) do
         :ok -> {:cont, :ok}
         {:error, _reason, _failed_path} = error -> {:halt, error}
       end
