@@ -268,6 +268,20 @@ defmodule SymphonyElixir.SymphonyPlusPlus.DashboardApiTest do
     if line != expected, do: await_event(socket, expected)
   end
 
+  test "Herdr detail reports unavailable storage if the ledger still lacks the ask scope columns" do
+    path = "/api/v1/sympp/herdr/work-requests/#{operator_request_id()}"
+
+    # A read-only client may arrive before the first operation that migrates the ledger.
+    assert {:error, :restore} =
+             Repo.transaction(fn ->
+               Repo.query!("ALTER TABLE sympp_asks RENAME COLUMN scope_base TO previous_scope_base")
+               assert %{"error" => %{"code" => "storage_failed"}} = json_response(get(local_operator_conn(), path), 503)
+               Repo.rollback(:restore)
+             end)
+
+    assert json_response(get(local_operator_conn(), path), 200)["work_request"]
+  end
+
   test "the first operator write to a current ledger does not wait for a migration lock" do
     path = WorkPackageFactory.database_path()
     {:ok, prepared} = Repo.start_link(database: path, name: nil, log: false)
