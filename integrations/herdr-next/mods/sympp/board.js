@@ -34,7 +34,7 @@ async function fetchBoard(connection, cached, since, stillCurrent) {
     if (authorization) headers.Authorization = authorization;
     response = await request(boardUrl(endpoint), { headers });
   } catch (caught) {
-    return { error: caught.userMessage || networkError(endpoint), unreachable: caught.status === undefined };
+    return { error: caught.userMessage || networkError(endpoint), unreachable: caught.unreachable === true };
   }
   if (!stillCurrent()) return null;
   if (response.status === 202) {

@@ -253,6 +253,27 @@ test('creating a job sends its intake and reads the saved job back through the s
   assert.ok(panel.view.net.data.jobs.some((job) => job.id === created));
 });
 
+test('a board over the Herdr response limit keeps its validator without starting the factory', async (t) => {
+  const tags = [];
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    tags.push(options.headers['If-None-Match']);
+    if (tags.length === 2) throw new Error(`response body from ${url}?private=value exceeded the 8388608 byte limit`);
+    return { ...response(url), json: async () => ({ ...boardPayload(), etag: '"stable"' }) };
+  });
+  const panel = open({ endpoint: 'http://127.0.0.1:4026', role: 'panel' });
+  const start = t.mock.method(panel.view, 'startServer', () => {});
+  await panel.finish();
+  panel.view.retry(panel.cx);
+  await panel.finish();
+  assert.match(panel.view.net.error, /too large for Herdr/);
+  assert.doesNotMatch(panel.view.net.error, /127\.0\.0\.1|private/);
+  assert.equal(start.mock.callCount(), 0);
+  panel.view.retry(panel.cx);
+  await panel.finish();
+  assert.deepEqual(tags, [undefined, '"stable"', '"stable"']);
+  assert.equal(panel.view.net.error, null);
+});
+
 test('remote recovery revalidates the retained board and waits for confirmation through a cold build', async (t) => {
   t.mock.timers.enable({ apis: ['Date'], now: NOW });
   const home = await mkdtemp(join(tmpdir(), 'sympp-panel-recovery-'));
