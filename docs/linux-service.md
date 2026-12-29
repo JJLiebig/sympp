@@ -115,7 +115,6 @@ With the Skills helper from this branch, set both `SYMPP_SERVICE_REF=blood` and
 `SYMPP_SERVICE_ENGINE=blood` on the setup command. Older helpers can install a
 fresh trial. Use `just install` to change an existing trial's engine. It builds
 the current checkout. `SYMPP_SERVICE_REF` selects the ref for future updates.
-By default, updates follow the branch or pin a detached commit.
 After client setup for this trial, `sympp update` keeps its engine and ref.
 Blood builds from source and checks the staged service and board on a temporary
 ledger before restarting. Six seconds after the first ready response, the
