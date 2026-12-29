@@ -142,7 +142,14 @@ pub fn decision(row: std.json.Value) -> std.json.Value needs { sympp.Runtime } f
 }
 
 priv fn asks_by_request(ctx: sympp.Context, ids: Vec<str>) -> Map<str, Vec<std.json.Value>> needs { sympp.Runtime } fails { sympp.Error } {
-    grouped(ctx, "SELECT * FROM sympp_asks WHERE work_request_id IN (SELECT value FROM json_each(?)) ORDER BY work_request_id, state != 'open', inserted_at DESC, id DESC", ids, "work_request_id")?
+    // A read-only Herdr view needs the complete ask schema, even when there are no asks.
+    grouped(ctx, """
+        SELECT id, work_request_id, work_package_id, card_id, question, decision_prompt,
+               scope_base, assignment_refresh_failed, state, asked_by_terminal, asked_by_address,
+               answer, answered_by, resolved_at, delivered_at, undelivered_reason, inserted_at, updated_at
+        FROM sympp_asks WHERE work_request_id IN (SELECT value FROM json_each(?))
+        ORDER BY work_request_id, state != 'open', inserted_at DESC, id DESC
+        """, ids, "work_request_id")?
 }
 
 /// Flagged decisions waiting on the operator, oldest first.
