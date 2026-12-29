@@ -29,6 +29,15 @@ priv fn tool_request(v: std.json.Value) -> bool {
     sympp.text(v, "jsonrpc") == "2.0" && sympp.text(v, "method") == "tools/call"
 }
 
+/// Scheduling hint only. A dispatch may clone or fetch a repository.
+pub fn calls_dispatch(body: str) -> bool {
+    // Most requests can skip parsing here. A client can also escape letters in a tool name.
+    if !body.contains("dispatch_work_package") && !body.contains("\\u") { return false }
+    let .Ok(v) = try std.json.Value.parse(body) else { return false }
+    let .Some(params) = v.get_view("params") else { return false }
+    tool_request(v) && sympp.text(params, "name") == "dispatch_work_package"
+}
+
 /// Whether `body` is a well-formed call of a known tool that reads the ledger. Only health for a caller
 /// outside Herdr does not.
 pub fn calls_ledger(body: str) -> bool {

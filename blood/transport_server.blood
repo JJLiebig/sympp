@@ -21,7 +21,30 @@ priv enum Later { After(std.json.Value), Refresh(std.json.Value) }
 priv struct Work { id: u64, req: Request }
 priv struct Done { id: u64, reply: Reply }
 
+/// A stalled fetch must leave capacity for reads, leases and event subscriptions.
+/// Dispatches above the limit wait in arrival order without occupying a worker.
+priv struct Dispatches {
+    running: u64 = 0
+    waiting: std.VecDeque<Work> = std.VecDeque.new<Work>()
+}
+
+priv fn admit(mut d: Dispatches, limit: u64, move item: Work) -> Option<Work> {
+    if d.running < limit {
+        d.running += 1
+        return .Some(move item)
+    }
+    d.waiting.push_back(move item)
+    .None
+}
+
+priv fn next_dispatch(mut d: Dispatches) -> Option<Work> {
+    let next = d.waiting.pop_front()
+    if next.is_none() { d.running -= 1 }
+    next
+}
+
 priv struct State {
+    dispatches: Dispatches = Dispatches {}
     done: Vec<Done>
     frames: Vec<(u64, str)>
     topics: Map<str, Vec<u64>>
@@ -664,25 +687,41 @@ priv fn thread_context(core: Core, cfg: Config) -> Option<sympp.Context> needs {
     }
 }
 
-priv fn worker(core: Core, cfg: Config) needs { App, sympp.db.Sqlite, std.sys.Stdio } {
+priv fn answer(core: Core, ctx: sympp.Context, move work: Work) needs { App } {
+    let Work { id, req } = move work
+    let reply = App.handle(ctx, req)
+    let after = std.mem.replace(mut reply.after, [])
+    std.sync.Mutex.with(core.state) { mut st =>
+        if reply.stream is .Some(s) {
+            for topic in s.topics {
+                let ids = st.topics.remove(topic.clone()) ?? []
+                ids.push(id)
+                st.topics.insert(topic.clone(), ids)
+            }
+        }
+        st.done.push_linear(Done { id, reply })
+    }
+    wake(core)
+    for item in move after { let _ = core.later.send(Later.After(item)) }
+}
+
+priv fn worker(core: Core, cfg: Config, workers: u64) needs { App, sympp.db.Sqlite, std.sys.Stdio } {
     defer end(core)
     let .Some(ctx) = thread_context(core, cfg) else { return }
+    // Leave a quarter of the pool available even when every checkout is waiting for Git.
+    let limit = std.num.max(1, workers * 3 / 4)
     loop {
-        let Work { id, req } = core.work.recv() catch { std.sync.ChannelClosed { .. } => break }
-        let reply = App.handle(ctx, req)
-        let after = std.mem.replace(mut reply.after, [])
-        std.sync.Mutex.with(core.state) { mut st =>
-            if reply.stream is .Some(s) {
-                for topic in s.topics {
-                    let ids = st.topics.remove(topic.clone()) ?? []
-                    ids.push(id)
-                    st.topics.insert(topic.clone(), ids)
-                }
-            }
-            st.done.push_linear(Done { id, reply })
+        let work = core.work.recv() catch { std.sync.ChannelClosed { .. } => break }
+        if work.req.method != "POST" || work.req.body.len() > MCP_BODY || !sympp.mcp.calls_dispatch(work.req.body) {
+            answer(core, ctx, move work)
+            continue
         }
-        wake(core)
-        for item in move after { let _ = core.later.send(Later.After(item)) }
+        let next = std.sync.Mutex.with(core.state) { mut st => admit(mut st.dispatches, limit, move work) }
+        while !core.stop.is_set() {
+            let .Some(item) = move next else { break }
+            answer(core, ctx, move item)
+            next = std.sync.Mutex.with(core.state) { mut st => next_dispatch(mut st.dispatches) }
+        }
     }
     ctx.db.close()
 }
@@ -807,18 +846,24 @@ priv fn with_reactor(core: Core, cfg: Config, listeners: Vec<std.os.Fd>, ports: 
         let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         // Counted here, because a stop can come before a queued task has started.
         let _ = core.running.fetch_add(workers + AFTER_WORKERS + jobs.len(), .AcqRel)
-        for _ in 0..workers { tasks.push_linear(fork { worker(core, cfg) }) }
         for _ in 0..AFTER_WORKERS { tasks.push_linear(fork { after_worker(core, cfg) }) }
         for i in 0..jobs.len() { tasks.push_linear(fork { job_worker(core, cfg, jobs[i]) }) }
-        let ended = try turns(core, mut r, listeners, signals)
-        if ended is .Err(_) { core.failed.notify_all() }
-        core.stop.notify_all()
-        core.work.close()
-        core.later.close()
-        let until = if r.until > 0 { r.until } else { std.sys.Clock.now() / 1000000 + DRAIN_MS }
-        while core.running.load(.Acquire) > 0 && std.sys.Clock.now() / 1000000 < until { std.sys.Clock.sleep(std.time.Duration { ns: 5000000 }) }
-        // A provider call can outlast the shutdown budget. SQLite recovers from an abrupt exit.
-        if core.running.load(.Acquire) > 0 { std.sys.Process.exit(if core.failed.is_set() { 1 } else { 0 }) }
+        // Cancel Git transfers on stop without cancelling background jobs or after-reply work.
+        scope {
+            let requests = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for _ in 0..workers { requests.push_linear(fork { worker(core, cfg, workers) }) }
+            let shutdown = std.tasks.scope_token()
+            let ended = try turns(core, mut r, listeners, signals, shutdown)
+            if ended is .Err(_) { core.failed.notify_all(); shutdown.cancel() }
+            core.stop.notify_all()
+            core.work.close()
+            core.later.close()
+            let until = if r.until > 0 { r.until } else { std.sys.Clock.now() / 1000000 + DRAIN_MS }
+            while core.running.load(.Acquire) > 0 && std.sys.Clock.now() / 1000000 < until { std.sys.Clock.sleep(std.time.Duration { ns: 5000000 }) }
+            // A provider call can outlast the shutdown budget. SQLite recovers from an abrupt exit.
+            if core.running.load(.Acquire) > 0 { std.sys.Process.exit(if core.failed.is_set() { 1 } else { 0 }) }
+            requests.drain_with { move t => std.tasks.Task.join_ok(move t) }
+        }
         tasks.drain_with { move t => std.tasks.Task.join_ok(move t) }
     }
     std.sys.Poll.close(mut r.poll) ?? ()
@@ -846,7 +891,7 @@ priv fn watch_sources(mut r: Reactor, listeners: Vec<std.os.Fd>, signals: std.sy
 }
 
 /// The socket loop. Fails when polling itself fails.
-priv fn turns(core: Core, mut r: Reactor, listeners: Vec<std.os.Fd>, signals: std.sys.SignalWatcher) needs { App, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Clock, std.os.Libc } fails { std.sys.IoError } {
+priv fn turns(core: Core, mut r: Reactor, listeners: Vec<std.os.Fd>, signals: std.sys.SignalWatcher, shutdown: std.tasks.CancelToken) needs { App, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Clock, std.os.Libc } fails { std.sys.IoError } {
     let events: Vec<std.sys.PollEvent> = Vec.with_capacity(256)
     let swept = r.now
     let muted = false
@@ -874,6 +919,7 @@ priv fn turns(core: Core, mut r: Reactor, listeners: Vec<std.os.Fd>, signals: st
             for i in 0..listeners.len_linear() { std.sys.Poll.deregister_fd(mut r.poll, listeners[i].borrow()) ?? () }
         }
         if core.stop.is_set() && !r.draining {
+            shutdown.cancel()
             r.draining = true
             r.until = r.now + DRAIN_MS
             if !muted { for i in 0..listeners.len_linear() { std.sys.Poll.deregister_fd(mut r.poll, listeners[i].borrow()) ?? () } }

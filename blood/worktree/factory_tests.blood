@@ -48,7 +48,7 @@ test "factory discovery refuses ambiguous checkouts and symlinks beyond the repo
             for dir in [external.clone(), nested.clone(), second.clone(), flat.clone()] {
                 let _ = require_git(tmp.path(), ["init","-b","main", dir.clone()])?
                 let _ = require_git(dir, ["remote","add","origin","git@github.com:example/tool.git"])?
-                let selected = lookup_factory(expected, false)?
+                let selected = lookup_factory(expected, .None)?
                 if dir == external || dir == second { assert selected.is_empty() }
                 else { assert selected == dir }
                 if dir == nested {
