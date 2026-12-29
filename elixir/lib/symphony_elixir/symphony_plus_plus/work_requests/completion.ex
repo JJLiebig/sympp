@@ -235,8 +235,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.Completion do
   defp archive_expired(repo, candidates, cutoff) do
     candidates
     |> Enum.filter(fn {_work_request, clock} -> DateTime.compare(clock, cutoff) != :gt end)
-    |> Enum.map(&elem(&1, 0))
-    |> archive_all(repo, "age", &done_since?(&1, &2, fn clock -> DateTime.compare(clock, cutoff) != :gt end))
+    |> archive_candidates(repo, "age", fn current, _selected -> DateTime.compare(current, cutoff) != :gt end)
   end
 
   defp archivable_phase?(_work_request, %{phase: phase}), do: phase in @archivable_phases
@@ -249,16 +248,15 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.Completion do
       |> Enum.sort_by(fn {work_request, clock} -> {DateTime.to_unix(clock, :microsecond), DateTime.to_unix(work_request.inserted_at, :microsecond), work_request.id} end)
       |> Enum.drop(-@completed_visible_limit)
     end)
-    |> archive_overflow_candidates(repo)
+    # A concurrent restore changes the clock and keeps the request visible.
+    |> archive_candidates(repo, "limit", fn current, selected -> DateTime.compare(current, selected) == :eq end)
   end
 
-  # An overflow candidate is archived only if its clock is unchanged, so a
-  # concurrent restore keeps it visible.
-  defp archive_overflow_candidates(candidates, repo) do
+  defp archive_candidates(candidates, repo, reason, eligible_clock?) do
     Enum.reduce_while(candidates, {:ok, []}, fn {work_request, clock}, {:ok, archived_ids} ->
-      eligible? = fn current, summary -> done_since?(current, summary, &(DateTime.compare(&1, clock) == :eq)) end
+      eligible? = fn current, summary -> done_since?(current, summary, &eligible_clock?.(&1, clock)) end
 
-      case archive_work_request(repo, work_request, "limit", eligible?) do
+      case archive_work_request(repo, work_request, reason, eligible?) do
         {:ok, %WorkRequest{id: id}} -> {:cont, {:ok, [id | archived_ids]}}
         # A missing checkout leaves this request visible for repair. Other
         # requests must still reach their archive and deletion windows.
@@ -276,21 +274,6 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkRequests.Completion do
     do: clock_check.(retention_clock(completed_at, current.restored_at))
 
   defp done_since?(%WorkRequest{}, _summary, _clock_check), do: false
-
-  defp archive_all(work_requests, repo, archive_reason, eligible?) do
-    work_requests
-    |> Enum.reduce_while({:ok, []}, fn work_request, {:ok, archived_ids} ->
-      case archive_work_request(repo, work_request, archive_reason, eligible?) do
-        {:ok, %WorkRequest{id: id}} -> {:cont, {:ok, [id | archived_ids]}}
-        {:error, :not_completed} -> {:cont, {:ok, archived_ids}}
-        {:error, reason} -> {:halt, {:error, reason}}
-      end
-    end)
-    |> case do
-      {:ok, archived_ids} -> {:ok, Enum.reverse(archived_ids)}
-      {:error, reason} -> {:error, reason}
-    end
-  end
 
   # Eligibility is checked again inside the archive transaction against the
   # current WorkRequest, so a candidate that gained new work or was restored
