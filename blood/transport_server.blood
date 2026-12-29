@@ -134,6 +134,8 @@ priv struct Conn {
     rx: std.bytes.Bytes
     scan: u64 = 0
     tx: std.bytes.Bytes
+    /// Ordinary replies keep the body separate. sent counts across tx then payload.
+    payload: std.bytes.Bytes
     sent: u64 = 0
     req: Request = Request {}
     /// Body bytes still expected for a sized body, or the decoder state for a chunked one.
@@ -188,10 +190,16 @@ priv fn receive(fd: i32, mut into: std.bytes.Bytes, max: u64) -> Io needs { std.
     } catch { err => io_of(err) }
 }
 
-priv fn transmit(fd: i32, tx: std.bytes.Bytes, from: u64) -> Io needs { std.sys.Net } {
-    let f = std.os.from_raw(fd)
+priv fn pending(c: Conn) -> bool { c.sent < c.tx.len() + c.payload.len() }
+
+priv fn transmit(c: Conn) -> Io needs { std.sys.Net } {
+    let f = std.os.from_raw(c.fd)
     defer { let _ = std.os.into_raw(move f) }
-    try { Io.Moved(std.sys.Net.send_from(f, tx, from)?) } catch { err => io_of(err) }
+    try {
+        if c.payload.len() == 0 { return Io.Moved(std.sys.Net.send_from(f, c.tx, c.sent)?) }
+        if c.sent >= c.tx.len() { return Io.Moved(std.sys.Net.send_from(f, c.payload, c.sent - c.tx.len())?) }
+        Io.Moved(std.sys.Net.send_vectored2(f, c.tx.view_range(c.sent, c.tx.len()), c.payload.view_of())?)
+    } catch { err => io_of(err) }
 }
 
 priv fn peer_of(fd: i32) -> str needs { std.os.Libc } fails { std.os.Errno } {
@@ -230,8 +238,8 @@ priv fn unwatch(mut r: Reactor, mut c: Conn) needs { std.sys.Poll } {
 
 /// Writes what is queued. False when the connection is gone.
 priv fn flush(mut r: Reactor, mut c: Conn) -> bool needs { std.sys.Poll, std.sys.Net } {
-    while c.sent < c.tx.len() {
-        match transmit(c.fd, c.tx, c.sent) {
+    while pending(c) {
+        match transmit(c) {
             .Moved(n) => {
                 c.sent += n
                 c.deadline = r.now + WRITE_MS
@@ -246,6 +254,7 @@ priv fn flush(mut r: Reactor, mut c: Conn) -> bool needs { std.sys.Poll, std.sys
         }
     }
     c.tx.clear()
+    c.payload = std.bytes.Bytes.new()
     if c.tx.cap() > READ_SIZE { c.tx = std.bytes.Bytes.new() }
     c.sent = 0
     if c.phase is .Stream { c.deadline = 0 }
@@ -361,7 +370,7 @@ priv fn advance(mut r: Reactor, core: Core, mut c: Conn) -> bool needs { App, st
             .Stream => return flush(mut r, mut c),
             .Send => {
                 if !flush(mut r, mut c) { return false }
-                if c.sent < c.tx.len() { return true }
+                if pending(c) { return true }
                 if c.keep && (!c.eof || c.rx.len() > 0) {
                     c.phase = .Head
                     c.deadline = r.now + IDLE_MS
@@ -483,7 +492,7 @@ priv fn accept_all(mut r: Reactor, listener: std.os.Fd) needs { std.sys.Poll, st
         while r.conns.len() <= fd.to_u64() { r.conns.push(.None) }
         r.open += 1
         r.conns[fd.to_u64()] = .Some(Conn {
-            id, fd, peer, rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(),
+            id, fd, peer, rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), payload: std.bytes.Bytes.new(),
             body: std.bytes.Bytes.new(), deadline: r.now + IDLE_MS,
         })
     }
@@ -517,7 +526,7 @@ priv fn deliver(mut r: Reactor, core: Core, move done: Done) needs { App, std.sy
             c.phase = .Send
         }
     } else {
-        if !c.head_only && has_body(status) { c.tx.push_bytes(body) }
+        if !c.head_only && has_body(status) { c.payload = move body }
         c.phase = .Send
     }
     let alive = advance(mut r, core, mut c)
