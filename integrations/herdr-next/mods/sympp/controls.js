@@ -64,14 +64,15 @@ export async function postAction(endpoint, path, body, fetcher = fetch) {
 
 // A copied ledger can retain live WR IDs and terminal addresses; focusing or typing into a terminal
 // belongs to the currently connected factory.
-export async function requireAgentAccess(endpoint, fetcher = fetch, onlineTag = () => null) {
+export async function requireAgentAccess(endpoint, fetcher = fetch, latest = () => null) {
   const url = boardUrl(endpoint);
   const headers = { accept: "application/json" };
-  const tag = onlineTag();
+  const onlineTag = (snapshot) => snapshot?.board.offline === false && !snapshot.building ? snapshot.etag : null;
+  const tag = onlineTag(latest());
   let response = await fetcher(url, { headers: tag ? { ...headers, "If-None-Match": tag } : headers });
-  if (tag && response.status === 304 && onlineTag() === tag) return;
+  if (tag && response.status === 304 && onlineTag(latest()) === tag) return;
   // A pending refresh can hide the runtime on a conditional GET. Ask for the full snapshot once.
-  if (tag && response.status === 202 && onlineTag() === tag) response = await fetcher(url, { headers });
+  if (tag && response.status === 202 && latest()) response = await fetcher(url, { headers });
   const payload = await response.json().catch(() => null);
   if (!response.ok || response.status === 202 || payload?.runtime?.offline !== false) {
     throw new Error(payload?.runtime?.offline === true ? "Agent access is disabled in an offline copy." : "Couldn't verify agent access. Refresh sympp and try again.");

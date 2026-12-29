@@ -298,6 +298,39 @@ test('remote recovery revalidates the retained board and waits for confirmation 
   assert.deepEqual(leases, ['attach', 'heartbeat']);
 });
 
+function focusHost(t) {
+  const address = 'jj/t5';
+  const actions = [], tags = [];
+  useHost({ terminals: [{ address, state: 'live' }], panes: [{ terminal: address, pane: 5 }],
+    run: (...args) => actions.push(args) });
+  t.after(() => useHost({}));
+  const payload = { ...boardPayload(), etag: '"online"' };
+  return { address, actions, tags, payload };
+}
+
+test('a pending poll during focus still allows a full online check', async (t) => {
+  const { address, actions, tags, payload } = focusHost(t);
+  const hold = Promise.withResolvers();
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    const tag = options.headers['If-None-Match'];
+    tags.push(tag);
+    if (tags.length === 2) await hold.promise;
+    if (tag) return { url, status: 202, ok: true, json: async () => ({ status: 'building' }) };
+    return { ...response(url), json: async () => payload };
+  });
+  const panel = open({ endpoint: 'http://127.0.0.1:4025', role: 'panel' });
+  await panel.finish();
+  panel.view.focusTerminal(address, panel.cx);
+  const click = panel.finish();
+  panel.view.retry(panel.cx);
+  await panel.finish();
+  assert.equal(panel.view.net.building, true);
+  hold.resolve();
+  await click;
+  assert.deepEqual(tags, [undefined, payload.etag, payload.etag, undefined]);
+  assert.deepEqual(actions, [['pane.focus', { pane: 5 }]]);
+});
+
 test('focus checks the authenticated online board on every click and stops on denial or changed credentials', async (t) => {
   const home = await mkdtemp(join(tmpdir(), 'sympp-focus-'));
   t.after(() => rm(home, { recursive: true, force: true }));
@@ -305,12 +338,7 @@ test('focus checks the authenticated online board on every click and stops on de
   const endpoint = 'https://focus.invalid';
   const configure = (token) => writeFile(join(home, 'sympp-remote.json'), JSON.stringify({ endpoint, token }));
   await configure('sample');
-  const address = 'jj/t5';
-  const actions = [], tags = [];
-  useHost({ terminals: [{ address, state: 'live' }], panes: [{ terminal: address, pane: 5 }],
-    run: (...args) => actions.push(args) });
-  t.after(() => useHost({}));
-  const payload = { ...boardPayload(), etag: '"online"' };
+  const { address, actions, tags, payload } = focusHost(t);
   let status = 200;
   t.mock.method(globalThis, 'fetch', async (url, options) => {
     tags.push(options.headers['If-None-Match']);

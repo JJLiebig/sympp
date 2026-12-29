@@ -1303,8 +1303,7 @@ export default class Lens extends View {
         await C.requireAgentAccess(this.endpoint, this.request, () => {
           if (!connection || this.connection !== connection || connection.endpoint !== this.endpoint ||
               !currentConnection(connection) || connection.denied || connection.disconnected) return null;
-          const latest = connection.latest;
-          return latest?.board.offline === false && !latest.building ? latest.etag : null;
+          return connection.latest;
         });
         if (!this.running(address)) throw new Error("That agent isn't running where Herdr can reach it.");
         const split = address.indexOf("/");

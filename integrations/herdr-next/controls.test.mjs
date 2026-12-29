@@ -144,15 +144,8 @@ test('failed saves retain the draft and concurrent activations cannot submit it 
 
 test('an offline copy with identical job IDs cannot authorize an agent jump', async (t) => {
   let mode = false;
-  const tags = [];
-  const server = createServer((req, res) => {
-    const tag = req.headers['if-none-match'];
-    tags.push(tag);
+  const server = createServer((_req, res) => {
     res.setHeader('content-type', 'application/json');
-    if (tag && mode === false) {
-      res.writeHead(202).end('{"status":"building"}');
-      return;
-    }
     res.end(JSON.stringify({ work_request_details: [{ work_request: { id: 'same-copied-id', repo: 'owner/repo' } }],
       ...(mode === null ? {} : { runtime: { offline: mode } }) }));
   });
@@ -161,9 +154,8 @@ test('an offline copy with identical job IDs cannot authorize an agent jump', as
   t.after(() => new Promise(resolve => server.close(resolve)));
   const endpoint = `http://127.0.0.1:${server.address().port}`;
   await C.requireAgentAccess(endpoint);
-  const focus = () => C.requireAgentAccess(endpoint, fetch, () => '"original"');
-  await focus();
-  assert.deepEqual(tags, [undefined, '"original"', undefined], 'pending requires the full online snapshot');
+  const original = { etag: '"online"', board: { offline: false } };
+  const focus = () => C.requireAgentAccess(endpoint, fetch, () => original);
   mode = true;
   await assert.rejects(focus(), /offline copy/);
   mode = null;
