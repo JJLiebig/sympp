@@ -1,6 +1,6 @@
 # Symphony++ on Blood
 
-This `blood` branch is an experimental native Blood build of Symphony++ for Linux `x86-64-v3`. Production and package updates stay unchanged. The existing board and clients speak to this backend. Run all commands from the repository root.
+This `blood` branch is an experimental native Blood build of Symphony++ for Linux `x86-64-v3`. Elixir remains the default. See the [Linux service trial](../docs/linux-service.md#trying-blood-on-linux) for isolated installation, updates and switching back. The existing board and clients speak to this backend. Run all commands from the repository root.
 
 ## Install the toolchain
 

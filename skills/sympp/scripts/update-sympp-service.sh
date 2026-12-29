@@ -28,6 +28,7 @@ if len(sys.argv) > 2 and sys.argv[2] != values.get('SYMPP_BACKEND_PORT', '19998'
 allowed = ['PATH', 'SYMPP_HOME', 'SYMPP_DATABASE', 'SYMPP_REPOS_ROOT', 'SYMPP_BACKEND_PORT', 'SYMPP_SERVICE_HOST', 'SYMPP_WORKFLOW_FILE', 'ERL_FLAGS', 'SYMPP_SERVICE_REF']
 env = dict(os.environ, **{key: values[key] for key in allowed if key in values})
 env['SYMPP_SERVICE_NAME'] = sys.argv[1]
+env['SYMPP_SERVICE_ENGINE'] = values.get('SYMPP_SERVICE_ENGINE', 'elixir')
 fragment = subprocess.check_output(['systemctl', '--user', 'show', unit, '-p', 'FragmentPath', '--value'], text=True).strip()
 env['XDG_CONFIG_HOME'] = str(Path(fragment).resolve().parents[2])
 # Older units may point at a developer checkout; only update the managed source.
@@ -82,6 +83,8 @@ if not needs_build:
     print('factory: ready (' + str(round(time.monotonic() - started)) + 's)', flush=True)
     raise SystemExit(0)
 env['SYMPP_SERVICE_REF'] = ref
+if env['SYMPP_SERVICE_ENGINE'] == 'blood' and not (source / 'scripts/install-sympp-blood.sh').is_file():
+    raise SystemExit('The selected ref cannot update Blood. Choose a revision with Blood service support.')
 result = subprocess.run(['bash', str(source / 'scripts/install-sympp-checkout.sh')], env=env, pass_fds=(lock.fileno(),))
 raise SystemExit(result.returncode)
 PY

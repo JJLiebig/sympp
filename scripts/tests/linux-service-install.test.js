@@ -170,3 +170,117 @@ test('update streams factory phases, installs an exact CI runtime, and builds on
     t.diagnostic(`${mode}: ${Math.round(performance.now() - started)}ms (controlled runtime and build commands)`);
   }
 });
+
+test('Linux factory keeps the chosen engine across builds, failures and a switch back', { skip: process.platform !== 'linux' }, async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sympp-engine-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const repo = root + '/origin', home = root + '/factory', bin = root + '/bin';
+  const managed = root + '/.local/share/symphony-plus-plus/source';
+  const unit = root + '/.config/systemd/user/qa.service', current = home + '/service/current';
+  const read = file => fs.readFileSync(file, 'utf8');
+  const server = require('node:http').createServer((request, response) => {
+    response.end(JSON.stringify({ status: 'ok', ledger: { reachable: true }, dashboard: { ready: true },
+      source: { revision: read(root + '/running') } }));
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close());
+  const env = {
+    HOME: root, XDG_RUNTIME_DIR: root, PATH: bin + ':/usr/bin:/bin',
+    GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'url.' + repo + '.insteadOf', GIT_CONFIG_VALUE_0: 'https://github.com/JJLiebig/sympp.git',
+    SYMPP_HOME: home, SYMPP_DATABASE: home + '/custom.sqlite3', SYMPP_REPOS_ROOT: root + '/projects',
+    SYMPP_SERVICE_NAME: 'qa', SYMPP_SERVICE_HOST: '192.0.2.3', SYMPP_BACKEND_PORT: String(server.address().port),
+    UNIT: unit, NODE: process.execPath, LISTENER_PID: String(process.pid),
+  };
+  const git = (...args) => {
+    const result = spawnSync('git', args, { cwd: repo, env, encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout.trim();
+  };
+  for (const dir of [bin, root + '/.local/bin', repo + '/scripts', repo + '/blood', repo + '/elixir']) fs.mkdirSync(dir, { recursive: true });
+  git('init', '-b', 'main'); git('config', 'user.name', 'Fixture'); git('config', 'user.email', 'fixture@example.test');
+  fs.writeFileSync(repo + '/scripts/install-sympp-checkout.sh', 'exit 87\n');
+  git('add', '.'); git('commit', '-qm', 'Elixir only'); git('switch', '-c', 'blood');
+  for (const script of ['install-sympp-checkout.sh', 'install-sympp-blood.sh']) {
+    fs.copyFileSync(path.resolve(__dirname, '..', script), repo + '/scripts/' + script);
+  }
+  fs.writeFileSync(repo + '/.gitignore', 'blood/bin/\nelixir/_build/\n');
+  fs.writeFileSync(repo + '/elixir/.keep', '');
+  fs.writeFileSync(repo + '/blood/Makefile', 'release:\n\tblood\n');
+  fs.writeFileSync(repo + '/blood/check_release.mjs', `
+    import { readFileSync } from 'node:fs';
+    if (readFileSync(process.argv[2] + '/blood/SOURCE_REVISION', 'utf8').trim() !== process.env.ACCEPTANCE_CHECKOUT_SHA) process.exit(2);
+  `);
+  git('add', '.'); git('commit', '-qm', 'Linux service');
+  const original = git('rev-parse', 'HEAD');
+  const executable = (file, body) => fs.writeFileSync(file, '#!/bin/sh\nset -eu\n' + body + '\n', { mode: 0o755 });
+  // The non-interactive shell cannot see the compiler until the installer finds it.
+  fs.symlinkSync(process.execPath, root + '/.local/bin/node');
+  executable(root + '/.local/bin/blood', `
+    mkdir -p bin/staged/blood/bin
+    ln -sf "$NODE" bin/staged/blood/bin/sympp
+    git rev-parse HEAD > bin/staged/blood/SOURCE_REVISION
+    if [ -f "$HOME/stale" ]; then echo stale > bin/staged/blood/SOURCE_REVISION; fi
+    tar -czf bin/sympp-linux-x86_64.tar.gz -C bin/staged blood
+  `);
+  executable(bin + '/mise', 'mkdir -p _build/prod/rel/symphony_elixir/bin; touch _build/prod/rel/symphony_elixir/bin/symphony_elixir');
+  executable(bin + '/systemctl', `
+    case "$*" in
+      *Environment*) sed -n 's/^Environment=//p' "$UNIT" | tr '\\n' ' ';;
+      *FragmentPath*) echo "$UNIT";;
+      *MainPID*) echo "$LISTENER_PID";;
+      *restart*) sed -n 's/^Environment="SYMPP_SOURCE_REVISION=\\([^"]*\\)"$/\\1/p' "$UNIT" | tr -d '\\n' > "$HOME/running";;
+      *disable*) touch "$HOME/disabled";;
+    esac
+  `);
+  executable(bin + '/ss', `
+    if [ -f "$HOME/reject" ] && cmp -s "$HOME/running" "$HOME/reject"; then exit 1; fi
+    for address in 127.0.0.1 192.0.2.3; do
+      echo "LISTEN 0 128 $address:$SYMPP_BACKEND_PORT *:* users:(pid=$LISTENER_PID,fd=1)"
+    done
+  `);
+  const exec = require('node:util').promisify(require('node:child_process').execFile);
+  const setup = options => exec('bash', [path.resolve(__dirname, '../../packages/sympp/scripts/setup-sympp-service.sh')], { env: { ...env, ...options } });
+  const update = () => exec('bash', [path.resolve(__dirname, '../../packages/sympp/scripts/update-sympp-service.sh'), 'qa'], { env });
+  const install = options => exec('bash', [managed + '/scripts/install-sympp-checkout.sh'], { env: { ...env, ...options } });
+  const blood = { SYMPP_SERVICE_ENGINE: 'blood' };
+  await assert.rejects(setup({ ...blood, SYMPP_SERVICE_REF: 'main' }), /cannot install Blood/);
+  fs.writeFileSync(root + '/reject', original);
+  await assert.rejects(setup(blood), /failed during restarting\/readiness/);
+  assert.ok(fs.existsSync(root + '/disabled'));
+  assert.ok(!fs.existsSync(unit) && !fs.existsSync(current));
+  fs.unlinkSync(root + '/reject');
+  await setup(blood);
+  const saved = read(unit), previous = fs.readlinkSync(current);
+  assert.match(saved, /SYMPP_SERVICE_REF=blood/);
+  assert.match(saved, /SYMPP_SERVICE_ENGINE=blood/);
+  assert.match(saved, /ExecStart=.*\/blood\/bin\/sympp" start/);
+
+  fs.writeFileSync(repo + '/blood/version', 'new');
+  git('add', '.'); git('commit', '-qm', 'new build');
+  const target = git('rev-parse', 'HEAD');
+  fs.writeFileSync(root + '/stale', '');
+  await assert.rejects(update(), /failed during building and checking Blood/);
+  assert.equal(read(unit), saved);
+  assert.equal(fs.readlinkSync(current), previous);
+  fs.unlinkSync(root + '/stale');
+  fs.writeFileSync(root + '/reject', target);
+  await assert.rejects(update(), error => {
+    assert.match(error.stderr, /previous release restored and ready/);
+    assert.doesNotMatch(error.stdout, /factory: ready/);
+    return true;
+  });
+  assert.equal(read(unit), saved);
+  assert.equal(fs.readlinkSync(current), previous);
+  assert.equal(read(root + '/running'), original);
+  fs.unlinkSync(root + '/reject');
+  await update();
+  assert.equal(read(root + '/running'), target);
+  assert.match(read(unit), /SYMPP_SERVICE_ENGINE=blood/);
+  // A client that only knows the saved ref still runs the selected engine.
+  await install({});
+  assert.match(read(unit), /SYMPP_SERVICE_ENGINE=blood/);
+  await install({ SYMPP_SERVICE_ENGINE: 'elixir' });
+  assert.match(read(unit), /SYMPP_SERVICE_ENGINE=elixir/);
+  assert.match(read(unit), /ExecStart=.*\/bin\/symphony_elixir" start/);
+  assert.ok(read(unit).includes('SYMPP_DATABASE=' + env.SYMPP_DATABASE));
+});
