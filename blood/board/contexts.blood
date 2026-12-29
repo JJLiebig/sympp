@@ -35,7 +35,7 @@ priv fn grouped(ctx: sympp.Context, sql: str, ids: Vec<str>, key: str) -> Map<st
     out
 }
 
-priv fn package_events(ctx: sympp.Context, ids: Vec<str>) -> Map<str, Vec<std.json.Value>> needs { sympp.Runtime } fails { sympp.Error } {
+priv fn package_events(ctx: sympp.Context, ids: Vec<str>, raw: bool = false) -> Map<str, Vec<std.json.Value>> needs { sympp.Runtime } fails { sympp.Error } {
     let out: Map<str, Vec<std.json.Value>> = Map.new()
     if ids.is_empty() { return out }
     let rows = ctx.db.rows("""
@@ -46,7 +46,7 @@ priv fn package_events(ctx: sympp.Context, ids: Vec<str>) -> Map<str, Vec<std.js
         """, [id_param(ids)])?
     for row in move rows {
         let id = sympp.text(row, "work_package_id")
-        out.push_entry(id, event(row))
+        out.push_entry(id, if raw { row } else { event(row) })
     }
     out
 }
@@ -57,19 +57,26 @@ priv fn package_runs(ctx: sympp.Context, ids: Vec<str>) -> Map<str, Vec<std.json
 
 priv fn rows_of(all: Map<str, Vec<std.json.Value>>, id: str) -> Vec<std.json.Value> { all.get(id) ?? [] }
 
-priv fn package_contexts(ctx: sympp.Context, packages: Vec<std.json.Value>, lineage: Lineage) -> Map<str, PackageContext> needs { sympp.Runtime } fails { sympp.Error } {
+priv fn package_contexts(ctx: sympp.Context, packages: Vec<std.json.Value>, lineage: Lineage, move history: History = History {}) -> Map<str, PackageContext> needs { sympp.Runtime } fails { sympp.Error } {
     let out: Map<str, PackageContext> = Map.new()
     if packages.is_empty() { return out }
     let ids = ids_in(packages)
     let shown: Set<str> = Set.new()
     for id in ids { let _ = shown.insert(id.clone()) }
     let visible: Option<Set<str>> = .Some(shown)
-    let all_events = package_events(ctx, ids)?
+    let all_events = if history.events.is_empty() { package_events(ctx, ids)? } else {
+        let missing: Vec<str> = []
+        for id in ids { if !history.events.contains(id) { missing.push(id.clone()) } }
+        package_events(ctx, missing)?
+    }
     let all_runs = package_runs(ctx, ids)?
     let now = wall_us()
     for package in packages {
         let id = sympp.text(package, "id")
         let events = all_events.remove(id) ?? []
+        if history.events.remove(id) is .Some(rows) {
+            for row in move rows { events.push(event(row)) }
+        }
         let runs = all_runs.remove(id) ?? []
         let links = package_lineage(lineage, package, visible)
         let seen = activity(runs, events, package, now)

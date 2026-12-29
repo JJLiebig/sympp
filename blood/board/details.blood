@@ -53,8 +53,8 @@ priv fn repos_of(loaded: Loaded) -> Vec<str> {
 }
 
 /// Projects requests that share a repository and base branch together.
-priv fn project(ctx: sympp.Context, move loaded: Loaded, live: bool) -> Projected needs { sympp.Runtime } fails { sympp.Error } {
-    let contexts = package_contexts(ctx, all_packages(loaded), loaded.lineage)?
+priv fn project(ctx: sympp.Context, move loaded: Loaded, live: bool, move history: History = History {}) -> Projected needs { sympp.Runtime } fails { sympp.Error } {
+    let contexts = package_contexts(ctx, all_packages(loaded), loaded.lineage, history)?
     let plans = load_plans(ctx, ids_in(loaded.requests))?
     let scopes: Map<str, Vec<std.json.Value>> = Map.new()
     for request in loaded.requests {
