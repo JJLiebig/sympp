@@ -284,7 +284,10 @@ test('upstream stops only the cancelled worker group before workspace removal', 
   }
 });
 
-for (const scenario of ['initialize error', 'startup exit', 'failed turn', 'exit 0', 'exit 17', 'completed then exit 17']) {
+for (const scenario of [
+  'initialize error', 'startup exit', 'failed turn', 'exit 0', 'exit 17',
+  'failed', 'interrupted', 'missing status', 'completed then exit 17',
+]) {
   test(`upstream local helper lifetime on ${scenario}`, async ({ upstream: u }) => {
     // The peer waits for its child to open a connection before the scenario starts.
     let connected = false;
@@ -330,6 +333,9 @@ for (const scenario of ['initialize error', 'startup exit', 'failed turn', 'exit
         const worker = await u.worker('START-1');
         if (scenario === 'failed turn') {
           u.provider.send(worker, { method: 'turn/failed', params: { turn: { id: 'turn-1', status: 'failed' } } });
+        } else if (scenario === 'failed' || scenario === 'interrupted' || scenario === 'missing status') {
+          const status = scenario === 'missing status' ? undefined : scenario;
+          u.provider.send(worker, { method: 'turn/completed', params: { turn: { id: 'turn-1', status } } });
         } else if (scenario === 'completed then exit 17') {
           u.provider.send(worker, { method: 'turn/completed', params: { turn: { id: 'turn-1', status: 'completed' } } }, { exit: 17 });
         } else {
@@ -338,7 +344,7 @@ for (const scenario of ['initialize error', 'startup exit', 'failed turn', 'exit
       }
       await expect.poll(async () => (await u.state()).counts.retrying).toBe(1);
       expect(connections).toBe(1);
-      expect(connected).toBe(scenario === 'completed then exit 17');
+      expect(connected).toBe(scenario === 'completed then exit 17' || scenario === 'missing status');
       expect(await u.lifecycle('START-1')).toContain('after');
     } finally {
       server.closeAllConnections();

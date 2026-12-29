@@ -191,6 +191,8 @@ Notes:
   turn can leave background services running. On Unix, the reported process ID identifies the
   launch shell, which stays alive until the worker handles the result. On Windows, process tree
   cleanup depends on the app-server process still being alive.
+- A `turn/completed` notification with status `failed` or `interrupted` triggers a retry.
+  A notification without a final status still counts as success.
 - If a hook needs `mise exec` inside a freshly cloned workspace, trust the repo config and fetch
   the project dependencies in `hooks.after_create` before invoking `mise` later from other hooks.
 - Output of failed hooks and of failed SSH workspace preparation or checks is shortened, and common
