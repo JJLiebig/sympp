@@ -351,6 +351,10 @@ defmodule SymphonyElixir.WorkspaceAndConfigTest do
       DATABASE_DSN=sentinel one two
       declare -x SETTINGS="first
       sentinel second"
+      CONFIG='
+      host: sentinel
+      password:
+        third'
       + MODE=ci DEPLOY_KEY='first
       sentinel' ./deploy
       {"apiKey": "sentinel", "n": 1}
@@ -360,11 +364,49 @@ defmodule SymphonyElixir.WorkspaceAndConfigTest do
       + docker login --username ci --password sentinel registry.example.test
       + MODE=ci login --password 'first
       sentinel' registry.example.test
+      + migrate --db-pass sentinel
+      - name: SMTP_PASS
+        optional: false
+        value: sentinel
+      - {"value": "sentinel", "name": "SMTP_PASS"}
+      {"region": "north", "credentials": {"user": "sentinel",
+        "account": "sentinel"}}
+      {"token": "sentinel", "credentials": {"user": "sentinel",
+        "account": "sentinel"}}
+      {"token": "sentinel", "credentials":
+        {"user": "sentinel"}}
+      {"credentials": {"user": "sentinel"}}
+        dependency missing
+      raw_secret_key: |
+        sentinel
+      > Authorization: Bearer
+        sentinel-folded
+      level=debug name=SMTP_PASS value=sentinel
+      level=debug value=sentinel name=SMTP_PASS
+      Name=SMTP_PASS Value=sentinel
+      level=debug Value="sentinel sentinel" name=DATABASE_DSN
+      level=error value=3 err="connection refused"
+      api_key: |
+        sentinel
+
+        sentinel
+      port: 5432
+      smtp_password: # rotated weekly
+          sentinel
+      "credentials": {
+        "user": "sentinel"
+      }
+      secret:
+      - sentinel
+      - OTHER='first
+      sentinel'
+      zone: east
       fatal: unable to access 'https://user:sentinel+A=@example.test/repo.git/'
       -----BEGIN PRIVATE KEY-----
       sentinel
       -----END PRIVATE KEY-----
       EOF
+      printf 'password: %s\n  lockfile missing\n' "$HOOK_TEST_TOKEN"
       echo "received $HOOK_TEST_TOKEN $HOOK_TEST_TRACKER user:$HOOK_TEST_DB_PASS"
       echo "error: lockfile is out of date (é)"
       head -c 9000 /dev/zero | tr '\\0' .
@@ -388,9 +430,49 @@ defmodule SymphonyElixir.WorkspaceAndConfigTest do
       assert text =~ "17"
       assert text =~ "fetching dependencies"
       assert text =~ "DATABASE_DSN=[REDACTED]"
+      assert text =~ "north"
+      assert text =~ "connection refused"
+      assert text =~ "lockfile missing"
+      assert text =~ "dependency missing"
+      assert text =~ "port: 5432"
+      assert text =~ "zone: east"
       assert text =~ "@example.test/repo.git/"
       assert text =~ "error: lockfile is out of date (é)"
       assert text =~ "(truncated)"
+    end
+  end
+
+  test "failed SSH workspace preparation and checks keep diagnostics without repeating credentials" do
+    if posix?() do
+      bin = unique_tmp_path("symphony-elixir-fake-ssh")
+      path = System.get_env("PATH")
+      File.mkdir_p!(bin)
+
+      on_exit(fn ->
+        System.put_env("PATH", path)
+        File.rm_rf(bin)
+      end)
+
+      System.put_env("PATH", bin <> ":" <> path)
+
+      # The second peer exits cleanly without the workspace line that preparation expects.
+      for status <- [17, 0] do
+        File.write!(Path.join(bin, "ssh"), "#!/bin/sh\nprintf 'disk full\\nsecret:\\n  sentinel\\n'\nexit #{status}\n")
+        File.chmod!(Path.join(bin, "ssh"), 0o755)
+
+        assert {:error, reason} = Workspace.create_for_issue("MT-SSH-PREPARE", "build.example.test")
+        assert elem(reason, 0) == :workspace_prepare_failed
+        assert inspect(reason) =~ "disk full"
+        refute inspect(reason) =~ "sentinel"
+
+        if status == 17 do
+          assert {:error, {:workspace_check_failed, "build.example.test", 17, output}} =
+                   Workspace.check_containment("/workspaces/MT-SSH-PREPARE", "build.example.test")
+
+          assert output =~ "disk full"
+          refute output =~ "sentinel"
+        end
+      end
     end
   end
 

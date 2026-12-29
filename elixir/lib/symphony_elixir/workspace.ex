@@ -11,7 +11,7 @@ defmodule SymphonyElixir.Workspace do
   @after_create_marker_prefix ".symphony-after-create"
 
   @max_hook_output_bytes 2_048
-  @credential_words "token|secret|passw|passphrase|_pass\\b|api[_-]?key|access[_-]?key|private[_-]?key|credential|authorization|cookie"
+  @credential_words "token|secret|passw|passphrase|[_-]pass\\b|api[_-]?key|access[_-]?key|private[_-]?key|credential|authorization|cookie"
 
   @type worker_host :: String.t() | nil
 
@@ -79,7 +79,7 @@ defmodule SymphonyElixir.Workspace do
         parse_remote_workspace_output(output)
 
       {:ok, {output, status}} ->
-        {:error, {:workspace_prepare_failed, worker_host, status, output}}
+        {:error, {:workspace_prepare_failed, worker_host, status, sanitize_hook_output(output)}}
 
       {:error, reason} ->
         {:error, reason}
@@ -207,7 +207,7 @@ defmodule SymphonyElixir.Workspace do
   def check_containment(workspace, worker_host) when is_binary(worker_host) do
     case run_remote_command(worker_host, remote_enter_script(workspace), Config.settings!().hooks.timeout_ms) do
       {:ok, {_output, 0}} -> :ok
-      {:ok, {output, status}} -> {:error, {:workspace_check_failed, worker_host, status, output}}
+      {:ok, {output, status}} -> {:error, {:workspace_check_failed, worker_host, status, sanitize_hook_output(output)}}
       {:error, reason} -> {:error, reason}
     end
   end
@@ -512,16 +512,18 @@ defmodule SymphonyElixir.Workspace do
     Shell.find_posix_shell(["sh", "bash"])
   end
 
-  # Failed hook output reaches logs, exceptions and retry errors. Named values go last because they
-  # consume whole lines, and truncation follows so a cut cannot leave part of a credential.
+  # Output of a failed hook or SSH preparation reaches logs, exceptions and retry errors. Named values go
+  # behind URL logins and bearer tokens on a folded line because they consume whole lines, and before other
+  # token shapes because those can occur in a name. Truncation follows so a cut cannot leave part of a credential.
   defp sanitize_hook_output(output) do
     output
     |> IO.iodata_to_binary()
     |> redact_known_secrets()
     |> String.replace(~r/-----BEGIN [^\n]*PRIVATE KEY.*?(?:-----END [^\n]*|\z)/s, "[REDACTED]")
     |> String.replace(~r{(://)[^\s/]*@}, "\\1[REDACTED]@")
+    |> String.replace(~r/bearer\s+[\w.~+\/=-]{8,}/i, "[REDACTED]")
+    |> String.replace(credential_pattern(), "\\1\\4\\5[REDACTED]")
     |> Redactor.redact_text()
-    |> String.replace(named_value_pattern(), "\\1[REDACTED]")
     |> truncate_hook_output()
     |> String.replace_invalid()
   end
@@ -539,16 +541,37 @@ defmodule SymphonyElixir.Workspace do
   defp known_secret_pattern(secret) when byte_size(secret) < 8, do: ~r/(?<!\w)#{Regex.escape(secret)}(?!\w)/
   defp known_secret_pattern(secret), do: secret
 
-  # Matches an uppercase shell assignment, a credential name before `=`, `:` or `=>`, or a credential
-  # flag before a space. The value runs to the end of its line, because `env` prints values unquoted,
-  # and past line breaks inside quoted values.
-  defp named_value_pattern do
-    name = ~S/(?<!\w)[A-Z_][A-Z0-9_]*+=/
-    credential = "(?i:#{@credential_words})" <> ~S/[\w.-]*+["'\\]*+[ \t]*+(?:=>|[:=])[ \t]*+/
-    flag = ~S/(?<![\w-])--[\w-]*?/ <> "(?i:#{@credential_words})" <> ~S/[\w-]*+[ \t]++/
-    quoted = ~S/(?:\$?"(?:[^"\\]++|\\.)*+"|\$?'[^']*+')?/
+  # Matches credentials in one pass from left to right, because separate passes could take away the quote that
+  # ends another value. A value runs to the end of its line, because `env` prints values unquoted, and past
+  # line breaks inside quoted values. The atomic group and (*SKIP) try each name once, which keeps a long run
+  # of credential words linear.
+  defp credential_pattern do
+    name = ~S/(?>[\w.-]*?/ <> "(?i:#{@credential_words}))" <> ~S/[\w.-]*+/
+    mark = ~S/["'\\]*+[ \t]*+(?:=>|[:=])[ \t]*+/
+    string = ~S/"(?:[^"\\]++|\\.)*+"|'[^']*+'/
+    quoted = "(?:\\$?(?:#{string}))?"
 
-    ~r/(#{name}|#{credential}|#{flag})#{quoted}(?:[= \t]#{quoted}|[^\n= \t]++)*+/s
+    # A list or object up to its own closing bracket, nested four deep. An unclosed one ends with its line. A
+    # quoted label at the end of a line goes on with the indented line below.
+    object = Enum.reduce(1..4, "(?!)", fn _depth, inner -> ~S/[{\[](?:[^{}\[\]"']++|/ <> "#{string}|#{inner})*+[}\\]]" end)
+    value = "#{quoted}(?:#{object}|[= \\t]#{quoted}|[^\\n= \\t{\\[]++|[{\\[]|(?<=[\"']:|[\"']: |[\"']:\\r)\\n(?=[ \\t]))*+"
+
+    # A YAML or JSON field with its value in the deeper lines or list items below. The field itself is empty or
+    # opens a block, so the stack trace of a `TokenError: text` stays. Behind a `- ` a field starts two columns
+    # further in, so its siblings stay as well. Behind a `{` or `,` every indented line below counts as deeper.
+    block_field = ~S/((?:^([ \t]*)(- +)?|[{,][ \t]*+)["'\\]*+/ <> "(?:[Vv]alue|#{name})#{mark})"
+    block = "(?:(?=[|>&!{#]|\\[(?!REDACTED\\]))(?!#{object})#{value})?" <> ~S/(?:\s*\n(?(2)\2)(?(3)[ ]{2})(?:[ \t]|- )[ \t]*+/ <> "#{value})+"
+
+    # The `value` field of a name/value record is an assignment whatever its name. Behind other words only
+    # `value=` counts, so `invalid value: text` stays. It ends at a space, so `value=3 err=text` keeps its error,
+    # unless a credential name stands before it.
+    record = ~S/(?:^|[{,])[ \t]*+(?:- +)?["'\\]*+[Vv]alue/ <> mark
+    assignment = ~S/(?<!\w)[A-Z_][A-Z0-9_]*+=/
+    flag = ~S/(?<![\w.-])(?=-)/ <> name <> ~S/[ \t]++/
+    field = "(?i:#{@credential_words})" <> ~S/[\w.-]*+(*SKIP)(?:["']?[ \t]++[Vv]alue=|/ <> mark <> ")"
+    inline = "([ \\t][Vv]alue=)(?:#{object}|#{string}|[^\\s\"'{\\[]++|[\"'{\\[][^\\n]*+)*+"
+
+    ~r/#{block_field}#{block}|(#{record}|#{assignment}|#{flag}|#{field})#{value}|#{inline}/ms
   end
 
   defp truncate_hook_output(output) when byte_size(output) <= @max_hook_output_bytes, do: output
@@ -646,7 +669,7 @@ defmodule SymphonyElixir.Workspace do
         {:ok, workspace, created?}
 
       _ ->
-        {:error, {:workspace_prepare_failed, :invalid_output, output}}
+        {:error, {:workspace_prepare_failed, :invalid_output, sanitize_hook_output(output)}}
     end
   end
 

@@ -187,8 +187,9 @@ Notes:
   group on Unix or uses `taskkill /T /F` on Windows. Detached processes may survive.
 - If a hook needs `mise exec` inside a freshly cloned workspace, trust the repo config and fetch
   the project dependencies in `hooks.after_create` before invoking `mise` later from other hooks.
-- Failed hook output is shortened and common credential forms are redacted before it reaches logs and
-  retry errors. This is best effort, so hooks should not print credentials.
+- Output of failed hooks and of failed SSH workspace preparation or checks is shortened, and common
+  credential forms are redacted before it reaches logs and retry errors. This is best effort, so
+  hooks should not print credentials.
 - `tracker.api_key` reads from `LINEAR_API_KEY` when unset or when value is `$LINEAR_API_KEY`.
 - For path values, `~` is expanded to the home directory.
 - For env-backed path values, use `$VAR`. `workspace.root` resolves `$VAR` before path handling,

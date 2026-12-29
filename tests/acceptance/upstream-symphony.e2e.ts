@@ -137,6 +137,23 @@ test('upstream continues a thread, retries abnormal exits and recovers after res
   expect((await u.lifecycle('RETRY-1')).split('created\n')).toHaveLength(2);
 });
 
+test('upstream retries in the new workspace root after a reload between turns', async ({ upstream: u }) => {
+  const p = u.provider;
+  p.issues = [issue('ROOT-1')];
+  await u.start();
+  const first = await u.worker('ROOT-1');
+  const next = join(u.root, 'new-workspaces');
+  await u.configure({ workspace: { root: next }, agent: { max_concurrent_agents: 2 } });
+  // A second worker in the new root confirms that the reload has taken effect.
+  p.issues.push(issue('ROOT-2'));
+  expect((await u.worker('ROOT-2')).cwd).toBe(join(next, 'ROOT-2'));
+  p.send(first, { method: 'turn/completed', params: { turn: { id: 'turn-1', status: 'completed' } } });
+  await expect.poll(() => u.runtimeLog()).toContain('workspace_outside_root');
+  await expect.poll(() => p.worker('ROOT-1')?.cwd).toBe(join(next, 'ROOT-1'));
+  expect(first.turns).toHaveLength(1);
+  expect(await u.lifecycle('ROOT-1')).toBe('created\nbefore\n');
+});
+
 test('upstream reload keeps the last valid workflow and applies new prompts without restart', async ({ upstream: u }) => {
   const p = u.provider;
   p.issues = [issue('RELOAD-1')];
