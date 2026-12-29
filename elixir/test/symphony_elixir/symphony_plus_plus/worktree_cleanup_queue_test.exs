@@ -1,6 +1,9 @@
 defmodule SymphonyElixir.SymphonyPlusPlus.WorktreeCleanupQueueTest do
   use ExUnit.Case, async: false
 
+  alias SymphonyElixir.GitHubPullRequestFixtures
+  alias SymphonyElixir.SymphonyPlusPlus.GitHub.{DryClient, MergeReconciler}
+  alias SymphonyElixir.SymphonyPlusPlus.Planning.Repository, as: PlanningRepository
   alias SymphonyElixir.SymphonyPlusPlus.Repo
   alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.Lifecycle
   alias SymphonyElixir.SymphonyPlusPlus.WorkPackages.Repository, as: WorkPackageRepository
@@ -28,6 +31,81 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorktreeCleanupQueueTest do
     repo.delete_all(WorkRequest)
     :ok
   end
+
+  @tag skip: match?({:win32, _}, :os.type())
+  test "a cleanup batch retains only the checkout of an exact live dispatched worker", %{repo: repo} do
+    fixture = TestSupport.git_repo_fixture!("main", prefix: "sympp-cleanup-worker")
+    home = use_codex_home!(fixture.root)
+    command = Path.join(fixture.root, "hc")
+    previous = Application.get_env(:symphony_elixir, :sympp_herdr_core)
+    on_exit(fn -> Application.put_env(:symphony_elixir, :sympp_herdr_core, previous) end)
+    Application.put_env(:symphony_elixir, :sympp_herdr_core, command)
+
+    File.write!(command, """
+    #!/bin/sh
+    case "$1" in
+      server) echo scan >> "$0.calls"; echo '{"core":{"id":"test-core"}}' ;;
+      connect) read -r request && exec cat "$0.reply" ;;
+    esac
+    """)
+
+    File.chmod!(command, 0o755)
+    assert :ok = WorktreeCleanupQueue.reconcile(repo)
+    refute File.exists?(command <> ".calls")
+
+    [live, other] =
+      for id <- ["keep", "remove"] do
+        package = prepared_package!(repo, fixture.repo_root, home, id, "fix/cleanup-#{id}")
+        ended = repo.update!(Ecto.Changeset.change(package, status: "ended", launch_machine: "machine"))
+        assert :ok = Lifecycle.apply_terminal_effects(repo, ended)
+        ended
+      end
+
+    terminals =
+      for package <- [live, other] do
+        %{address: "machine/#{package.id}", name: live.id, state: "live", labels: %{"sympp.role" => "worker", "sympp.work_package_id" => package.id}}
+      end
+
+    File.write!(command <> ".reply", Jason.encode!(%{id: 1, result: %{terminals: terminals}}) <> "\n")
+    assert :ok = WorktreeCleanupQueue.reconcile(repo, base_backoff_ms: 60_000)
+    assert [%Entry{attempts: 1, last_error: ":active_runtime"} = entry] = repo.all(Entry)
+    assert entry.work_package_id == live.id
+    assert File.dir?(live.worktree_path)
+    refute File.exists?(other.worktree_path)
+    assert :ok = WorktreeCleanupQueue.reconcile(repo)
+    assert File.read!(command <> ".calls") == "scan\n"
+
+    File.write!(command <> ".reply", Jason.encode!(%{id: 1, result: %{terminals: []}}) <> "\n")
+    repo.update!(Ecto.Changeset.change(entry, next_attempt_at: nil))
+    assert :ok = WorktreeCleanupQueue.reconcile(repo)
+    assert repo.all(Entry) == []
+    refute File.exists?(live.worktree_path)
+  end
+
+  test "a merge wakes cleanup after the delivery transaction commits", %{repo: repo} do
+    fixture = TestSupport.git_repo_fixture!("main", prefix: "sympp-cleanup-merge")
+    home = use_codex_home!(fixture.root)
+    {_request, package} = prepared_linked_package!(repo, fixture.repo_root, home, "WR-CLEANUP-MERGE", "fix/cleanup-merge")
+    url = "https://github.com/#{package.repo}/pull/42"
+    metadata = GitHubPullRequestFixtures.metadata(42, "head", merged?: true) |> Map.put("html_url", url)
+    payload = %{"type" => "pr", "source_tool" => "attach_pr", "url" => url, "repository" => package.repo, "number" => 42, "head_sha" => "head"}
+
+    assert {:ok, _} = PlanningRepository.append_progress_event(repo, %{work_package_id: package.id, status: "pr_attached", summary: "PR attached", payload: payload})
+
+    # The queue may consume every pre-commit wake before another connection can see the row.
+    Process.register(self(), WorktreeCleanupQueue)
+    handler = {__MODULE__, make_ref()}
+    :ok = :telemetry.attach(handler, repo.config()[:telemetry_prefix] ++ [:query], &observe_commit/4, self())
+    on_exit(fn -> :telemetry.detach(handler) end)
+    assert {:ok, %{status: "merged"}} = MergeReconciler.reconcile_work_package(repo, package.id, client: DryClient, metadata: metadata)
+    assert [%Entry{}] = repo.all(Entry)
+    {:messages, messages} = Process.info(self(), :messages)
+    assert :committed in messages
+    assert List.last(Enum.filter(messages, &(&1 in [:committed, {:"$gen_cast", :wake}]))) == {:"$gen_cast", :wake}
+  end
+
+  defp observe_commit(_, _, %{query: query}, caller) when query in ["commit", "COMMIT"] and caller == self(), do: send(caller, :committed)
+  defp observe_commit(_, _, _, _), do: :ok
 
   test "transient filesystem obstruction stays queued and clears after recovery", %{repo: repo} do
     fixture = TestSupport.git_repo_fixture!("main", prefix: "sympp-cleanup-queue-retry")
