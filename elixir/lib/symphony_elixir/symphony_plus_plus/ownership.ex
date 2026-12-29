@@ -258,14 +258,18 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Ownership do
   only when no other bridge there holds a fresh lease). The terminal's rows end
   unless the factory's own herdr-core still sees it live.
   """
-  @spec detached(repo(), String.t()) :: :ok
-  def detached(repo, terminal_key) when is_binary(terminal_key) do
+  @spec detached(repo(), String.t(), DateTime.t()) :: :ok | {:error, :database_busy}
+  def detached(repo, terminal_key, detached_at) when is_binary(terminal_key) do
     with {core_id, address} <- Terminal.split_key(terminal_key),
          view when not is_tuple(view) <- HerdrCore.view(core_id, address, confirm: true) do
-      finish_all(repo, from(worked_on in WorkedOn, where: worked_on.terminal_key == ^terminal_key), "terminal_finished")
+      rows = from(w in WorkedOn, where: w.terminal_key == ^terminal_key and w.started_at <= ^detached_at)
+      finish_all(repo, rows, "terminal_finished")
     else
       _live_or_invalid -> :ok
     end
+  rescue
+    error in Exqlite.Error ->
+      if busy?(error), do: {:error, :database_busy}, else: reraise(error, __STACKTRACE__)
   end
 
   @doc """

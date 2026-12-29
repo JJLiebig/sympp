@@ -89,8 +89,66 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorktreeTargetRoot do
       WorktreePath.current_worktree_path?(candidate, work_package.id, work_package.branch_pattern, worktree_path)
   end
 
+  # Git creates each worktree directory before writing locked and commondir.
+  # Other worktree commands can prune the directory or read it half-written.
+  @spec with_worktree_lock(Path.t(), keyword(), (-> result)) :: result when result: var
+  def with_worktree_lock(root, opts, run) do
+    key =
+      case lock_directory(root, opts) do
+        {:ok, path} -> directory_key(path)
+        # Let the requested Git command report its own failure.
+        {:error, _reason} -> root
+      end
+
+    with_lock({:global, {__MODULE__, node(), key}}, run)
+  end
+
+  # Bind mounts give the same Git directory different absolute paths.
+  defp directory_key(path) do
+    case File.stat(path) do
+      {:ok, %{inode: inode, major_device: device}} when is_integer(inode) and inode > 0 ->
+        {device, inode}
+
+      _ ->
+        if match?({:win32, _}, :os.type()), do: String.downcase(path), else: path
+    end
+  end
+
+  # Avoid a separate Git process for every command in a regular checkout.
+  defp lock_directory(root, opts) do
+    dot_git = Path.join(root, ".git")
+
+    if File.dir?(dot_git) and not File.exists?(Path.join(dot_git, "commondir")) do
+      canonicalize(dot_git)
+    else
+      # Historical checkout candidates may not exist. Keep diagnostics for
+      # those probes private while reading only stdout for linked checkouts.
+      git_common_dir(root, opts, stderr_to_stdout: not File.dir?(root))
+    end
+  end
+
+  # Monitor a short-lived owner instead of waiting for the calling client to
+  # exit or incurring :global.trans's randomized backoff between local commands.
+  defp with_lock(name, run) do
+    case Agent.start_link(fn -> :ok end, name: name) do
+      {:ok, owner} ->
+        try do
+          run.()
+        after
+          Agent.stop(owner)
+        end
+
+      {:error, {:already_started, owner}} ->
+        ref = Process.monitor(owner)
+
+        receive do
+          {:DOWN, ^ref, :process, _, _} -> with_lock(name, run)
+        end
+    end
+  end
+
   defp candidate_worktree_list_includes?(candidate, worktree_path) do
-    case git_output(candidate, ["worktree", "list", "--porcelain"], []) do
+    case with_worktree_lock(candidate, [], fn -> git_output(candidate, ["worktree", "list", "--porcelain"], []) end) do
       {:ok, output} -> worktree_list_includes?(output, worktree_path)
       {:error, _reason} -> false
     end
@@ -103,8 +161,8 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorktreeTargetRoot do
     |> Enum.any?(fn "worktree " <> path -> WorktreePath.same_existing_path?(path, expected_path) end)
   end
 
-  defp git_common_dir(path, opts) do
-    with {:ok, common_dir} <- git_output(path, ["rev-parse", "--path-format=absolute", "--git-common-dir"], opts),
+  defp git_common_dir(path, opts, cmd_opts \\ [stderr_to_stdout: true]) do
+    with {:ok, common_dir} <- git_output(path, ["rev-parse", "--path-format=absolute", "--git-common-dir"], opts, cmd_opts),
          common_dir <- common_dir |> String.trim() |> first_line() do
       canonicalize(common_dir)
     end
@@ -154,9 +212,9 @@ defmodule SymphonyElixir.SymphonyPlusPlus.WorkPackages.WorktreeTargetRoot do
 
   defp sibling_checkout(_repo_root, _repo_name), do: nil
 
-  defp git_output(repo_root, args, opts) do
+  defp git_output(repo_root, args, opts, cmd_opts \\ [stderr_to_stdout: true]) do
     with {:ok, git} <- git_executable(opts) do
-      {output, status} = System.cmd(git, ["-C", repo_root | args], stderr_to_stdout: true)
+      {output, status} = System.cmd(git, ["-C", repo_root | args], cmd_opts)
       if status == 0, do: {:ok, output}, else: {:error, :invalid_target_repo_root}
     end
   end
