@@ -23,6 +23,8 @@ pub fn forget_detach(work: std.json.Value) needs { sympp.Runtime } {
 
 priv fn finish_detached(ctx: sympp.Context, work: std.json.Value, retry: bool) needs { sympp.Runtime } fails { sympp.Error } {
     let target = sympp.text(work,"terminal")
+    // BEGIN IMMEDIATE can initialize an empty file left by a failed first open.
+    if ctx.db.one("SELECT 1 FROM sqlite_master WHERE name='sympp_worked_on'",[])?.is_null() { return }
     if retry {
         // Let the writer finish before asking Herdr again. Never hold a
         // ledger or lease lock across the provider call.
