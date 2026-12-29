@@ -88,6 +88,14 @@ or repair the ledger.
 Dashboard reads (priority, deferred, hydrated, archived, and Herdr) return an
 `ETag` and `Cache-Control: private, no-cache`. Send that route's previous ETag
 as `If-None-Match`; HTTP 304 has no body and means keep the existing board.
+The four browser routes use one weak ETag for both plain JSON and gzip. They
+accept the previous strong form for revalidation. Responses include
+`Vary: Accept-Encoding` on both 200 and 304 and add `no-transform` to the
+cache policy. A missing or empty `Accept-Encoding` requests plain JSON.
+The server sends gzip when accepted, including by wildcard, unless the client
+prefers plain JSON. Excluding both encodings returns HTTP 406. Herdr continues
+to receive plain JSON with its ETag in both the header and the body.
+
 Successful writes are durable before HTTP 200. Clients should discard reads
 started before their successful mutation and read again for the committed state.
 

@@ -25,6 +25,7 @@ defmodule SymphonyElixirWeb.SymppDashboardApiController do
   alias SymphonyElixir.SymphonyPlusPlus.WorkRequests.DecisionFeedback
   alias SymphonyElixir.SymphonyPlusPlus.WorkRequests.Service, as: WorkRequestService
   alias SymphonyElixirWeb.Endpoint
+  alias SymphonyElixirWeb.SymppDashboardApi.BrowserSnapshot
   alias SymphonyElixirWeb.SymppDashboardApi.LocalOperatorActions
   alias SymphonyElixirWeb.SymppDashboardApi.Runtime
 
@@ -288,8 +289,11 @@ defmodule SymphonyElixirWeb.SymppDashboardApiController do
       end
 
     case DashboardCache.json(repo, surface, fun) do
-      {status, body, etag} when status in [:ok, :stale] ->
-        snapshot_response(conn, surface, status, body, etag)
+      {status, body, etag} when surface == :herdr ->
+        herdr_snapshot(conn, status, body, etag)
+
+      {status, snapshot, etag} ->
+        BrowserSnapshot.respond(conn, status, snapshot, etag)
 
       :building ->
         building_response(conn)
@@ -299,17 +303,17 @@ defmodule SymphonyElixirWeb.SymppDashboardApiController do
     end
   end
 
-  defp snapshot_response(conn, surface, status, body, etag) do
+  defp herdr_snapshot(conn, status, body, etag) do
     conn = conn |> put_resp_header("etag", etag) |> put_resp_header("cache-control", "private, no-cache")
     unchanged? = etag in get_req_header(conn, "if-none-match")
 
     cond do
-      status == :stale and surface == :herdr and unchanged? ->
+      status == :stale and unchanged? ->
         building_response(conn)
 
       status == :stale ->
         conn = conn |> put_resp_header("x-sympp-board-refresh", "pending") |> put_resp_header("retry-after", "1")
-        if unchanged?, do: send_resp(conn, 304, ""), else: send_snapshot(conn, pending_snapshot(surface, body))
+        send_snapshot(conn, pending_snapshot(body))
 
       unchanged? ->
         send_resp(conn, 304, "")
@@ -321,8 +325,7 @@ defmodule SymphonyElixirWeb.SymppDashboardApiController do
 
   # Native fetch exposes the response body and status but no response headers.
   # The encoded snapshot is a JSON object and can be sent without re-encoding.
-  defp pending_snapshot(:herdr, "{" <> rest), do: [~s({"refresh_pending":true,), rest]
-  defp pending_snapshot(_surface, body), do: body
+  defp pending_snapshot("{" <> rest), do: [~s({"refresh_pending":true,), rest]
 
   defp send_snapshot(conn, body), do: conn |> put_resp_content_type("application/json") |> send_resp(200, body)
 
