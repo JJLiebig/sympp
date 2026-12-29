@@ -185,6 +185,9 @@ Notes:
   `git clone ... .` there, along with any other setup commands you need.
 - When a local hook exceeds `hooks.timeout_ms` (default 60 seconds), Symphony stops its process
   group on Unix or uses `taskkill /T /F` on Windows. Detached processes may survive.
+- When reconciliation cancels a local worker, Symphony stops its active app-server or hook
+  process group before removing a terminal issue's workspace. Reassignment keeps the workspace.
+  Normal completion still leaves background processes running.
 - If a hook needs `mise exec` inside a freshly cloned workspace, trust the repo config and fetch
   the project dependencies in `hooks.after_create` before invoking `mise` later from other hooks.
 - Output of failed hooks and of failed SSH workspace preparation or checks is shortened, and common

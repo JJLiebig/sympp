@@ -7,7 +7,7 @@ defmodule SymphonyElixir.Orchestrator do
   require Logger
   import Bitwise, only: [<<<: 2]
 
-  alias SymphonyElixir.{AgentRunner, Config, StatusDashboard, Tracker, Workspace}
+  alias SymphonyElixir.{AgentRunner, Config, LocalWorker, StatusDashboard, Tracker, Workspace}
   alias SymphonyElixir.Linear.Issue
   alias SymphonyElixir.Orchestrator.TokenAccounting
 
@@ -520,12 +520,10 @@ defmodule SymphonyElixir.Orchestrator do
         worker_host = Map.get(running_entry, :worker_host)
         record_agent_run_stopped(Map.get(running_entry, :agent_run_id), "orchestrator stopped active worker")
 
+        terminate_task(pid)
+
         if cleanup_workspace do
           cleanup_issue_workspace(identifier, worker_host)
-        end
-
-        if is_pid(pid) do
-          terminate_task(pid)
         end
 
         if is_reference(ref) do
@@ -934,7 +932,8 @@ defmodule SymphonyElixir.Orchestrator do
     receive do
       :launch_agent_runner ->
         Process.put(:sympp_worker_task_state, :running)
-        AgentRunner.run(issue, recipient, attempt: attempt, worker_host: worker_host)
+        run = fn -> AgentRunner.run(issue, recipient, attempt: attempt, worker_host: worker_host) end
+        if is_nil(worker_host), do: LocalWorker.run(run), else: run.()
 
       {:start_agent_runner, starter} ->
         send(starter, {:agent_runner_started, self()})
