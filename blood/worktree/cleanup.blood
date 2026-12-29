@@ -140,7 +140,22 @@ priv fn require_git(repo: str, args: Vec<str>) -> str needs { std.sys.Process, s
     result.out
 }
 
-priv fn cleanup(ctx: sympp.Context, entry: std.json.Value) needs { sympp.Runtime } fails { sympp.Error } {
+// Only a positive match in this pass can defer cleanup. An unavailable
+// roster or a missing worker leaves the agent-run check in force.
+priv fn live_workers(due: Vec<std.json.Value>) -> Set<str> needs { sympp.Runtime } {
+    let live = Set.new<str>()
+    if !due.any({ entry => !sympp.get(entry,"closeout_id").is_null() }) { return live }
+    let roster = sympp.ownership.closeout_terminals() ?? .Null
+    if roster is .Object { keys: _, values } {
+        for i in 0..values.len() {
+            let id = sympp.ownership.live_worker_package_id(values[i])
+            if !id.is_empty() { let _ = live.insert(id) }
+        }
+    }
+    live
+}
+
+priv fn cleanup(ctx: sympp.Context, entry: std.json.Value, live: Set<str>) needs { sympp.Runtime } fails { sympp.Error } {
     let id = sympp.get(entry,"work_package_id")
     let recorded = sympp.text(entry,"worktree_path")
     let path = canonical(recorded)
@@ -148,6 +163,7 @@ priv fn cleanup(ctx: sympp.Context, entry: std.json.Value) needs { sympp.Runtime
     let pkg = ctx.db.one("SELECT * FROM sympp_work_packages WHERE id=?", [id.clone()])?
     let attached = sympp.text(pkg,"worktree_path") == path
     if attached {
+        if live.contains(sympp.text(entry,"closeout_id")) { fail sympp.err("active_runtime") }
         let active = ctx.db.one("SELECT 1 AS active FROM sympp_agent_runs WHERE work_package_id=? AND status IN ('starting','running','retrying') AND julianday(last_seen_at)>julianday(?)-300.0/86400 LIMIT 1", [id.clone(), sympp.s(sympp.now())])?
         if !(active is .Null) { fail sympp.err("active_runtime") }
     }
@@ -186,12 +202,19 @@ priv fn cleanup(ctx: sympp.Context, entry: std.json.Value) needs { sympp.Runtime
 
 pub fn reconcile(ctx: sympp.Context) needs { sympp.Runtime } fails { sympp.Error } {
     if ctx.offline { return }
-    let now = sympp.now()
-    let due = ctx.db.rows("SELECT * FROM sympp_worktree_cleanup_queue WHERE next_attempt_at IS NULL OR next_attempt_at<=? ORDER BY inserted_at,worktree_path", [sympp.s(now)])?
+    let due = ctx.db.rows("""
+        SELECT q.*, p.id AS closeout_id FROM sympp_worktree_cleanup_queue q
+        LEFT JOIN sympp_work_packages p ON p.id=q.work_package_id AND p.worktree_path=q.worktree_path
+            AND p.status='ended' AND p.launch_machine IS NOT NULL
+        WHERE q.next_attempt_at IS NULL OR q.next_attempt_at<=?
+        ORDER BY q.inserted_at,q.worktree_path
+        """, [sympp.s(sympp.now())])?
+    let live = live_workers(due)
     for entry in due {
         let path = sympp.get(entry,"worktree_path")
-        cleanup(ctx, entry) catch {
+        cleanup(ctx, entry, live) catch {
             sympp.Error { code, .. } => {
+                let now = sympp.now()
                 let attempts = sympp.get(entry,"attempts").as_i64() ?? 0
                 let delay = (std.num.clamp(attempts, 0, 59) + 1) * 1000000
                 let next = sympp.datetime(sympp.timestamp(now) + delay)
