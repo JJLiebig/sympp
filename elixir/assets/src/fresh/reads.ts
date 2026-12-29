@@ -12,7 +12,11 @@ type SurfaceRead<T> = { snapshot: Tagged<T> | null; pending: boolean };
 async function conditional<T>(url: string, shown: Tagged<T> | null, signal: AbortSignal): Promise<SurfaceRead<T>> {
   const headers: Record<string, string> = { accept: "application/json" };
   if (shown?.etag) headers["if-none-match"] = shown.etag;
-  const response = await fetch(url, { headers, signal });
+  // Bound the wait for headers. Large snapshots can take much longer to transfer on a slow link.
+  const deadline = new AbortController();
+  const timer = setTimeout(() => deadline.abort(), 30_000);
+  const response = await fetch(url, { headers, signal: AbortSignal.any([signal, deadline.signal]) })
+    .finally(() => clearTimeout(timer));
   const pending = response.headers.get("x-sympp-board-refresh") === "pending";
   if (response.status === 202) return { snapshot: shown, pending: true };
   if (response.status === 304 && shown) return { snapshot: shown, pending };
@@ -24,6 +28,10 @@ async function conditional<T>(url: string, shown: Tagged<T> | null, signal: Abor
 function readState(live: SurfaceRead<Hydrated>, archive: SurfaceRead<Archived> | null): Fetched["state"] {
   if (!archive) return "incomplete";
   return live.pending || archive.pending ? "pending" : "settled";
+}
+
+function sameSnapshots(before: Fetched | null | undefined, after: Fetched) {
+  return before && after.hydrated === before.hydrated && after.archived === before.archived;
 }
 
 // Reads the board against what it shows. Null when nothing changed. `shown` must be what the board shows, never a
@@ -38,8 +46,8 @@ export async function readBoard(shown: Fetched | null, signal: AbortSignal): Pro
   const { snapshot: hydrated } = live;
   const archived = archive?.snapshot ?? previousArchive;
   if (!hydrated) return null;
-  const state = readState(live, archive);
-  return shown && hydrated === shown.hydrated && archived === shown.archived && state === shown.state ? null : { hydrated, archived, state };
+  const next = { hydrated, archived, state: readState(live, archive) };
+  return shown?.state === next.state && sameSnapshots(shown, next) ? null : next;
 }
 
 // A board read, and the routes it was read from, which the next read asks with.
@@ -57,21 +65,19 @@ export function boardReads<L extends { board: Board }>(load: (shown: Fetched | n
     const delay = [1000, 5000][failures++];
     if (delay) retry = setTimeout(reads.changed, delay);
   };
-  const reads = coalescedRead(async (signal) => {
+  const reads = coalescedRead((signal) => {
     clearTimeout(retry);
-    const deadline = new AbortController();
-    const timer = setTimeout(() => deadline.abort(), 30_000);
-    try {
-      return await load(shown?.fetched ?? null, AbortSignal.any([signal, deadline.signal]));
-    } finally {
-      clearTimeout(timer);
-    }
+    return load(shown?.fetched ?? null, signal);
   }, (fresh: Read<L> | null) => {
+    const before = shown?.fetched;
     if (fresh) shown = fresh;
-    if (shown?.fetched?.state === "incomplete") recover();
+    const state = shown?.fetched?.state ?? "settled";
+    if (state === "incomplete") recover();
     else failures = 0;
-    if (shown && (!shown.fetched || shown.fetched.state === "settled")) settle(shown.loaded.board);
-    show(fresh);
+    if (shown && state === "settled") settle(shown.loaded.board);
+    // Recovery alone must not reset the board clock to the cached snapshot's generation time.
+    const same = fresh?.fetched && sameSnapshots(before, fresh.fetched);
+    show(same ? null : fresh);
   }, (error) => {
     recover();
     fail(error);

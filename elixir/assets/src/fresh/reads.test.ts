@@ -201,6 +201,39 @@ it("keeps the shelf and an agreed action through a dropped archive response unti
   board.stop();
 });
 
+it("keeps the running clock when the archive drops and both routes recover unchanged", async () => {
+  vi.useFakeTimers();
+  const server = factory(demoLedger(NOW));
+  const board = liveBoard();
+  await board.read();
+  await vi.advanceTimersByTimeAsync(3600_000);
+  server.fetch.mockImplementationOnce(server.fetch.getMockImplementation()!).mockRejectedValueOnce(new TypeError("offline"));
+  await board.read();
+  await vi.advanceTimersByTimeAsync(1000);
+  // App resets the clock to generated_at for every non-null publication.
+  expect(board.show.mock.calls.slice(1)).toEqual([[null], [null]]);
+  board.stop();
+});
+
+it("lets a large body continue downloading after headers arrive", async () => {
+  vi.useFakeTimers();
+  const server = factory(demoLedger(NOW));
+  const board = liveBoard();
+  const body = deferred<DemoLedger["hydrated"]>();
+  server.fetch.mockImplementationOnce(async (_url, init) => {
+    init!.signal!.addEventListener("abort", () => body.reject(init!.signal!.reason));
+    const response = new Response();
+    response.json = () => body.promise;
+    return response;
+  });
+  const downloading = board.read();
+  await vi.advanceTimersByTimeAsync(60_000);
+  body.resolve(server.ledger.hydrated);
+  await downloading;
+  expect(board.openAsks()).toContain("ask-slack");
+  board.stop();
+});
+
 it("a change queued behind a stalled GET catches up on timeout without an extra retry", async () => {
   vi.useFakeTimers();
   const server = factory(demoLedger(NOW));
