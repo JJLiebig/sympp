@@ -482,8 +482,11 @@ Finish and the five request actions above also have native routes under
 Worktree cleanup runs asynchronously. While the package still points to the
 checkout, active agent runs defer removal. For an ended package with a recorded
 launch machine, cleanup also waits while Herdr reports a live terminal matching
-the worker's launch name, role and package ID. Cleanup retries as long as that
-match persists. An unavailable Herdr lookup does not by itself defer removal.
+the worker's launch name, role and package ID. Five minutes after the first
+failed attempt to stop that confirmed worker, its terminal alone can no longer
+block removal. Retries and service restarts preserve the deadline. Active agent
+runs still defer cleanup. A failed lookup does not start the clock or by itself
+defer removal.
 
 Deleting the package or detaching the checkout removes these activity checks.
 Stop active workers before deleting a goal.

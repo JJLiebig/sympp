@@ -220,7 +220,7 @@ defmodule SymphonyElixir.SymphonyPlusPlus.HerdrCore do
   end
 
   @doc "Closes a live worker after confirming its binding at the supplied Herdr address."
-  @spec close_worker(String.t(), String.t()) :: :ok | :error
+  @spec close_worker(String.t(), String.t()) :: :ok | :lookup_failed | :stop_failed
   def close_worker(address, work_package_id) do
     with command when is_binary(command) <- Application.get_env(:symphony_elixir, :sympp_herdr_core, "hc"),
          path when is_binary(path) <- System.find_executable(command),
@@ -228,11 +228,11 @@ defmodule SymphonyElixir.SymphonyPlusPlus.HerdrCore do
          ^work_package_id <- live_worker_package_id(terminal) do
       case run(path, ["kill", address, "--json"], @kill_timeout_ms) do
         {:ok, %{"state" => "finished"}} -> :ok
-        _failed -> :error
+        _failed -> :stop_failed
       end
     else
-      :error -> :error
-      {:error, _reason} -> :error
+      :error -> :lookup_failed
+      {:error, _reason} -> :lookup_failed
       _unconfirmed_or_finished -> :ok
     end
   end
