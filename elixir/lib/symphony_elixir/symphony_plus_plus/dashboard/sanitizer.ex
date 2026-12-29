@@ -68,9 +68,11 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Dashboard.Sanitizer do
   def redacted_text(value), do: value
 
   defp sensitive_text?(value) do
+    # A short match inside a word can be a name such as task-scheduler.
+    # Keep the full 20-character key shape hidden in any position.
     String.match?(
       value,
-      ~r/(bearer\s+\S+|wk_[A-Za-z0-9_-]{43,}|raw[_-]?secret[_-][A-Za-z0-9_-]+|sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9_]{8,}|xox[baprs]-[A-Za-z0-9-]{8,})/i
+      ~r/(bearer\s+\S+|wk_[A-Za-z0-9_-]{43,}|raw[_-]?secret[_-][A-Za-z0-9_-]+|(?<![a-z])sk-[A-Za-z0-9_-]{8,}|sk-[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9_]{8,}|xox[baprs]-[A-Za-z0-9-]{8,})/i
     )
   end
 
