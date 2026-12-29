@@ -64,7 +64,7 @@ priv fn remove_residue(path: str) needs { sympp.Runtime } fails { sympp.Error } 
     if exists(path) { fail sympp.err("worktree_cleanup_failed") }
 }
 
-priv fn require_git(repo: str, args: Vec<str>) -> str needs { std.sys.Process } fails { sympp.Error } {
+priv fn require_git(repo: str, args: Vec<str>) -> str needs { std.sys.Process, std.sys.Fs } fails { sympp.Error } {
     let result = run_git(repo, args)
     if result.code != 0 { fail sympp.err("git_failed") }
     result.out

@@ -1,0 +1,22 @@
+namespace sympp.worktree
+
+test "adding from a linked checkout excludes another reader of the shared worktree registry" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("sympp-registry")?
+        defer tmp.close_quiet()
+        let repo = tmp.join("repo")?
+        let linked = tmp.join("linked")?
+        let worker = tmp.join("worker")?
+        let _ = require_git(tmp.path(), ["init", "-b", "main", repo.clone()])?
+        let _ = require_git(repo, ["-c", "user.email=test@example.invalid", "-c", "user.name=Worker", "commit", "--allow-empty", "-m", "base"])?
+        let _ = require_git(repo, ["worktree", "add", "--detach", linked.clone(), "main"])?
+
+        // Probe from Git itself so the check does not rely on thread timing.
+        let hook = "$repo/.git/hooks/post-checkout"
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(hook), .CreateNew, 0o755)?
+        std.sys.Fs.close(move fd)?
+        std.sys.write_text(hook, "#!/bin/sh\nflock -ns -E 42 \"$$(git rev-parse --git-common-dir)\" true\necho $$? > lock-result\n")?
+        let _ = require_git(linked, ["worktree", "add", "--no-track", "-b", "worker", worker.clone(), "main"])?
+        assert std.sys.Fs.read_text("$worker/lock-result")?.trim() == "42"
+    }
+}
