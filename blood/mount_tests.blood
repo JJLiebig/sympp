@@ -8,16 +8,16 @@ priv const DETAIL: str = "/api/v1/sympp/herdr/work-requests/wr_none"
 priv const HERDR_EVENTS: str = "/api/v1/sympp/herdr/events"
 priv const OPERATOR_EVENTS: str = "/api/v1/sympp/operator/events"
 
-priv fn sent(ctx: Context, method: str, path: str, session: str, body: str) -> sympp.transport.Reply needs { sympp.transport.App } {
+priv fn sent(ctx: Context, method: str, path: str, session: str, body: str) -> sympp.transport.Captured needs { sympp.transport.App } {
     let headers: Vec<(str, str)> = [("content-type", "application/json")]
     if path.contains("/operator/") { headers.push(("origin", "http://127.0.0.1:4000")) }
     if !session.is_empty() { headers.push(("mcp-session-id", session.clone())) }
-    sympp.transport.App.handle(ctx, sympp.transport.Request {
+    sympp.transport.request(ctx, sympp.transport.Request {
         method: method.clone(), path: path.clone(), headers, body: body.clone(), peer: "127.0.0.1", host: "127.0.0.1", port: 4000,
     })
 }
 
-priv fn session_of(reply: sympp.transport.Reply) -> str {
+priv fn session_of(reply: sympp.transport.Captured) -> str {
     for h in reply.headers { if h.0 == "mcp-session-id" { return h.1.clone() } }
     ""
 }

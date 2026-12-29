@@ -19,7 +19,7 @@ priv struct Cells {
     codes: Vec<Code> = []
     /// The ledger that every slot belongs to.
     ledger: str = ""
-    slots: Vec<Slot> = []
+    slots: Vec<Slot>
     version: u64 = 0
 }
 
@@ -43,8 +43,8 @@ pub fn state(options: Options) -> std.sync.Shared<State> needs { std.sys.Env } {
         hostname: std.sys.Env.hostname() ?? "",
         dashboard_origin: options.dashboard_origin.clone(),
     }
-    let slots: Vec<Slot> = []
-    for _ in SURFACES { slots.push(Slot {}) }
+    let slots = Vec.new_linear<Slot>()
+    for _ in SURFACES { slots.push_linear(Slot {}) }
     std.sync.Shared.new(State {
         options: options.clone(),
         factory,
@@ -65,7 +65,8 @@ pub fn release(move state: std.sync.Shared<State>) {
         let State { builds, wakes, cells, .. } = move s
         builds.release()
         wakes.release()
-        let _ = std.sync.Mutex.into_inner(move cells)
+        let Cells { slots, .. } = std.sync.Mutex.into_inner(move cells)
+        slots.drain_with { move slot => slot.release() }
     }
 }
 

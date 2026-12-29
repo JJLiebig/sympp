@@ -33,7 +33,7 @@ priv fn file_reply(req: sympp.transport.Request, path: str, asset: bool, etag: s
     } else {
         headers.push(("cache-control", if asset { IMMUTABLE } else { "public" }))
         headers.push(("etag", etag.clone()))
-        if none_match(req, etag) { return sympp.transport.Reply { status: 304, headers, body: std.bytes.Bytes.new() } }
+        if none_match(req, etag) { return sympp.transport.Reply { status: 304, headers } }
     }
     headers.push(("content-type", content_type(path)))
     let size = content.len()
@@ -41,10 +41,10 @@ priv fn file_reply(req: sympp.transport.Request, path: str, asset: bool, etag: s
     if byte_range(only(req, "range"), size) is .Some(range) {
         headers.push(("content-range", "bytes ${range.0}-${range.1}/$size"))
         body.push_bytes(content[range.0..range.1 + 1])
-        return sympp.transport.Reply { status: 206, headers, body }
+        return sympp.transport.Reply { status: 206, headers, body: .Owned(body) }
     }
     body.push_bytes(content)
-    sympp.transport.Reply { status: 200, headers, body }
+    sympp.transport.Reply { status: 200, headers, body: .Owned(body) }
 }
 
 /// Whether If-None-Match names this entity.

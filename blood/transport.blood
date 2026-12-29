@@ -26,10 +26,27 @@ pub struct Stream {
     pub refresh_ms: u64 = 30000
 }
 
+/// A cached response shares immutable bytes until its last write to the socket.
+pub enum Body {
+    Owned(std.bytes.Bytes)
+    Shared(std.sync.Shared<std.bytes.Bytes>)
+}
+
+pub fn Body.len(body: Body) -> u64 {
+    match body {
+        .Owned(bytes) => bytes.len(),
+        .Shared(data) => std.sync.Shared.with(data) { bytes => bytes.len() },
+    }
+}
+
+pub fn Body.release(move body: Body) {
+    match move body { .Owned(_) => (), .Shared(data) => data.release() }
+}
+
 pub struct Reply {
     pub status: u64 = 200
     pub headers: Vec<(str, str)> = []
-    pub body: std.bytes.Bytes
+    pub body: Body = .Owned(std.bytes.Bytes.new())
     pub stream: Option<Stream> = .None
     pub after: Vec<std.json.Value> = []
 }
@@ -80,7 +97,7 @@ pub fn header(req: Request, name: str) -> str {
 pub fn text(status: u64, content_type: str, body: str) -> Reply {
     let bytes = std.bytes.Bytes.with_capacity(body.len())
     bytes.push_str(body)
-    Reply { status, headers: [("content-type", content_type.clone())], body: bytes }
+    Reply { status, headers: [("content-type", content_type.clone())], body: .Owned(bytes) }
 }
 
 pub fn json(status: u64, value: std.json.Value) -> Reply {

@@ -57,7 +57,7 @@ pub fn core() -> std.sync.Shared<Core> needs { std.sys.Signals } fails { sympp.E
         signals: std.sync.Mutex.new<Option<std.sys.SignalWatcher>>(.Some(move signals)),
         work: std.sync.Channel.unbounded<Work>(),
         later: std.sync.Channel.unbounded<Later>(),
-        state: std.sync.Mutex.new(State { done: [], frames: [], topics: Map.new() }),
+        state: std.sync.Mutex.new(State { done: Vec.new_linear<Done>(), frames: [], topics: Map.new() }),
         stop: std.sync.WaitFlag.new(),
         running: std.sync.Atomic.new(0),
         failed: std.sync.WaitFlag.new(),
@@ -70,7 +70,12 @@ pub fn release(move core: std.sync.Shared<Core>) needs { std.sys.Signals } {
         let Core { work, later, state, waker, signals, .. } = move c
         work.release()
         later.release()
-        let _ = std.sync.Mutex.into_inner(move state)
+        let State { done, .. } = std.sync.Mutex.into_inner(move state)
+        done.drain_with { move d =>
+            let Done { reply, .. } = move d
+            let Reply { body, .. } = move reply
+            body.release()
+        }
         match std.sync.Mutex.into_inner(move waker) { .Some(w) => w.release(), .None => () }
         match std.sync.Mutex.into_inner(move signals) { .Some(s) => std.sys.Signals.close(move s) ?? (), .None => () }
     }
@@ -135,7 +140,7 @@ priv struct Conn {
     scan: u64 = 0
     tx: std.bytes.Bytes
     /// Ordinary replies keep the body separate. sent counts across tx then payload.
-    payload: std.bytes.Bytes
+    payload: Body = .Owned(std.bytes.Bytes.new())
     sent: u64 = 0
     req: Request = Request {}
     /// Body bytes still expected for a sized body, or the decoder state for a chunked one.
@@ -193,12 +198,19 @@ priv fn receive(fd: i32, mut into: std.bytes.Bytes, max: u64) -> Io needs { std.
 priv fn pending(c: Conn) -> bool { c.sent < c.tx.len() + c.payload.len() }
 
 priv fn transmit(c: Conn) -> Io needs { std.sys.Net } {
+    match c.payload {
+        .Owned(bytes) => write_bytes(c, bytes),
+        .Shared(data) => std.sync.Shared.with(data) { bytes => write_bytes(c, bytes) },
+    }
+}
+
+priv fn write_bytes(c: Conn, payload: std.bytes.Bytes) -> Io needs { std.sys.Net } {
     let f = std.os.from_raw(c.fd)
     defer { let _ = std.os.into_raw(move f) }
     try {
-        if c.payload.len() == 0 { return Io.Moved(std.sys.Net.send_from(f, c.tx, c.sent)?) }
-        if c.sent >= c.tx.len() { return Io.Moved(std.sys.Net.send_from(f, c.payload, c.sent - c.tx.len())?) }
-        Io.Moved(std.sys.Net.send_vectored2(f, c.tx.view_range(c.sent, c.tx.len()), c.payload.view_of())?)
+        if payload.len() == 0 { return Io.Moved(std.sys.Net.send_from(f, c.tx, c.sent)?) }
+        if c.sent >= c.tx.len() { return Io.Moved(std.sys.Net.send_from(f, payload, c.sent - c.tx.len())?) }
+        Io.Moved(std.sys.Net.send_vectored2(f, c.tx.view_range(c.sent, c.tx.len()), payload.view_of())?)
     } catch { err => io_of(err) }
 }
 
@@ -254,7 +266,7 @@ priv fn flush(mut r: Reactor, mut c: Conn) -> bool needs { std.sys.Poll, std.sys
         }
     }
     c.tx.clear()
-    c.payload = std.bytes.Bytes.new()
+    std.mem.replace(mut c.payload, .Owned(std.bytes.Bytes.new())).release()
     if c.tx.cap() > READ_SIZE { c.tx = std.bytes.Bytes.new() }
     c.sent = 0
     if c.phase is .Stream { c.deadline = 0 }
@@ -421,8 +433,14 @@ priv fn on_event(mut r: Reactor, core: Core, mut c: Conn, ev: std.sys.PollEvent)
 priv fn close_conn(mut r: Reactor, core: Core, move c: Conn) needs { std.sys.Poll, std.sys.Net } {
     if c.stream.topics.len() > 0 { unsubscribe(core, c.id, c.stream.topics) }
     unwatch(mut r, mut c)
-    std.sys.Net.close_quiet(move std.os.from_raw(c.fd))
+    close_socket(move c)
     r.open -= 1
+}
+
+priv fn close_socket(move c: Conn) needs { std.sys.Net } {
+    let Conn { fd, payload, .. } = move c
+    std.sys.Net.close_quiet(move std.os.from_raw(fd))
+    payload.release()
 }
 
 priv fn unsubscribe(core: Core, id: u64, topics: Vec<str>) {
@@ -435,14 +453,23 @@ priv fn unsubscribe(core: Core, id: u64, topics: Vec<str>) {
     }
 }
 
+/// Only newly accepted sockets and connections taken out of this slot come back here.
+priv fn put_conn(mut r: Reactor, move c: Conn) {
+    let at = fd_of(c.id)
+    match std.mem.replace(mut r.conns[at], .Some(move c)) {
+        .None => (),
+        .Some(other) => { let Conn { payload, .. } = move other; payload.release() },
+    }
+}
+
 priv fn take_conn(mut r: Reactor, id: u64) -> Option<Conn> {
     let at = fd_of(id)
-    if at >= r.conns.len() { return .None }
+    if at >= r.conns.len_linear() { return .None }
     let c = std.mem.replace(mut r.conns[at], .None)
     match move c {
         .Some(c) => {
             if c.id == id { return .Some(c) }
-            r.conns[at] = .Some(c)
+            put_conn(mut r, move c)
             .None
         },
         .None => .None,
@@ -451,8 +478,7 @@ priv fn take_conn(mut r: Reactor, id: u64) -> Option<Conn> {
 
 priv fn settle(mut r: Reactor, core: Core, move c: Conn, alive: bool) needs { std.sys.Poll, std.sys.Net } {
     if alive {
-        let at = fd_of(c.id)
-        r.conns[at] = .Some(c)
+        put_conn(mut r, move c)
     } else {
         close_conn(mut r, core, move c)
     }
@@ -489,10 +515,10 @@ priv fn accept_all(mut r: Reactor, listener: std.os.Fd) needs { std.sys.Poll, st
                 continue
             },
         }
-        while r.conns.len() <= fd.to_u64() { r.conns.push(.None) }
+        while r.conns.len_linear() <= fd.to_u64() { r.conns.push_linear(.None) }
         r.open += 1
-        r.conns[fd.to_u64()] = .Some(Conn {
-            id, fd, peer, rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), payload: std.bytes.Bytes.new(),
+        put_conn(mut r, Conn {
+            id, fd, peer, rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(),
             body: std.bytes.Bytes.new(), deadline: r.now + IDLE_MS,
         })
     }
@@ -502,6 +528,7 @@ priv fn deliver(mut r: Reactor, core: Core, move done: Done) needs { App, std.sy
     let Done { id, reply } = move done
     let Reply { status, headers, body, stream, .. } = move reply
     let .Some(c) = take_conn(mut r, id) else {
+        body.release()
         if stream is .Some(s) { unsubscribe(core, id, s.topics) }
         return
     }
@@ -512,6 +539,7 @@ priv fn deliver(mut r: Reactor, core: Core, move done: Done) needs { App, std.sy
     c.deadline = r.now + WRITE_MS
     c.last = r.now
     if stream is .Some(s) {
+        body.release()
         if streaming {
             c.phase = .Stream
             c.stream = s.clone()
@@ -526,7 +554,9 @@ priv fn deliver(mut r: Reactor, core: Core, move done: Done) needs { App, std.sy
             c.phase = .Send
         }
     } else {
-        if !c.head_only && has_body(status) { c.payload = move body }
+        if !c.head_only && has_body(status) {
+            std.mem.replace(mut c.payload, move body).release()
+        } else { body.release() }
         c.phase = .Send
     }
     let alive = advance(mut r, core, mut c)
@@ -545,11 +575,11 @@ priv fn push_frame(mut c: Conn, frame: str) {
 
 priv fn drain(mut r: Reactor, core: Core) needs { App, std.sys.Poll, std.sys.Net, std.sys.Clock } {
     let (done, frames) = std.sync.Mutex.with(core.state) { mut st =>
-        let done = std.mem.replace(mut st.done, [])
+        let done = std.mem.replace(mut st.done, Vec.new_linear<Done>())
         let frames = std.mem.replace(mut st.frames, [])
         (done, frames)
     }
-    for d in move done { deliver(mut r, core, move d) }
+    done.drain_with { move d => deliver(mut r, core, move d) }
     for frame in move frames {
         let (id, data) = frame
         let .Some(c) = take_conn(mut r, id) else { continue }
@@ -562,7 +592,7 @@ priv fn drain(mut r: Reactor, core: Core) needs { App, std.sys.Poll, std.sys.Net
 
 /// Once a second: expired deadlines, event-stream keep-alives and refreshes.
 priv fn sweep(mut r: Reactor, core: Core) needs { std.sys.Poll, std.sys.Net } {
-    for at in 0..r.conns.len() {
+    for at in 0..r.conns.len_linear() {
         let c = std.mem.replace(mut r.conns[at], .None)
         let .Some(c) = move c else { continue }
         let alive = c.deadline == 0 || r.now < c.deadline
@@ -641,7 +671,7 @@ priv fn worker(core: Core, cfg: Config) needs { App, sympp.db.Sqlite, std.sys.St
                     st.topics.insert(topic.clone(), ids)
                 }
             }
-            st.done.push(Done { id, reply })
+            st.done.push_linear(Done { id, reply })
         }
         wake(core)
         for item in move after { let _ = core.later.send(Later.After(item)) }
@@ -748,7 +778,8 @@ priv fn run(core: Core, cfg: Config, listeners: Vec<std.os.Fd>, ports: Vec<u64>,
 
 priv fn with_reactor(core: Core, cfg: Config, listeners: Vec<std.os.Fd>, ports: Vec<u64>, jobs: Vec<str>, signals: std.sys.SignalWatcher, ready: Vec<u64> -> ()) needs { App, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.os.Libc, sympp.db.Sqlite, std.tasks.Tasks } fails { sympp.Error } {
     let poll = std.sys.Poll.open() catch { _ => fail sympp.err("poll_unavailable") }
-    let r = Reactor { poll, conns: [], date: http.DateCache.new(), now: std.sys.Clock.now() / 1000000 }
+    let r = Reactor { poll, conns: Vec.new_linear<Option<Conn>>(), date: http.DateCache.new(), now: std.sys.Clock.now() / 1000000 }
+    defer close_reactor(move r)
     let waker = r.poll.waker(std.sys.Token { raw: WAKE }) catch { _ => fail sympp.err("poll_unavailable") }
     let previous: Option<std.sys.Waker> = .Some(move waker)
     std.sync.Mutex.with(core.waker) { mut slot => std.mem.swap(mut slot, mut previous) }
@@ -784,6 +815,13 @@ priv fn with_reactor(core: Core, cfg: Config, listeners: Vec<std.os.Fd>, ports: 
     }
     std.sys.Poll.close(mut r.poll) ?? ()
     if core.failed.is_set() { fail sympp.err("server_failed") }
+}
+
+priv fn close_reactor(move r: Reactor) needs { std.sys.Net } {
+    let Reactor { conns, .. } = move r
+    conns.drain_with { move entry =>
+        match move entry { .Some(c) => close_socket(move c), .None => () }
+    }
 }
 
 priv fn listen_on(mut r: Reactor, listeners: Vec<std.os.Fd>) needs { std.sys.Poll } fails { std.sys.IoError } {

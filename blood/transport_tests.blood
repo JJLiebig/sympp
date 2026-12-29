@@ -1,5 +1,30 @@
 namespace sympp.transport
 
+/// Tests consume a whole reply immediately, including a response held by the cache.
+pub struct Captured {
+    pub status: u64
+    pub headers: Vec<(str, str)>
+    pub stream: Option<Stream>
+    pub body: std.bytes.Bytes
+}
+
+pub fn capture(move reply: Reply) -> Captured {
+    let Reply { status, headers, stream, body, .. } = move reply
+    let bytes = match move body {
+        .Owned(bytes) => bytes,
+        .Shared(data) => {
+            let copy = std.sync.Shared.with(data) { bytes => bytes.clone() }
+            data.release()
+            copy
+        },
+    }
+    Captured { status, headers, stream, body: bytes }
+}
+
+pub fn request(ctx: sympp.Context, req: Request) -> Captured needs { App } {
+    capture(App.handle(ctx, req))
+}
+
 priv fn head_of(wire: str) -> Option<Request> {
     let rx = std.bytes.Bytes.new()
     rx.push_str(wire)
