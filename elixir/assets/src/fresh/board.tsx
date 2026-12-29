@@ -77,7 +77,7 @@ function Landed({ at, views }: { at: number; views: GoalView[] }) {
               <span className="min-w-0 flex-1 truncate text-dim" title={reportFor(view).brief}>
                 {reportFor(view).brief}
               </span>
-              <Deploy at={at} goal={view.goal} />
+              <Deploy goal={view.goal} />
               <span className="w-24 shrink-0 text-right font-mono text-xs text-faint">{span(at - view.lastMoveAt)} ago</span>
               <GoalActions goal={view.goal} phase={view.phase} />
               <GoalRefusal className="basis-full pl-7" goalId={view.goal.id} />

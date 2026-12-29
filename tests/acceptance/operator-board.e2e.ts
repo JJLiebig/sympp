@@ -126,6 +126,8 @@ test('the person answers a question, reviews flagged decisions and releases a go
   expect(await browser.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth)).toBe(true);
   await browser.setViewport({ width: 1440, height: 1000 });
 
+  // A long board draws its rows after the first screen. A row that never is drawn is missing for screen readers.
+  await expect(browser.locator('[data-undrawn]')).toHaveCount(0);
   await expect(question.getByText('Recommended', { exact: true })).toBeVisible();
   await screen.getByRole('radio', 'Bounded option Recommended', { exact: true }).tap();
   await screen.getByLabel('Note', { exact: true }).fill('Keep it small.');

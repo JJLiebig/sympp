@@ -3,6 +3,7 @@ import { createPortal } from "react-dom";
 
 import { between, bezier, lens, pivot, pose, REACH, screen, type Pose } from "./camera";
 import { construct, T, type Build } from "./construct";
+import { drawWhenIdle } from "./draw";
 import { calm } from "./motion";
 
 // The board's way in. While the ledger is read, the page is a site on a table seen from above at an angle: the
@@ -126,7 +127,7 @@ function useHidden(phase: Phase) {
     root().style.opacity = hiddenIn(phase) ? "0" : "";
     document.documentElement.style.overflow = stagedIn(phase) ? "hidden" : "";
     document.documentElement.style.background = stagedIn(phase) ? "black" : "";
-    if (!stagedIn(phase)) return undefined;
+    if (!stagedIn(phase)) return drawWhenIdle();
     // A browser can synthesize a click at touchend over a control that only just became interactive.
     const suppressTap = (event: TouchEvent) => {
       if (event.cancelable && event.touches.length === 1) event.preventDefault();

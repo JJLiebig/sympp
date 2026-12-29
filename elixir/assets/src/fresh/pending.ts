@@ -132,7 +132,29 @@ export function useGoalRefusal(goalId: string) {
   return useSyncExternalStore(subscribe, () => refusals.get(goalKey(goalId)) ?? null);
 }
 
+function moveIds(actions: readonly OperatorAction[]) {
+  return new Set(actions.flatMap((action) => {
+    if (action.kind === "archive") return action.goalIds;
+    if (action.kind === "goal" && (action.step === "archive" || action.step === "restore")) return [action.goalId];
+    return [];
+  }));
+}
+
+// The two GETs can straddle a move even if both report fresh. Keep its source available for
+// projection but separate from the goals returned by the factory.
+export function movingGoals(previous: Board, next: Board): Goal[] {
+  const moving = moveIds(pendingActions());
+  if (!moving.size) return [];
+  for (const goal of next.goals) moving.delete(goal.id);
+  return [...previous.goals, ...previous.moving ?? []].filter((goal) => moving.has(goal.id));
+}
+
 export function project(board: Board, actions: readonly OperatorAction[]): Board {
+  if (board.moving) {
+    const ids = moveIds(actions);
+    const missing = board.moving.filter((goal) => ids.has(goal.id));
+    if (missing.length) board = { ...board, goals: [...board.goals, ...missing] };
+  }
   return actions.reduce((shownBoard, action) => outcome(shownBoard, action) ?? shownBoard, board);
 }
 
@@ -155,7 +177,7 @@ function outcome(board: Board, action: OperatorAction): Board | null {
     case "dismiss":
       return dismissed(board, action.cardIds);
     case "archive": {
-      const archived = project(board, action.goalIds.map((goalId) => ({ kind: "goal", goalId, step: "archive" })));
+      const archived = action.goalIds.reduce((current, id) => stepped(current, id, "archive") ?? current, board);
       return archived === board ? null : archived;
     }
     case "goal":

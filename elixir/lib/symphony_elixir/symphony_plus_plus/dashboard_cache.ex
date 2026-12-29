@@ -20,7 +20,11 @@ defmodule SymphonyElixir.SymphonyPlusPlus.DashboardCache do
   @spec start_link(keyword()) :: GenServer.on_start()
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts, name: __MODULE__)
 
-  @spec json(module(), atom(), projection()) :: {:ok | :stale, binary(), binary()} | {:error, term()} | :building
+  @type browser_snapshot :: %{identity: binary(), gzip: binary()}
+
+  @typep response :: {:ok | :stale, browser_snapshot() | binary(), binary()} | {:error, term()} | :building
+
+  @spec json(module(), atom(), projection()) :: response()
   def json(Repo, surface, fun) do
     if server = Process.whereis(__MODULE__) do
       source = source()
@@ -725,9 +729,31 @@ defmodule SymphonyElixir.SymphonyPlusPlus.DashboardCache do
     content = payload |> Map.drop([:generated_at, :etag]) |> DeploymentObservation.change_identity() |> Jason.encode!()
     digest = :crypto.hash(:sha256, content) |> Base.encode16(case: :lower)
     etag = "\"#{digest}\""
-    body = if surface == :herdr, do: Map.put(payload, :etag, etag), else: payload
-    {:ok, Jason.encode!(body), etag}
+    {:ok, representations(surface, payload, etag), etag}
   end
 
   defp encode(error, _surface), do: error
+
+  defp representations(:herdr, payload, etag), do: Jason.encode!(Map.put(payload, :etag, etag))
+
+  defp representations(_surface, payload, _etag) do
+    # Build both binaries once in the projection worker. Readers and stale
+    # fallbacks share this exact pair until the next snapshot replaces it.
+    body = Jason.encode!(payload)
+    %{identity: body, gzip: gzip(body)}
+  end
+
+  defp gzip(body) do
+    stream = :zlib.open()
+
+    try do
+      # Best speed, gzip wrapper (16 + 15 window bits).
+      :ok = :zlib.deflateInit(stream, :best_speed, :deflated, 31, 8, :default)
+      compressed = :zlib.deflate(stream, body, :finish)
+      :ok = :zlib.deflateEnd(stream)
+      IO.iodata_to_binary(compressed)
+    after
+      :zlib.close(stream)
+    end
+  end
 end

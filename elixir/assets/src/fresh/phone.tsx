@@ -491,7 +491,7 @@ function Shelf({ at, label, onOpen, views }: { at: number; label: string; onOpen
                 <span className="block text-sm leading-snug text-ink/90 [overflow-wrap:anywhere]">{view.goal.title}</span>
                 <span className="mt-0.5 flex flex-wrap items-center gap-x-2 text-[11px] text-faint">
                   <span className="uppercase tracking-[0.12em]">{areaLabel(view.goal.area)}</span>
-                  {landed ? <Deploy at={at} goal={view.goal} /> : null}
+                  {landed ? <Deploy goal={view.goal} /> : null}
                   {view.goal.report?.parked ? <span className="normal-case">{view.goal.report.parked.text}</span> : null}
                 </span>
               </span>

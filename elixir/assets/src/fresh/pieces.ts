@@ -116,11 +116,17 @@ function flattens(style: CSSStyleDeclaration) {
   ].some(Boolean);
 }
 
+// Skips what is in a row that is not drawn (draw.ts): such a row keeps in it whatever it holds.
+function undrawn({ parentNode }: Node) {
+  return parentNode instanceof HTMLElement && "undrawn" in parentNode.dataset ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT;
+}
+
 // Anything placed out of flow is placed against the nearest element that holds it. Turning an element between the
 // two into 3D would make it the holder and move what it holds, so those elements are left as they are.
 function held(root: HTMLElement, bottom: number) {
   const fixed = new Set<Element>();
-  for (const node of root.querySelectorAll("*")) {
+  const nodes = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT, undrawn);
+  for (let node = nodes.nextNode() as Element | null; node; node = nodes.nextNode() as Element | null) {
     const { position } = getComputedStyle(node);
     if (position !== "absolute" && position !== "fixed") continue;
     const rect = node.getBoundingClientRect();

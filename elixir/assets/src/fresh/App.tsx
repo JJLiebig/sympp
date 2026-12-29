@@ -1,4 +1,4 @@
-import { Fragment, useCallback, useEffect, useMemo, useState } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 import { flushSync } from "react-dom";
 
 import { api } from "./api";
@@ -7,6 +7,7 @@ import { NeedsYou } from "./asks";
 import { lanesOf, Rest } from "./board";
 import { Briefing } from "./briefing";
 import { Cards, visibleCards } from "./cards";
+import { AtContext } from "./clock";
 import { Decisions } from "./decisions";
 import { Entrance } from "./entrance";
 import { answered, readDeliveriesWith, recheck, useUnarrived } from "./delivery";
@@ -91,10 +92,10 @@ export function App() {
   };
   // An ask can sit in an area that is filtered out, so the filter is lifted before jumping to its goal. The lift is
   // not the operator's pick, so the remembered area stays.
-  const goToGoal = (goalId: string) => {
+  const goToGoal = useCallback((goalId: string) => {
     flushSync(() => showArea(null));
     focusGoal(goalId);
-  };
+  }, [showArea]);
   useLiftFilter(() => showArea(null));
   const { views, changes, asks, areas, shown, cards, shownCards, lanes, grouped } = useShaped(data, at, since, area);
   const directions = DIRECTIONS.filter((entry) => entry.key !== "phases" || grouped);
@@ -110,12 +111,12 @@ export function App() {
   if (phone) {
     return (
       <>
-        <ActContext.Provider value={act}>
+        <Shared act={act} at={at}>
           <SinceContext.Provider value={changes.notes}>
             <PhoneBoard area={area} areas={areas} asks={asks} unarrived={unarrived} at={at} board={data.board} cards={cards} changes={changes} failure={failure} lanes={lanes} settings={data.settings} shownCards={shownCards} since={since} views={views} onArea={setArea} onSaved={read} onSeen={markSeen} />
           </SinceContext.Provider>
           <Toast className="left-4 right-4" note={note} />
-        </ActContext.Provider>
+        </Shared>
         {entrance}
       </>
     );
@@ -163,10 +164,10 @@ export function App() {
         </header>
         <main className="px-4 py-6 sm:px-8">
           <SinceLine at={at} changes={changes} since={since} width={current.width} onPick={goToGoal} onSeen={markSeen} />
-          <ActContext.Provider value={act}>
+          <Shared act={act} at={at}>
             <div className={`mx-auto ${current.width}`}>
-              <NeedsYou asks={asks} at={at} unarrived={unarrived} board={data.board} views={views} onGoal={goToGoal} />
-              <Decisions at={at} board={data.board} decisions={data.board.decisions.filter((entry) => entry.at <= at)} onGoal={goToGoal} />
+              <NeedsYou asks={asks} unarrived={unarrived} board={data.board} views={views} onGoal={goToGoal} />
+              <Decisions board={data.board} decisions={data.board.decisions.filter((entry) => entry.at <= at)} onGoal={goToGoal} />
             </div>
             {/* Switching the view, the area or the density draws the board afresh, so the switch itself never animates. */}
             <Fragment key={`${current.key}:${area ?? ""}:${density}`}>
@@ -176,17 +177,26 @@ export function App() {
                 </DensityContext.Provider>
               </SinceContext.Provider>
               <div className={`mx-auto ${current.width}`}>
-                <Cards at={at} cards={shownCards} />
+                <Cards cards={shownCards} />
                 <Rest at={at} lanes={lanes} />
               </div>
             </Fragment>
-          </ActContext.Provider>
+          </Shared>
         </main>
         {replay ? <Scrubber at={at} data={data} onChange={setAt} /> : null}
         <Toast className="left-1/2 max-w-xl -translate-x-1/2" note={note} />
       </div>
       {entrance}
     </>
+  );
+}
+
+// What rows anywhere on the board take from it directly: how to act, and what time it shows.
+function Shared({ act, at, children }: { act: ReturnType<typeof useOperator>; at: number; children: ReactNode }) {
+  return (
+    <ActContext.Provider value={act}>
+      <AtContext.Provider value={at}>{children}</AtContext.Provider>
+    </ActContext.Provider>
   );
 }
 
@@ -198,8 +208,9 @@ function useLiveBoard() {
   // The first read opens on the busiest moment; later reads keep the board live unless it is replaying.
   // Background changes share a read and one catch-up; actions, timers and reconnects supersede earlier reads to
   // recover and respect committed writes: a read started before a write the factory agreed to is thrown away.
-  const [{ read, changed, tick }] = useState(() => {
+  const [{ read, changed, tick, cancel }] = useState(() => {
     let shownNow: number | null = null;
+    let lastHydrated: Fetched["hydrated"] | undefined;
     let readAt = { now: 0, wall: 0 };
     const follow = (now: number) => {
       const before = shownNow;
@@ -210,6 +221,12 @@ function useLiveBoard() {
       setFailure(null);
       // Nothing changed: the board stays as it is.
       if (!fresh) return;
+      // An archive arriving later carries the same live snapshot. Keep the ticking clock and selection.
+      if (fresh.fetched && fresh.fetched.hydrated === lastHydrated && shownNow !== null) {
+        setLoaded({ ...fresh.loaded, now: shownNow });
+        return;
+      }
+      lastHydrated = fresh.fetched?.hydrated;
       const first = shownNow === null;
       readAt = { now: fresh.loaded.now, wall: Date.now() };
       const moved = follow(fresh.loaded.now);
@@ -229,7 +246,10 @@ function useLiveBoard() {
   });
   // The stream is opened before the first read, so a change made meanwhile is read too.
   useChangeSignal(!DEMO, read, changed);
-  useEffect(() => { void read(); }, [read]);
+  useEffect(() => {
+    void read();
+    return cancel;
+  }, [read, cancel]);
   // A snapshot or the demo never changes on its own, so it is read once. Anything else is reread, also while the first read has yet to succeed.
   const live = !DEMO && loaded?.replayable !== true;
   useEvery(live, REREAD_MS, read);
@@ -296,20 +316,26 @@ async function demoRead() {
   if (wanted === "fail") throw new Error("Could not read the ledger");
 }
 
-async function load(shown: Fetched | null): Promise<Fresh> {
+async function load(shown: Fetched | null, signal: AbortSignal, preview: (partial: Read<Loaded>) => void): Promise<Fresh> {
   if (DEMO) {
     await demoRead();
     const { ledger, now } = demoNow();
     return { loaded: { board: buildBoard(ledger.hydrated, {}, ledger.archived).board, now, busiest: now, samples: [], replayable: false, settings: {} }, fetched: null };
   }
   const [fetched, history, local] = await Promise.all([
-    readBoard(shown),
+    readBoard(shown, signal, (partial) => {
+      if (import.meta.env.MODE !== "snapshot") preview(prepare(partial, null));
+    }),
     sketchOnly<Record<string, HistoryEvent[]>>("/__snapshot/history"),
     sketchOnly<{ areas?: AreaRule[]; samples?: SampleRule[] }>("/__snapshot/local"),
   ]);
   if (!fetched) return null;
   setAreas(local?.areas ?? []);
   setSamples(local?.samples ?? []);
+  return prepare(fetched, history);
+}
+
+function prepare(fetched: Fetched, history: Record<string, HistoryEvent[]> | null): Read<Loaded> {
   const { hydrated, archived } = fetched;
   const { board, now } = buildBoard(hydrated.body, history ?? {}, archived?.body ?? null);
   // Against a backend there is no history to replay: the board shows the present.
