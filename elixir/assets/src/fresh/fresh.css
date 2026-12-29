@@ -64,6 +64,20 @@ button {
   scroll-margin-top: 116px;
 }
 
+/* A row that has just come onto the board and is not drawn yet; see draw.ts. Every row is on the page from the start,
+   for find, Tab and jumps, but the browser draws at first only what is near the screen, at a likely height for the rest.
+   Until its turn a row is clipped near its box, so one that holds the focus is let go: its menu opens over the next. */
+[data-undrawn]:not(:focus-within) {
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto 11rem;
+  overflow-clip-margin: 1rem;
+}
+
+/* While the entrance has the page on its table, the rows it does not show (construct.ts) stay exactly as they are. */
+[data-staged] [data-undrawn]:not(:focus-within) {
+  content-visibility: hidden;
+}
+
 /* A completing goal gets a short scanline pass before it turns into pips. */
 .exit-scan {
   position: relative;

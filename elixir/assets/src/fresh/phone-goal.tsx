@@ -57,7 +57,7 @@ export function GoalScreen({ asks, at, board, decisions, onBack, onHold, onOpen,
         </div>
       </header>
       <main>
-        <GoalHead at={at} head={head} view={view} />
+        <GoalHead head={head} view={view} />
         {pinned ? null : <GoalRefusal className={INSET} goalId={goal.id} />}
         {asks.length > 0 ? (
           <>
@@ -87,7 +87,7 @@ export function GoalScreen({ asks, at, board, decisions, onBack, onHold, onOpen,
 }
 
 // The title, who works on it, and the orchestrator's own words. Exits play on this block.
-function GoalHead({ at, head, view }: { at: number; head: RefObject<HTMLElement | null>; view: GoalView }) {
+function GoalHead({ head, view }: { head: RefObject<HTMLElement | null>; view: GoalView }) {
   const report = reportFor(view);
   const goal = view.goal;
 
@@ -106,7 +106,7 @@ function GoalHead({ at, head, view }: { at: number; head: RefObject<HTMLElement 
         <p className="mt-3 text-[15px] leading-relaxed text-ink/90 [overflow-wrap:anywhere]">
           {report.brief}
           {report.eta ? <span className="text-dim"> {etaText(report.eta)}</span> : null}
-          <BriefAge at={at} report={report} />
+          <BriefAge report={report} />
         </p>
       ) : null}
     </section>
@@ -264,7 +264,7 @@ function PkgCard({ at, ref, view }: { at: number; ref?: (node: HTMLElement | nul
             <StageWord view={view} />
             {exited && !blockedOn(pkg) ? null : (
               <span className="grid">
-                <StageStatus at={at} still view={view} />
+                <StageStatus still view={view} />
               </span>
             )}
             <CiCell ci={pkg.ci} stale={pkg.stale.includes("github")} />

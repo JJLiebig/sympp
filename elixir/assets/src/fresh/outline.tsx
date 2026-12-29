@@ -1,3 +1,5 @@
+import { memo } from "react";
+
 import { areaLabel } from "./areas";
 import { lanesOf, UnresolvedLine } from "./board";
 import { AreaTag, GoalHead } from "./goal-head";
@@ -6,6 +8,7 @@ import { Presence } from "./motion";
 import { OrgIcon } from "./parts";
 import { GoalPackages, reportFor, useGoalLevel, wantsAttention } from "./report";
 import { Reveal } from "./reveal";
+import { same } from "./steady";
 
 type BlockOf = { label: string; org?: string | null; tagged?: boolean; tone: string; views: GoalView[] };
 
@@ -13,7 +16,7 @@ type BlockOf = { label: string; org?: string | null; tagged?: boolean; tone: str
 export function Outline({ at, views }: { at: number; views: GoalView[] }) {
   const lanes = lanesOf(views, at);
   const urgent = lanes.main.filter((view) => wantsAttention(reportFor(view).verdict));
-  const steady = lanes.main.filter((view) => !urgent.includes(view));
+  const steady = lanes.main.filter((view) => !wantsAttention(reportFor(view).verdict));
   const areas = [...new Set(steady.map((view) => areaLabel(view.goal.area)))];
   const blocks: BlockOf[] = [
     ...(urgent.length > 0 ? [{ label: "Needs attention", tagged: true, tone: "text-ink", views: urgent }] : []),
@@ -28,13 +31,13 @@ export function Outline({ at, views }: { at: number; views: GoalView[] }) {
   return (
     <div className="mx-auto max-w-[1280px] space-y-8">
       <Presence holdsOf={(block) => block.views.map((view) => view.goal.id)} items={blocks} keyOf={(block) => block.label}>
-        {({ item, key, ref }) => <Block key={key} ref={ref} at={at} block={item} />}
+        {({ item, key, ref }) => <Block key={key} ref={ref} block={item} />}
       </Presence>
     </div>
   );
 }
 
-function Block({ at, block, ref }: { at: number; block: BlockOf; ref: (node: HTMLElement | null) => void }) {
+function Block({ block, ref }: { block: BlockOf; ref: (node: HTMLElement | null) => void }) {
   return (
     <section ref={ref}>
       <h2 className={`mb-1 flex items-baseline gap-1.5 text-[11px] font-semibold uppercase tracking-[0.14em] ${block.tone}`}>
@@ -43,23 +46,25 @@ function Block({ at, block, ref }: { at: number; block: BlockOf; ref: (node: HTM
       </h2>
       <div className="divide-y divide-line border-y border-line">
         <Presence items={block.views} keyOf={(view) => view.goal.id}>
-          {({ item, key, ref: row }) => <GoalRow key={key} ref={row} at={at} tagged={block.tagged} view={item} />}
+          {({ item, key, ref: row }) => <Row key={key} ref={row} tagged={block.tagged} view={item} />}
         </Presence>
       </div>
     </section>
   );
 }
 
-function GoalRow({ at, ref, tagged, view }: { at: number; ref: (node: HTMLElement | null) => void; tagged?: boolean; view: GoalView }) {
+const Row = memo(GoalRow, same);
+
+function GoalRow({ ref, tagged, view }: { ref: (node: HTMLElement | null) => void; tagged?: boolean; view: GoalView }) {
   const report = reportFor(view);
   const { level, showAll, toggle } = useGoalLevel(report.verdict, view.goal.id);
 
   return (
-    <div ref={ref} className="py-2.5 pr-2" data-goal={view.goal.id}>
-      <GoalHead area={tagged ? <AreaTag view={view} /> : null} at={at} open={level !== "closed"} report={report} toggle={toggle} view={view} />
+    <div ref={ref} className="py-2.5 pr-2" data-goal={view.goal.id} data-undrawn>
+      <GoalHead area={tagged ? <AreaTag view={view} /> : null} open={level !== "closed"} report={report} toggle={toggle} view={view} />
       <UnresolvedLine className="ml-7 mt-2" view={view} />
       <Reveal className="pl-5 pt-2" show={level !== "closed"}>
-        <GoalPackages at={at} level={level === "full" ? "full" : "now"} view={view} onFull={showAll} />
+        <GoalPackages level={level === "full" ? "full" : "now"} view={view} onFull={showAll} />
       </Reveal>
     </div>
   );

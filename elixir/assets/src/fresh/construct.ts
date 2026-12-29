@@ -7,6 +7,7 @@
 // lies in a world behind the page; the lights lie in a world in front of it. All three carry the same camera.
 
 import { bezier, lens, pivot, pose, REACH, screen, type Pose } from "./camera";
+import { drawn } from "./draw";
 import { colour, decompose, KEY, SIDES, THICK, type Found, type Kind, type Piece, type Styled } from "./pieces";
 // `now(ahead)` is where the reading has the camera, or will have it `ahead` ms from now.
 export type Stage = { under: HTMLElement; over: HTMLElement; now: (ahead?: number) => Pose };
@@ -439,6 +440,11 @@ function carriers(found: Found) {
   return chain;
 }
 
+// The rows the model takes in. Drawing one can move the ones below it, so each is placed after those above are drawn.
+function drawWithin(root: HTMLElement, bottom: number) {
+  for (const row of root.querySelectorAll<HTMLElement>("[data-undrawn]")) if (row.getBoundingClientRect().top <= bottom) drawn(row);
+}
+
 // Builds the model out of the board under `root` and returns the animations that play it. Restoring puts every
 // style it set back and takes its scenery away; it is safe to call at any point.
 export function construct(root: HTMLElement, stage: Stage): Build {
@@ -453,6 +459,7 @@ export function construct(root: HTMLElement, stage: Stage): Build {
   const restore = () => {
     played.forEach((animation) => animation.cancel());
     made.forEach((node) => node.remove());
+    delete document.documentElement.dataset.staged;
     for (const [style, name, value, priority] of saved.reverse()) {
       if (value) style.setProperty(name, value, priority);
       else style.removeProperty(name);
@@ -462,8 +469,10 @@ export function construct(root: HTMLElement, stage: Stage): Build {
   // The reading as it plays now, before the model adds its own.
   const scene = [stage.under, stage.over].flatMap((world) => world.parentElement?.getAnimations({ subtree: true }) ?? []);
   try {
-    const found = decompose(root, youColour());
     const { width, height } = screen();
+    document.documentElement.dataset.staged = "";
+    drawWithin(root, height * REACH);
+    const found = decompose(root, youColour());
     const reach = Math.min(document.documentElement.scrollHeight, height * REACH);
     schedule(found.pieces, reach);
     for (const host of found.hosts) {

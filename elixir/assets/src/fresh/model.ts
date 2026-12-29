@@ -19,7 +19,7 @@ export type Terminal = { address: string; role: Role | null; liveness: Liveness 
 // `open` is false once the PR is merged or closed. A PR to another repository waits on its maintainers.
 export type Pr = { number: number; url: string; repo: string; open: boolean };
 // `untimed` marks a stage whose start nobody observed: `from` is then only the closest known time.
-export type Seg = { stage: Stage; from: number; to: number; failed: boolean; untimed?: boolean };
+export type Seg = { stage: Stage; from: number; failed: boolean; untimed?: boolean };
 export type HistoryEvent = { t: string; s?: string; y?: string; c?: string; m?: boolean; n?: number; u?: string; a?: string; r?: string; x?: string };
 // What the factory could not read on its last look: GitHub, or the Review Suite host. Nothing moves on it until it can.
 export type Stale = "github" | "review";
@@ -420,8 +420,7 @@ function withPast(present: Pkg, past: Pkg): Pkg {
   const now = current?.untimed && last ? [{ ...current, from: last.from, untimed: last.stage !== current.stage }] : present.segs;
   const cut = now[0]?.from ?? present.endAt;
   if (cut === null) return present;
-  const earlier = past.segs.filter((seg) => seg.from < cut).map((seg) => ({ ...seg, to: Math.min(seg.to, cut) }));
-  return { ...present, segs: [...earlier, ...now] };
+  return { ...present, segs: [...past.segs.filter((seg) => seg.from < cut), ...now] };
 }
 
 // The backend's reading of a package: its status, its progress inside `dispatched`, and how it ended.
@@ -433,7 +432,7 @@ function boardPkg(slice: Slice, now: number): Pkg {
 
   const stage = slice.status === "ready" ? "ready" : (PROGRESS[slice.progress ?? ""] ?? "launching");
   const observed = stageTime(slice, stage);
-  pkg.segs = [{ stage, from: observed ?? ms(slice.dispatched_at) ?? pkg.createdAt, to: now, failed: pkg.ci === "failing", untimed: observed === null }];
+  pkg.segs = [{ stage, from: observed ?? ms(slice.dispatched_at) ?? pkg.createdAt, failed: pkg.ci === "failing", untimed: observed === null }];
   return pkg;
 }
 
@@ -465,7 +464,7 @@ function historyPkg(slice: Slice, events: HistoryEvent[], now: number): Pkg {
   const startAt = startOf(slice, timed, pkg.endAt);
   if (startAt === null) return pkg;
 
-  pkg.segs = segsOf(pkg, timed, startAt, pkg.endAt ?? now);
+  pkg.segs = segsOf(pkg, timed, startAt);
   return pkg;
 }
 
@@ -476,17 +475,17 @@ function startOf(slice: Slice, timed: Timed[], endAt: number | null) {
   return starts.length > 0 ? Math.min(...starts) : null;
 }
 
-function segsOf(pkg: Pkg, timed: Timed[], startAt: number, until: number): Seg[] {
+function segsOf(pkg: Pkg, timed: Timed[], startAt: number): Seg[] {
   const segs: Seg[] = [];
-  let current: Seg = { stage: "implementing", from: startAt, to: until, failed: false };
+  let current: Seg = { stage: "implementing", from: startAt, failed: false };
 
   for (const { event, at } of timed) {
     if (event.y === "pr" && !pkg.pr && event.n && event.u) pkg.pr = { number: event.n, url: event.u, repo: "", open: !pkg.outcome };
     const next = nextStage(event, current.stage);
     const failed = event.y === "pr" && event.c === "failing";
     if (next && (next !== current.stage || failed !== current.failed)) {
-      segs.push({ ...current, to: at });
-      current = { stage: next, from: at, to: until, failed };
+      segs.push(current);
+      current = { stage: next, from: at, failed };
     }
   }
   return [...segs, current];
@@ -499,16 +498,17 @@ function nextStage(event: HistoryEvent, current: Stage): Stage | null {
 }
 
 export function viewAt(board: Board, at: number): GoalView[] {
-  return board.goals.filter((goal) => goal.createdAt <= at).map((goal) => goalViewAt(goal, board, at));
+  const asks = new Map<string | null, Ask[]>();
+  for (const ask of board.asks) if (openAt(ask, at)) asks.set(ask.goalId, [...(asks.get(ask.goalId) ?? []), ask]);
+  return board.goals.filter((goal) => goal.createdAt <= at).map((goal) => goalViewAt(goal, asks.get(goal.id) ?? [], board, at));
 }
 
-function goalViewAt(goal: Goal, board: Board, at: number): GoalView {
+function goalViewAt(goal: Goal, asks: Ask[], board: Board, at: number): GoalView {
   const pkgs = goal.pkgs.filter((pkg) => pkg.createdAt <= at);
   const views = pkgs.map((pkg) => pkgViewAt(pkg, at));
   const live = views.filter((view) => view.stage !== "planned" && view.stage !== "ended");
   const queued = views.filter((view) => view.stage === "planned").map((view) => view.pkg);
   const done = views.filter((view) => view.stage === "ended").map((view) => view.pkg);
-  const asks = board.asks.filter((ask) => ask.goalId === goal.id && openAt(ask, at));
   const phase = at >= board.readAt ? goal.phase : phaseAt(goal, at, live.length, queued.length, done);
 
   return { goal, live, queued, done, asks, ask: asks[0] ?? null, phase, lastMoveAt: Math.max(goal.createdAt, ...views.map((view) => view.since)) };
