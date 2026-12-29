@@ -198,7 +198,7 @@ function useLiveBoard() {
   // The first read opens on the busiest moment; later reads keep the board live unless it is replaying.
   // Background changes share a read and one catch-up; actions, timers and reconnects supersede earlier reads to
   // recover and respect committed writes: a read started before a write the factory agreed to is thrown away.
-  const [{ read, changed, tick }] = useState(() => {
+  const [{ read, changed, tick, cancel }] = useState(() => {
     let shownNow: number | null = null;
     let readAt = { now: 0, wall: 0 };
     const follow = (now: number) => {
@@ -229,7 +229,10 @@ function useLiveBoard() {
   });
   // The stream is opened before the first read, so a change made meanwhile is read too.
   useChangeSignal(!DEMO, read, changed);
-  useEffect(() => { void read(); }, [read]);
+  useEffect(() => {
+    void read();
+    return cancel;
+  }, [read, cancel]);
   // A snapshot or the demo never changes on its own, so it is read once. Anything else is reread, also while the first read has yet to succeed.
   const live = !DEMO && loaded?.replayable !== true;
   useEvery(live, REREAD_MS, read);
@@ -296,14 +299,14 @@ async function demoRead() {
   if (wanted === "fail") throw new Error("Could not read the ledger");
 }
 
-async function load(shown: Fetched | null): Promise<Fresh> {
+async function load(shown: Fetched | null, signal: AbortSignal): Promise<Fresh> {
   if (DEMO) {
     await demoRead();
     const { ledger, now } = demoNow();
     return { loaded: { board: buildBoard(ledger.hydrated, {}, ledger.archived).board, now, busiest: now, samples: [], replayable: false, settings: {} }, fetched: null };
   }
   const [fetched, history, local] = await Promise.all([
-    readBoard(shown),
+    readBoard(shown, signal),
     sketchOnly<Record<string, HistoryEvent[]>>("/__snapshot/history"),
     sketchOnly<{ areas?: AreaRule[]; samples?: SampleRule[] }>("/__snapshot/local"),
   ]);

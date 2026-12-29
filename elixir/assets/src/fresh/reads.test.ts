@@ -154,25 +154,141 @@ class FakeStream {
 }
 
 // The board's read path, as App wires it: change signals and reconnects read against what is shown.
-async function load(shown: Fetched | null) {
-  const fetched = await readBoard(shown);
-  return fetched && { loaded: { board: buildBoard(fetched.hydrated.body, {}).board }, fetched };
+async function load(shown: Fetched | null, signal: AbortSignal) {
+  const fetched = await readBoard(shown, signal);
+  return fetched && { loaded: { board: buildBoard(fetched.hydrated.body, {}, fetched.archived?.body).board }, fetched };
 }
 
-function liveBoard() {
+function liveBoard(fail: (error: unknown) => void = (error) => { throw error; }) {
   let shown: Board | null = null;
   const show = vi.fn((fresh: Read<{ board: Board }> | null) => {
     if (fresh) shown = fresh.loaded.board;
   });
-  const { read, changed } = boardReads(load, show, (error) => { throw error; });
+  const { read, changed, cancel } = boardReads(load, show, fail);
   FakeStream.opened = [];
   vi.stubGlobal("EventSource", FakeStream);
-  const stop = listen("/events", { read, changed });
+  const disconnect = listen("/events", { read, changed });
+  const stop = () => { disconnect(); cancel(); };
   const openAsks = () => (shown ? project(shown, pendingActions()).asks.filter((ask) => openAt(ask, Infinity)).map((ask) => ask.id) : []);
   return { read, show, stop, openAsks, stream: () => FakeStream.opened.at(-1)! };
 }
 
 const NOW = Date.parse("2026-11-10T12:00:00Z");
+
+it("keeps the shelf and an agreed action through a dropped archive response until conditional recovery", async () => {
+  vi.useFakeTimers();
+  const server = factory(demoLedger(NOW));
+  const board = liveBoard();
+  await board.read();
+  const archive = board.show.mock.lastCall![0]!.fetched!.archived;
+  const ack: OperatorAction = { kind: "ack", decisionId: "dec-alerts-scope" };
+  const send = vi.fn(async () => server.change(applyDemo(server.ledger, ack, NOW)));
+  await operate(ack, send, () => {});
+  const respond = server.fetch.getMockImplementation()!;
+  server.fetch.mockImplementationOnce(respond).mockRejectedValueOnce(new TypeError("Failed to fetch"));
+  await board.read();
+  const partial = board.show.mock.lastCall![0]!.fetched!;
+  expect(partial.archived).toBe(archive);
+  expect(partial.hydrated.etag).toBe('"v2"');
+  expect(pendingActions()).toContainEqual(ack);
+
+  await vi.advanceTimersByTimeAsync(1000);
+  expect(server.fetch.mock.lastCall![1]?.headers).toMatchObject({ "if-none-match": '"v1"' });
+  expect(board.show.mock.lastCall![0]!.fetched!.hydrated).toBe(partial.hydrated);
+  expect(board.show.mock.lastCall![0]!.fetched!.archived?.etag).toBe('"v2"');
+  expect(pendingActions()).not.toContainEqual(ack);
+  expect(send).toHaveBeenCalledTimes(1);
+  board.stop();
+});
+
+it("keeps the running clock when the archive drops and both routes recover unchanged", async () => {
+  vi.useFakeTimers();
+  const server = factory(demoLedger(NOW));
+  const board = liveBoard();
+  await board.read();
+  await vi.advanceTimersByTimeAsync(3600_000);
+  server.fetch.mockImplementationOnce(server.fetch.getMockImplementation()!).mockRejectedValueOnce(new TypeError("offline"));
+  await board.read();
+  await vi.advanceTimersByTimeAsync(1000);
+  // App resets the clock to generated_at for every non-null publication.
+  expect(board.show.mock.calls.slice(1)).toEqual([[null], [null]]);
+  board.stop();
+});
+
+function slowResponse(signal: AbortSignal) {
+  let stream!: ReadableStreamDefaultController<Uint8Array>;
+  const response = new Response(new ReadableStream<Uint8Array>({
+    start(controller) {
+      stream = controller;
+      signal.addEventListener("abort", () => controller.error(signal.reason));
+    },
+  }));
+  return { response, stream };
+}
+
+it("lets a large body continue downloading while bytes keep arriving", async () => {
+  vi.useFakeTimers();
+  const server = factory(demoLedger(NOW));
+  const board = liveBoard();
+  let body!: ReturnType<typeof slowResponse>;
+  server.fetch.mockImplementationOnce(async (_url, init) => {
+    body = slowResponse(init!.signal!);
+    return body.response;
+  });
+  const downloading = board.read();
+  const bytes = new TextEncoder().encode(JSON.stringify(server.ledger.hydrated));
+  for (const chunk of [bytes.slice(0, 100), bytes.slice(100, 200), bytes.slice(200)]) {
+    await vi.advanceTimersByTimeAsync(20_000);
+    body.stream.enqueue(chunk);
+  }
+  body.stream.close();
+  await downloading;
+  expect(board.openAsks()).toContain("ask-slack");
+  board.stop();
+});
+
+it.each(["headers", "body"])("a change queued behind stalled %s catches up on timeout without an extra retry", async (stage) => {
+  vi.useFakeTimers();
+  const server = factory(demoLedger(NOW));
+  const failed = vi.fn();
+  const board = liveBoard(failed);
+  await board.read();
+  server.fetch.mockImplementationOnce(async (_url, init) => {
+    const signal = init!.signal!;
+    if (stage === "body") return slowResponse(signal).response;
+    return new Promise<Response>((_resolve, reject) => signal.addEventListener("abort", () => reject(signal.reason)));
+  });
+  const stalled = board.read();
+  server.change(applyDemo(server.ledger, { kind: "answer", askId: "ask-slack", answer: { text: "Added." } }, NOW));
+  board.stream().emit("dashboard_changed");
+  await vi.advanceTimersByTimeAsync(60_000);
+  await stalled;
+  expect(failed).toHaveBeenCalledTimes(1);
+  expect(board.openAsks()).not.toContain("ask-slack");
+  expect(server.fetch).toHaveBeenCalledTimes(6);
+  board.stop();
+});
+
+it("bounds retries during an outage, recovers on a signal and stops retrying after teardown", async () => {
+  vi.useFakeTimers();
+  const server = factory(demoLedger(NOW));
+  const respond = server.fetch.getMockImplementation()!;
+  const failed = vi.fn();
+  const board = liveBoard(failed);
+  server.fetch.mockRejectedValue(new TypeError("offline"));
+  await board.read();
+  await vi.advanceTimersByTimeAsync(120_000);
+  expect(failed).toHaveBeenCalledTimes(3);
+  server.fetch.mockImplementation(respond);
+  board.stream().emit("dashboard_changed");
+  await vi.advanceTimersByTimeAsync(0);
+  expect(board.openAsks()).toContain("ask-slack");
+  server.fetch.mockRejectedValue(new TypeError("offline"));
+  await board.read();
+  board.stop();
+  await vi.advanceTimersByTimeAsync(120_000);
+  expect(failed).toHaveBeenCalledTimes(4);
+});
 
 it("a first read still building leaves the board waiting for its first snapshot", async () => {
   const server = factory(demoLedger(NOW));
