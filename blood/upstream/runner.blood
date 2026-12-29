@@ -38,13 +38,15 @@ priv fn attempt(job: Job, out: std.sync.Sink<Msg>) needs { sympp.Runtime, Daemon
 
 priv fn run_turns(job: Job, workspace: str, max_turns: i64, out: std.sync.Sink<Msg>) needs { sympp.Runtime, Daemon } fails { Fault } {
     let session = start_session(workspace, job.host, job.run)?
-    let (pid, run) = (session.pid.clone(), job.run)
+    let group = std.sync.Shared.share(session.group)
+    defer std.sync.Shared.release_mutex(move group)
+    let run = job.run
     let done = std.sync.Channel.unbounded<bool>()
     let failure: Option<str> = .None
     scope {
-        let guard = fork { provide { std.sys.Env.Snapshot, std.tasks.PoolTasks } { end_when_stopped(pid, run, done) } }
+        let guard = fork { provide { std.sys.Env.Snapshot, std.tasks.PoolTasks } { end_when_stopped(group, run, done) } }
         try { turns(mut session, job, workspace, max_turns, out)? } catch { Fault { text } => { failure = .Some(text) } }
-        // The guard ends before Codex is reaped, so its process id cannot have been reused.
+        // Once the guard joins, only the owned child handle can stop the group.
         let _ = std.sync.Channel.send(done, true)
         std.tasks.Task.join_ok(move guard)
     }
