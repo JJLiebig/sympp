@@ -842,16 +842,25 @@ priv fn with_reactor(core: Core, cfg: Config, listeners: Vec<std.os.Fd>, ports: 
     }
     // Bound sockets already queue connections, so callers can be told the ports now.
     ready(ports)
+    // Opening every background connection ahead of the HTTP workers delayed the
+    // first request. Start all workers before opening the background connections.
+    let workers_started = std.sync.Latch.new(workers)
     scope {
         let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         // Counted here, because a stop can come before a queued task has started.
         let _ = core.running.fetch_add(workers + AFTER_WORKERS + jobs.len(), .AcqRel)
-        for _ in 0..AFTER_WORKERS { tasks.push_linear(fork { after_worker(core, cfg) }) }
-        for i in 0..jobs.len() { tasks.push_linear(fork { job_worker(core, cfg, jobs[i]) }) }
+        for _ in 0..AFTER_WORKERS {
+            tasks.push_linear(fork { workers_started.wait(); after_worker(core, cfg) })
+        }
+        for i in 0..jobs.len() {
+            tasks.push_linear(fork { workers_started.wait(); job_worker(core, cfg, jobs[i]) })
+        }
         // Cancel Git transfers on stop without cancelling background jobs or after-reply work.
         scope {
             let requests = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
-            for _ in 0..workers { requests.push_linear(fork { worker(core, cfg, workers) }) }
+            for _ in 0..workers {
+                requests.push_linear(fork { workers_started.count_down(); worker(core, cfg, workers) })
+            }
             let shutdown = std.tasks.scope_token()
             let ended = try turns(core, mut r, listeners, signals, shutdown)
             if ended is .Err(_) { core.failed.notify_all(); shutdown.cancel() }
