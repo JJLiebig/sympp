@@ -208,18 +208,26 @@ priv fn board_package(package: std.json.Value, move status: std.json.Value, stat
     sympp.put(mut out, "dispatched_at", timestamp(sympp.get(package, "dispatched_at")))
     sympp.put(mut out, "work_package_status", status)
     sympp.put(mut out, "operational_state", without(state, "activity_signal"))
-    let summary = sympp.get(row, "work_package")
+    if row.get_view("work_package") is .Some(summary) {
+        put_signals(mut out, package, row, summary)
+    } else {
+        put_signals(mut out, package, row, .Null)
+    }
+    out
+}
+
+priv fn put_signals(mut out: std.json.Value, package: std.json.Value, row: std.json.Value, summary: std.json.Value) {
     for key in SIGNALS {
-        let v = sympp.get(summary, key)
+        let .Some(v) = summary.get_view(key) else { continue }
         if !v.is_null() { sympp.put(mut out, key, redacted_json(v)) }
     }
-    let eligibility = sympp.get(row, "merge_eligibility")
-    if !eligibility.is_null() { sympp.put(mut out, "merge_eligibility", redacted_json(eligibility)) }
+    if row.get_view("merge_eligibility") is .Some(eligibility) {
+        if !eligibility.is_null() { sympp.put(mut out, "merge_eligibility", redacted_json(eligibility)) }
+    }
     sympp.put(mut out, "worker_terminal", redacted_json(sympp.get(summary, "worker_terminal")))
     sympp.put(mut out, "observation_stale", if summary.get_view("observation_stale").is_some() { sympp.get(summary, "observation_stale") } else { sympp.arr([]) })
     sympp.put(mut out, "github_hold", sympp.get(summary, "github_hold"))
     sympp.put(mut out, "progress", if str_is(package, "status", "dispatched") { .Str(sympp.signals.progress(summary)) } else { .Null })
-    out
 }
 
 priv fn without(v: std.json.Value, key: str) -> std.json.Value {
@@ -232,7 +240,7 @@ priv fn without(v: std.json.Value, key: str) -> std.json.Value {
 
 priv fn only(v: std.json.Value, keys: Vec<str>) -> std.json.Value {
     let out = std.json.object()
-    for key in keys { if v.get_view(key).is_some() { out.push(key, sympp.get(v, key)) } }
+    for key in keys { if v.get_view(key) is .Some(value) { out.push(key, value.clone()) } }
     out.finish()
 }
 
@@ -337,19 +345,19 @@ priv struct Shown {
 
 priv fn shown_of(all: Projected, id: str, compact: bool) -> Shown {
     let board = if all.boards.get_view(id) is .Some(value) { board_rows(value) } else { Map.new() }
-    let rows = shown_packages(rows_of(all.loaded.packages, id), board)
+    let rows = shown_packages(all.loaded, id, board)
     let payloads: Vec<std.json.Value> = []
     let states: Vec<std.json.Value> = []
     for package in rows {
         let pid = sympp.text(package, "id")
         let row = board.remove(pid) ?? .Null
         let status: std.json.Value = .Null
-        let seen: std.json.Value = .Null
-        if all.contexts.get_view(pid) is .Some(known) {
+        let state = if all.contexts.get_view(pid) is .Some(known) {
             status = sympp.get(known.package, "status")
-            seen = known.state.clone()
+            shown_state(package, known.state, row)
+        } else {
+            shown_state(package, .Null, row)
         }
-        let state = shown_state(package, seen, row)
         payloads.push(board_package(package, status, state, row, compact))
         states.push(state)
     }

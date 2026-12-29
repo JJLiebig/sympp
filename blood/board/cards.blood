@@ -170,7 +170,7 @@ priv fn full_cards(ctx: sympp.Context, loaded: Loaded, catalog: std.json.Value) 
     for request in loaded.requests {
         let id = sympp.text(request, "id")
         let rows = if boards.get_view(id) is .Some(value) { board_rows(value) } else { Map.new() }
-        let packages = shown_packages(rows_of(loaded.packages, id), rows)
+        let packages = shown_packages(loaded, id, rows)
         let summary = phase_of(loaded, request)
         let card = request_card(request, summary, asks.get(id) ?? 0, packages, catalog)
         sympp.put(mut card, "decision_count", sympp.n(decisions.get(id) ?? 0))
@@ -209,7 +209,8 @@ priv fn board_rows(board: std.json.Value) -> Map<str, std.json.Value> {
 }
 
 /// The packages the delivery board shows, in plan order.
-priv fn shown_packages(packages: Vec<std.json.Value>, rows: Map<str, std.json.Value>) -> Vec<std.json.Value> {
+priv fn shown_packages(loaded: Loaded, id: str, rows: Map<str, std.json.Value>) -> Vec<std.json.Value> {
+    let .Some(packages) = loaded.packages.get_view(id) else { return [] }
     let out: Vec<std.json.Value> = []
     for package in packages { if rows.contains(sympp.text(package, "id")) { out.push(package.clone()) } }
     out
