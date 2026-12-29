@@ -1,29 +1,36 @@
 // Change signals queue one catch-up read without invalidating the active read.
 // Explicit reads supersede earlier work, so saves, timers and reconnects can
 // recover from a stalled fetch and cannot be overwritten by a pre-save response.
-export function coalescedRead<T>(load: () => Promise<T>, show: (value: T) => void, fail: (error: unknown) => void) {
-  let running = false;
+export function coalescedRead<T>(load: (signal: AbortSignal) => Promise<T>, show: (value: T) => void, fail: (error: unknown) => void) {
+  let active: AbortController | null = null;
   let pending = false;
-  let sequence = 0;
   const read = async () => {
-    const turn = ++sequence;
     pending = false;
-    running = true;
+    active?.abort();
+    const controller = new AbortController();
+    active = controller;
     try {
-      const value = await load();
-      if (turn === sequence) show(value);
+      const value = await load(controller.signal);
+      if (active === controller) show(value);
     } catch (error) {
-      if (turn === sequence) fail(error);
+      if (active === controller) fail(error);
     } finally {
-      if (turn === sequence) {
-        running = false;
+      if (active === controller) {
+        // A failed read can still have another GET outstanding.
+        controller.abort();
+        active = null;
         if (pending) void read();
       }
     }
   };
   const changed = () => {
-    if (running) pending = true;
+    if (active) pending = true;
     else void read();
   };
-  return { read, changed };
+  const cancel = () => {
+    active?.abort();
+    active = null;
+    pending = false;
+  };
+  return { read, changed, cancel };
 }

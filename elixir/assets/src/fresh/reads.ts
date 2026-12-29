@@ -6,13 +6,13 @@ import { settle } from "./pending";
 // What a route last answered, with its ETag. The board asks with that ETag, and HTTP 304 hands back this same
 // object, so a read that changed nothing is told apart by identity.
 export type Tagged<T> = { body: T; etag: string | null };
-export type Fetched = { hydrated: Tagged<Hydrated>; archived: Tagged<Archived> | null; pending: boolean };
+export type Fetched = { hydrated: Tagged<Hydrated>; archived: Tagged<Archived> | null; state: "settled" | "pending" | "incomplete" };
 type SurfaceRead<T> = { snapshot: Tagged<T> | null; pending: boolean };
 
-export async function conditional<T>(url: string, shown: Tagged<T> | null): Promise<SurfaceRead<T>> {
+async function conditional<T>(url: string, shown: Tagged<T> | null, signal: AbortSignal): Promise<SurfaceRead<T>> {
   const headers: Record<string, string> = { accept: "application/json" };
   if (shown?.etag) headers["if-none-match"] = shown.etag;
-  const response = await fetch(url, { headers });
+  const response = await fetch(url, { headers, signal });
   const pending = response.headers.get("x-sympp-board-refresh") === "pending";
   if (response.status === 202) return { snapshot: shown, pending: true };
   if (response.status === 304 && shown) return { snapshot: shown, pending };
@@ -21,19 +21,25 @@ export async function conditional<T>(url: string, shown: Tagged<T> | null): Prom
   return { snapshot: { body: (await response.json()) as T, etag: response.headers.get("etag") }, pending };
 }
 
+function readState(live: SurfaceRead<Hydrated>, archive: SurfaceRead<Archived> | null): Fetched["state"] {
+  if (!archive) return "incomplete";
+  return live.pending || archive.pending ? "pending" : "settled";
+}
+
 // Reads the board against what it shows. Null when nothing changed. `shown` must be what the board shows, never a
 // read it threw away: that read's ETag would make the next one answer 304 for a board the operator never saw.
-export async function readBoard(shown: Fetched | null): Promise<Fetched | null> {
+export async function readBoard(shown: Fetched | null, signal: AbortSignal): Promise<Fetched | null> {
+  const previousArchive = shown?.archived ?? null;
   const [live, archive] = await Promise.all([
-    conditional<Hydrated>(api("/dashboard/hydrated"), shown?.hydrated ?? null),
+    conditional<Hydrated>(api("/dashboard/hydrated"), shown?.hydrated ?? null, signal),
     // Archived goals are read separately. Without them the board still shows everything else.
-    conditional<Archived>(api("/dashboard?surface=archived"), shown?.archived ?? null).catch(() => ({ snapshot: null, pending: false })),
+    conditional<Archived>(api("/dashboard?surface=archived"), previousArchive, signal).catch(() => null),
   ]);
   const { snapshot: hydrated } = live;
-  const { snapshot: archived } = archive;
+  const archived = archive?.snapshot ?? previousArchive;
   if (!hydrated) return null;
-  const pending = live.pending || archive.pending;
-  return shown && hydrated === shown.hydrated && archived === shown.archived && pending === shown.pending ? null : { hydrated, archived, pending };
+  const state = readState(live, archive);
+  return shown && hydrated === shown.hydrated && archived === shown.archived && state === shown.state ? null : { hydrated, archived, state };
 }
 
 // A board read, and the routes it was read from, which the next read asks with.
@@ -41,13 +47,39 @@ export type Read<L extends { board: Board }> = { loaded: L; fetched: Fetched | n
 
 // The board's reads, each against what it shows: `show` gets each read, or null when nothing changed. A settled
 // snapshot can confirm an action even on a 304 if the stream saw the outcome before the action returned.
-export function boardReads<L extends { board: Board }>(load: (shown: Fetched | null) => Promise<Read<L> | null>, show: (fresh: Read<L> | null) => void, fail: (error: unknown) => void) {
+export function boardReads<L extends { board: Board }>(load: (shown: Fetched | null, signal: AbortSignal) => Promise<Read<L> | null>, show: (fresh: Read<L> | null) => void, fail: (error: unknown) => void) {
   let shown: Read<L> | null = null;
-  return coalescedRead(() => load(shown?.fetched ?? null), (fresh: Read<L> | null) => {
+  // A lost response can leave an otherwise healthy event stream silent for the full five-minute fallback.
+  // Give reads two chances to recover. A change, save or reconnect takes the place of a scheduled retry.
+  let retry: ReturnType<typeof setTimeout> | undefined;
+  let failures = 0;
+  const recover = () => {
+    const delay = [1000, 5000][failures++];
+    if (delay) retry = setTimeout(reads.changed, delay);
+  };
+  const reads = coalescedRead(async (signal) => {
+    clearTimeout(retry);
+    const deadline = new AbortController();
+    const timer = setTimeout(() => deadline.abort(), 30_000);
+    try {
+      return await load(shown?.fetched ?? null, AbortSignal.any([signal, deadline.signal]));
+    } finally {
+      clearTimeout(timer);
+    }
+  }, (fresh: Read<L> | null) => {
     if (fresh) shown = fresh;
-    if (shown && !shown.fetched?.pending) settle(shown.loaded.board);
+    if (shown?.fetched?.state === "incomplete") recover();
+    else failures = 0;
+    if (shown && (!shown.fetched || shown.fetched.state === "settled")) settle(shown.loaded.board);
     show(fresh);
-  }, fail);
+  }, (error) => {
+    recover();
+    fail(error);
+  });
+  return { ...reads, cancel: () => {
+    clearTimeout(retry);
+    reads.cancel();
+  } };
 }
 
 // After a dropped stream, wait longer each time it fails again.
