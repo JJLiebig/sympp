@@ -22,14 +22,16 @@ export class OfflineCopy {
 
   async prepare() {
     await mkdir(this.bin);
-    for (const name of ['git', 'gh', 'codex', 'claude', 'herdr', 'review-suite']) {
+    for (const name of ['git', 'gh', 'codex', 'claude', 'herdr', 'hc', 'review-suite']) {
       const file = join(this.bin, name);
       // Source identity performs this one local Git read. Keep its real answer;
       // trap every provider/agent/worktree operation instead of injecting a SHA.
       const revisionRead = name === 'git'
         ? `if [ "$#" = 5 ] && [ "$1" = '-C' ] && [ "$2" = '${resolve('.')}' ] && [ "$3" = 'rev-parse' ] && [ "$4" = '--verify' ] && [ "$5" = 'HEAD' ]; then exec /usr/bin/git "$@"; fi\n`
         : '';
-      await writeFile(file, `#!/bin/sh\n${revisionRead}printf '%s\\n' '${name}' >> '${this.commands}'\nexit 93\n`);
+      // Online ownership may consult hc. Only an offline lookup violates the snapshot boundary.
+      const onlineHerdr = name === 'hc' ? '[ "$SYMPP_OFFLINE_SANDBOX" = 1 ] || exit 93\n' : '';
+      await writeFile(file, `#!/bin/sh\n${revisionRead}${onlineHerdr}printf '%s\\n' '${name}' >> '${this.commands}'\nexit 93\n`);
       await chmod(file, 0o700);
     }
   }

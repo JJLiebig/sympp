@@ -43,6 +43,7 @@ if (process.env.SYMPP_OFFLINE_ACCEPTANCE === '1') {
     expect(parseBoard({ ...nativeBoard.body, generated_at: browserBoard.generated_at, work_request_details: shared }))
       .toEqual(parseBoard(browserBoard));
     const copiedRequest = nativeBoard.body.work_request_details.find((entry: any) => entry.work_request.id === request);
+    expect(copiedRequest.work_request.worked_on).toMatchObject({ address: orchestrator.address, liveness: 'unknown' });
     expect(copiedRequest.work_packages.map((entry: any) => entry.id)).toContain(wp);
     const hydrated = JSON.stringify(browserBoard);
     expect(hydrated).toContain('Synthetic online snapshot');
