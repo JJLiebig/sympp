@@ -73,8 +73,9 @@ export async function readBoard(shown: Fetched | null, signal: AbortSignal, prev
   const { snapshot: hydrated } = live;
   // A 202 without a first live snapshot must release the queue for the ready signal.
   if (!hydrated) return null;
-  const archive = await waitForArchive(request, () => {
-    if (!signal.aborted && hydrated !== shown?.hydrated) preview({ hydrated, archived: previousArchive, state: "pending" });
+  // Once visible, keep the pair together. A goal moving to the shelf can be absent from both halves mid-read.
+  const archive = shown ? await request : await waitForArchive(request, () => {
+    if (!signal.aborted) preview({ hydrated, archived: null, state: "pending" });
   });
   const archived = archive?.snapshot ?? previousArchive;
   const next = { hydrated, archived, state: readState(live, archive) };

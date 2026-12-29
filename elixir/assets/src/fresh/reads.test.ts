@@ -225,18 +225,20 @@ it("retains the old shelf and saved action until a newer read supersedes a slow 
   await board.read();
   expect(board.show).toHaveBeenCalledTimes(1);
   const first = board.show.mock.lastCall![0]!.fetched!;
-  const ack: OperatorAction = { kind: "ack", decisionId: "dec-alerts-scope" };
-  await operate(ack, async () => server.change(applyDemo(server.ledger, ack, NOW)), () => {});
+  const action: OperatorAction = { kind: "goal", goalId: "wr-qr", step: "archive" };
+  await operate(action, async () => server.change(applyDemo(server.ledger, action, NOW)), () => {});
   const release = holdArchive(server);
   const stalled = board.read();
   await vi.advanceTimersByTimeAsync(1000);
   expect(board.show.mock.lastCall![0]!.fetched!.archived).toBe(first.archived);
-  expect(pendingActions()).toContainEqual(ack);
+  expect(pendingActions()).toContainEqual(action);
+  const visible = project(board.show.mock.lastCall![0]!.loaded.board, pendingActions());
+  expect(visible.goals.find((goal) => goal.id === "wr-qr")?.phase).toBe("archived");
 
   await board.read();
-  expect(server.asked).toEqual([null, '"v1"', '"v2"']);
+  expect(server.asked).toEqual([null, '"v1"', '"v1"']);
   expect(server.fetch.mock.lastCall![1]?.headers).toMatchObject({ "if-none-match": '"v1"' });
-  expect(pendingActions()).not.toContainEqual(ack);
+  expect(pendingActions()).not.toContainEqual(action);
   release();
   await stalled;
   expect(board.show.mock.lastCall![0]!.fetched!.archived?.etag).toBe('"v2"');
