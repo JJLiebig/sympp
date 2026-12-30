@@ -11,6 +11,12 @@ Install Git, Node.js 22.20+ and the skill (`npx skills add JJLiebig/sympp -g`).
 Use the installed skill directory, usually `~/.agents/skills/sympp` or
 `~/.claude/skills/sympp` for Claude-only installs.
 
+For an update, use the saved connection with `sympp update`. Before setting up
+or switching factories, set `SYMPP_REMOTE_SERVICE` for a nondefault unit
+(e.g. `qa` for `qa.service`). Otherwise updates target `sympp.service`. For SSH,
+also set `SYMPP_REMOTE_HOME` and `SYMPP_REMOTE_PORT` if the factory uses a
+custom home or port. Setup saves these settings.
+
 - From another desktop, run `node <installed-skill>/scripts/setup-sympp.js --server <ssh-host>`.
   Use a trusted private network with direct HTTP access to the factory and
   noninteractive SSH. Setup retrieves the token over SSH and stores it user-only.
@@ -24,6 +30,8 @@ is available and registers the bridge for Codex, Claude Code and Antigravity CLI
 found on PATH. Use `--host codex|claude|agy` for one or `--host both` for Codex
 and Claude Code. To switch factories later, run `sympp --server <ssh-host>`.
 
+On Windows, open a fresh terminal from Start. On Linux or macOS, apply the
+printed `activate` export if shown or open a login shell.
 Run `sympp status` to check the selected factory and look for `answers: true`.
 `sympp board` opens the board signed in. Open a fresh agent session and verify
 the MCP tools before ledger work.
