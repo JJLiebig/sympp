@@ -27,6 +27,8 @@ if len(sys.argv) > 2 and sys.argv[2] != values.get('SYMPP_BACKEND_PORT', '19998'
     raise SystemExit('Selected factory service does not match the saved server port. Rerun setup with its service name.')
 allowed = ['PATH', 'SYMPP_HOME', 'SYMPP_DATABASE', 'SYMPP_REPOS_ROOT', 'SYMPP_BACKEND_PORT', 'SYMPP_SERVICE_HOST', 'SYMPP_WORKFLOW_FILE', 'SYMPP_SERVICE_REF']
 env = dict(os.environ, **{key: values[key] for key in allowed if key in values})
+if 'SYMPP_WORKFLOW_FILE' not in values:
+    env.pop('SYMPP_WORKFLOW_FILE', None)
 env['SYMPP_SERVICE_NAME'] = sys.argv[1]
 fragment = subprocess.check_output(['systemctl', '--user', 'show', unit, '-p', 'FragmentPath', '--value'], text=True).strip()
 env['XDG_CONFIG_HOME'] = str(Path(fragment).resolve().parents[2])

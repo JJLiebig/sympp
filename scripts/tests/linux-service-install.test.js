@@ -147,6 +147,8 @@ test('Linux setup and desktop updates stage exact releases, migrate trials and r
   git('add', '.'); git('commit', '-qm', 'old installer'); git('branch', 'old');
   for (const file of ['install-sympp-checkout.sh', 'install-sympp-linux-runtime.py'])
     fs.copyFileSync(path.resolve(__dirname, '..', file), repo + '/scripts/' + file);
+  fs.mkdirSync(repo + '/elixir');
+  fs.writeFileSync(repo + '/elixir/.gitignore', '/priv/static/index.html\n/assets/*.tsbuildinfo\n');
   git('add', '.'); git('commit', '-qm', 'release installer');
   fs.writeFileSync(root + '/blood/bin/sympp', 'fixture', { mode: 0o755 });
   fs.writeFileSync(root + '/priv/static/index.html', 'board');
@@ -213,6 +215,13 @@ time.monotonic = lambda: real_clock() + elapsed
   const trial = read(unit).replace('SYMPP_SERVICE_REF=main', 'SYMPP_SERVICE_REF=blood');
   fs.writeFileSync(unit, trial);
   git('-C', managed, 'config', 'sympp.serviceRef', 'blood');
+  // Trial builds leave ignored output behind when the old board tree moves.
+  for (const file of ['elixir/priv/static/index.html', 'elixir/assets/tsconfig.tsbuildinfo']) {
+    fs.mkdirSync(path.dirname(managed + '/' + file), { recursive: true });
+    fs.writeFileSync(managed + '/' + file, 'generated');
+  }
+  fs.unlinkSync(repo + '/elixir/.gitignore');
+  fs.copyFileSync(path.resolve(__dirname, '../../.gitignore'), repo + '/.gitignore');
   fs.writeFileSync(repo + '/version', 'new');
   git('add', '.'); git('commit', '-qm', 'new release');
   publish();
@@ -304,6 +313,13 @@ time.monotonic = lambda: real_clock() + elapsed
   assert.equal(read(previous + '/blood/SOURCE_REVISION'), original);
   assert.equal(read(home + '/remote-token'), 'fixture');
   assert.equal(read(env.SYMPP_DATABASE), 'saved ledger');
+  assert.equal(read(managed + '/elixir/priv/static/index.html'), 'generated');
+  assert.equal(git('-C', managed, 'status', '--porcelain'), '');
+  // An unset workflow stays unset even when a local caller has one.
+  fs.writeFileSync(unit, trial.replace(/^Environment="SYMPP_WORKFLOW_FILE=.*"\n/m, ''));
+  await desktopUpdate(env.SYMPP_RUNTIME_RELEASE_URL);
+  assert.doesNotMatch(read(unit), /SYMPP_WORKFLOW_FILE/);
+  assert.match(read(unit), /SYMPP_SERVICE_REF=main/);
   requests.length = 0;
   assert.match((await update()).stdout, /factory: already current/);
   mode = 'missing archive';
