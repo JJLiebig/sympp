@@ -64,7 +64,7 @@ export class UpstreamRuntime {
       cwd: this.root, detached: true, stdio: 'pipe',
       env: { ...backendEnv(this.root), HOME: join(this.root, 'home'), USERPROFILE: join(this.root, 'home'),
         LANG: 'C.UTF-8', SYMPP_OPEN_DASHBOARD: 'false',
-        ACCEPTANCE_UPSTREAM: this.provider.endpoint, ACCEPTANCE_WORKSPACES: this.workspaces,
+        ACCEPTANCE_UPSTREAM: this.provider.endpoint, ACCEPTANCE_WORKSPACES: this.workspaces, ACCEPTANCE_CWD: this.root,
         ACCEPTANCE_LINEAR_KEY: 'controlled-endpoint-only', TMPDIR: this.root },
     });
     this.process = child;
