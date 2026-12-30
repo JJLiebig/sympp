@@ -66,7 +66,12 @@ except (OSError, ValueError):
     running = None
 subprocess.run(['git', '-C', str(source), 'checkout', '--quiet', '--detach', target], check=True)
 def non_runtime(path):
-    return (path.startswith(('skills/', 'docs/', 'plans/'))
+    # The client sends this script over SSH. The running service loads none of these files.
+    return (path.startswith(('skills/', 'docs/', 'plans/', 'integrations/herdr-next/', 'packages/sympp/tests/launcher/'))
+            or path in ('packages/sympp/scripts/sympp-command.js',
+                        'packages/sympp/scripts/setup-sympp.js',
+                        'packages/sympp/scripts/update-sympp-service.sh',
+                        'scripts/tests/linux-service-install.test.js')
             or (path.startswith('packages/sympp/skills/') and path.endswith('.md'))
             or ('/' not in path and path.endswith('.md')))
 needs_build = running != target
