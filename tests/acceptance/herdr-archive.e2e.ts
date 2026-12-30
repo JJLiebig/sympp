@@ -53,12 +53,15 @@ test('Herdr can open and restore an archived summary while current work keeps it
   expect(compact.runtime).toEqual(full.runtime);
   const find = (board: any, id: string) => board.work_request_details.find((row: any) => row.work_request.id === id);
   const previous = find(full, archived);
+  const revision = find(compact, archived).detail_revision;
+  expect(revision).toBeTruthy();
   expect(previous.product_tree.execution_graph).toBeTruthy();
   expect(previous.decisions_to_review).toEqual([]);
   expect(find(compact, live).asks).toMatchObject([{ id: ask.id }]);
   const fields = ['id', 'title', 'repo', 'repo_display', 'sequence', 'group', 'status', 'dispatched_at', 'inserted_at', 'delivery'];
   expect(compact.work_request_details).toEqual(full.work_request_details.map((row: any) => row !== previous ? row : {
-    work_request: row.work_request, asks: row.asks, decisions_to_review: row.decisions_to_review, archived_summary: true,
+    work_request: row.work_request, asks: row.asks, decisions_to_review: row.decisions_to_review,
+    archived_summary: true, detail_revision: revision,
     work_packages: row.work_packages.map((pkg: any) =>
       Object.fromEntries(Object.entries(pkg).filter(([key, value]) => fields.includes(key) && value != null))),
   }));
@@ -66,6 +69,8 @@ test('Herdr can open and restore an archived summary while current work keeps it
   const detail = await owner.inspect(path);
   expect(detail.product_tree.execution_graph).toBeTruthy();
   expect(detail.work_packages.map((pkg: any) => pkg.id)).toEqual(packages);
+  await owner.request('Unrelated work');
+  expect(find(await board(summary, compact.etag), archived).detail_revision).toBe(revision);
   await act('restore');
   const restored = await board(summary, compact.etag);
   expect(find(restored, archived).product_tree.execution_graph).toBeTruthy();

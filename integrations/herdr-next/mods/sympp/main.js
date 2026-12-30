@@ -592,7 +592,7 @@ export default class Lens extends View {
   // Moving to a level. Following focus never takes the keyboard; the person's own moves do.
   go(path, cx, { pkg = null, follow = false } = {}) {
     this.path = { topic: path.topic ?? null, space: path.space ?? null, job: path.job ?? null };
-    // Coming back to an archived task reads it afresh: the board doesn't say when its PRs or reviews change.
+    // Keep details only while the task is open.
     if (this.detail?.id !== this.path.job) this.detail = null;
     this.following = follow;
     this.cursor = null;
