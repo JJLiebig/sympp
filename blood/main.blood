@@ -119,7 +119,7 @@ priv fn launch(opts: Launch) -> u8 needs { Runtime, std.os.Libc, FileMode } fail
     let database = ledger_path(opts.database.clone() ?? "")?
     sympp.tasks.verify_snapshot(database)?
     if opts.cockpit is .Some(options) {
-        sympp.tasks.cockpit_assets(options, std.path.join(root, "elixir"))?
+        sympp.tasks.cockpit_assets(options, root)?
     }
     if !opts.http {
         on_ledger(opts, root, database)?
@@ -189,7 +189,7 @@ priv fn on_ledger(opts: Launch, root: str, database: str) needs { Runtime, std.o
 
 priv fn serve(ctx: Context, opts: Launch, root: str, core: std.sync.Shared<sympp.transport.Core>) needs { Runtime, std.os.Libc, FileMode } fails { Error, sympp.tasks.Raise } {
     let host = "127.0.0.1"
-    let web = sympp.web.Options { static_dir: std.path.join(root, "elixir/priv/static") }
+    let web = sympp.web.Options { static_dir: std.path.join(root, "priv/static") }
     let opens = false
     if opts.cockpit is .Some(options) {
         if options.host == "::1" || options.host == "[::1]" { host = "::1" }

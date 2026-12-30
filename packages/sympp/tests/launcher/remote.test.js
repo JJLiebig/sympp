@@ -5,9 +5,24 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const http = require("node:http");
-const { spawn } = require("node:child_process");
+const { spawn, spawnSync } = require("node:child_process");
 const { once } = require("node:events");
 const { serverConnection } = require("../../scripts/sympp-remote.js");
+
+require("./bridge-response-forwarding-tests.js");
+
+test("a missing server requests setup before reading credentials or creating runtime state", t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "sympp-no-server-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const result = spawnSync(process.execPath, [path.resolve(__dirname, "../../scripts/start-sympp-mcp-bridge.js")], {
+    env: { HOME: root, USERPROFILE: root, SYMPP_HOME: root, SYMPP_SERVER_TOKEN_FILE: path.join(root, "missing") },
+    cwd: root, encoding: "utf8",
+  });
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /setup-sympp\.js --server/);
+  assert.equal(result.stdout, "");
+  assert.deepEqual(fs.readdirSync(root), []);
+});
 
 test("a stalled SSH connection is distinguishable from a missing token", () => {
   const connect = (read) => serverConnection("factory", (_command, args) => args[0] === "-G"
@@ -68,6 +83,7 @@ test("remote bridge authenticates, never repeats a mutation the factory may have
   assert.deepEqual(received.map(r => r.url), ["/mcp/readiness", "/mcp", "/mcp"]);
   assert.equal(received[0].headers.authorization, "Bearer fixture-token");
   const ambiguous = await run("fixture-token", "ambiguous_mutation");
+  assert.equal(ambiguous.replies[1].error.data.replayed, false);
   assert.equal(ambiguous.replies[1].error.data.reason, "backend_lost_after_request_started");
   assert.equal(received.filter(r => r.body?.params?.name === "ambiguous_mutation").length, 1);
   const postsBeforeDenial = received.filter(r => r.url === "/mcp").length;

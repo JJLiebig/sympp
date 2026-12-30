@@ -6,10 +6,10 @@ description = "A compact sympp execution view beside bound orchestrator and coor
 platforms = ["linux", "macos", "windows"]
 
 [[build]]
-command = ["npm", "--prefix", "elixir/assets", "ci"]
+command = ["npm", "--prefix", "assets", "ci"]
 
 [[build]]
-command = ["npm", "--prefix", "elixir/assets", "run", "build:herdr"]
+command = ["npm", "--prefix", "assets", "run", "build:herdr"]
 
 [[startup]]
 command = ["node", "packages/sympp/herdr/dist/sympp-herdr.mjs"]

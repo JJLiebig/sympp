@@ -61,7 +61,7 @@ export function levelBar(v, t, trail, { now, needs, slim = false }) {
 // started, a red dot (its tip says why; a click reads again) once reads keep failing, else nothing.
 export function status(v, t, now) {
   const slot = div().id("read-status").size(14).flex_none().flex().items_center().justify_center();
-  if (v.reading || v.starting) return slot.tooltip(v.starting ? "Starting sympp…" : "Reading sympp…").child(svg(icon("spinner")).size(12).text_color(t.dim).spin(900));
+  if (v.reading) return slot.tooltip("Reading sympp…").child(svg(icon("spinner")).size(12).text_color(t.dim).spin(900));
   if (!M.isStale(v.net, now)) return slot;
   const tip = v.net.error ? `${v.net.error} Showing the read from ${M.ago(v.net.receivedAt, now)}. Click to retry (R).` : `Last read ${M.ago(v.net.receivedAt, now)}. Click to retry (R).`;
   return slot.cursor_pointer().tooltip(tip).accessibility_label(tip)

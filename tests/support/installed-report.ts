@@ -3,9 +3,9 @@ import { readFile } from 'node:fs/promises';
 
 // B1 jobs select one owned file from the shared API target. Unrelated filtered
 // definitions are not skips in this gate; every definition in its file is owed.
-// Windows installs locally; Linux and macOS clients install against a factory.
+// Windows runs registration. macOS adds task launch. Linux runs factory, update and task journeys.
 const expected = new Map([
-  ['tests/acceptance/installed-runtime.e2e.ts', process.platform === 'win32' ? 1 : 2],
+  ['tests/acceptance/installed-runtime.e2e.ts', process.platform === 'win32' ? 1 : process.platform === 'darwin' ? 2 : 3],
   ['tests/acceptance/offline-copy.e2e.ts', 1],
 ]);
 const file = process.argv[2];

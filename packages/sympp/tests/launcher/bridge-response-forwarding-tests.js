@@ -1,7 +1,6 @@
 "use strict";
 
 const assert = require("assert/strict");
-const crypto = require("crypto");
 const fs = require("fs");
 const http = require("http");
 const os = require("os");
@@ -10,12 +9,6 @@ const { spawn, spawnSync } = require("child_process");
 
 const pluginRoot = path.resolve(__dirname, "../..");
 const temporaryRoot = fs.mkdtempSync(path.join(os.tmpdir(), "sympp-bridge-response-"));
-const codexHome = path.join(temporaryRoot, "codex");
-const symppHome = path.join(temporaryRoot, "sympp");
-const installedRoot = path.join(temporaryRoot, "profile", ".agents", "skills", "sympp");
-const sourceRoot = installedRoot;
-const sourcePluginRoot = installedRoot;
-const revision = "b".repeat(40);
 const contract = "c".repeat(64);
 let currentContract = contract;
 let failSchemaLookup = false;
@@ -28,48 +21,14 @@ const deliveryRequests = new Map();
 const deliverySessions = new Map();
 const forwardSessions = [];
 
-function sha256(value) {
-  return crypto.createHash("sha256").update(value).digest("hex");
-}
-
 async function main() {
   assert.equal(spawnSync("git", ["init", "-q", productRoot]).status, 0);
   assert.equal(spawnSync("git", ["-C", productRoot, "remote", "add", "origin", productOrigin]).status, 0);
-  fs.mkdirSync(path.join(installedRoot, "scripts"), { recursive: true });
-  fs.mkdirSync(path.join(sourcePluginRoot, "scripts"), { recursive: true });
-  fs.cpSync(path.join(pluginRoot, "scripts"), path.join(installedRoot, "scripts"), { recursive: true });
-  fs.cpSync(path.join(pluginRoot, "scripts"), path.join(sourcePluginRoot, "scripts"), { recursive: true });
-  fs.mkdirSync(path.join(sourceRoot, "elixir", "priv", "symphony_plus_plus"), { recursive: true });
-  fs.writeFileSync(path.join(installedRoot, ".sympp-install.json"), JSON.stringify({ schema_version: 1, distribution: "skills", name: "symphony-plus-plus-mcp", version: "0.2.0", contract_fingerprint: contract }));
-  fs.writeFileSync(path.join(sourceRoot, "elixir", "priv", "symphony_plus_plus", "mcp_contract.json"), JSON.stringify({ mcp_contract_fingerprint: contract }));
-
   server = http.createServer((request, response) => {
     if (request.method === "GET" && request.url === "/mcp/readiness") {
       if (failLegacyHealth) return response.writeHead(404).end();
       return response.end(JSON.stringify({ status: "ok", factory_owned_worktrees: true,
         source: { mcp_contract: { fingerprint: currentContract } }, ledger: { reachable: true, identity: { kind: "sqlite", default_home: true } } }));
-    }
-    if (request.method === "GET" && request.url === "/sympp/board") return response.end("<title>sympp Dashboard</title>");
-    if (request.method === "POST" && request.url === "/mcp/client-lease") {
-      let body = "";
-      request.on("data", (chunk) => { body += chunk; });
-      request.on("end", () => {
-        const lease = JSON.parse(body);
-        if (lease.action === "attach" && process.platform === "win32") {
-          // Directory metadata changes during attach must not look like installed payload edits.
-          if (process.platform === "win32") {
-            const now = new Date();
-            fs.utimesSync(path.join(installedRoot, "scripts"), now, now);
-          }
-          const directory = path.join(symppHome, "runtime", "codex-plugin-leases");
-          const local = fs.readdirSync(directory).map((file) => JSON.parse(fs.readFileSync(path.join(directory, file))))
-            .find((record) => record.client_id === lease.client_id);
-          assert.ok(local, "local identity must exist before HTTP attach");
-          assert.equal(local.pid, bridge.pid);
-        }
-        response.end(JSON.stringify({ stale_after_ms: 300000, factory_owned_worktrees: true }));
-      });
-      return;
     }
     if (request.method !== "POST" || request.url !== "/mcp") return response.writeHead(404).end();
     const chunks = [];
@@ -138,43 +97,12 @@ async function main() {
   });
 
   const backend = `http://127.0.0.1:${server.address().port}`;
-  const runtimeKey = `contract=${contract};backend=${backend};dashboard=${backend}`;
-  const runtimeFile = path.join(symppHome, "runtime", "codex-plugin.json");
-  const generationKey = sha256(`${installedRoot.toLowerCase()}\nstable\n${contract}`);
-  const validationDir = path.join(symppHome, "runtime", "launcher-validation");
-  fs.mkdirSync(validationDir, { recursive: true });
-  fs.writeFileSync(path.join(validationDir, `${sha256(installedRoot.toLowerCase()).slice(0, 12)}.json`), JSON.stringify({
-    schema_version: 1, plugin_root: installedRoot, source_root: sourceRoot, revision,
-    contract_fingerprint: contract, generation_key: generationKey,
-  }));
-  fs.writeFileSync(runtimeFile, JSON.stringify({
-    plugin_root: installedRoot, runtime_key: runtimeKey, runtime_mode: "artifact",
-    backend: { status: "external_loopback", url: backend, managed: false, pid: null, expected_contract_fingerprint: contract, contract_fingerprint: contract },
-    frontend: { status: "artifact_static", origin: backend, managed: false, pid: null },
-  }));
-  fs.writeFileSync(path.join(symppHome, "runtime", "codex-plugin-health.json"), JSON.stringify({
-    runtime_key: runtimeKey, backend_pid: 0, contract, validated_at_ms: Date.now(), ledger_identity: { kind: "sqlite", default_home: true },
-  }));
-
-  const environment = { ...process.env, HOME: path.join(temporaryRoot, "profile"), USERPROFILE: path.join(temporaryRoot, "profile"), SYMPP_HOME: symppHome, SYMPP_RUNTIME_FILE: runtimeFile, SYMPP_MCP_BRIDGE_MODE: "http" };
-  for (const name of ["SYMPP_DATABASE", "SYMPP_REPO_ROOT", "SYMPP_BACKEND_PORT", "SYMPP_DASHBOARD_PORT", "SYMPP_BACKEND_URL", "SYMPP_DASHBOARD_ORIGIN", "SYMPP_SERVER_URL", "SYMPP_SERVER_TOKEN_FILE", "SYMPP_SERVER_NAME"]) delete environment[name];
-  if (process.platform !== "win32") environment.SYMPP_SERVER_URL = backend;
-  bridge = spawn(process.execPath, [path.join(installedRoot, "scripts", "start-sympp-mcp-bridge.js")], {
-    env: environment,
+  bridge = spawn(process.execPath, [path.join(pluginRoot, "scripts", "start-sympp-mcp-bridge.js")], {
+    env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, HOME: temporaryRoot, USERPROFILE: temporaryRoot, SYMPP_SERVER_URL: backend },
     cwd: productRoot,
     stdio: ["pipe", "pipe", "pipe"],
   });
-  let stderr = "";
-  bridge.stderr.on("data", (chunk) => { stderr += chunk; });
-  if (process.platform === "win32") await new Promise((resolve, reject) => {
-    const timeout = setTimeout(() => reject(new Error(`Bridge did not attach. ${stderr}`)), 5000);
-    bridge.stderr.on("data", () => {
-      if (!stderr.includes("MCP bridge attached")) return;
-      clearTimeout(timeout);
-      resolve();
-    });
-    bridge.once("exit", (code) => reject(new Error(`Bridge exited ${code}. ${stderr}`)));
-  });
+  bridge.stderr.pipe(process.stderr);
 
   let responsePromise = readResponse(1);
   bridge.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "test", version: "1" } } })}\n`);
@@ -208,7 +136,6 @@ async function main() {
   await responsePromise;
   assert.equal(forwardSessions.at(-1), "recovered-session");
 
-  // A local bridge without SYMPP_SERVER_URL still follows the backend's ownership capability.
   responsePromise = readResponse(8);
   bridge.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 8, method: "tools/call", params: { name: "create_work_request", arguments: { repo: productRoot } } })}\n`);
   assert.equal((await responsePromise).result.structuredContent.repo, productOrigin);
@@ -279,16 +206,14 @@ function readResponse(id) {
   });
 }
 
-main().then(() => {
-  process.stdout.write("Node bridge response forwarding test passed.\n");
-}).finally(async () => {
-  if (bridge && bridge.exitCode === null) bridge.kill();
-  if (server) {
-    server.closeAllConnections?.();
-    await new Promise((resolve) => server.close(resolve));
-  }
-  fs.rmSync(temporaryRoot, { recursive: true, force: true });
-}).catch((error) => {
-  process.stderr.write(`${error.stack || error}\n`);
-  process.exitCode = 1;
+require("node:test")("loopback bridge preserves responses, session recovery, factory paths and contract diagnostics", async t => {
+  t.after(async () => {
+    if (bridge && bridge.exitCode === null) bridge.kill();
+    if (server) {
+      server.closeAllConnections();
+      await new Promise(resolve => server.close(resolve));
+    }
+    fs.rmSync(temporaryRoot, { recursive: true, force: true });
+  });
+  await main();
 });

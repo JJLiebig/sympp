@@ -173,7 +173,15 @@ def advance(seconds):
 time.sleep = advance
 time.monotonic = lambda: real_clock() + elapsed
 `);
-  executable(bin + '/ssh', 'exec bash -s -- qa');
+  executable(bin + '/codex', 'exit 0');
+  executable(bin + '/ssh', `
+    case "$*" in
+      -G*) echo hostname 192.0.2.3;;
+      *cat*) cat "$SYMPP_HOME/remote-token";;
+      *"bash -s -- 'qa'"*) exec bash -s -- qa;;
+      *) exit 1;;
+    esac
+  `);
   executable(bin + '/npx', 'exit 0');
   executable(bin + '/systemctl', `
     case "$*" in
@@ -294,16 +302,12 @@ time.monotonic = lambda: real_clock() + elapsed
   assert.equal(read(root + '/running'), original);
   assert.ok(!fs.existsSync(other + '/service/current'));
   fs.unlinkSync(root + '/reject');
-  const bundle = root + '/bundle';
-  fs.mkdirSync(bundle);
-  for (const file of ['sympp-command.js', 'update-sympp-service.sh'])
-    fs.copyFileSync(path.resolve(__dirname, '../../packages/sympp/scripts', file), path.join(bundle, file));
-  fs.writeFileSync(bundle + '/setup-sympp.js', '');
+  const command = path.resolve(__dirname, '../../packages/sympp/scripts/sympp-command.js');
   const connection = root + '/.local/share/sympp/connection.json';
   fs.mkdirSync(path.dirname(connection), { recursive: true });
   const desktopUpdate = server => {
     fs.writeFileSync(connection, JSON.stringify({ env: {}, setup: { server, hosts: 'codex', cwd: root, remote: { SYMPP_REMOTE_SERVICE: 'qa' } } }));
-    return exec(process.execPath, [bundle + '/sympp-command.js', 'update'], { env });
+    return exec(process.execPath, [command, 'update'], { env });
   };
   const developerConfig = read(repo + '/.git/config');
   fs.writeFileSync(repo + '/dirty', 'local change');

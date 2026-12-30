@@ -9,7 +9,7 @@ const { isDeepStrictEqual } = require("node:util");
 const root = path.resolve(__dirname, "..");
 const name = "sympp";
 const oldName = "symphony_plus_plus";
-const usage = "sympp [board|update|status] [--host auto|codex|claude|agy|both] [--server <ssh-host|http://127.0.0.1:19998>] [--help] [--version]";
+const usage = "sympp --server <ssh-host|http://127.0.0.1:19998> [--host auto|codex|claude|agy|both] or sympp board|update|status|--help|--version";
 const emit = (key, value) => process.stdout.write(`${key}: ${JSON.stringify(value)}\n`);
 
 function hostInstalled(host) {
@@ -181,31 +181,26 @@ function codexConfig(config, registration) {
 function main(args) {
   const install = JSON.parse(fs.readFileSync(path.join(root, fs.existsSync(path.join(root, ".sympp-install.json")) ? ".sympp-install.json" : "package.json"), "utf8"));
   if (args.length === 1 && ["--version", "-v", "-V"].includes(args[0])) { process.stdout.write(`${install.version}\n`); return; }
-  if (args.length === 1 && args[0] === "--help") { emit("usage", usage); emit("help", "Setup registers sympp for this user. sympp board opens the selected factory signed in. Omit --host to register installed Codex, Claude Code, and Antigravity CLI. Local setup: Windows x64. Remote setup: Windows and Linux."); return; }
+  if (args.length === 1 && args[0] === "--help") { emit("usage", usage); emit("help", "Setup registers sympp for this user. sympp board opens the selected factory signed in. Omit --host to register installed Codex, Claude Code, and Antigravity CLI. On Windows, macOS or Linux, choose an existing Linux factory by SSH host or HTTP loopback URL."); return; }
   let selection = "auto", server;
   for (let i = 0; i < args.length; i += 2) {
     if (args[i] === "--host" && ["auto", "codex", "claude", "agy", "both"].includes(args[i + 1])) selection = args[i + 1];
     else if (args[i] === "--server" && args[i + 1]) server = args[i + 1];
     else { emit("error", "Unknown argument. " + usage); process.exitCode = 2; return; }
   }
-  if (!server && (process.platform !== "win32" || process.arch !== "x64")) throw new Error("Local sympp Skills setup supports Windows x64 only. Use --server for an existing factory.");
+  if (!server) throw new Error("Choose an existing Linux factory with --server <ssh-host> or --server http://127.0.0.1:19998 for loopback.");
   const commands = { codex: hostInstalled("codex"), claude: hostInstalled("claude"), agy: hostInstalled("agy") };
   const hosts = selection === "auto" ? Object.keys(commands).filter(host => commands[host]) : selection === "both" ? ["codex", "claude"] : [selection];
   if (!hosts.length || hosts.some(host => !commands[host])) throw new Error("The selected host is not installed on PATH. Install Codex, Claude Code, or Antigravity CLI, then retry setup.");
   const symppHome = path.resolve(process.env.SYMPP_HOME || path.join(os.homedir(), ".agents", "splusplus"));
-  let env = {
-    SYMPP_SKILLS_MANAGED: "1", SYMPP_RUNTIME_CHANNEL: "stable", SYMPP_HOME: symppHome,
-    SYMPP_DATABASE: path.resolve(process.env.SYMPP_DATABASE || path.join(symppHome, "symphony_plus_plus.sqlite3")),
-    SYMPP_RUNTIME_FILE: path.resolve(process.env.SYMPP_RUNTIME_FILE || path.join(symppHome, "runtime", "codex-plugin.json")),
+  const { serverConnection, privateWrite } = require("./sympp-remote.js");
+  const remote = serverConnection(server);
+  const tokenFile = path.join(symppHome, `remote-client-${require("node:crypto").createHash("sha256").update(remote.endpoint).digest("hex").slice(0, 16)}.token`);
+  const env = {
+    SYMPP_SKILLS_MANAGED: "1", SYMPP_HOME: symppHome, SYMPP_SERVER_URL: remote.endpoint,
+    SYMPP_SERVER_NAME: server.startsWith("http://") ? new URL(server).hostname : server,
+    SYMPP_SERVER_TOKEN_FILE: tokenFile,
   };
-  for (const key of ["SYMPP_BACKEND_PORT", "SYMPP_LOG_DIR", "SYMPP_OPEN_DASHBOARD"]) if (process.env[key]) env[key] = process.env[key];
-  let remote;
-  if (server) {
-    const { serverConnection } = require("./sympp-remote.js");
-    remote = serverConnection(server);
-    const tokenFile = path.join(symppHome, `remote-client-${require("node:crypto").createHash("sha256").update(remote.endpoint).digest("hex").slice(0, 16)}.token`);
-    env = { SYMPP_SKILLS_MANAGED: "1", SYMPP_HOME: symppHome, SYMPP_SERVER_URL: remote.endpoint, SYMPP_SERVER_NAME: server.startsWith("http://") ? new URL(server).hostname : server, SYMPP_SERVER_TOKEN_FILE: tokenFile };
-  }
   const registration = { type: "stdio", command: fs.realpathSync.native(process.execPath), args: [path.join(root, "scripts", "start-sympp-mcp-bridge.js")], env };
   const globalClaude = hosts.includes("claude");
   let claudeUser, claudeCommand, claudeShadow, claudeOld;
@@ -247,7 +242,7 @@ function main(args) {
     const before = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "";
     plans.push({ host: "agy", file, before, after: agyConfig(before, registration) });
   }
-  if (remote) require("./sympp-remote.js").privateWrite(env.SYMPP_SERVER_TOKEN_FILE, remote.token);
+  privateWrite(tokenFile, remote.token);
   for (const plan of plans) {
     if (plan.before !== plan.after) {
       fs.mkdirSync(path.dirname(plan.file), { recursive: true });
@@ -276,15 +271,13 @@ function main(args) {
   const herdrHome = path.resolve(process.env.HERDR_APP_HOME || path.join(os.homedir(), '.config', 'herdr-app'));
   const probe = spawnSync('herdr-app', ['--version'], { env: { ...process.env, HERDR_APP_HOME: herdrHome }, encoding: 'utf8', windowsHide: true });
   if (!probe.error && probe.status === 0) {
-    const runtime = fs.existsSync(env.SYMPP_RUNTIME_FILE || '') ? JSON.parse(fs.readFileSync(env.SYMPP_RUNTIME_FILE, 'utf8')) : null;
-    const endpoint = remote?.endpoint || runtime?.backend?.url || `http://127.0.0.1:${Number(env.SYMPP_BACKEND_PORT) || '19998'}`;
-    const result = spawnSync(process.execPath, [panel, '--endpoint', endpoint, '--home', herdrHome, '--replace', '--check',
-      ...(remote ? ['--token-file', env.SYMPP_SERVER_TOKEN_FILE] : ['--factory', env.SYMPP_RUNTIME_FILE])], { encoding: 'utf8', windowsHide: true });
+    const result = spawnSync(process.execPath, [panel, '--endpoint', remote.endpoint, '--home', herdrHome, '--replace', '--check',
+      '--token-file', tokenFile], { encoding: 'utf8', windowsHide: true });
     if (result.error || result.status !== 0) throw new Error('Herdr panel setup failed. Run the installed integrations/herdr-next/install.mjs with --check to inspect the mod, then retry sympp setup. ' + (result.stdout || '').trim());
     emit('herdr', 'configured');
   }
-  require("./sympp-command.js").saveConnection({ env, setup: { cwd: os.homedir(), homes: Object.fromEntries(['CODEX_HOME', 'CLAUDE_CONFIG_DIR', 'HERDR_APP_HOME'].map(key => [key, process.env[key] ? path.resolve(process.env[key]) : ''])), hosts: selection, ...(server ? { server } : {}), remote: Object.fromEntries(['SYMPP_REMOTE_HOME', 'SYMPP_REMOTE_PORT', 'SYMPP_REMOTE_SERVICE'].map(key => [key, process.env[key] || ''])) } });
-  emit("channel", server ? "remote" : env.SYMPP_RUNTIME_CHANNEL);
+  require("./sympp-command.js").saveConnection({ env, setup: { cwd: os.homedir(), homes: Object.fromEntries(['CODEX_HOME', 'CLAUDE_CONFIG_DIR', 'HERDR_APP_HOME'].map(key => [key, process.env[key] ? path.resolve(process.env[key]) : ''])), hosts: selection, server, remote: Object.fromEntries(['SYMPP_REMOTE_HOME', 'SYMPP_REMOTE_PORT', 'SYMPP_REMOTE_SERVICE'].map(key => [key, process.env[key] || ''])) } });
+  emit("channel", "remote");
   emit("next", "Open fresh host sessions and verify sympp tools before ledger work.");
 }
 

@@ -3,8 +3,8 @@ import { appendFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 
 export function windowsFrontend(event, paths = []) {
-  return event !== 'pull_request' || paths.some(path => /^(\.github\/workflows\/|elixir\/assets\/|integrations\/herdr-next\/|packages\/sympp\/herdr\/)/.test(path)
-    || ['elixir/mise.toml', 'package.json', 'package-lock.json', '.npmrc', '.gitattributes', '.gitmodules'].includes(path));
+  return event !== 'pull_request' || paths.some(path => /^(\.github\/workflows\/|assets\/|integrations\/herdr-next\/|packages\/sympp\/herdr\/)/.test(path)
+    || ['mise.toml', 'package.json', 'package-lock.json', '.npmrc', '.gitattributes', '.gitmodules'].includes(path));
 }
 
 function documentationPath(path) {

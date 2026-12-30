@@ -43,6 +43,13 @@ Thumbs.db
 .idea/
 .vscode/
 
+# Board build output.
+/assets/*.tsbuildinfo
+/priv/static/.vite/
+/priv/static/assets/
+/priv/static/index.html
+/priv/static/splusplus-logo.png
+
 # Existing factory checkouts retain these generated files after the board moves.
 /elixir/assets/*.tsbuildinfo
 /elixir/priv/static/.vite/

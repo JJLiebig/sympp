@@ -6,7 +6,7 @@ const { spawn, spawnSync } = require("node:child_process");
 const { once } = require("node:events");
 const { stripVTControlCharacters } = require("node:util");
 const quote = value => "'" + value.replaceAll("'", "'\\''") + "'";
-const missingConnection = "sympp has no saved connection. Run sympp --help to see setup options for this machine.";
+const missingConnection = "No factory selected. Run sympp --server <ssh-host> or sympp --server http://127.0.0.1:19998 for an existing Linux factory.";
 
 function setupArgument(value) {
   if (/^[\w./:@-]+$/.test(value)) return value;
@@ -32,43 +32,38 @@ function installCommand(root) {
     }
   }
 }
-function saveConnection(env) {
-  const file = path.join(os.homedir(), ".local", "share", "sympp", "connection.json");
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(file, JSON.stringify(env));
+const connectionFile = path.join(os.homedir(), ".local", "share", "sympp", "connection.json");
+function saveConnection(saved) {
+  fs.mkdirSync(path.dirname(connectionFile), { recursive: true });
+  fs.writeFileSync(connectionFile, JSON.stringify(saved));
+}
+function readConnection() {
+  if (!fs.existsSync(connectionFile)) throw new Error(missingConnection);
+  return JSON.parse(fs.readFileSync(connectionFile, "utf8"));
+}
+function selectedFactory() {
+  const saved = readConnection();
+  const env = saved.env || saved;
+  if (!env.SYMPP_SERVER_URL) throw new Error(missingConnection);
+  return require("./sympp-remote.js").remoteConnection(env.SYMPP_SERVER_URL, env.SYMPP_SERVER_TOKEN_FILE);
 }
 async function status() {
-  const file = path.join(os.homedir(), ".local", "share", "sympp", "connection.json");
-  if (!fs.existsSync(file)) throw new Error(missingConnection);
-  const saved = JSON.parse(fs.readFileSync(file, "utf8"));
-  const env = saved.env || saved;
-  let endpoint = env.SYMPP_SERVER_URL;
-  if (!endpoint && env.SYMPP_RUNTIME_FILE && fs.existsSync(env.SYMPP_RUNTIME_FILE)) endpoint = JSON.parse(fs.readFileSync(env.SYMPP_RUNTIME_FILE, "utf8")).backend?.url;
-  process.stdout.write(`factory: ${JSON.stringify(endpoint || "local (not started)")}\n`);
+  const { origin, token } = selectedFactory();
+  process.stdout.write(`factory: ${JSON.stringify(origin)}\n`);
   let answers = false;
-  if (endpoint) {
-    const token = env.SYMPP_SERVER_TOKEN_FILE ? fs.readFileSync(env.SYMPP_SERVER_TOKEN_FILE, "utf8").trim() : "";
-    try {
-      const response = await fetch(`${endpoint}/mcp/readiness`, { headers: token ? { Authorization: `Bearer ${token}` } : {}, signal: AbortSignal.timeout(5000) });
-      const readiness = await response.json();
-      answers = response.ok && readiness.status === "ok" && readiness.ledger?.reachable === true;
-    } catch {}
-  }
+  try {
+    const response = await fetch(`${origin}/mcp/readiness`, { headers: token ? { Authorization: `Bearer ${token}` } : {}, signal: AbortSignal.timeout(5000) });
+    const readiness = await response.json();
+    answers = response.ok && readiness.status === "ok" && readiness.ledger?.reachable === true;
+  } catch {}
   process.stdout.write(`answers: ${answers}\n`);
   if (!answers) process.exitCode = 1;
 }
 async function board() {
-  const file = path.join(os.homedir(), ".local", "share", "sympp", "connection.json");
-  if (!fs.existsSync(file)) throw new Error(missingConnection);
-  const saved = JSON.parse(fs.readFileSync(file, "utf8"));
-  const env = saved.env || saved;
-  let endpoint = env.SYMPP_SERVER_URL;
-  if (!endpoint && env.SYMPP_RUNTIME_FILE && fs.existsSync(env.SYMPP_RUNTIME_FILE)) endpoint = JSON.parse(fs.readFileSync(env.SYMPP_RUNTIME_FILE, "utf8")).backend?.url;
-  if (!endpoint) throw new Error("Start the factory, then retry sympp board.");
-  const url = new URL("/sympp/board", endpoint);
-  const token = env.SYMPP_SERVER_TOKEN_FILE ? fs.readFileSync(env.SYMPP_SERVER_TOKEN_FILE, "utf8").trim() : "";
+  const { origin, token } = selectedFactory();
+  const url = new URL("/sympp/board", origin);
   if (token) {
-    const response = await fetch(new URL("/api/v1/sympp/board-sign-in-code", endpoint), {
+    const response = await fetch(new URL("/api/v1/sympp/board-sign-in-code", origin), {
       method: "POST", headers: { authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(5000),
     }).catch(() => null);
     if (!response?.ok) throw new Error("Could not sign in to the factory. Check your connection and rerun setup if the token changed.");
@@ -106,25 +101,22 @@ async function updateSkill(env) {
   return true;
 }
 async function update() {
-  const file = path.join(os.homedir(), '.local', 'share', 'sympp', 'connection.json');
-  if (!fs.existsSync(file)) throw new Error(missingConnection);
-  const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
-  if (!saved.setup) throw new Error('sympp has no saved setup selections. Run sympp --help for setup options, then retry sympp update.');
-  const { server, hosts, cwd } = saved.setup;
-  const setupArgs = [...(server ? ['--server', server] : []), '--host', hosts];
+  const saved = readConnection();
+  const { server, hosts, cwd } = saved.setup || {};
+  if (!server) throw new Error(missingConnection);
+  const setupArgs = ['--server', server, '--host', hosts];
   const setupCommand = ['sympp', ...setupArgs.map(setupArgument)].join(' ');
   const setupSettings = [
     ...['CODEX_HOME', 'CLAUDE_CONFIG_DIR', 'HERDR_APP_HOME'].filter(key => saved.setup.homes?.[key]),
     ...['SYMPP_REMOTE_HOME', 'SYMPP_REMOTE_PORT'].filter(key => saved.setup.remote?.[key]),
-    ...['SYMPP_HOME', 'SYMPP_DATABASE', 'SYMPP_RUNTIME_FILE', 'SYMPP_BACKEND_PORT', 'SYMPP_LOG_DIR', 'SYMPP_OPEN_DASHBOARD']
-      .filter(key => saved.env?.[key]),
+    ...(saved.env?.SYMPP_HOME ? ['SYMPP_HOME'] : []),
   ];
   const retrySettings = saved.setup.remote?.SYMPP_REMOTE_SERVICE ? [...setupSettings, 'SYMPP_REMOTE_SERVICE'] : setupSettings;
   const setupRetry = retrySettings.length
     ? `Setup failed during update. Restore any custom values for ${retrySettings.join(', ')} before running ${setupCommand}`
     : `Setup failed during the update. Rerun setup with ${setupCommand}`;
   const env = { ...process.env };
-  for (const key of ['SYMPP_REMOTE_HOME', 'SYMPP_REMOTE_PORT', 'SYMPP_REMOTE_SERVICE', 'SYMPP_BACKEND_PORT', 'SYMPP_LOG_DIR', 'SYMPP_OPEN_DASHBOARD']) delete env[key];
+  for (const key of ['SYMPP_REMOTE_HOME', 'SYMPP_REMOTE_PORT', 'SYMPP_REMOTE_SERVICE']) delete env[key];
   Object.assign(env, saved.env, saved.setup.homes, saved.setup.remote);
   const failures = [];
   const factory = (command, args, script) => new Promise(resolve => {
@@ -156,18 +148,16 @@ async function update() {
   } else {
     process.stdout.write(skillReady ? 'setup: updated\n' : 'setup: using installed skill\n');
   }
-  if (server) {
-    const script = fs.readFileSync(path.join(__dirname, 'update-sympp-service.sh'), 'utf8');
-    const service = saved.setup.remote?.SYMPP_REMOTE_SERVICE || 'sympp';
-    if (!/^[a-zA-Z0-9_-]+$/.test(service)) {
-      const restore = setupSettings.length ? ` and restore any custom values for ${setupSettings.join(', ')}` : '';
-      throw new Error(`The saved remote service name is invalid. Set SYMPP_REMOTE_SERVICE to the correct service name${restore} before running ${setupCommand}`);
-    }
-    if (server.startsWith('http://')) {
-      const endpoint = new URL(server);
-      if (process.platform === 'linux' && ['127.0.0.1', 'localhost'].includes(endpoint.hostname)) await factory('bash', ['-s', '--', service, endpoint.port || '80'], script);
-    } else await factory('ssh', ['-o', 'BatchMode=yes', server, `bash -s -- ${quote(service)}`], script);
+  const script = fs.readFileSync(path.join(__dirname, 'update-sympp-service.sh'), 'utf8');
+  const service = saved.setup.remote?.SYMPP_REMOTE_SERVICE || 'sympp';
+  if (!/^[a-zA-Z0-9_-]+$/.test(service)) {
+    const restore = setupSettings.length ? ` and restore any custom values for ${setupSettings.join(', ')}` : '';
+    throw new Error(`The saved remote service name is invalid. Set SYMPP_REMOTE_SERVICE to the correct service name${restore} before running ${setupCommand}`);
   }
+  if (server.startsWith('http://')) {
+    const endpoint = new URL(server);
+    if (process.platform === 'linux' && ['127.0.0.1', 'localhost'].includes(endpoint.hostname)) await factory('bash', ['-s', '--', service, endpoint.port || '80'], script);
+  } else await factory('ssh', ['-o', 'BatchMode=yes', server, `bash -s -- ${quote(service)}`], script);
   if (failures.length) throw new Error(failures.join(' '));
 }
 if (require.main === module) {

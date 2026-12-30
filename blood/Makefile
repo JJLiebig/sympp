@@ -1,6 +1,6 @@
 SHELL := /bin/bash
 BLOOD ?= blood
-ASSETS := ../elixir/assets
+ASSETS := ../assets
 ARCHIVE := bin/sympp-linux-x86_64.tar.gz
 
 .PHONY: build dev check test fetch assets release
@@ -48,6 +48,6 @@ release: fetch assets
 	set -x; $(BLOOD) --frozen build sympp.main --release "$${flags[@]}" -o bin/sympp
 	git rev-parse --verify HEAD >bin/metadata/blood/SOURCE_REVISION
 	tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$$(git log -1 --format=%ct)" \
-		-czf $(ARCHIVE) -C .. blood/bin/sympp elixir/priv/static \
+		-czf $(ARCHIVE) -C .. blood/bin/sympp priv/static \
 		-C blood/bin/metadata blood/SOURCE_REVISION
-	sha256sum $(ARCHIVE)
+	cd $(dir $(ARCHIVE)) && sha256sum $(notdir $(ARCHIVE)) > $(notdir $(ARCHIVE)).sha256
