@@ -106,32 +106,60 @@ test "archive refresh keeps oversized and cached package blockers current until 
 
 test "Herdr refreshes open questions and ownership on an unchanged archive" {
     provide { std.sys.Host, std.tasks.PoolTasks, sympp.db.Sqlite, sympp.domain.Pcre } {
-        let ctx = sympp.Context { db: sympp.db.open(":memory:")?, offline: true }
-        defer ctx.db.close()
-        sympp.schema.migrate(ctx.db)?
-        let cache = std.sync.Mutex.new(Archive {})
-        defer { let _ = std.sync.Mutex.into_inner(move cache) }
-        ctx.db.script("""
-            INSERT INTO sympp_work_requests
-              (id,title,repo,base_branch,work_type,human_description,desired_dispatch_shape,inserted_at,updated_at,archived_at)
-            VALUES ('a','First','a/b','main','feature','Plan','single_package','now','now','now'),
-                   ('b','Second','a/b','main','feature','Plan','single_package','now','now',NULL);
-            INSERT INTO sympp_asks (id,work_request_id,question,state,inserted_at,updated_at)
-            VALUES ('prompt','a','Original question','open','now','now');
-            INSERT INTO sympp_worked_on
-              (id,subject_kind,subject_id,terminal_key,display_address,role,state,started_at,inserted_at,updated_at)
-            VALUES ('owner','work_request','a','terminal','old-owner','chief','live','now','now','now');
-            """)?
-        let before = payload(ctx, "herdr", .Some(cache))?.payload.encode()
-        assert before.contains("old-owner") && before.contains("Original question")
-        ctx.db.script("""
-            UPDATE sympp_asks SET question='Updated question' WHERE id='prompt';
-            UPDATE sympp_worked_on SET state='finished' WHERE id='owner';
-            UPDATE sympp_work_requests SET title='Active change' WHERE id='b';
-            """)?
-        let after = sympp.get(payload(ctx, "herdr", .Some(cache))?.payload, "work_request_details").encode()
-        assert after.contains("Updated question") && after.contains("Active change") && !after.contains("old-owner")
-        assert after == sympp.get(payload(ctx, "herdr")?.payload, "work_request_details").encode()
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let file = dir.join("board.json")?
+        std.sys.write_text(file, r#"{"repos":{"a/b":{"deploy_workflows":{"prod":"ship.yml"}}}}"#)?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("SYMPP_OPERATOR_CONFIG", file)
+            std.sys.Env.Test.set("PATH", "")
+            let ctx = sympp.Context { db: sympp.db.open(":memory:")? }
+            defer ctx.db.close()
+            sympp.schema.migrate(ctx.db)?
+            let cache = std.sync.Mutex.new(Archive {})
+            defer { let _ = std.sync.Mutex.into_inner(move cache) }
+            ctx.db.script("""
+                INSERT INTO sympp_work_requests
+                  (id,title,repo,base_branch,work_type,human_description,desired_dispatch_shape,inserted_at,updated_at,archived_at)
+                VALUES ('a','First','a/b','main','feature','Plan','single_package','now','now','now'),
+                       ('b','Second','a/b','main','feature','Plan','single_package','now','now',NULL);
+                INSERT INTO sympp_work_packages
+                  (id,work_request_id,sequence,kind,title,repo,base_branch,status,inserted_at,updated_at)
+                VALUES ('merged','a',1,'task','Done','a/b','main','ended','now','now'),
+                       ('live','b',1,'task','Active','a/b','main','dispatched','now','now');
+                INSERT INTO sympp_work_package_deliveries
+                  (id,work_request_id,work_package_id,outcome,idempotency_key,recorded_at,pr_repository,merge_commit_sha,inserted_at,updated_at)
+                VALUES ('d1','a','merged','pr_merged','key1','2026-12-28T09:00:00Z','a/b','aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa','now','now');
+                INSERT INTO sympp_asks (id,work_request_id,question,state,inserted_at,updated_at)
+                VALUES ('prompt','a','Original question','open','now','now');
+                INSERT INTO sympp_worked_on
+                  (id,subject_kind,subject_id,terminal_key,display_address,role,state,started_at,inserted_at,updated_at)
+                VALUES ('owner','work_request','a','terminal','old-owner','chief','live','now','now','now');
+                """)?
+            let before = payload(ctx, "herdr", .Some(cache))?.payload.encode()
+            assert before.contains("old-owner") && before.contains("Original question")
+            ctx.db.script("""
+                UPDATE sympp_asks SET question='Updated question' WHERE id='prompt';
+                UPDATE sympp_worked_on SET state='finished' WHERE id='owner';
+                UPDATE sympp_work_requests SET title='Active change' WHERE id='b';
+                """)?
+            let retained = payload(ctx, "herdr", .Some(cache))?
+            let after = sympp.get(retained.payload, "work_request_details").encode()
+            assert retained.deployments.encode().contains("a".repeat(40))
+            assert after.contains("ship.yml") && after.contains("pr_merged") && !after.contains("merge_commit_sha")
+            assert after.contains("Updated question") && after.contains("Active change") && !after.contains("old-owner")
+            let cold = payload(ctx, "herdr")?
+            assert after == sympp.get(cold.payload, "work_request_details").encode()
+            assert retained.deployments == cold.deployments
+            ctx.db.script("""
+                UPDATE sympp_work_packages SET status='ended' WHERE id='live';
+                INSERT INTO sympp_work_package_deliveries
+                  (id,work_request_id,work_package_id,outcome,idempotency_key,recorded_at,successor_work_package_id,inserted_at,updated_at)
+                VALUES ('d2','b','live','superseded','key2','2026-12-29T09:00:00Z','merged','now','now');
+                """)?
+            let linked = payload(ctx, "herdr", .Some(cache))?
+            assert sympp.get(linked.payload, "work_request_details").encode() == sympp.get(payload(ctx, "herdr")?.payload, "work_request_details").encode()
+        }
     }
 }
 

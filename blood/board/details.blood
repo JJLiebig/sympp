@@ -407,6 +407,9 @@ priv fn board_details(ctx: sympp.Context, all: Projected, catalog: std.json.Valu
         // An open question's text and an owner's lease can both change
         // without changing the archive revision.
         if cached.remove(id) is .Some(detail) {
+            // Only save_panel constructs these rows. Their packages are
+            // already projected except for the private deployment evidence.
+            sympp.put(mut detail, "native_packages", .Bool(true))
             let payload = sympp.get(detail, "work_request")
             put_labels(mut payload, config, owners)
             sympp.put(mut detail, "work_request", payload)

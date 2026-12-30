@@ -41,7 +41,9 @@ priv fn area_path(config: std.json.Value, request: std.json.Value) -> std.json.V
 
 /// Workflows that deploy a repository, by environment.
 priv fn deploy_workflows(config: std.json.Value, repo: str) -> std.json.Value {
-    let named = sympp.get(sympp.get(sympp.get(config, "repos"), repo), "deploy_workflows")
+    let .Some(repos) = config.get_view("repos") else { return sympp.obj([]) }
+    let .Some(entry) = repos.get_view(repo) else { return sympp.obj([]) }
+    let .Some(named) = entry.get_view("deploy_workflows") else { return sympp.obj([]) }
     let out = std.json.object()
     for environment in ["dev", "prod"] {
         let name = sympp.get(named, environment)
