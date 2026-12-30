@@ -7,12 +7,12 @@ preserves its approved contract and editable diagram.
 
 | Subject | Authority |
 |---|---|
-| Runtime behavior and state transitions | Elixir code and behavior tests |
+| Runtime behavior and state transitions | [Blood sources](../blood/) and behavior tests |
 | Agent operating procedure | Packaged `packages/sympp/skills/**/SKILL.md` files |
 | Human concepts and operations | Current guides in this directory |
 | Product direction | [Product](../PRODUCT.md) and the labeled factory target contract |
 | Interface design | [Design](../DESIGN.md) |
-| Upstream Symphony behavior | [Specification](../SPEC.md) and `elixir/` |
+| Upstream Symphony behavior | [Specification](../SPEC.md) and [native implementation](../blood/upstream/) |
 | MCP artifact identity | MCP server identity and runtime artifact tests |
 
 Use Git history for completed designs, cutovers, and experiments. Historical
@@ -26,7 +26,7 @@ documents do not remain in the active documentation tree.
 - Configure board area and machine labels: [Operator board labels](operator-board-configuration.md)
 - Read operator board fields and notifications: [Operator board API](operator-board-api.md)
 - Review trust boundaries: [Security](security.md)
-- Develop and validate changes: [Development](development.md)
+- Develop and validate changes: [Development](development.md) and [Testing](testing.md)
 - Install, connect, upgrade or recover: [Runtime](runtime.md)
 - [Linux factory service](linux-service.md): install an always-on factory and authenticate private-network clients.
 - Install portable Codex/Claude procedures: [Portable skills](portable-skills.md)

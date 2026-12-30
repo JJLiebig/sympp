@@ -9,12 +9,12 @@ Implementation and delivery status live in the
 
 ## Install the view
 
-Use the URL recorded by your running sympp factory, rather than assuming a port:
+[Client setup](../../docs/portable-skills.md) installs the panel when Herdr-app
+is available. To install from a checkout and open the full view, replace
+`jjdev` with the SSH host of the Linux factory.
 
-```powershell
-$runtime = Get-Content (Join-Path $env:SYMPP_HOME 'runtime/codex-plugin.json') -Raw | ConvertFrom-Json
-$origin = ([Uri]$runtime.frontend.url).GetLeftPart([System.UriPartial]::Authority)
-node integrations/herdr-next/install.mjs --endpoint $origin --open overview
+```sh
+node integrations/herdr-next/install.mjs --server jjdev --open overview
 ```
 
 The view opens at the Factory: what needs you, ranked by how many packages
@@ -46,15 +46,14 @@ Herdr-app must already be open. If its executable is not on `PATH`, pass
 otherwise the installer follows `HERDR_APP_HOME` or `~/.config/herdr-app`.
 For a nondefault local core, pass `--session <name>`; the installer otherwise
 retains its `HC_SESSION` when set.
-Use `--factory <runtime/codex-plugin.json>` to select the local factory to start;
-it defaults to `SYMPP_RUNTIME_FILE`, then `SYMPP_HOME/runtime/codex-plugin.json`, for the view.
+On the factory itself, use `--server http://127.0.0.1:19998` with the service port.
 Without `--open`, it installs the files and prints the Herdr command to open
 them later.
 
 For a native panel beside the focused terminal:
 
 ```powershell
-node integrations/herdr-next/install.mjs --endpoint $origin --open panel
+node integrations/herdr-next/install.mjs --server jjdev --open panel
 ```
 
 The panel follows what you focus in its tab: an sympp agent's terminal or a job
@@ -62,8 +61,7 @@ tab shows that job; otherwise the space, or its topic when no sympp work touches
 the space. It never takes focus. Pin (P) keeps it where it is. The expand button
 beside the pin opens what the panel shows as a tab, or selects the one already open.
 
-When the factory the view was installed for isn't running, opening sympp starts it. While any sympp
-view is open, sympp counts Herdr as a client, so it stays up after the last agent session closes.
+The view connects to a running service. Closing Herdr leaves the factory running.
 
 The installer adds `mods/sympp` and the agent helper `tools/sympp-herdr.js`.
 Updating removes the former HTTP helper and its private request directory.
@@ -156,10 +154,6 @@ embed a browser, and nothing opens until you ask. Without a published page it sa
 agent hasn't published a preview yet. A studio never builds, loads or runs code from a
 worker's folder.
 
-For normal installations, follow the
-[installed runtime procedure](../../docs/runtime.md); healthy clients retain
-their current runtime until a supported cutover.
-
 ## Factory-floor lab
 
 A separate prototype shows one job as a factory floor on a built-in sample job.
@@ -198,11 +192,10 @@ narrow panel. Run it again after an edit, and delete the `sympp-dev-<name>` fold
 
 ## Machines and access
 
-The endpoint belongs to the sympp factory; it is independent of the machine
-hosting a terminal. Native reads and actions use the backend's direct local
-consumer policy. A remote core does not make its sympp server local to the app.
-Use an explicitly managed authenticated tunnel for a remote factory; do not
-expose its loopback API publicly or assume every machine shares a filesystem.
+The app needs its own connection to the Linux factory, regardless of where
+the terminal runs. Keep the service on a trusted private network. See
+[board access](../../docs/operator-board-api.md#access) for credentials and
+direct tailnet permissions. Never expose the loopback API publicly.
 
 Terminal bindings identify the core and the launched process. Recovered shells
 are not resumed agents. The terminal sympp says works on a task is displayed as

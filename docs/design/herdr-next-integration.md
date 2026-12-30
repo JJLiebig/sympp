@@ -153,7 +153,7 @@ thoughts, progress percentages, live status or cross-provider shared memory.
 
 Herdr mods describe GPUI elements in JavaScript. They are native UI, without
 HTML, CSS, DOM, Node or an embedded browser. The current sympp web implementation
-under `elixir/assets/src/fresh/` remains the behavioral reference and continues
+under `assets/src/fresh/` remains the behavioral reference and continues
 to ship as the standalone interface.
 
 The native view should reuse sympp projections and semantics rather than porting
