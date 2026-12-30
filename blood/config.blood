@@ -1,6 +1,6 @@
 namespace sympp
 
-priv const MCP_USAGE: str = "Usage: mix sympp.mcp [--mode stdio] [--database <sqlite-path>] [--repo-root <path>]\nDefault ledger: preferred $$HOME/.agents/splusplus/symphony_plus_plus.sqlite3; falls back under temp/relative .agents/splusplus if home is unavailable. Use --database only for isolation."
+priv const MCP_USAGE: str = "Usage: blood/bin/sympp sympp.mcp [--mode stdio] [--database <sqlite-path>] [--repo-root <path>]\nDefault ledger: preferred $$HOME/.agents/splusplus/symphony_plus_plus.sqlite3; falls back under temp/relative .agents/splusplus if home is unavailable. Use --database only for isolation."
 
 priv fn env(name: str) -> str needs { std.sys.Env } {
     std.sys.Env.var(name) ?? ""
@@ -20,7 +20,7 @@ priv fn stdio_options(args: Vec<str>) -> Option<sympp.tasks.Options> needs { std
         return .None
     }
     if (opts.text("mode") ?? "stdio") != "stdio" {
-        fail sympp.tasks.refuse("Only STDIO MCP mode is supported for SYMPP-P3-001.\n$MCP_USAGE")
+        fail sympp.tasks.refuse("Only STDIO MCP mode is supported.\n$MCP_USAGE")
     }
     if opts.is_blank("database") || opts.is_blank("repo-root") { fail sympp.tasks.refuse(MCP_USAGE) }
     .Some(opts)

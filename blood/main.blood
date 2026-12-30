@@ -1,6 +1,6 @@
 namespace sympp
 
-priv const USAGE: str = "Usage: sympp start | sympp.mcp | sympp.cockpit | sympp.demo_ledger | sympp.offline_migrate | workspace.before_remove | upstream | provider-api | watcher"
+priv const USAGE: str = "Usage: blood/bin/sympp <command> [options]\nCommands: start | sympp.mcp | sympp.cockpit | sympp.demo_ledger | sympp.offline_migrate | workspace.before_remove | upstream | provider-api | watcher\nRun from the Linux package root. The desktop command is sympp."
 
 pub fn main() -> u8 {
     provide { std.sys.Host, std.os.Libc, sympp.db.Sqlite, sympp.domain.Pcre, FileMode } {
@@ -9,7 +9,7 @@ pub fn main() -> u8 {
         provide { std.sys.Env.Snapshot, std.tasks.PoolTasks } {
             run(std.os.args()) catch {
                 sympp.tasks.Raise { message } => {
-                    std.sys.Stdio.write_err_bytes_no_sigpipe("** (Mix) $message\n") ?? ()
+                    std.sys.Stdio.write_err_bytes_no_sigpipe("sympp: $message\n") ?? ()
                     1
                 },
                 Error { code, .. } => {
@@ -134,7 +134,7 @@ priv fn launch(opts: Launch) -> u8 needs { Runtime, std.os.Libc, FileMode } fail
     provide { sympp.upstream.ServiceLog(log_path) } {
         on_ledger(opts, root, database) catch {
             sympp.tasks.Raise { message } => {
-                std.sys.Stdio.eprintln("** (Mix) $message")
+                std.sys.Stdio.eprintln("sympp: $message")
                 return 1
             },
             Error { code, .. } => {

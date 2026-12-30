@@ -2,7 +2,7 @@ namespace sympp.tasks
 
 priv const BOARD: str = "/sympp/board"
 
-priv const COCKPIT_USAGE: str = "Usage: mix sympp.cockpit [--host <loopback-host>] [--port <port>] [--database <sqlite-path>] [--dashboard-origin <vite-origin>] [--open-dashboard|--no-open-dashboard]\nDefault ledger: preferred $$HOME/.agents/splusplus/symphony_plus_plus.sqlite3; falls back under temp/relative .agents/splusplus if home is unavailable. Use --database only for isolation."
+priv const COCKPIT_USAGE: str = "Usage: blood/bin/sympp sympp.cockpit [--host <loopback-host>] [--port <port>] [--database <sqlite-path>] [--dashboard-origin <vite-origin>] [--open-dashboard|--no-open-dashboard]\nDefault ledger: preferred $$HOME/.agents/splusplus/symphony_plus_plus.sqlite3; falls back under temp/relative .agents/splusplus if home is unavailable. Use --database only for isolation."
 
 /// Checked cockpit options with the environment applied. `open_dashboard` is
 /// .None when neither the flag nor the environment chose, so the saved
@@ -44,14 +44,14 @@ pub fn cockpit(args: Vec<str>) -> Option<Cockpit> needs { std.sys.Fs, std.sys.En
     let dashboard_origin = options.text("dashboard-origin")
     if dashboard_origin.is_none() { dashboard_origin = std.sys.Env.var_non_empty("SYMPP_DASHBOARD_ORIGIN") }
     if dashboard_origin is .Some(origin) {
-        if !is_local_origin(origin) { fail refuse("sympp cockpit dashboard origin must be a loopback http origin.") }
+        if !is_local_origin(origin) { fail refuse("sympp.cockpit dashboard origin must be a loopback http origin.") }
     }
     let host = options.text("host") ?? "127.0.0.1"
     if !is_loopback(host) {
-        fail refuse("sympp cockpit host must be loopback: 127.0.0.1, localhost, ::1, or [::1].")
+        fail refuse("sympp.cockpit host must be loopback: 127.0.0.1, localhost, ::1, or [::1].")
     }
     let port = std.num.parse_i64(options.text("port") ?? "19998") ?? -1
-    if port < 0 || port > 65535 { fail refuse("sympp cockpit port must be an integer from 0 to 65535.") }
+    if port < 0 || port > 65535 { fail refuse("sympp.cockpit port must be an integer from 0 to 65535.") }
     let open_dashboard: Option<bool> = .None
     if options.has("open-dashboard") {
         open_dashboard = .Some(options.is_on("open-dashboard"))
@@ -75,7 +75,7 @@ pub fn board_url(options: Cockpit, port: u64) -> str {
 }
 
 pub fn cockpit_bind_failed(options: Cockpit, reason: str) -> Raise {
-    refuse("sympp cockpit could not bind ${api_url(options, options.port)}. Stop the existing local daemon or pass --port 0 / --port <port>. Reason: $reason")
+    refuse("sympp.cockpit could not bind ${api_url(options, options.port)}. Stop the existing local daemon or pass --port 0 / --port <port>. Reason: $reason")
 }
 
 /// Opens the desktop browser and waits for its launcher. "" on success, else the reason.
