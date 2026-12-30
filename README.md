@@ -17,28 +17,31 @@ MCP calls.
 
 ## Install
 
-For an always-on Linux factory shared across devices, see [Linux service](docs/linux-service.md).
+One always-on Linux `x86-64-v3` factory owns the ledger and worktrees; see
+[Linux factory service](docs/linux-service.md).
 
-Install the skill, then tell Codex or Claude "set up sympp":
+On each client machine (Windows, macOS, or Linux), install the skill and tell
+Codex, Claude Code, or Antigravity CLI “set up sympp”.
 
 ```sh
 npx skills add JJLiebig/sympp -g
 ```
 
-The agent asks whether to use this machine or a server and runs setup. Setup
-installs the `sympp` command, connects Codex and Claude, and installs the panel
-when Herdr-app is available. Open a fresh agent
-session afterward.
+Setup connects to an existing Linux factory (`--server <ssh-host>`, or
+`--server http://127.0.0.1:19998` on the factory machine), installs the `sympp`
+command, registers installed hosts (`codex`, `claude`, `agy`), and installs the
+Herdr panel when `herdr-app` is available. Open a fresh agent session afterward.
+Replace `jjdev` with your SSH host in these examples.
 
 ```sh
 sympp --server jjdev
 sympp status
+sympp board
 sympp update
 ```
 
-Run `sympp` alone for a local Windows x64 factory. Remote clients also support
-Linux and macOS. See [Portable skills](docs/portable-skills.md) for manual setup
-and [Install and run](docs/runtime.md) for runtime details.
+See [Portable skills](docs/portable-skills.md) for manual setup and
+[Install and run](docs/runtime.md) for runtime and recovery details.
 
 Direct Tailscale tailnet clients have full board and native Herdr access without
 sign-in or a token, including archived requests and operator actions. Browser
@@ -52,7 +55,11 @@ requests keep the existing restrictions. See [Board access](docs/operator-board-
 
 - [Documentation index](docs/README.md): current system, operations, security,
   development, and recovery.
-- [Portable runtime source](packages/sympp/README.md): package boundaries.
+- [Linux factory service](docs/linux-service.md): factory setup, updates,
+  rollback, and offline copies.
+- [Native runtime](blood/README.md): Blood source builds, native commands, and
+  upstream Symphony.
+- [Portable runtime source](packages/sympp/README.md): skill package boundaries.
 - [Product](PRODUCT.md) and [Design](DESIGN.md): purpose and interface principles.
 - [Factory workflow](docs/design/factory-workflow.md): approved beta contract
   and editable human diagram.

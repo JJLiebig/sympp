@@ -5,15 +5,21 @@ in packaged skills and are not repeated here.
 
 ## Install And Open
 
-Use [Install and run](runtime.md) for Windows setup, both host connections
-and upgrades. With the same factory environment, read the active dashboard URL:
+Install the Linux factory with [Linux factory service](linux-service.md) and
+connect desktop clients (Windows, macOS, Linux) with
+[Portable skills](portable-skills.md). See [Install and run](runtime.md) for
+updates and recovery.
 
-```powershell
-(Get-Content (Join-Path $env:SYMPP_HOME 'runtime/codex-plugin.json') -Raw | ConvertFrom-Json).frontend.url
+From any configured client:
+
+```sh
+sympp status
+sympp board
 ```
 
-The installed MCP companion starts or reuses the local backend and serves the
-packaged dashboard from the same runtime.
+`sympp board` opens `/sympp/board` in your default browser, signed in without
+printing credentials. Direct Tailscale tailnet browsers can also open
+`http://<factory-host>:19998/sympp/board` directly.
 
 ## Work Board
 
@@ -69,7 +75,7 @@ never-started goals are archived, when archived goals are deleted for good, and
 two switches for this machine. Nothing changes until it is saved; a shorter
 limit then applies at once.
 
-The board does not create requests. Start one from a trusted local MCP session.
+The board does not create requests. Start one from a trusted Herdr MCP session.
 
 An optional orchestrator report gives the goal a brief, free-text ETA and request-wide
 waits. `read_work_request` lists only waiting or impossible blockers.
@@ -102,14 +108,25 @@ page. Oversize documents return ordered `chunk` strings. Concatenate them and
 parse the result as JSON. Start the read again if its cursor expires after a
 change to the document or row list.
 
-Upgrade the Skills bundle and open fresh MCP sessions to load the updated tool
-schemas.
+Run `sympp update` and open fresh MCP sessions to load updated tool schemas.
 
-### Herdr Execution Inspector
+### Herdr Panel And Execution Inspector
 
-Install the optional Herdr plugin from the repository root:
+When `herdr-app` is on `PATH`, client setup (`sympp --server <ssh-host>`) and
+`sympp update` automatically install and verify the native Herdr-next panel
+(`mods/sympp`). You can also install or open it manually from a checkout, replacing `jjdev` with your SSH host.
 
-```powershell
+```sh
+node integrations/herdr-next/install.mjs --server jjdev --open overview
+```
+
+See [sympp in Herdr-next](../integrations/herdr-next/README.md) for panel
+options, shortcuts, and desk-mod contracts (and
+[sympp × Herdr-next](design/herdr-next-integration.md) for the target contract).
+
+For the optional Herdr execution inspector plugin:
+
+```sh
 herdr plugin install JJLiebig/sympp --ref main --yes
 ```
 
@@ -142,7 +159,7 @@ runtime freshness. Unknown timing and observations remain explicit.
 | Implement one assigned package | [sympp worker](../skills/sympp/references/symphony-worker/procedure.md) |
 | Clarify and slice a WorkRequest | [sympp orchestrator](../skills/sympp/references/symphony-orchestrator/procedure.md) |
 | Turn an idea into a WorkRequest and settle product calls | [sympp chief](../skills/sympp/references/symphony-chief/procedure.md) |
-| Inspect human progress | Work board and Herdr execution inspector |
+| Inspect human progress | Work board and Herdr panel / execution inspector |
 
 All agent-facing sympp ledger reads and writes use configured MCP tools.
 Workers given ordinary tasks need no backend. Shell commands remain for installation, startup, diagnosis, upgrade,
@@ -169,23 +186,17 @@ ledger disagree after a merge or abandoned execution.
 
 ## Developer Visual QA
 
-Create a disposable deterministic ledger with one of `simple`, `multi-repo`,
-`superseded`, or `large`:
+For cheap board iteration without a backend or Blood compiler:
 
-```powershell
-cd elixir
-mix sympp.demo_ledger --database .tmp/demo.sqlite3 --scenario large --force
-mix sympp.cockpit --database .tmp/demo.sqlite3
+```sh
+make demo                            # Vite demo server on 0.0.0.0 (sample data)
+npm --prefix assets run dev:snapshot # Board served from a captured ledger snapshot
 ```
 
-Open the printed cockpit URL. The scenarios only seed synthetic local ledger
-data; production dashboard code does not select or depend on them.
-
-For work on the board itself, `npm run dev:snapshot` in `elixir/assets` serves
-it from a captured ledger snapshot without a backend, with replay and sample
-goals.
+For a full cockpit with synthetic data, use the [isolated native example](../blood/README.md#run-locally).
 
 ## Runtime Problems
 
-Use [Runtime](runtime.md) for Skills ownership, startup, cache identity,
-and diagnostics. Do not repair an installed runtime from a developer checkout.
+Use [Install and run](runtime.md) for Skills ownership, client recovery, and
+offline inspection, and [Linux factory service](linux-service.md) for systemd
+logs and rollback. Do not repair an installed runtime from a developer checkout.

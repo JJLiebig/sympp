@@ -105,18 +105,17 @@ outcome so its completion projection is auditable and idempotent.
 ## Runtime Shape
 
 ```text
-Codex MCP client
-  -> installed plugin bridge
-  -> local HTTP MCP endpoint
-  -> sympp Elixir runtime
-  -> local SQLite ledger
+Agent host
+  -> installed skill bridge
+  -> HTTP MCP endpoint on the Linux factory
+  -> Blood runtime
+  -> SQLite ledger on the factory
 ```
 
-The first installed client starts the backend when necessary; later clients
-attach to the same singleton. The launcher prefers loopback port `19998`, then
-higher available ports. MCP and the packaged dashboard share that endpoint;
-the runtime file records both URLs. Port `19999` belongs to source/Vite
-development. See [Runtime](runtime.md) for lifecycle and installation details.
+The Linux user service stays running when clients disconnect. MCP and the
+packaged dashboard share the service port (default `19998`). Use
+`sympp status` to check the connection and `sympp board` to open the dashboard.
+See [Runtime](runtime.md) for installation and recovery.
 
 ## System Boundaries
 
@@ -136,18 +135,14 @@ worktree context from the ledger and validates supplied context against it.
 Tool discovery is not authorization: writes still check terminal identity,
 WorkRequest ownership and lifecycle state. See [Security](security.md).
 
-`SPEC.md` and the non-sympp parts of `elixir/` describe upstream Symphony:
-tracker polling, workspace management, Codex app-server execution, and runtime
-observability. sympp adds its local ledger, MCP orchestration, plugin
-runtime, dashboard, and GitHub delivery workflow alongside that behavior.
+[Upstream Symphony](../SPEC.md) covers tracker polling, workspace management,
+Codex app-server execution and observability. See [native commands](../blood/README.md)
+for running it. sympp adds the ledger, MCP orchestration, dashboard and GitHub delivery.
 
-`ToolCatalog` and MCP handlers own live schemas and behavior.
-[`mcp_contract.json`](../elixir/priv/symphony_plus_plus/mcp_contract.json) exports
-the artifact fingerprint and complete tool-name sets for non-Elixir release
-smoke tests. A runtime test keeps those names aligned with `ToolCatalog`; the
-artifact does not duplicate schemas. The fingerprint covers protocol, inputs,
-constraints, access and ownership. Tool and schema help can change without
-changing compatibility. Start a fresh session to see updated help.
+The [MCP implementation](../blood/mcp/) owns live tool schemas and handlers.
+[`mcp_contract.json`](../mcp_contract.json) records the contract fingerprint and
+tool sets checked by the [protocol tests](../blood/mcp/protocol_tests.blood).
+Start a fresh session to see updated help.
 
 Every chief, orchestrator or card terminal is served the same tools, one schema
 each; worker terminals get none. A refused tool call's `error.data` carries

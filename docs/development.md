@@ -2,54 +2,92 @@
 
 ## Toolchain
 
-The Elixir project pins its toolchain through `elixir/mise.toml`.
+Root `mise.toml` pins Node for the board, client tests, and packaging scripts:
 
-```powershell
-mise trust .\elixir\mise.toml
-Push-Location .\elixir
+```sh
+mise trust mise.toml
 mise install
-mise exec -- mix deps.get
-Pop-Location
 ```
 
-## Main Gate
+For Linux native Blood builds and tests, install Blood `v0.0.26` and the system
+build packages (`clang` >= 16, optional `lld`, `make`, `libsqlite3-dev`,
+`libpcre2-dev`, `git`, `curl`, Python 3) per [blood/README.md](../blood/README.md).
 
-See [Testing](testing.md) for native candidate acceptance, hosted evidence, and
-the workstation runtime execution restriction. The commands below apply only
-where executable validation is authorized.
+## Local Iteration
 
-Run the repository gate from the root:
+See [Testing](testing.md) for acceptance suites, hosted CI, and the workstation
+runtime execution restriction. Run the commands below only where local
+execution is authorized.
 
-```powershell
-make all
+### Cheap board iteration
+
+Work on the dashboard without compiling Blood or running a backend:
+
+```sh
+make demo                             # Vite demo server on 0.0.0.0 (sample data)
+npm --prefix assets run dev:snapshot  # Captured ledger snapshot with replay
 ```
 
-For Elixir static checks and the retained qualification suite, run
-`make -C elixir all`. `make -C elixir ci-full` also runs Dialyzer. The hosted
-`make-all` workflow additionally requires candidate API/browser, installed/offline,
-Windows and frontend qualifications described in [Testing](testing.md).
+### Board, clients, and service scripts
 
-Frontend-only iteration can use:
+Check clients and the board without compiling the native factory:
 
-```powershell
-Push-Location .\elixir\assets
-npm test
-npm run quality
-npm run build
-npm run build:herdr
-Pop-Location
+```sh
+just test     # Linux: make clients board service; macOS/Windows: clients + board
+make board    # assets typecheck, eslint, and Vitest
+make clients  # portable skills parity check + Herdr-next + launcher tests
+make service  # Linux service install, update, and rollback tests (Linux)
 ```
+
+On Windows run `npm --prefix assets ci` before `just test`. The Make targets
+install board dependencies automatically. For direct commands, install them
+first with `make setup` or `npm --prefix assets ci`.
+
+```sh
+npm --prefix assets run quality
+npm --prefix assets test
+npm --prefix assets run build
+npm --prefix assets run build:herdr
+```
+
+After changing files under `packages/sympp`, `scripts/sympp_offline_snapshot.py`,
+or `integrations/herdr-next`, regenerate the mirrored `skills/sympp` bundle:
+
+```sh
+node scripts/package-portable-skills.mjs
+node scripts/package-portable-skills.mjs --check
+```
+
+### Native Blood builds and repository gate (Linux `x86-64-v3`)
+
+```sh
+make build    # build blood/bin/sympp (--release)
+make native   # Blood check, lint, and native tests (make -C blood check test)
+make release  # assets + blood/bin/sympp + blood/bin/sympp-linux-x86_64.tar.gz (+ .sha256)
+make all      # board + clients + service + native + production board build
+```
+
+Keep local builds separate from `just install`, which downloads and activates a
+published GitHub Linux release for a clean checkout's `HEAD`.
+
+Hosted CI (`make-all.yml`) additionally runs unpacked release verification,
+shared API/offline/browser acceptance suites, and desktop client checks
+described in [Testing](testing.md).
 
 ## Release Discipline
 
 - Validate the exact pull-request head.
-- Keep runtime contract identity synchronized with the live MCP catalog.
-- Build runtime artifacts from the intended source revision.
-- Treat installed-cache and fresh-session validation as release/cutover work,
-  not ordinary feature-branch development.
-- Do not mutate the user's installed plugin or running daemon during tests.
+- Keep `mcp_contract.json` synchronized with `blood/mcp/`.
+- Keep `skills/sympp` synchronized with `packages/sympp` via
+  `node scripts/package-portable-skills.mjs`.
+- Only pushes to `main` publish the Linux runtime package
+  (`sympp-runtime-stable`). If publication fails on a `main` push, rerun the
+  failed `publish-runtime` job on that run.
+- Do not mutate the user's installed skill, running factory service, or live
+  ledger during development or tests.
 
-See [Runtime](runtime.md) for installed artifact ownership and repair.
+See [Runtime](runtime.md) and [Linux factory service](linux-service.md) for
+installed ownership, updates, and rollback.
 
 ## Documentation Changes
 
