@@ -1,0 +1,51 @@
+name: macOS best effort
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths-ignore:
+      - 'docs/**'
+      - 'README.md'
+      - 'AGENTS.md'
+
+permissions:
+  contents: read
+
+jobs:
+  macos-installed:
+    name: macOS installed client (best effort)
+    runs-on: macos-latest
+    continue-on-error: true
+    timeout-minutes: 20
+    env:
+      E2E_OAUTH_CREDENTIALS: '{}'
+      E2E_TELEMETRY_DISABLED: '1'
+      SYMPP_INSTALLED_ACCEPTANCE: '1'
+    steps:
+      - uses: actions/checkout@9f698171ed81b15d1823a05fc7211befd50c8ae0 # v6.0.3
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: mise.toml
+          package-manager-cache: false
+      - name: Install macOS Codex
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSL https://github.com/JJLiebig/codex/releases/download/codex-plus-plus-v0.160.1-fork.2/codex-plus-plus-0.160.1-fork.2-aarch64-apple-darwin.tar.gz -o codex.tar.gz
+          echo 'e32618ecfd4c239f422bbca584a92a6218acd6cbc2dd317dceb615361b03942f  codex.tar.gz' | shasum -a 256 -c -
+          mkdir native-hosts
+          tar -xzf codex.tar.gz -C native-hosts
+          echo "$PWD/native-hosts/bin" >> "$GITHUB_PATH"
+      - run: npm install --global @anthropic-ai/claude-code@2.1.292
+      - run: npm ci --ignore-scripts
+      - run: npm exec -- e2e run tests/acceptance/installed-runtime.e2e.ts --target api
+      - run: node tests/support/installed-report.ts tests/acceptance/installed-runtime.e2e.ts
+      - name: Preserve installed client evidence
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: installed-macos
+          path: .e2e
+          include-hidden-files: true
