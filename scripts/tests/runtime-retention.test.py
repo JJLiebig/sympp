@@ -40,10 +40,10 @@ class RetentionTest(unittest.TestCase):
         with patch('subprocess.check_output', gh):
             for _ in range(2):
                 runpy.run_path(str(Path(__file__).parents[1] / 'ci/prune-runtime.py'), run_name='__main__')
-                self.assertEqual(deleted, ['repos/example/repo/releases/assets/11',
-                                           'repos/example/repo/releases/assets/10',
-                                           'repos/example/repo/releases/assets/7',
-                                           'repos/example/repo/releases/assets/6'])
+                self.assertEqual(deleted, ['repos/example/repo/releases/assets/10',
+                                           'repos/example/repo/releases/assets/11',
+                                           'repos/example/repo/releases/assets/6',
+                                           'repos/example/repo/releases/assets/7'])
 
 
 if __name__ == '__main__':

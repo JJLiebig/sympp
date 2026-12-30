@@ -13,6 +13,9 @@ Actions builds and qualifies the Linux `x86-64-v3` archive
 (`sympp-runtime-<sha>-linux-x64.tar.gz`) and its `.sha256` checksum. Only
 pushes to `main` publish to that release; if publication fails, rerun the
 failed `publish-runtime` job on that same `main` push run.
+After publication, the release keeps the ten newest complete Linux builds
+plus current `main` and the published revision. Cleanup leaves installed rollback
+packages untouched.
 
 Publication can lag `main`. Check the running factory revision (via
 `/mcp/readiness` or `sympp.health`) before relying on a newly merged change.

@@ -30,7 +30,7 @@ def main():
     for sha in complete[10:]:
         if sha in (head, publishing):
             continue
-        for suffix in ('.sha256', None):
+        for suffix in (None, '.sha256'):
             asset = builds[sha][suffix]
             print('Deleting', asset['name'], flush=True)
             api('--method', 'DELETE', f'{repo}/releases/assets/{asset["id"]}')
