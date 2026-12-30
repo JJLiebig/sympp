@@ -148,18 +148,11 @@ jobs:
     steps:
       - name: Checkout candidate combined tree
         uses: actions/checkout@9f698171ed81b15d1823a05fc7211befd50c8ae0 # v6.0.3
-      - name: Expose Git for Windows unzip for cold mise installs
-        shell: bash
-        run: cygpath -w /usr/bin >> "$GITHUB_PATH"
       - name: Set up candidate Node toolchain
-        uses: jdx/mise-action@dba19683ed58901619b14f395a24841710cb4925 # v4.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          install: false
-      - name: Install Node only
-        run: mise install node
-      - name: Select Node binary
-        shell: pwsh
-        run: (mise where node) >> $env:GITHUB_PATH
+          node-version-file: mise.toml
+          package-manager-cache: false
       - name: Check native Herdr integration
         run: node --test integrations/herdr-next/*.test.mjs
       - name: Build candidate browser and inspector
