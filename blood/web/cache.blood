@@ -40,6 +40,8 @@ pub struct Slot {
     serial: u64 = 0
     /// Installed entries.
     installs: u64 = 0
+    /// Last ownership revision verified against this entry by a reader or watcher.
+    verified: Option<u64> = .None
     error: str = ""
     retry_at: u64 = 0
     delay: u64 = 0
@@ -102,6 +104,7 @@ pub fn Slot.succeed(mut slot: Slot, move entry: Entry) -> bool {
     slot.build = .None
     slot.serial += 1
     slot.installs += 1
+    slot.verified = .None
     slot.error = ""
     slot.retry_at = 0
     slot.delay = 0
@@ -277,12 +280,21 @@ priv fn read_view(state: State, ctx: sympp.Context, index: u64, requested: Repre
 /// Whether the stored view still matches the ledger, the clock and everything else it read.
 priv fn view_current(state: State, ctx: sympp.Context, index: u64, generation: str) -> bool needs { sympp.Runtime } {
     let now = now_us()
-    let inputs: Option<std.json.Value> = std.sync.Mutex.with(state.cells) { mut c =>
+    let inputs: Option<(std.json.Value, u64, Option<u64>)> = std.sync.Mutex.with(state.cells) { mut c =>
         if c.ledger != ledger_of(ctx) || !c.slots[index].fresh(generation, now) { return Option.None }
-        match c.slots[index].entry { .Some(entry) => Option.Some(entry.inputs.clone()), .None => Option.None }
+        match c.slots[index].entry { .Some(entry) => Option.Some((entry.inputs.clone(), c.slots[index].installs, c.slots[index].verified)), .None => Option.None }
     }
-    let .Some(values) = inputs else { return false }
-    sympp.board.inputs_current(ctx, values) ?? false
+    let .Some((values, installs, verified)) = inputs else { return false }
+    let .Ok(revision) = try sympp.ownership.revision() else { return false }
+    if !(sympp.board.inputs_current(ctx, values, SURFACES[index], revision, verified) ?? false) { return false }
+    // Compare a large roster once per change, even when SSE checks every
+    // 250 ms. Never transfer that result to a replacement snapshot.
+    if verified != .Some(revision) {
+        std.sync.Mutex.with(state.cells) { mut c =>
+            if c.ledger == ledger_of(ctx) && c.slots[index].installs == installs { c.slots[index].verified = .Some(revision) }
+        }
+    }
+    true
 }
 
 priv fn request_build(state: State, ledger: str, index: u64, generation: str) needs { std.sys.Clock } {
