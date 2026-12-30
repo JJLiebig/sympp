@@ -78,3 +78,35 @@ test "competing ledger writers distinguish lock contention" {
         peer.script("BEGIN IMMEDIATE; ROLLBACK")?
     }
 }
+
+test "retrying a busy decision preserves the other writer's decision and allocates one sequence" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Sqlite, sympp.domain.Pcre } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("ledger.sqlite3")?
+        let holder = sympp.Context { db: open(path)? }
+        defer holder.db.close()
+        sympp.schema.migrate(holder.db)?
+        holder.db.script("""
+            INSERT INTO sympp_work_requests(id,title,repo,base_branch,work_type,human_description,
+                desired_dispatch_shape,inserted_at,updated_at)
+            VALUES ('wr','Report','repo','main','task','description','shape','now','now')
+        """)?
+        let peer = sympp.Context { db: open(path)?, terminal: sympp.parse(r#"{"core_id":"c","terminal_id":"b"}"#) }
+        defer peer.db.close()
+        peer.db.script("PRAGMA busy_timeout=0")?
+        let args = sympp.parse(r#"{"work_request_id":"wr","decision":"Second","rationale":"why","scope_impact":"report"}"#)
+        holder.db.script("BEGIN IMMEDIATE")?
+        let first = sympp.parse(r#"{"decision":"First","rationale":"why","scope_impact":"report","source_type":"chief","created_by":"a"}"#)
+        let _ = sympp.asks.record(holder, "wr", first)?
+        let .Err(e) = try sympp.asks.call(peer, "record_decision", args) else { assert false; return }
+        assert e.code == "database_busy"
+        holder.db.script("COMMIT")?
+        let receipt = sympp.asks.call(peer, "record_decision", args)?
+        assert sympp.get(sympp.get(receipt, "decision_log_entry"), "sequence") == sympp.n(2)
+        let rows = holder.db.rows("SELECT decision FROM sympp_work_request_decision_logs ORDER BY sequence", [])?
+        assert rows.len() == 2
+        assert sympp.text(rows[0], "decision") == "First"
+        assert sympp.text(rows[1], "decision") == "Second"
+    }
+}
