@@ -25,12 +25,12 @@ pub fn request(ctx: sympp.Context, req: Request) -> Captured needs { App } {
     capture(App.handle(ctx, req))
 }
 
-priv fn head_of(wire: str) -> Option<Request> {
+pub fn head_of(wire: str, peer: str) -> Option<Request> {
     let rx = std.bytes.Bytes.new()
     rx.push_str(wire)
     let scan: u64 = 0
     match http.next_head(rx, mut scan) {
-        .Whole { head, .. } => read_head(rx, head, "127.0.0.1"),
+        .Whole { head, .. } => read_head(rx, head, peer),
         _ => .None,
     }
 }
@@ -45,15 +45,15 @@ priv fn page_error(origin: str) -> str {
 }
 
 test "a request head keeps its order, duplicates and raw target" {
-    let .Some(req) = head_of("POST /a%20b?x=1&y HTTP/1.1\r\nHost: [::1]:19998\r\nX-One:  a \r\nx-one: b\r\n\r\n") else { assert false; return }
+    let .Some(req) = head_of("POST /a%20b?x=1&y HTTP/1.1\r\nHost: [::1]:19998\r\nX-One:  a \r\nx-one: b\r\n\r\n", "127.0.0.1") else { assert false; return }
     assert req.method == "POST" && req.path == "/a%20b" && req.query == "x=1&y"
     assert req.host == "::1" && req.port == 19998
     assert header_values(req, "x-one") == ["a", "b"]
 }
 
 test "a request without exactly one host is refused" {
-    assert head_of("GET / HTTP/1.0\r\n\r\n") is .None
-    assert head_of("GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n") is .None
+    assert head_of("GET / HTTP/1.0\r\n\r\n", "127.0.0.1") is .None
+    assert head_of("GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n", "127.0.0.1") is .None
 }
 
 test "a reply header cannot inject another header or a body" {
