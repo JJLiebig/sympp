@@ -3,7 +3,7 @@ BLOOD ?= blood
 ASSETS := ../assets
 ARCHIVE := bin/sympp-linux-x86_64.tar.gz
 
-.PHONY: build dev check test fetch assets release
+.PHONY: build dev check test fetch board-deps assets release
 
 build: fetch
 	mkdir -p bin
@@ -32,8 +32,13 @@ test: fetch
 fetch:
 	@before=$$(sha256sum package.lock) && $(BLOOD) pkg fetch && echo "$$before" | sha256sum -c -
 
-assets:
-	npm --prefix $(ASSETS) ci --ignore-scripts --no-audit --no-fund
+board-deps: $(ASSETS)/node_modules/.sympp-ci
+
+$(ASSETS)/node_modules/.sympp-ci: $(ASSETS)/package.json $(ASSETS)/package-lock.json
+	npm --prefix $(ASSETS) ci --prefer-offline --ignore-scripts --no-audit --no-fund
+	touch $@
+
+assets: board-deps
 	npm --prefix $(ASSETS) run build
 
 # Keep the same paths as a checkout. Source identity survives relocation
