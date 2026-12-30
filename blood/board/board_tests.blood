@@ -77,11 +77,17 @@ test "archive refresh keeps oversized and cached package blockers current until 
         ctx.db.script("""
             INSERT INTO sympp_work_requests
               (id,title,repo,base_branch,work_type,human_description,desired_dispatch_shape,inserted_at,updated_at,archived_at)
-            VALUES ('wr','Plan','a/b','main','feature','Plan','single_package','now','now','now');
+            VALUES ('wr','Plan','a/b','main','feature','Plan','single_package','now','now','now'),
+                   ('other','Settled','a/b','main','feature','Plan','single_package','now','now','now');
             INSERT INTO sympp_work_packages
               (id,work_request_id,sequence,kind,title,repo,base_branch,status,inserted_at,updated_at)
             VALUES ('large','wr',1,'task','First','a/b','main','planned','now','now'),
-                   ('small','wr',2,'task','Second','a/b','main','planned','now','now');
+                   ('small','wr',2,'task','Second','a/b','main','planned','now','now'),
+                   ('p1','other',1,'task','A','a/b','main','planned','now','now'),
+                   ('p2','other',2,'task','B','a/b','main','planned','now','now');
+            INSERT INTO sympp_worked_on
+              (id,subject_kind,subject_id,terminal_key,display_address,role,state,started_at,inserted_at,updated_at)
+            VALUES ('w','work_package','small','a/worker','worker','worker','live','now','now','now');
             INSERT INTO sympp_progress_events
               (id,work_package_id,summary,status,sequence,created_at,inserted_at,updated_at,body,payload)
             VALUES ('hold','large','Waiting','planned',1,'now','now','now',printf('%*s',$HISTORY_BUDGET,''),
@@ -98,9 +104,13 @@ test "archive refresh keeps oversized and cached package blockers current until 
             """)?
         let details = payload(ctx, "herdr", .Some(cache))?.payload.encode()
         assert details.contains("first-hold") && details.contains("second-hold")
+        // Only the request with a live worker needs projecting again. It
+        // needs both its cached blocker and the oversized one from SQLite.
+        let warm = payload(ctx, "herdr", .Some(cache))?.payload.encode()
+        assert warm.contains("first-hold") && warm.contains("second-hold")
         ctx.db.script("UPDATE sympp_work_requests SET archived_at=NULL WHERE id='wr'")?
         let archive = sympp.get(payload(ctx, "archived", .Some(cache))?.payload, "archived_work_requests")
-        assert sympp.get(archive, "total_count") == sympp.n(0)
+        assert sympp.get(archive, "total_count") == sympp.n(1) && archive.encode().contains("Settled")
     }
 }
 
