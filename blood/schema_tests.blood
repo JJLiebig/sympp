@@ -1,5 +1,18 @@
 namespace sympp.schema
 
+// Finish the live holder's migration exactly when the second opener has to wait.
+priv layer FinishMigration(holder: sympp.db.Db, lock: str): std.sys.Clock needs { std.sys.Clock, std.sys.Fs, std.sys.Random, sympp.db.Sqlite } {
+    fn now() -> u64 { std.sys.Clock.now() }
+    fn wall() -> std.time.Timestamp { std.sys.Clock.wall() }
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { std.sys.Clock.zone_offset(t)? }
+    fn sleep(_delay: std.time.Duration) {
+        assert (std.sys.Fs.read_text(lock) ?? "") == "first\n"
+        assert (holder.one("SELECT 1 FROM schema_migrations WHERE version=20261108150000", []) ?? sympp.n(1)).is_null()
+        assert (try apply_pending(holder)).is_ok()
+        release(lock, "first")
+    }
+}
+
 test "migrating an old ledger keeps group paths, consumed dependencies and open asks" {
     provide { std.sys.Host, std.tasks.PoolTasks, sympp.db.Sqlite } {
         let dir = std.test.TempDir.new()?
@@ -40,8 +53,18 @@ test "migrating an old ledger keeps group paths, consumed dependencies and open 
             VALUES ('report',?,'Report','planned',1,'2026-01-02T03:04:05.120000Z','now','now','architect','g',
                     '{"type":"architect_operator_report","source_tool":"architect_operator_report","human_escalation":{"question":" Help? "}}')
             """,[.Str(anchor)])?
-        migrate(db)?
-        migrate(db)?
+        let link = dir.join("alias")?
+        std.sys.Fs.symlink(path, link)?
+        let peer = sympp.db.open(link)?
+        defer peer.close()
+        let lock = "$path.migration.lock"
+        let fd = acquire(lock, "first")?
+        defer std.sys.Fs.close_quiet(move fd)
+        provide { FinishMigration(db, lock) } {
+            migrate_at(peer, link)?
+        }
+        assert db.rows("SELECT version FROM schema_migrations", [])?.len() == migrations().len()
+        assert !std.sys.Fs.exists("$link.migration.lock")?
         assert db.one("SELECT [group] FROM sympp_work_packages WHERE id='p1'",[] )?.get("group")? == .Str("API / Auth")
         let edge = db.one("SELECT id FROM sympp_product_tree_dependency_edges WHERE source_id='p1' AND target_id='p2'",[])?
         let input = db.one("SELECT json_extract(payload,'$$.dependency_inputs[0].dependency_id') dependency FROM sympp_progress_events WHERE id='inputs'",[])?
