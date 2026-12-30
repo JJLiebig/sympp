@@ -359,11 +359,11 @@ pub fn run_before_remove(workspace: str, host: str) needs { std.sys.Process, std
     check_hook(ran, workspace, who, "before_remove", s.api_key) ?? ()
 }
 
-/// The shipped hook names a Mix task that this program carries itself; any other hook, and any hook on an SSH host, runs as written.
+/// Local hooks can use the running binary even when it is outside PATH.
 priv fn native_hook(command: str, executable: str) -> Option<str> {
-    if command.trim() != "cd elixir && mise exec -- mix workspace.before_remove" { return .Some(command.clone()) }
+    if !command.contains("SYMPP_EXECUTABLE") { return .Some(command.clone()) }
     if executable.is_empty() { return .None }
-    .Some("cd elixir && ${shell_quote(executable)} workspace.before_remove")
+    .Some("SYMPP_EXECUTABLE=${shell_quote(executable)}\n$command")
 }
 
 /// Removes an issue's workspace here, or on every SSH host unless one is named.
