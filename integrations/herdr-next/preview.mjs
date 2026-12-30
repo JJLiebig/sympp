@@ -1,17 +1,13 @@
 #!/usr/bin/env node
-// Builds this checkout's sympp view as a preview copy for a UI studio: mods/sympp drawn on the sample
-// board in fixture.mjs, with no sympp reads or writes, as its own mod; its actions change the sample
-// in memory only. The studio runs it from the worker's worktree and again on every save, so the
-// copy follows the work in progress.
-//   node integrations/herdr-next/preview.mjs --to <herdr home>/mods/sympp-dev-<name> [--base <ref>] [--board busy|quiet] [--panel]
-// With --base the first copy waits until the view differs from that ref (committed or not), exiting
-// 3 until then; an existing copy is always rebuilt, so reverted edits show too. It writes only into a mods/sympp-dev-* folder and only files whose contents changed.
+// Builds this checkout's sympp view as a separate preview mod for developing the view: mods/sympp
+// drawn on the sample board in fixture.mjs, with no sympp reads or writes; its actions change the
+// sample in memory only. Run it by hand from a checkout you trust: Herdr runs the copy's code.
+//   node integrations/herdr-next/preview.mjs --to <herdr home>/mods/sympp-dev-<name> [--board busy|quiet] [--panel]
+// It writes only into a mods/sympp-dev-* folder and only files whose contents changed.
 import { mkdir, readFile, readdir, writeFile, rm } from 'node:fs/promises';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
-import { spawnSync } from 'node:child_process';
-import { existsSync } from 'node:fs';
 
 export const PREFIX = 'sympp-dev-';
 const here = dirname(fileURLToPath(import.meta.url));
@@ -93,16 +89,6 @@ export async function previewFiles(name, root = resolve(here, '../..'), spec = {
   return files;
 }
 
-// Whether the Herdr view differs from `base`: committed since their merge base, edited or new.
-export function viewChanged(root, base) {
-  const git = (...args) => spawnSync('git', ['-C', root, ...args], { encoding: 'utf8', windowsHide: true });
-  const merge = git('merge-base', base, 'HEAD');
-  if (merge.status !== 0) return true;
-  const diff = git('diff', '--name-only', merge.stdout.trim(), '--', VIEW);
-  const fresh = git('ls-files', '--others', '--exclude-standard', '--', VIEW);
-  return diff.status !== 0 || fresh.status !== 0 || Boolean(diff.stdout.trim() || fresh.stdout.trim());
-}
-
 // Writes the copy into `to`, changing only what differs, and removes files the view no longer has.
 // --board picks a fuller sample board, and --panel draws it as the narrow panel does.
 export async function buildPreview(to, root = resolve(here, '../..'), spec = {}) {
@@ -123,21 +109,16 @@ export async function buildPreview(to, root = resolve(here, '../..'), spec = {})
 }
 
 async function main() {
-  const { values } = parseArgs({ options: { to: { type: 'string' }, base: { type: 'string' }, board: { type: 'string' }, panel: { type: 'boolean' } } });
+  const { values } = parseArgs({ options: { to: { type: 'string' }, board: { type: 'string' }, panel: { type: 'boolean' } } });
   if (!values.to) throw new Error('--to <herdr home>/mods/sympp-dev-<name> is required');
   const root = resolve(here, '../..');
   const to = resolve(values.to);
-  if (values.base && !existsSync(to) && !viewChanged(root, values.base)) {
-    process.stdout.write(`${JSON.stringify({ state: 'unchanged' })}\n`);
-    return 3;
-  }
   const spec = { ...(values.board ? { board: values.board } : {}), ...(values.panel ? { props: { role: 'panel' } } : {}) };
   const built = await buildPreview(to, root, spec);
   process.stdout.write(`${JSON.stringify({ state: 'built', ...built })}\n`);
-  return 0;
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  try { process.exitCode = await main(); }
+  try { await main(); }
   catch (error) { process.stderr.write(`${error.message}\n`); process.exitCode = 1; }
 }

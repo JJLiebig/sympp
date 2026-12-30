@@ -3,13 +3,11 @@
 
 import { jobSpace } from "./job.js";
 
-// Open studios by Herdr tab: { [tab id]: { job, pkg, dev } }. `dev` names the package's preview copy.
+// Open studios by Herdr tab: { [tab id]: { job, pkg } }.
 export const STUDIOS = "sympp.studios";
 // The tab marks the patched desk-tabs bar shows (sympp chrome 2): [{ tab, icon, iconDark?, label }].
 export const TAB_MARKS = "workspace.tab_marks";
 export const MARK = { icon: "mods/sympp/glyph-ui.svg", iconDark: "mods/sympp/glyph-ui-dark.svg", label: "sympp UI studio" };
-// Preview copies of a worker's in-progress view are mods named like this, never "sympp" itself.
-export const DEV_PREFIX = "sympp-dev-";
 
 // UI work: the package title names UI as a word ("UI studio tab", "Token UI"), or its worker has
 // published a preview. Both are readable today without a package kind for UI.
@@ -36,17 +34,13 @@ export function uiPackage(pkg, terminalList, here = (address) => address) {
 }
 
 // The package's worker for its studio: the terminal the factory sees working on it, while Herdr runs
-// it here. A local worker's folder is the worktree its Herdr-view preview builds from; a worker on
-// another machine has none here. "none" until the factory sees a worker; "gone" once it stops.
+// it. "none" until the factory sees a worker; "gone" once it stops.
 export function studioWorker(pkg, terminalList, here = (address) => address) {
   if (!pkg.owner) return { state: "none" };
   const address = here(pkg.owner.address);
   const terminal = pkg.owner.liveness === "live" ? (terminalList ?? []).find((k) => k.address === address && k.state === "live") : null;
   if (!terminal) return { state: "gone" };
-  const local = !address.includes("/");
-  // Where the worker is now, else where its terminal started.
-  const cwd = terminal.foreground?.cwd || terminal.cwd;
-  return { state: "live", address, cwd: local && typeof cwd === "string" && cwd ? cwd : null };
+  return { state: "live", address };
 }
 
 // A tab named after the package in the job's local space; the copy's connection props carry over.
@@ -73,17 +67,6 @@ export function studioTabFor(registry, openTabs, pkgId, except = null) {
   return Object.entries(openStudios(registry, openTabs)).find(([tab, entry]) => entry.pkg === pkgId && tab !== except)?.[0] ?? null;
 }
 
-export function devName(pkgId) {
-  return DEV_PREFIX + String(pkgId).toLowerCase().replace(/[^a-z0-9_-]+/g, "-").slice(0, 48);
-}
-
-// Preview copies no open studio uses: what is left after a studio tab closed.
-export function strayCopies(names, registry, openTabs, paneList) {
-  const used = new Set(Object.values(openStudios(registry, openTabs)).map((entry) => entry.dev).filter(Boolean));
-  const shown = new Set((paneList ?? []).map((p) => p.mod).filter(Boolean));
-  return (names ?? []).filter((name) => name.startsWith(DEV_PREFIX) && !used.has(name) && !shown.has(name));
-}
-
 // Where the worker's terminal is relative to the studio's own pane, and the next step that puts it
 // beside the studio: "keep" gives a paneless terminal a pane here, "elsewhere" means another tab
 // shows it (moving it is the person's call), "swap" puts it on the left once, null when placed.
@@ -94,32 +77,4 @@ export function placement(paneList, tab, pane, address, swapped) {
   const order = paneList.filter((p) => p.tab === tab).map((p) => p.pane);
   if (!swapped && order.indexOf(at.pane) > order.indexOf(pane)) return { step: "swap", pane: at.pane };
   return { step: null, pane: at.pane };
-}
-
-// What the preview pane shows. A published web preview wins; an sympp worktree whose Herdr view the
-// package changes runs that view on sample data; otherwise it waits for the agent.
-export function previewKind({ url, native }) {
-  if (url) return "web";
-  return native === "ready" || native === "building" || native === "error" ? "native" : "none";
-}
-
-// The preview builder's verdict from its exit: built, nothing of the Herdr view changed yet, no
-// builder in this worktree (not an sympp checkout), or a build error worth showing.
-export function buildOutcome(result) {
-  if (result?.code === 0) return { state: "ready" };
-  if (result?.code === 3) return { state: "unchanged" };
-  const text = `${result?.stderr ?? ""}\n${result?.stdout ?? ""}`;
-  if (/Cannot find module '[^']*preview\.mjs'/.test(text)) return { state: "none" };
-  const line = text.split(/\r?\n/).map((l) => l.trim()).find(Boolean);
-  return { state: "error", error: line ? line.slice(0, 200) : `The preview build exited ${result?.code ?? "unexpectedly"}.` };
-}
-
-// A saved file that changes the preview: the view's own files, its sample board or the builder.
-export function previewInput(path) {
-  const p = String(path).replace(/\\/g, "/");
-  return /\/integrations\/herdr-next\/(mods\/sympp\/[^/]+|fixture\.mjs|preview\.mjs)$/.test(p);
-}
-
-export function builderPath(cwd) {
-  return `${String(cwd).replace(/[\\/]+$/, "")}/integrations/herdr-next/preview.mjs`;
 }

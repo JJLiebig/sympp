@@ -35,13 +35,13 @@ const hostModules = {
     export const appHome = () => homePath;
     let host = {};
     export const useHost = (next) => { host = next; };
-    export const spaces = () => [], panes = () => host.panes ?? [], terminals = () => host.terminals ?? [];
+    export const spaces = () => host.spaces ?? [], panes = () => host.panes ?? [], terminals = () => host.terminals ?? [];
     export const exec = (...args) => host.exec(...args);
     export const window = () => ({ active: true });
     export const hc = async () => ({ stdout: '{}' });
-    export const theme = () => ({}), focused = () => null, settings = () => null;
+    export const theme = () => ({}), focused = () => host.focused ?? null, settings = () => null;
     export const props = null, notify = null, run = (...args) => host.run(...args),
-      watchFolder = null, closeOverlay = null, openOverlay = null, knownAgents = null,
+      closeOverlay = null, openOverlay = null, knownAgents = null,
       machines = null, home = null, readTextFile = null, layout = null;
   `,
 };
@@ -60,7 +60,6 @@ class BoardView extends Lens {
     let value = '';
     return { value: () => value, set_value: (next) => { value = next; } };
   }
-  sweep() {}
   holdLease(...args) { if (this.enableLeases) super.holdLease(...args); }
 }
 
@@ -859,7 +858,7 @@ test('a failed archived read says so, waits for Retry and leaves Restore usable'
   assert.ok(failed.has('restore-wr-old'));
   assert.equal(served.details.length, 1, 'redrawing does not repeat the failed read');
 
-  // The board already says a studio's package ended, so clearing its preview waits for no other read.
+  // The board already says a studio's package ended, so its studio needs no other read.
   const studio = open({ endpoint: 'http://127.0.0.1:4024', studio: { job: 'wr-old', pkg: 'p-wr-old' } });
   await studio.finish();
   assert.match(studio.draw().text, /Opening the studio/);
@@ -873,6 +872,45 @@ test('a failed archived read says so, waits for Retry and leaves Restore usable'
   const loaded = tab.draw().text;
   assert.match(loaded, /#71/);
   assert.doesNotMatch(loaded, /Couldn't/);
+});
+
+test('a studio places its local worker and opens its published web preview without running anything from its folder', async (t) => {
+  t.mock.method(globalThis, 'fetch', async (url) => response(url));
+  t.after(() => { useHost({}); setShared('sympp.studios', null); setShared('workspace.tab_marks', null); });
+  const commands = [], executed = [], opened = [];
+  const worker = { address: 't8', state: 'live', cwd: '/work/web', foreground: { cwd: '/work/web' }, labels: {} };
+  const host = {
+    focused: { tab: 'tab-ui' },
+    spaces: [{ id: 's-web', name: 'web', folder: '/work/web', tabs: [{ id: 'tab-ui', named: true }] }],
+    panes: [{ tab: 'tab-ui', pane: 1, mod: 'sympp' }],
+    terminals: [worker],
+    run: (...command) => commands.push(command),
+    async exec(...args) { executed.push(args); return { code: 0, stdout: '', stderr: '' }; },
+  };
+  useHost(host);
+  const studio = open({ endpoint: 'http://127.0.0.1:4025', hosts: { local: { node: 'node', helper: 'sympp-herdr.js' } }, studio: { job: 'wr-pr', pkg: 'wp-build' } });
+  studio.view.coreName = 'box';
+  studio.cx.open_url = (url) => opened.push(url);
+  await studio.finish();
+
+  assert.match(studio.draw().text, /Stage board\nWorker · Live\nThe agent hasn't published a preview yet/);
+  await studio.finish();
+  assert.deepEqual(commands.splice(0), [['pane.focus', { pane: 1 }], ['terminal.keep', { terminal: 't8', place: 'right' }]]);
+
+  host.panes = [...host.panes, { tab: 'tab-ui', pane: 2, terminal: 't8' }];
+  studio.draw();
+  await studio.finish();
+  assert.deepEqual(commands.splice(0), [['pane.focus', { pane: 1 }], ['pane.swap', { direction: 'right' }], ['pane.focus', { pane: 2 }]]);
+
+  worker.labels['sympp.preview_url'] = 'https://preview.example.test/panel';
+  const card = studio.draw();
+  assert.match(card.text, /https:\/\/preview\.example\.test\/panel/);
+  assert.deepEqual(opened, [], 'the preview waits for the person');
+  card.click('studio-open');
+  assert.deepEqual(opened, ['https://preview.example.test/panel']);
+  studio.view.retry(studio.cx);
+  await studio.finish();
+  assert.deepEqual([commands, executed], [[], []]);
 });
 
 test("the panel keeps a Claude chief's process-file conversation only for that process", async (t) => {

@@ -4,7 +4,7 @@
 // Herdr's focus (a job's terminal or tab, else the space, else its topic) until it is pinned. A toast
 // says when something newly needs the person. Intake and answers persist through sympp; board
 // agent controls require a trusted execution helper's check. A copy opened with props.studio is one
-// UI package's studio: its worker's terminal beside a preview, in a tab named after the package. A copy
+// UI package's studio: its worker's terminal beside its web preview, in a tab named after the package. A copy
 // opened with props.role "chief" gives props.topic's chief space a plain shell as its chief terminal
 // (with props.resume, resumes the last chief; with props.fresh, is the Start chief dialog); "chief-menu"
 // is the topic mark's right-click menu.
@@ -32,7 +32,7 @@
 import { View } from "gpui-kit";
 import { v_flex, InputState, TextareaState } from "gpui-base";
 import * as fs from "fs/promises";
-import { props, theme, shared, setShared, spaces, panes, terminals, focused, notify, run, window as appWindow, exec, hc, home, appHome, readTextFile, watchFolder } from "herdr";
+import { props, theme, shared, setShared, spaces, panes, terminals, focused, notify, run, window as appWindow, exec, hc, home, appHome, readTextFile } from "herdr";
 import * as M from "./model.js";
 import * as L from "./levels.js";
 import * as J from "./job.js";
@@ -81,15 +81,11 @@ function claudeSession(address, pid) {
 }
 
 const STAGES = ["build", "checks", "review", "merge"];
-const SWEEP = 60e3;
 // A copy starting sympp records when ("sympp.starting"); other copies leave it to that one meanwhile.
 const STARTING = "sympp.starting";
 const START_WAIT = 60e3;
 // How often an open view renews its sympp client lease; sympp drops one unrenewed for 10 minutes.
 const LEASE = 60e3;
-// The studio's own pane shrinks to its header, under Herdr's pane header, while a native preview
-// shows below it.
-const STRIP = 88;
 // How long a row a Blocked label jumped to stays lit.
 const GLOW_MS = 1600;
 
@@ -107,14 +103,6 @@ async function runtimeConnection(path) {
 
 async function remoteConfig() {
   return JSON.parse(await fs.readFile(`${appHome()}/sympp-remote.json`, "utf8"));
-}
-
-// Removes a preview copy: a flat mods/sympp-dev-* folder, never another mod.
-async function removeCopy(name) {
-  if (!name.startsWith(S.DEV_PREFIX)) return;
-  const dir = `${appHome()}/mods/${name}`;
-  for (const file of await fs.readdir(dir)) await fs.unlink(`${dir}/${file}`);
-  await fs.rmdir(dir);
 }
 
 // What a scope tab shows, as its tab registry records it.
@@ -178,11 +166,6 @@ export default class Lens extends View {
     const studio = own.studio;
     this.studio = typeof studio?.job === "string" && typeof studio?.pkg === "string" ? { job: studio.job, pkg: studio.pkg } : null;
     this.worker = { state: "checking" };
-    this.native = { state: "idle", error: null, builtAt: null, dev: null, cwd: null };
-    // Whether this package's preview copy is known gone; one may be left from before Herdr
-    // restarted, so a studio ends it before building afresh.
-    this.ended = !this.studio;
-    this.sweptAt = 0;
     this.role = given.role === "panel" ? "panel" : "overview";
     const scope = own.scope && typeof own.scope === "object" ? own.scope : null;
     this.scoped = Boolean(scope);
@@ -316,7 +299,6 @@ export default class Lens extends View {
     this.shareChiefs(now);
     const watch = this.withChiefs(this.agentWatch);
     if (watch && !this.checking && (this.checkedFor !== watch.key || now - this.checkedAt >= cadence)) this.checkAgents(watch, cx);
-    if (now - this.sweptAt >= SWEEP) this.sweep(cx);
     if (!busy && now - this.painted >= REPAINT) {
       this.painted = now;
       cx.notify();
@@ -466,21 +448,6 @@ export default class Lens extends View {
     if (JSON.stringify(shared(CONNECTION)) !== JSON.stringify(connection)) setShared(CONNECTION, connection);
   }
 
-  // Removes preview copies no open studio uses, e.g. after a studio tab closed: only one unused on
-  // two sweeps in a row and still unused just before it goes, so a studio starting one keeps it.
-  sweep(cx) {
-    this.sweptAt = Date.now();
-    const before = this.strays ?? new Set();
-    cx.spawn(async () => {
-      try {
-        const unused = () => new Set(S.strayCopies(names, shared(S.STUDIOS), this.openTabs(), panes()));
-        const names = await fs.readdir(`${appHome()}/mods`);
-        this.strays = unused();
-        for (const name of this.strays) if (before.has(name) && unused().has(name)) await removeCopy(name);
-      } catch { /* the next sweep tries again */ }
-    });
-  }
-
   openTabs() {
     return this.spaceList().flatMap((s) => (s.tabs ?? []).map((tab) => tab.id));
   }
@@ -530,9 +497,6 @@ export default class Lens extends View {
   }
 
   retry(cx) {
-    if (this.studio) {
-      this.buildPreview(cx);
-    }
     this.net = { ...this.net, attemptAt: null };
     if (this.detail) this.detail.read = null;
     this.checkedFor = null;
@@ -947,11 +911,11 @@ export default class Lens extends View {
     return this.here;
   }
 
-  // Records this studio and its preview copy, and marks its tab for the desk tab bar.
+  // Records this studio and marks its tab for the desk tab bar.
   registerStudio(cx) {
     const tab = this.here.tab;
     const open = this.openTabs();
-    const studios = { ...S.openStudios(shared(S.STUDIOS), open), [tab]: { ...this.studio, dev: this.native.dev } };
+    const studios = { ...S.openStudios(shared(S.STUDIOS), open), [tab]: this.studio };
     const before = shared(S.TAB_MARKS);
     const marks = (Array.isArray(before) ? before : []).filter((m) => m?.tab !== tab && open.includes(m?.tab));
     cx.spawn(async () => {
@@ -1007,124 +971,6 @@ export default class Lens extends View {
     if (url) cx.open_url(url);
   }
 
-  // The local worktree the worker previews from, or null: a remote worker, or no folder.
-  previewSource() {
-    return this.worker.cwd ?? null;
-  }
-
-  // A local worker's sympp worktree: its Herdr view built on sample data as this package's preview
-  // copy, and rebuilt on every save that touches it.
-  startPreview(cwd, job, cx) {
-    const generation = (this.previewRun ?? 0) + 1;
-    this.previewRun = generation;
-    // Node from this machine's trusted host configuration runs the worktree's preview builder.
-    const node = (this.hosts ?? shared("sympp.hosts"))?.local?.node ?? null;
-    if (!cwd || !node) {
-      this.native = { state: "none", error: null, builtAt: null, dev: null, cwd: null };
-      this.registerStudio(cx);
-      return;
-    }
-    this.ended = false;
-    this.native = { state: "building", error: null, builtAt: null, dev: S.devName(this.studio.pkg), cwd, node, base: `origin/${job.baseBranch || "main"}` };
-    this.registerStudio(cx);
-    this.buildPreview(cx);
-    this.watchPreview(generation, cx);
-  }
-
-  buildPreview(cx) {
-    const n = this.native;
-    const generation = this.previewRun;
-    if (!n.dev || n.state === "none" || this.landed || this.ending) return;
-    if (this.building) { this.rebuild = true; return; }
-    this.building = true;
-    cx.spawn(async (cx) => {
-      let outcome;
-      try {
-        outcome = S.buildOutcome(await exec(n.node, [S.builderPath(n.cwd), "--to", `${appHome()}/mods/${n.dev}`, "--base", n.base], { cwd: n.cwd }));
-      } catch {
-        outcome = { state: "error", error: "Node couldn't run the preview build." };
-      }
-      this.building = false;
-      // Ended meanwhile: the copy waits for this build before it goes.
-      if (generation !== this.previewRun) {
-        try { cx.notify(); } catch { /* closed while building */ }
-        return;
-      }
-      const built = outcome.state === "ready" ? Date.now() : this.native.builtAt;
-      const state = outcome.state === "unchanged" && built ? "ready" : outcome.state;
-      this.native = { ...this.native, state, error: outcome.error ?? null, builtAt: built };
-      if (this.rebuild) { this.rebuild = false; this.buildPreview(cx); }
-      try { cx.notify(); } catch { /* closed while building */ }
-    });
-  }
-
-  watchPreview(generation, cx) {
-    const folder = S.builderPath(this.native.cwd).replace(/\/preview\.mjs$/, "");
-    cx.spawn(async (cx) => {
-      for (;;) {
-        let changed;
-        try { changed = await watchFolder(folder); } catch { return; }
-        if (generation !== this.previewRun || this.native.state === "none" || this.landed) return;
-        if (changed.some(S.previewInput)) this.buildPreview(cx);
-      }
-    });
-  }
-
-  // The studio's own pane is a header-high strip while a preview pane shows below it. When that
-  // pane goes, Herdr gives the studio's pane the column's place and size back.
-  fitStrip(shown, cx) {
-    if (shown === Boolean(this.stripped)) return;
-    this.stripped = shown;
-    const pane = this.here.pane;
-    if (shown) cx.spawn(async () => run("layout.resize", { id: pane, px: STRIP }));
-  }
-
-  // The preview copy's pane below the studio's, opened once it first builds; Show preview reopens it.
-  previewPane(devPane, cx) {
-    const pane = this.here.pane;
-    if (devPane || this.devOpened || this.native.state !== "ready") return;
-    this.devOpened = true;
-    const { dev } = this.native;
-    const generation = this.previewRun;
-    // Herdr finds a new mod folder through its file watcher, a moment after the first build. By
-    // then the preview may have ended.
-    cx.timer.after(800, () => {
-      if (generation === this.previewRun && !this.ending && !this.landed && this.native.state === "ready") run("pane.split", { pane, direction: "down", mod: dev, props: {} });
-    });
-  }
-
-  showPreview(cx) {
-    this.devOpened = false;
-    if (this.native.state !== "ready") this.buildPreview(cx);
-    cx.notify();
-  }
-
-  // Ends this package's preview copy before another worktree's starts, once the package lands or
-  // when the worktree has none to build, also a copy left from before Herdr restarted: its pane
-  // closes, a running build finishes, then the copy goes. True once neither is left.
-  endPreview(devPane, cx) {
-    if (devPane) {
-      if (!this.closingDev) { this.closingDev = true; cx.spawn(async () => run("pane.close", { pane: devPane.pane })); }
-      return false;
-    }
-    if (this.ended) return true;
-    if (this.building || this.ending) return false;
-    this.ending = true;
-    this.rebuild = false;
-    this.previewRun = (this.previewRun ?? 0) + 1;
-    cx.spawn(async (cx) => {
-      try { await removeCopy(S.devName(this.studio.pkg)); } catch { /* none was made, or a sweep removes it */ }
-      this.ending = false;
-      this.ended = true;
-      this.closingDev = false;
-      this.devOpened = false;
-      this.native = { ...this.native, dev: null };
-      this.registerStudio(cx);
-      try { cx.notify(); } catch { /* closed meanwhile */ }
-    });
-    return false;
-  }
-
   studioLevel(t, board, now, cx) {
     const job = board.jobs.find((j) => j.id === this.studio.job);
     const pkg = job?.packages.find((p) => p.id === this.studio.pkg);
@@ -1135,30 +981,14 @@ export default class Lens extends View {
     }
     if (!this.studioHere(job, pkg, cx)) return this.root(t, [message(t, "Opening the studio…", null)]);
     this.findWorker(pkg);
-    this.landed = pkg.stage === "ended";
+    const landed = pkg.stage === "ended";
     const w = this.worker;
     const live = w.state === "live";
-    const paneList = panes();
-    const place = live ? S.placement(paneList, this.here.tab, this.here.pane, w.address, this.swapped) : null;
-    const dev = S.devName(this.studio.pkg);
-    const devPane = paneList.find((p) => p.tab === this.here.tab && p.mod === dev) ?? null;
-    if (this.landed) this.endPreview(devPane, cx);
-    else if (live) {
-      this.arrange(place, w.address, cx);
-      const cwd = this.previewSource();
-      const restart = this.native.state === "idle" || this.native.cwd !== cwd;
-      if ((restart || this.native.state === "none") && this.endPreview(devPane, cx) && restart) this.startPreview(cwd, job, cx);
-    }
-    const url = live ? S.previewUrlOf(terminals().find((k) => k.address === w.address)) : null;
-    const kind = this.landed ? "none" : S.previewKind({ url, native: this.native.state });
-    this.studioUrl = kind === "web" ? url : null;
-    // Not while it closes: the resize would land on the studio pane once it has the column's place.
-    this.fitStrip(Boolean(devPane) && !this.closingDev, cx);
-    if (kind === "native") this.previewPane(devPane, cx);
-    return this.root(t, [studioView(this, t, {
-      pkg, worker: { state: w.state }, place, kind, url,
-      native: this.native, landed: this.landed, strip: Boolean(devPane) && !this.closingDev,
-    }), O.floatingStatus(this, t, now)]);
+    const place = live ? S.placement(panes(), this.here.tab, this.here.pane, w.address, this.swapped) : null;
+    if (live && !landed) this.arrange(place, w.address, cx);
+    const url = live && !landed ? S.previewUrlOf(terminals().find((k) => k.address === w.address)) : null;
+    this.studioUrl = url;
+    return this.root(t, [studioView(this, t, { pkg, worker: { state: w.state }, place, url, landed }), O.floatingStatus(this, t, now)]);
   }
 
   input(placeholder, multiline = false) {
