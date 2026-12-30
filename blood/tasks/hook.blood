@@ -7,9 +7,9 @@ This task is intended for use from the `before_remove` workspace hook.
 
 Usage:
 
-    mix workspace.before_remove
-    mix workspace.before_remove --branch feature/my-branch
-    mix workspace.before_remove --repo openai/symphony
+    sympp workspace.before_remove
+    sympp workspace.before_remove --branch feature/my-branch
+    sympp workspace.before_remove --repo openai/symphony
 
 """
 

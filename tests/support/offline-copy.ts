@@ -51,7 +51,7 @@ export class OfflineCopy {
       const child = spawn('python3', [resolve('scripts/sympp_offline_snapshot.py'), ...args], {
         cwd: resolve('elixir'),
         env: { ...backendEnv(this.root, this.bin), HOME: this.home, USERPROFILE: this.home, TMPDIR: this.root,
-          SYMPP_OFFLINE_SANDBOX: '1', MIX_ENV: 'dev', MIX_HOME: process.env.MIX_HOME,
+          MIX_ENV: 'dev', MIX_HOME: process.env.MIX_HOME,
           MIX_ARCHIVES: process.env.MIX_ARCHIVES, LANG: 'C.UTF-8', ELIXIR_ERL_OPTIONS: '+S 2:2 +fnu' },
         timeout: 60_000, stdio: ['ignore', 'pipe', 'pipe'],
       });

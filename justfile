@@ -7,7 +7,7 @@ install:
 
 [linux]
 install:
-    bash scripts/install-sympp-checkout.sh
+    bash scripts/install-sympp-release.sh
 
 # Fast launcher, native view, and dashboard checks; no release qualification.
 [windows]

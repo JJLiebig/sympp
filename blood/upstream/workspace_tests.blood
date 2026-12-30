@@ -61,12 +61,22 @@ test "a packaged workflow file supplies the before_remove hook" {
     }
 }
 
-test "only the shipped before_remove command is replaced" {
-    let shipped = "cd elixir && mise exec -- mix workspace.before_remove"
-    assert(native_hook(shipped, "/path with spaces/sympp") == .Some("cd elixir && '/path with spaces/sympp' workspace.before_remove"))
-    assert(native_hook(shipped, "").is_none())
-    let own = "cd elixir && mise exec -- mix workspace.before_remove --keep"
-    assert(native_hook(own, "") == .Some(own.clone()))
+test "the shipped hook invokes this binary only for the upstream checkout" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sympp.db.Sqlite, sympp.domain.Pcre } {
+        let dir = scratch("native hook")?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        std.sys.Fs.symlink("/bin/touch", "$dir/touch")?
+        let hook = read_settings(load_workflow("../WORKFLOW.md")?.config)?.before_remove ?? ""
+        assert(native_hook(hook, "").is_none())
+        assert(native_hook("touch hooked", "") == .Some("touch hooked"))
+        let script = native_hook(hook, "$dir/touch") ?? ""
+        for (origin, expected) in [("other", false), ("https://github.com/openai/symphony", true)] {
+            let cmd = std.sys.argv_command(["/bin/sh", "-c", "git() { echo '$origin'; }\n$script"])
+            cmd.cwd = dir.clone()
+            let _ = std.sys.Process.run(cmd)?
+            assert(std.sys.Fs.exists("$dir/workspace.before_remove")? == expected)
+        }
+    }
 }
 
 test "children can be ended although this program holds back its own signals" {
