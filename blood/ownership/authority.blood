@@ -40,13 +40,53 @@ pub fn public_owners(rows: Vec<std.json.Value>) -> Map<str, std.json.Value> need
     let leases = lease_deadlines()?
     for row in rows {
         let target = sympp.text(row,"terminal_key")
-        let state = state_in(core,target)
-        let status = if state == "live" || state == "finished" { state }
-            else if leases.lookup(target) is .Some(until) && until >= now_ms() { "live" }
-            else { "unknown" }
+        let status = owner_state(core,leases,target)
         out.insert(sympp.text(row,"subject_id"), owner_payload(row,status))
     }
     out
+}
+
+priv fn owner_state(core: std.json.Value, leases: Map<str,u64>, target: str) -> str needs { std.sys.Clock } {
+    let state = state_in(core,target)
+    if state == "live" || state == "finished" { state }
+    else if leases.lookup(target) is .Some(until) && until >= now_ms() { "live" }
+    else { "unknown" }
+}
+
+/// Compare the cached roster only where it can affect this board. The ledger
+/// revision already covers assignments. Never start hc from a cache check.
+pub fn board_terminals(ctx: sympp.Context, surface: str) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    if surface == "priority" { return .Str("") }
+    // The archive computes operational states from workers only. Herdr
+    // includes all requests. The other boards show active requests and cards.
+    let rows = ctx.db.rows("""
+        SELECT a.id, a.subject_kind, a.terminal_key FROM sympp_worked_on AS a
+        LEFT JOIN sympp_work_packages AS p ON a.subject_kind='work_package' AND p.id=a.subject_id
+        LEFT JOIN sympp_work_requests AS r ON r.id=coalesce(p.work_request_id,a.subject_id)
+        WHERE a.state='live' AND (a.subject_kind IN ('work_request','card') OR
+            (a.subject_kind='work_package' AND a.role='worker'))
+          AND (?1='herdr' OR CASE WHEN ?1='archived'
+               THEN a.subject_kind='work_package' AND r.archived_at IS NOT NULL
+               ELSE a.subject_kind='card' OR r.archived_at IS NULL END)
+        ORDER BY a.id
+        """,[sympp.s(surface)])?
+    if rows.is_empty() { return .Str("") }
+    let db = start()?
+    defer db.close()
+    let row = cache_attempt() { try db.one("SELECT snapshot FROM roster WHERE id=1",[]) }?
+    let core = sympp.parse(sympp.text(row,"snapshot"))
+    let leases = lease_deadlines()?
+    let values: Vec<std.json.Value> = []
+    for assignment in rows {
+        values.push(sympp.get(assignment,"id"))
+        let target = sympp.text(assignment,"terminal_key")
+        if sympp.text(assignment,"subject_kind") == "work_package" {
+            values.push(worker_in(core,target))
+        } else {
+            values.push(.Str(owner_state(core,leases,target)))
+        }
+    }
+    sympp.s(sympp.domain.sha256(sympp.arr(move values).encode()))
 }
 
 priv fn owner_payload(row: std.json.Value, status: str) -> std.json.Value {

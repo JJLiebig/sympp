@@ -134,3 +134,67 @@ test "Herdr refreshes open questions and ownership on an unchanged archive" {
         assert after == sympp.get(payload(ctx, "herdr")?.payload, "work_request_details").encode()
     }
 }
+
+test "boards ignore unrelated terminals but refresh owner leases, worker status and previews" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sympp.db.Sqlite, sympp.domain.Pcre } {
+        provide { std.sys.Clock.Test, std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH","")
+            let ctx = sympp.Context { db: sympp.db.open(":memory:")?, offline: true }
+            defer ctx.db.close()
+            sympp.schema.migrate(ctx.db)?
+            let cache = std.sync.Mutex.new(Archive {})
+            defer { let _ = std.sync.Mutex.into_inner(move cache) }
+            let roster = sympp.ownership.start()?
+            defer roster.close()
+            roster.script("""
+                INSERT INTO roster VALUES (1,0,0,'{"core_id":"a","terminals":{"worker":{"state":"live","status":"busy"}}}');
+                INSERT INTO leases VALUES ('client','b/owner',15000);
+                """)?
+            ctx.db.script("""
+                INSERT INTO sympp_work_requests
+                  (id,title,repo,base_branch,work_type,human_description,desired_dispatch_shape,inserted_at,updated_at)
+                VALUES ('wr','Plan','a/b','main','feature','Plan','single_package','now','now');
+                INSERT INTO sympp_work_packages
+                  (id,work_request_id,sequence,kind,title,repo,base_branch,status,inserted_at,updated_at)
+                VALUES ('wp','wr',1,'task','First','a/b','main','planned','now','now');
+                INSERT INTO sympp_worked_on
+                  (id,subject_kind,subject_id,terminal_key,display_address,role,state,started_at,inserted_at,updated_at)
+                VALUES ('o','work_request','wr','b/owner','owner','chief','live','now','now','now'),
+                       ('w','work_package','wp','a/worker','worker','worker','live','now','now','now');
+                """)?
+            let before = snapshot(ctx,"herdr",cache)?
+            let hydrated = snapshot(ctx,"hydrated",cache)?
+            let archived = snapshot(ctx,"archived",cache)?
+            assert before.payload.encode().contains("busy")
+            std.sys.Clock.Test.advance(std.time.millis(15000))
+            roster.script("""
+                UPDATE roster SET good=15000, sampled=15000,
+                  snapshot='{"core_id":"a","terminals":{"other":{"state":"live"},"worker":{"state":"live","status":{"state":"busy"}}}}';
+                """)?
+            let noise = sympp.ownership.revision()?
+            assert inputs_current(ctx,before.inputs,"herdr",noise)?
+            assert inputs_current(ctx,hydrated.inputs,"hydrated",noise)?
+            assert inputs_current(ctx,archived.inputs,"archived",noise)?
+            std.sys.Clock.Test.advance(std.time.millis(1))
+            let expiry = sympp.ownership.revision()?
+            assert !inputs_current(ctx,before.inputs,"herdr",expiry)?
+            assert !inputs_current(ctx,hydrated.inputs,"hydrated",expiry)?
+            assert inputs_current(ctx,archived.inputs,"archived",expiry)?
+            let expired = snapshot(ctx,"herdr",cache)?
+            assert expired.payload.encode().contains("\"liveness\":\"unknown\"")
+            roster.script("UPDATE roster SET snapshot=replace(snapshot,'busy','idle')")?
+            assert !inputs_current(ctx,expired.inputs,"herdr",sympp.ownership.revision()?)?
+            assert snapshot(ctx,"herdr",cache)?.payload.encode().contains("idle")
+            let live = snapshot(ctx,"hydrated",cache)?
+            roster.script("""
+                UPDATE roster SET snapshot=json_set(snapshot,'$.terminals.worker.labels',json('{"sympp.preview_url":"https://example.org/demo"}'));
+                """)?
+            assert !inputs_current(ctx,live.inputs,"hydrated",sympp.ownership.revision()?)?
+            assert snapshot(ctx,"hydrated",cache)?.payload.encode().contains("example.org/demo")
+            ctx.db.script("UPDATE sympp_work_requests SET archived_at='now' WHERE id='wr'")?
+            let moved = snapshot(ctx,"archived",cache)?
+            roster.script("UPDATE roster SET snapshot=replace(snapshot,'idle','busy')")?
+            assert !inputs_current(ctx,moved.inputs,"archived",sympp.ownership.revision()?)?
+        }
+    }
+}

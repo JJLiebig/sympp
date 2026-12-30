@@ -45,6 +45,12 @@ pub fn snapshot(ctx: sympp.Context, view: str, archive: std.sync.Mutex<Archive>)
     let inputs = sympp.obj([("config", .Str(config_revision(ctx))), ("terminals", sympp.n(sympp.ownership.revision()?))])
     let expires_us = expiry(ctx, view)?
     let built = payload(ctx, view, .Some(archive))?
+    // Only compare projected terminal values if the roster and leases stayed
+    // stable throughout the build. Otherwise the next read must rebuild.
+    let seen = sympp.ownership.board_terminals(ctx,view) ?? .Null
+    if !seen.is_null() && (try sympp.ownership.revision()) is .Ok(after) && sympp.get(inputs, "terminals") == sympp.n(after) {
+        sympp.put(mut inputs, "terminal_signals", seen)
+    }
     sympp.put(mut inputs, "deployments", built.deployments)
     Snapshot { payload: built.payload, expires_us, inputs }
 }
@@ -53,9 +59,12 @@ pub fn dashboard(ctx: sympp.Context, view: str) -> std.json.Value needs { sympp.
 
 /// Whether everything a snapshot read outside the ledger is unchanged. Starts
 /// no process and does not use the network.
-pub fn inputs_current(ctx: sympp.Context, inputs: std.json.Value) -> bool needs { sympp.Runtime } fails { sympp.Error } {
+pub fn inputs_current(ctx: sympp.Context, inputs: std.json.Value, surface: str, revision: u64, verified: Option<u64> = .None) -> bool needs { sympp.Runtime } fails { sympp.Error } {
     if sympp.get(inputs, "config") != sympp.s(config_revision(ctx)) { return false }
-    if sympp.get(inputs, "terminals") != sympp.n(sympp.ownership.revision()?) { return false }
+    if verified != .Some(revision) && sympp.get(inputs, "terminals") != sympp.n(revision) {
+        let seen = sympp.get(inputs, "terminal_signals")
+        if seen.is_null() || seen != sympp.ownership.board_terminals(ctx,surface)? { return false }
+    }
     let seen = sympp.get(inputs, "deployments")
     let .Object { keys, .. } = seen else { return true }
     if keys.len() == 0 { return true }
