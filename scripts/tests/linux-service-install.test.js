@@ -50,10 +50,14 @@ test('update shows the Skills prompt live and reports a declined or blocked upda
   const connection = path.join(root, '.local/share/sympp/connection.json');
   fs.mkdirSync(path.dirname(connection), { recursive: true });
   fs.writeFileSync(connection, JSON.stringify({ setup: { server: 'fixture', hosts: 'codex', cwd: root } }));
-  fs.copyFileSync(path.resolve(__dirname, '../../packages/sympp/scripts/sympp-command.js'), path.join(root, 'sympp-command.js'));
+  for (const file of ['sympp-command.js', 'sympp-remote.js'])
+    fs.copyFileSync(path.resolve(__dirname, '../../packages/sympp/scripts', file), path.join(root, file));
   fs.writeFileSync(path.join(root, 'setup-sympp.js'), '');
   fs.writeFileSync(path.join(root, 'update-sympp-service.sh'), 'echo "factory: ready"');
-  fs.writeFileSync(path.join(root, 'ssh'), '#!/bin/sh\nexec sh -s\n', { mode: 0o755 });
+  fs.writeFileSync(path.join(root, 'ssh'), `#!/bin/sh
+[ "$4" = "bash -s -- 'sympp' '19998'" ] || exit 1
+exec sh -s
+`, { mode: 0o755 });
   fs.writeFileSync(path.join(root, 'npx'), [
     '#!/bin/sh',
     '[ "$*" = "skills update sympp -g" ] || exit 2',
@@ -63,7 +67,7 @@ test('update shows the Skills prompt live and reports a declined or blocked upda
     'read -r answer',
     'if [ "$answer" = y ]; then echo "Updated 1 skill(s)"; else echo "Skipped sympp"; fi',
   ].join('\n'), { mode: 0o755 });
-  const env = { ...process.env, HOME: root, PATH: root + path.delimiter + process.env.PATH };
+  const env = { ...process.env, HOME: root, SYMPP_REMOTE_PORT: '12345', PATH: root + path.delimiter + process.env.PATH };
   for (const answer of ['n', 'y', null]) {
     const child = answer
       ? spawn('script', ['-qefc', 'node sympp-command.js update', '/dev/null'], { cwd: root, env })
@@ -178,7 +182,7 @@ time.monotonic = lambda: real_clock() + elapsed
     case "$*" in
       -G*) echo hostname 192.0.2.3;;
       *cat*) cat "$SYMPP_HOME/remote-token";;
-      *"bash -s -- 'qa'"*) exec bash -s -- qa;;
+      *"bash -s -- "*) exec sh -c "$4";;
       *) exit 1;;
     esac
   `);
@@ -211,7 +215,8 @@ time.monotonic = lambda: real_clock() + elapsed
   `);
   const exec = require('node:util').promisify(require('node:child_process').execFile);
   const setup = options => exec('bash', [path.resolve(__dirname, '../../packages/sympp/scripts/setup-sympp-service.sh')], { env: { ...env, ...options } });
-  const update = () => exec('bash', [path.resolve(__dirname, '../../packages/sympp/scripts/update-sympp-service.sh'), 'qa'], { env });
+  const updater = path.resolve(__dirname, '../../packages/sympp/scripts/update-sympp-service.sh');
+  const update = () => exec('bash', [updater, 'qa', env.PORT], { env });
   const install = options => exec('bash', [repo + '/scripts/install-sympp-release.sh'], { env: { ...env, ...options } });
   await assert.rejects(setup({ SYMPP_SERVICE_REF: 'old' }), /lacks the release installer/);
   assert.ok(!fs.existsSync(root + '/built'));
@@ -246,7 +251,7 @@ time.monotonic = lambda: real_clock() + elapsed
   const target = revision;
   const restarts = read(root + '/restarts');
   await assert.rejects(exec('flock', [root + '/sympp-factory-update.lock', 'bash',
-    path.resolve(__dirname, '../../packages/sympp/scripts/update-sympp-service.sh'), 'qa'], { env }), /Another factory update/);
+    updater, 'qa', env.PORT], { env }), /Another factory update/);
   fs.writeFileSync(managed + '/dirty', '');
   await assert.rejects(update(), /local changes/);
   fs.unlinkSync(managed + '/dirty');
@@ -305,14 +310,25 @@ time.monotonic = lambda: real_clock() + elapsed
   const command = path.resolve(__dirname, '../../packages/sympp/scripts/sympp-command.js');
   const connection = root + '/.local/share/sympp/connection.json';
   fs.mkdirSync(path.dirname(connection), { recursive: true });
-  const desktopUpdate = server => {
-    fs.writeFileSync(connection, JSON.stringify({ env: {}, setup: { server, hosts: 'codex', cwd: root, remote: { SYMPP_REMOTE_SERVICE: 'qa' } } }));
+  const desktopUpdate = (server, port = env.PORT) => {
+    fs.writeFileSync(connection, JSON.stringify({ env: {}, setup: { server, hosts: 'codex', cwd: root, remote: { SYMPP_REMOTE_SERVICE: 'qa', SYMPP_REMOTE_PORT: port } } }));
     return exec(process.execPath, [command, 'update'], { env });
   };
   const developerConfig = read(repo + '/.git/config');
   fs.writeFileSync(repo + '/dirty', 'local change');
   await assert.rejects(install(), /local changes/);
   requests.length = 0;
+  const before = read(root + '/restarts');
+  await assert.rejects(exec('bash', [updater, 'sympp'], { env }), /Run sympp update again after the skill refresh/);
+  await assert.rejects(desktopUpdate('scratch', '1'), error => {
+    assert.match(error.stderr, /does not match the saved server port/);
+    assert.doesNotMatch(error.stdout, /factory: fetching/);
+    return true;
+  });
+  assert.deepEqual(requests, []);
+  assert.equal(read(unit), trial);
+  assert.equal(fs.readlinkSync(current), previous);
+  assert.equal(read(root + '/restarts'), before);
   // Hold the response until the CLI streams progress to the caller.
   let releaseDownload;
   fetching = new Promise(resolve => { releaseDownload = resolve; });
