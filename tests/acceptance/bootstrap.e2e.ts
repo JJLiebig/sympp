@@ -6,7 +6,7 @@ import { expect } from 'e2e';
 import { test } from '../support/candidate.js';
 
 test('fresh candidate bootstrap reports healthy isolated ledgers through its real API', async ({ candidates }) => {
-  const contract = JSON.parse(await readFile('elixir/priv/symphony_plus_plus/mcp_contract.json', 'utf8'));
+  const contract = JSON.parse(await readFile('mcp_contract.json', 'utf8'));
   const identities: string[] = [];
   for (const candidate of [candidates.primary, candidates.peer]) {
     const initialized = await candidate.request('initialize', {

@@ -32,7 +32,7 @@ test "only standalone initialization changes stdio state and notification replie
 
 test "owner gating matches the contract for every advertised tool" {
     provide { std.sys.Host } {
-        let manifest = sympp.parse(std.sys.Fs.read_text("../elixir/priv/symphony_plus_plus/mcp_contract.json")?)
+        let manifest = sympp.parse(std.sys.Fs.read_text("../mcp_contract.json")?)
         let gated = sympp.items(sympp.get(sympp.get(manifest, "tool_sets"), "owner_gated_tools"))
         for tool in sympp.items(tools()) {
             let name = sympp.text(tool, "name")

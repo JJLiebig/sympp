@@ -1,6 +1,6 @@
 namespace sympp.mcp
 
-// Static contract from MCP.ToolCatalog.tool_specs and priv/symphony_plus_plus/mcp_contract.json.
+// Tool names and access rules follow the repository-root mcp_contract.json.
 // Keep help text in the same catalog as the argument schemas used at dispatch.
 pub fn owner_gated(name: str) -> bool {
     let names: Vec<str> = ["move_work_request","edit_plan","dispatch_work_package","sync_pr","close_work_package","set_blocker","set_report"]
