@@ -45,6 +45,14 @@ pub fn snapshot(ctx: sympp.Context, view: str, archive: std.sync.Mutex<Archive>)
     let inputs = sympp.obj([("config", .Str(config_revision(ctx))), ("terminals", sympp.n(sympp.ownership.revision()?))])
     let expires_us = expiry(ctx, view)?
     let built = payload(ctx, view, .Some(archive))?
+    // Only compare projected terminal values if the roster and leases stayed
+    // stable throughout the build. Otherwise the next read must rebuild.
+    if view == "herdr" {
+        let seen = sympp.ownership.panel_terminals(ctx) ?? .Null
+        if !seen.is_null() && (try sympp.ownership.revision()) is .Ok(after) && sympp.get(inputs, "terminals") == sympp.n(after) {
+            sympp.put(mut inputs, "panel_terminals", seen)
+        }
+    }
     sympp.put(mut inputs, "deployments", built.deployments)
     Snapshot { payload: built.payload, expires_us, inputs }
 }
@@ -55,7 +63,10 @@ pub fn dashboard(ctx: sympp.Context, view: str) -> std.json.Value needs { sympp.
 /// no process and does not use the network.
 pub fn inputs_current(ctx: sympp.Context, inputs: std.json.Value) -> bool needs { sympp.Runtime } fails { sympp.Error } {
     if sympp.get(inputs, "config") != sympp.s(config_revision(ctx)) { return false }
-    if sympp.get(inputs, "terminals") != sympp.n(sympp.ownership.revision()?) { return false }
+    if sympp.get(inputs, "terminals") != sympp.n(sympp.ownership.revision()?) {
+        let panel = sympp.get(inputs, "panel_terminals")
+        if panel.is_null() || panel != sympp.ownership.panel_terminals(ctx)? { return false }
+    }
     let seen = sympp.get(inputs, "deployments")
     let .Object { keys, .. } = seen else { return true }
     if keys.len() == 0 { return true }

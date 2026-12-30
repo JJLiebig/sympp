@@ -85,7 +85,10 @@ priv fn preview(record: std.json.Value) -> std.json.Value needs { sympp.domain.P
 }
 
 pub fn board_worker(target: str) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
-    let core = current()?
+    worker_in(current()?,target)
+}
+
+priv fn worker_in(core: std.json.Value, target: str) -> std.json.Value needs { sympp.domain.Pcre } {
     let state = state_in(core,target)
     let (_,address) = split_key(target)
     let record = sympp.get(sympp.get(core,"terminals"),address)
