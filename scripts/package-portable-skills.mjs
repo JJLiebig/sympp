@@ -35,8 +35,7 @@ await collect(source);
 // Ship the authoritative launcher, not a separately maintained implementation.
 const plugin = resolve(repo, 'packages/sympp');
 const runtimeFiles = (await readdir(resolve(plugin, 'scripts')))
-  .filter(name => /\.(ps1|cmd|js|sh)$/.test(name)).map(name => `scripts/${name}`);
-runtimeFiles.push('assets/sympp-runtime-artifacts.json');
+  .filter(name => /\.(js|sh)$/.test(name)).map(name => `scripts/${name}`);
 async function panelBody(path) {
   const body = await readFile(path);
   return path.endsWith('.png') ? body : body.toString('utf8').replace(/\r\n/g, '\n');
