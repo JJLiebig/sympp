@@ -94,7 +94,7 @@ priv fn save_panel(key: str, at: i64, linked: Set<str>, all: Projected, details:
     panel
 }
 
-priv fn panel_details(ctx: sympp.Context, move loaded: Loaded, names: std.json.Value, config: std.json.Value, working: Map<str, std.json.Value>, archive: Option<view std.sync.Mutex<Archive>>) -> Vec<std.json.Value> needs { sympp.Runtime } fails { sympp.Error } {
+priv fn panel_details(ctx: sympp.Context, move loaded: Loaded, names: std.json.Value, config: std.json.Value, working: Map<str, std.json.Value>, archive: Option<view std.sync.Mutex<Archive>>, repos: std.json.Value) -> Vec<std.json.Value> needs { sympp.Runtime } fails { sympp.Error } {
     let archived: bool = false
     for request in loaded.requests {
         if !sympp.get(request, "archived_at").is_null() {
@@ -104,11 +104,10 @@ priv fn panel_details(ctx: sympp.Context, move loaded: Loaded, names: std.json.V
     }
     let candidate: Option<view std.sync.Mutex<Archive>> = if archived { archive } else { .None }
     let .Some(cache) = candidate else {
-        let all = project(ctx, loaded, true)?
+        let all = project(ctx, loaded, true, History {}, repos)?
         return board_details(ctx, all, names, config, working)?
     }
     let at = wall_us()
-    let repos = sympp.worktree.repo_signals(repos_of(loaded))?
     let key = panel_key(ctx, loaded.lineage, names, config, repos)?
     let linked = linked_requests(loaded)
     let saved: Panel = std.sync.Mutex.with(cache) { mut slot =>

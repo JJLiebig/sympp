@@ -151,3 +151,47 @@ test "browser snapshots honor explicit preferences and refusals" {
         assert browser_coding(sympp.transport.Request { headers: [("accept-encoding", field.clone())] }) == expected
     }
 }
+
+test "a checkout check preserves both Herdr representations and never postpones an overdue heartbeat" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sympp.db.Sqlite, sympp.domain.Pcre } {
+        provide { std.sys.Clock.Test, std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH","")
+            std.sys.Clock.Test.advance(std.time.millis(600000))
+            let ctx = sympp.Context { db: sympp.db.open(":memory:")? }
+            defer ctx.db.close()
+            sympp.schema.migrate(ctx.db)?
+            let stamp = sympp.datetime(now_us() - 239000000)
+            ctx.db.script("""
+                INSERT INTO sympp_work_requests
+                  (id,title,repo,base_branch,work_type,human_description,desired_dispatch_shape,inserted_at,updated_at)
+                VALUES ('wr','Plan','a/b','main','feature','Plan','single_package','now','now');
+                INSERT INTO sympp_work_packages
+                  (id,work_request_id,sequence,kind,title,repo,base_branch,status,inserted_at,updated_at)
+                VALUES ('wp','wr',1,'task','First','a/b','main','dispatched','now','now');
+                INSERT INTO sympp_agent_runs
+                  (id,work_package_id,status,started_at,last_seen_at,inserted_at,updated_at)
+                VALUES ('run','wp','running','$stamp','$stamp','$stamp','$stamp');
+                """)?
+            let cache = std.sync.Mutex.new(sympp.board.Archive {})
+            defer { let _ = std.sync.Mutex.into_inner(move cache) }
+            let snap = sympp.board.snapshot(ctx, "herdr", cache)?
+            let slot = Slot {}
+            defer slot.release()
+            assert slot.succeed(entry_of("herdr", "1", snap.clone()))
+            let full = captured(offer(slot, false), "herdr", "")
+            let summary = captured(offer(slot, false, .ArchiveSummary), "herdr", "")
+            std.sys.Clock.Test.advance(std.time.millis(30000))
+            assert !slot.fresh("1", now_us())
+            assert slot.start("1", std.sys.Clock.now())
+            assert sympp.board.unchanged(ctx, "herdr", snap.checkout, snap.inputs)?
+            assert renew(mut slot, "1", now_us(), now_us()) && slot.fresh("1", now_us())
+            assert captured(offer(slot, false), "herdr", value(full, "etag")).status == 304
+            assert captured(offer(slot, false, .ArchiveSummary), "herdr", value(summary, "etag")).status == 304
+            std.sys.Clock.Test.advance(std.time.millis(30000))
+            let start = now_us()
+            assert slot.start("1", std.sys.Clock.now())
+            std.sys.Clock.Test.advance(std.time.millis(1000))
+            assert !renew(mut slot, "1", start, now_us()) && !slot.fresh("1", now_us())
+        }
+    }
+}

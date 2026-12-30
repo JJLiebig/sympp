@@ -3,7 +3,7 @@ namespace sympp.board
 const LIVE_REQUESTS: str = "SELECT * FROM sympp_work_requests WHERE archived_at IS NULL ORDER BY inserted_at, id"
 
 /// Names repositories the way the operator's machine knows them.
-priv fn catalog(ctx: sympp.Context, requests: Vec<std.json.Value>) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+priv fn catalog(ctx: sympp.Context, requests: Vec<std.json.Value>) -> (std.json.Value, str) needs { sympp.Runtime } fails { sympp.Error } {
     // The first recorded spelling of a repository wins, oldest package first.
     let names: Vec<str> = []
     let seen: Set<str> = Set.new()
@@ -19,7 +19,7 @@ priv fn catalog(ctx: sympp.Context, requests: Vec<std.json.Value>) -> std.json.V
         let name = sympp.text(row, "repo")
         if seen.insert(name.clone()) { names.push(name) }
     }
-    sympp.domain.board_catalog(ctx, names, [], ctx.root)
+    sympp.domain.board_catalog(ctx, names)
 }
 
 /// The same names in the ledger's own order, for views without a request list.
@@ -28,7 +28,7 @@ priv fn stored_catalog(ctx: sympp.Context) -> std.json.Value needs { sympp.Runti
     for sql in ["SELECT DISTINCT repo FROM sympp_work_packages WHERE repo != ''", "SELECT DISTINCT repo FROM sympp_work_requests WHERE repo != ''"] {
         for row in ctx.db.rows(sql, [])? { names.push(sympp.text(row, "repo")) }
     }
-    sympp.domain.board_catalog(ctx, names, [], ctx.root)
+    sympp.domain.board_catalog(ctx, names).0
 }
 
 /// Live owners by request id.
@@ -159,6 +159,7 @@ priv fn execution(ctx: sympp.Context, mut base: std.json.Value, all: Projected) 
 priv struct Built {
     payload: std.json.Value
     deployments: std.json.Value = .Null
+    checkout: Checkout = Checkout {}
 }
 
 priv fn payload(ctx: sympp.Context, view: str, archive: Option<view std.sync.Mutex<Archive>> = .None) -> Built needs { sympp.Runtime } fails { sympp.Error } {
@@ -168,17 +169,21 @@ priv fn payload(ctx: sympp.Context, view: str, archive: Option<view std.sync.Mut
         let loaded = load(ctx, requests, false)?
         let history = archive_rows(ctx, loaded, archive)?
         let cards = full_cards(ctx, loaded, names, history)?
-        return Built { payload: sympp.obj([("generated_at", .Str(sympp.now())), ("archived_work_requests", request_list(cards))]) }
+        return Built {
+            payload: sympp.obj([("generated_at", .Str(sympp.now())), ("archived_work_requests", request_list(cards))]),
+            checkout: Checkout { key: sympp.domain.sha256(names.encode()) }
+        }
     }
     let config = board_config()
     let requests = ctx.db.rows(if view == "herdr" { "SELECT * FROM sympp_work_requests ORDER BY inserted_at, id" } else { LIVE_REQUESTS }, [])?
-    let names = if view == "priority" { stored_catalog(ctx)? } else { catalog(ctx, requests)? }
+    let (names, origin) = if view == "priority" { (stored_catalog(ctx)?, "") } else { catalog(ctx, requests)? }
     let ids = ids_in(requests)
     let loaded = load(ctx, requests, view == "priority")?
     if view == "priority" { return Built { payload: priority(ctx, loaded, names, config, Map.new())? } }
     let working = owners(ctx, ids)?
     if view == "herdr" {
-        let details = panel_details(ctx, loaded, names, config, working, archive)?
+        let signals = sympp.worktree.repo_signals(repos_of(loaded))?
+        let details = panel_details(ctx, loaded, names, config, working, archive, signals)?
         let deployments: std.json.Value = if ctx.offline { .Null } else { put_deployments(mut details, config)? }
         let root = std.sys.Env.var("SYMPP_REPOS_ROOT")
         let out = sympp.obj([
@@ -187,7 +192,7 @@ priv fn payload(ctx: sympp.Context, view: str, archive: Option<view std.sync.Mut
             ("cards", ticket_cards(ctx)?),
             ("runtime", sympp.obj([("offline", .Bool(ctx.offline)), ("repos_root", if root is .Some(path) { .Str(path) } else { .Null })])),
         ])
-        return Built { payload: out, deployments }
+        return Built { payload: out, deployments, checkout: Checkout { key: origin, signals } }
     }
     let base = if view == "hydrated" { priority(ctx, loaded, names, config, working)? } else { sympp.obj([]) }
     let all = project(ctx, loaded, true)?

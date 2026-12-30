@@ -32,8 +32,11 @@ pub fn local_scope_match(ctx: sympp.Context, expected: str, actual: str, trusted
     return repo_match(expected, actual, trusted, origins(ctx, [expected.clone(), actual.clone()]))
 }
 
-pub fn board_catalog(ctx: sympp.Context, repos: Vec<str>, trusted: Vec<str>, root: str) -> std.json.Value needs { std.sys.Fs, std.sys.Process } {
-    let remotes = trusted.clone()
-    remotes.push(local_git_origin_remote(ctx, root))
-    return repo_catalog(repos, remotes, origins(ctx, repos))
+/// Herdr also resolves local origins separately when checking successor scope.
+/// A catalog alone cannot validate those reads, so omit the renewal key then.
+pub fn board_catalog(ctx: sympp.Context, repos: Vec<str>) -> (std.json.Value, str) needs { std.sys.Fs, std.sys.Process } {
+    let root = local_git_origin_remote(ctx, ctx.root)
+    let local = origins(ctx, repos)
+    let key = if local is .Object { keys, .. } && keys.len() == 0 { sha256(root) } else { "" }
+    (repo_catalog(repos, [root], local), key)
 }
