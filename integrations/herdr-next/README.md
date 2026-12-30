@@ -149,20 +149,12 @@ runs it; the studio places nothing else. A worker without a pane is brought
 into the studio; one shown in another tab stays there until you choose
 **Move here** (or **Go to it**).
 
-The preview shows, in order:
-
-- **A web page** the worker published with `sympp.preview_url` on its terminal
-  (see the [worker UI collaboration procedure](../../packages/sympp/skills/symphony-worker/SKILL.md#ui-work)),
-  as its address with **Open** (O or Enter) for the browser. Herdr mods cannot
-  embed a browser; a rendered picture of the page is a later addition.
-- **The Herdr view itself** when the worker is local and its folder (its worktree) changes
-  `integrations/herdr-next/mods` against the job's base branch. The worktree's own
-  `preview.mjs` builds that view on the sample board as `mods/sympp-dev-<package>`
-  in the Herdr home and rebuilds on every save, so changes show within seconds. The
-  copy makes no sympp reads or writes; your own `sympp` mod is never written. The
-  copy goes when the package lands, or about a minute after its studio closes
-  while any sympp view is open.
-- Otherwise it says the agent hasn't published a preview yet.
+The preview is the web page the worker published with `sympp.preview_url` on its
+terminal (see the [worker UI collaboration procedure](../../packages/sympp/skills/symphony-worker/SKILL.md#ui-work)),
+shown as its address with **Open** (O or Enter) for the browser. Herdr mods cannot
+embed a browser, and nothing opens until you ask. Without a published page it says the
+agent hasn't published a preview yet. A studio never builds, loads or runs code from a
+worker's folder.
 
 For normal installations, follow the
 [installed runtime procedure](../../docs/runtime.md); healthy clients retain
@@ -189,6 +181,20 @@ Home/End jump to the start or now, Space replays, ↑/↓ select a package and M
 toggles motion. The same actions are Herdr commands (`sympp-lab.next`,
 `.prev`, `.first`, `.last`, `.play`, `.motion`, `.up`, `.down`) for
 `keys.json` or `herdr-app do`.
+
+## Preview the view while developing it
+
+`preview.mjs` builds a checkout's view on the sample board as a separate mod, without
+sympp reads or writes. Run it yourself, only from a checkout you trust, since Herdr
+runs the code it copies. It is not part of the installed skill:
+
+```text
+node integrations/herdr-next/preview.mjs --to <herdr home>/mods/sympp-dev-<name>
+herdr-app do tab.new '{"name":"sympp preview","mod":"sympp-dev-<name>"}'
+```
+
+`--board busy` or `--board quiet` picks a fuller sample board and `--panel` draws the
+narrow panel. Run it again after an edit, and delete the `sympp-dev-<name>` folder when done.
 
 ## Machines and access
 

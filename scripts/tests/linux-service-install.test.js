@@ -70,6 +70,56 @@ test('failed activation restores the previous release, unit and readiness settin
   assert.equal(fs.readFileSync(unit, 'utf8'), previousUnit);
 });
 
+test('update shows the Skills prompt live and reports a declined or blocked update separately from the factory', { skip: process.platform !== 'linux', timeout: 15000 }, async t => {
+  const { spawn } = require('node:child_process');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sympp-skill-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const connection = path.join(root, '.local/share/sympp/connection.json');
+  fs.mkdirSync(path.dirname(connection), { recursive: true });
+  fs.writeFileSync(connection, JSON.stringify({ setup: { server: 'fixture', hosts: 'codex', cwd: root } }));
+  fs.copyFileSync(path.resolve(__dirname, '../../packages/sympp/scripts/sympp-command.js'), path.join(root, 'sympp-command.js'));
+  fs.writeFileSync(path.join(root, 'setup-sympp.js'), '');
+  fs.writeFileSync(path.join(root, 'update-sympp-service.sh'), 'echo "factory: ready"');
+  fs.writeFileSync(path.join(root, 'ssh'), '#!/bin/sh\nexec sh -s\n', { mode: 0o755 });
+  fs.writeFileSync(path.join(root, 'npx'), [
+    '#!/bin/sh',
+    '[ "$*" = "skills update sympp -g" ] || exit 2',
+    '[ -t 0 ] || { echo "SKILLS_AUDIT_BLOCKED" >&2; exit 1; }',
+    'printf "Review required\\n" >&2',
+    'printf "Install the update for sympp anyway?"',
+    'read -r answer',
+    'if [ "$answer" = y ]; then echo "Updated 1 skill(s)"; else echo "Skipped sympp"; fi',
+  ].join('\n'), { mode: 0o755 });
+  const env = { ...process.env, HOME: root, PATH: root + path.delimiter + process.env.PATH };
+  for (const answer of ['n', 'y', null]) {
+    const child = answer
+      ? spawn('script', ['-qefc', 'node sympp-command.js update', '/dev/null'], { cwd: root, env })
+      : spawn(process.execPath, ['sympp-command.js', 'update'], { cwd: root, env });
+    t.after(() => child.kill());
+    let output = '', replied = false;
+    const observe = chunk => {
+      output += chunk;
+      if (answer && !replied && output.includes('Review required') && output.includes('anyway?')) {
+        replied = true;
+        child.stdin.write(answer + '\n');
+      }
+    };
+    child.stdout.on('data', observe);
+    child.stderr.on('data', observe);
+    const [code] = await require('node:events').once(child, 'close');
+    assert.equal(replied, Boolean(answer), output);
+    assert.equal(code, answer === 'y' ? 0 : 1, output);
+    assert.match(output, /factory: ready/);
+    if (answer === 'y') assert.match(output, /skill: updated/);
+    else {
+      assert.match(output, answer ? /Skipped sympp/ : /SKILLS_AUDIT_BLOCKED/);
+      assert.match(output, /skill: not updated/);
+      assert.match(output, /setup: using installed skill/);
+      assert.match(output, /npx skills update sympp -g/);
+    }
+  }
+});
+
 test('update streams factory phases, installs an exact CI runtime, and builds on a miss', { skip: process.platform !== 'linux', timeout: 30000 }, async t => {
   const { spawn } = require('node:child_process');
   const crypto = require('node:crypto');
@@ -169,6 +219,36 @@ test('update streams factory phases, installs an exact CI runtime, and builds on
     assert.match(fs.readFileSync(home + '/service/current/bin/symphony_elixir', 'utf8'), builds ? /^source release$/ : /# CI release$/);
     t.diagnostic(`${mode}: ${Math.round(performance.now() - started)}ms (controlled runtime and build commands)`);
   }
+
+  // The last local update left a healthy factory on revision. Its checkout can advance independently.
+  const update = async files => {
+    for (const file of files) {
+      const target = path.join(repo, file);
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      fs.writeFileSync(target, 'changed');
+    }
+    git('add', '.'); git('commit', '-qm', 'update');
+    env.REVISION = git('rev-parse', 'HEAD');
+    return require('node:util').promisify(require('node:child_process').execFile)(
+      process.execPath, [bundle + '/sympp-command.js', 'update'], { env });
+  };
+  const release = fs.readlinkSync(home + '/service/current');
+  const desktop = await update([
+    'integrations/herdr-next/mods/sympp/main.js', 'integrations/herdr-next/panel.test.mjs',
+    'packages/sympp/scripts/sympp-command.js', 'packages/sympp/scripts/setup-sympp.js',
+    'packages/sympp/tests/launcher/remote.test.js',
+    'packages/sympp/scripts/update-sympp-service.sh', 'scripts/tests/linux-service-install.test.js',
+  ]);
+  assert.match(desktop.stdout, /factory: runtime unchanged/);
+  assert.equal(git('-C', managed, 'config', 'sympp.serviceRevision'), env.REVISION);
+  assert.equal(fs.readFileSync(state, 'utf8'), revision);
+  assert.equal(fs.readlinkSync(home + '/service/current'), release);
+  assert.equal(fs.existsSync(root + '/builds'), false);
+
+  // The running process still predates both the desktop changes and this server change.
+  const mixed = await update(['elixir/lib/app.ex']);
+  assert.match(mixed.stdout, /factory: building/);
+  assert.equal(fs.readFileSync(state, 'utf8'), env.REVISION);
 });
 
 test('Linux factory keeps the chosen engine across builds, failures and a switch back', { skip: process.platform !== 'linux' }, async t => {

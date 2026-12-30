@@ -75,10 +75,13 @@ then updates the factory locally (a loopback server) or over that same SSH host,
 ledger, repository root, port, workflow and service name. Never print the credential.
 
 Factory updates refuse dirty checkouts and overlapping updates immediately. The
-running readiness revision determines whether a build is needed. Changes confined
-to `skills/`, `docs/`, `plans/`, Markdown under `packages/sympp/skills/`,
-and top-level Markdown files skip the build and
-restart; other changes install the CI-built Linux runtime for the exact target
+updater compares the revision of the healthy running service with the target.
+Changes confined to the Herdr panel, desktop setup and update commands, their
+tests, `skills/`, `docs/`, `plans/`, Markdown under `packages/sympp/skills/`
+and top-level Markdown files skip the build and restart. The managed checkout
+advances while the running service keeps reporting its original revision.
+
+For other changes the Elixir installer uses the CI-built Linux runtime for the exact target
 commit when available. The archive checksum, payload identity, MCP contract and
 dashboard fingerprint are verified before activation. When no verified runtime
 is available, the factory builds from source, retaining build caches and existing
