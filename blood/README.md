@@ -44,7 +44,7 @@ downloads and activates a published GitHub release.
 Extract `blood/bin/sympp-linux-x86_64.tar.gz` with its directory layout intact
 (`blood/bin/sympp`, `priv/static`, and `blood/SOURCE_REVISION`). The archive
 serves the board without Node or the Blood compiler and requires the
-SQLite and PCRE2 shared libraries at runtime. Integrations still need their
+[Linux runtime libraries](../docs/linux-service.md#prerequisites). Integrations still need their
 usual tools and configuration.
 
 ## Native commands
@@ -57,7 +57,9 @@ of an extracted Linux package:
 - `sympp.mcp` — STDIO MCP server (`[--mode stdio] [--database <sqlite-path>] [--repo-root <path>]`).
 - `sympp.demo_ledger` — deterministic synthetic SQLite ledger (`--database <sqlite-path> [--scenario simple|multi-repo|superseded|large] [--force]`).
 - `sympp.offline_migrate` — migrate a marked offline snapshot (`SYMPP_OFFLINE_SANDBOX=1 --database <staged-snapshot>`).
-- `workspace.before_remove` — close open PRs for a workspace branch (`[--branch <branch>] [--repo <owner/name>]`).
+- `workspace.before_remove` — closes open PRs for the current branch or `--branch <branch>`.
+  The default target is always `openai/symphony`, regardless of the workspace
+  origin. Pass `--repo owner/name` explicitly for any other repository.
 - `upstream` — upstream Symphony daemon (`SPEC.md`).
 
 ## Run locally

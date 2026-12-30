@@ -12,8 +12,13 @@ Herdr terminal identity and WorkRequest ownership.
 ## Prerequisites
 
 - Linux on `x86-64-v3` (the installer checks `/proc/cpuinfo` CPU flags)
-- Git, Bash, `flock`, Python 3 with tarfile data filters, `iproute2` (`ss`), and the SQLite and PCRE2 shared libraries
+- glibc 2.34 or newer, `libsqlite3.so.0` and `libpcre2-8.so.0`
+- Git, Bash, `flock`, Python 3 with tarfile data filters and `iproute2` (`ss`)
 - A working `systemd --user` manager with linger enabled
+
+For GitHub delivery, authenticate `gh` as the service user and include it on
+the service's `PATH`. HTTP provider requests need `/usr/bin/curl` 7.83 or newer.
+Install these tools on the Linux factory.
 
 GitHub builds and tests the package. Install Node with npm to fetch the skill
 via npx. Replace the example IP with the server's private tailnet IPv4 address.
