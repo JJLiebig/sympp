@@ -1,4 +1,4 @@
-"""Consistent SQLite backup and atomic publication for the offline launcher."""
+"""Copy a SQLite ledger for offline use or verify its offline marker."""
 
 import argparse
 from contextlib import closing
@@ -26,10 +26,10 @@ def marked(database):
 def verify(database, offline):
     database = Path(database)
     if not database.is_file() or database.stat().st_size == 0:
-        raise ValueError("Ledger is missing or empty. Run -Action Snapshot first.")
+        raise ValueError("Ledger is missing or empty.")
     if marked(database) != offline:
         raise ValueError(
-            "Offline mode requires a marked snapshot; a marked snapshot cannot use -LiveLedger."
+            "Offline mode requires a marked snapshot; a marked snapshot cannot use --live."
         )
 
 
@@ -43,7 +43,7 @@ def validate_destination(source, destination, sandbox_root, replace):
     if resolved == source or (destination.exists() and os.path.samefile(source, destination)):
         raise ValueError("Snapshot source and destination must be different files.")
     if destination.exists() and not replace:
-        raise ValueError("Sandbox ledger already exists. Use -ReplaceSnapshot to replace it.")
+        raise ValueError("Sandbox ledger already exists. Stop the viewer and use --replace to replace it.")
     if not source.is_file() or source.stat().st_size == 0:
         raise ValueError("Snapshot source is missing or empty.")
     return source, resolved
@@ -57,7 +57,7 @@ def close_destination_sidecars(destination, recover):
     try:
         if not recover or not marked(destination):
             raise ValueError(message)
-        # Stop force-kills the sandbox. SQLite recovers only its old copy and refuses active WAL owners.
+        # Recover a stopped viewer's WAL and refuse active WAL owners.
         with closing(sqlite3.connect(destination.as_uri() + "?mode=rw", uri=True, timeout=0)) as previous:
             if previous.execute("PRAGMA journal_mode=DELETE").fetchone() != ("delete",):
                 raise ValueError(message)
@@ -109,12 +109,16 @@ def main():
     check = commands.add_parser("verify")
     check.add_argument("database")
     check.add_argument("--live", action="store_true")
-    copy = commands.add_parser("snapshot")
+    copy = commands.add_parser(
+        "snapshot", description="Copy and migrate a ledger without changing the source.",
+        epilog="View with SYMPP_OFFLINE_SANDBOX=1 sympp sympp.cockpit --database DESTINATION --port 0.",
+    )
     copy.add_argument("source")
     copy.add_argument("destination")
     copy.add_argument("--sandbox-root", required=True)
-    copy.add_argument("--replace", action="store_true")
-    copy.add_argument("--migrate", nargs=argparse.REMAINDER, required=True)
+    copy.add_argument("--replace", action="store_true", help="Replace a stopped copy, discarding its edits.")
+    copy.add_argument("--migrate", nargs=argparse.REMAINDER, required=True,
+                      help="Pass this last: --migrate /path/to/sympp sympp.offline_migrate")
     args = parser.parse_args()
     try:
         if args.action == "verify":
@@ -124,7 +128,10 @@ def main():
                 raise ValueError("A migration command is required before publishing a snapshot.")
             snapshot(
                 args.source, args.destination, args.sandbox_root, args.replace,
-                lambda stage: subprocess.run([*args.migrate, "--database", str(stage)], check=True),
+                lambda stage: subprocess.run(
+                    [*args.migrate, "--database", str(stage)], check=True,
+                    env={**os.environ, "SYMPP_OFFLINE_SANDBOX": "1"},
+                ),
             )
     except (OSError, ValueError, sqlite3.Error, subprocess.CalledProcessError) as error:
         parser.exit(1, f"Offline snapshot refused: {error}\n")

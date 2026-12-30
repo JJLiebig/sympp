@@ -1,3 +1,4 @@
+import { once } from 'node:events';
 import { existsSync } from 'node:fs';
 import { readFile, readdir } from 'node:fs/promises';
 import { DatabaseSync } from 'node:sqlite';
@@ -21,8 +22,8 @@ if (process.env.SYMPP_OFFLINE_ACCEPTANCE === '1') {
     const sourceBytes = await readFile(source.database);
     const walBytes = await readFile(source.database + '-wal');
     expect((await copy.snapshot(source)).code).toBe(0);
-    expect(await readFile(source.database)).toEqual(sourceBytes);
-    expect(await readFile(source.database + '-wal')).toEqual(walBytes);
+    expect((await readFile(source.database)).equals(sourceBytes)).toBe(true);
+    expect((await readFile(source.database + '-wal')).equals(walBytes)).toBe(true);
     expect((await copy.command(['verify', copy.database])).code).toBe(0);
     expect((await copy.command(['verify', source.database, '--live'])).code).toBe(0);
     expect((await copy.command(['verify', copy.database, '--live'])).code).toBe(1);
@@ -30,10 +31,13 @@ if (process.env.SYMPP_OFFLINE_ACCEPTANCE === '1') {
     const refused = await copy.snapshot(source);
     expect(refused.code).toBe(1);
     expect(refused.stderr).toContain('already exists');
-    expect(await readFile(copy.database)).toEqual(initialCopy);
+    expect((await readFile(copy.database)).equals(initialCopy)).toBe(true);
 
     const offline = copy.start('viewer-profile', true);
     const viewer = new Client(await offline.endpoint, offline.receipt);
+    const busy = await copy.snapshot(source, true);
+    expect(busy.code).toBe(1);
+    expect(busy.stderr).toContain('stopped, marked snapshot');
     const browserBoard = await viewer.inspect('/api/v1/sympp/operator/dashboard/hydrated');
     const nativeBoard = await viewer.raw(null, {}, 'GET', '/api/v1/sympp/herdr/dashboard');
     expect(nativeBoard.status).toBe(200);
@@ -57,12 +61,28 @@ if (process.env.SYMPP_OFFLINE_ACCEPTANCE === '1') {
     const edited = await viewer.inspect('/api/v1/sympp/operator/dashboard/hydrated');
     expect(JSON.stringify(edited)).not.toContain('Synthetic online snapshot');
     expect(await orchestrator.readPackage(request, wp)).toEqual(before);
-    await offline.stop();
+    const exited = once(offline.process, 'exit');
+    offline.process.kill('SIGINT');
+    await exited;
 
     await orchestrator.call('record_decision', { work_request_id: request, decision: 'Only the explicit refresh sees this', rationale: 'Offline copy', scope_impact: 'None', created_by: 'acceptance' });
+    await source.stop();
+    // Leave the retention data migration pending on the disposable source.
+    const previous = new DatabaseSync(source.database);
+    try {
+      previous.exec(`
+        INSERT OR REPLACE INTO sympp_operator_settings (id, work_request_archive_after_days, inserted_at, updated_at)
+        VALUES ('local_operator', 14, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP);
+        DELETE FROM schema_migrations WHERE version = 20261013120000;
+      `);
+    } finally { previous.close(); }
+    const original = await readFile(source.database);
     expect((await copy.snapshot(source, true)).code).toBe(0);
+    expect((await readFile(source.database)).equals(original)).toBe(true);
     const refreshed = new DatabaseSync(copy.database, { readOnly: true });
     try {
+      expect(refreshed.prepare("SELECT work_request_archive_after_days FROM sympp_operator_settings WHERE id = 'local_operator'").get())
+        .toMatchObject({ work_request_archive_after_days: 3 });
       expect(refreshed.prepare('SELECT decision FROM sympp_work_request_decision_logs WHERE work_request_id = ?').all(request)
         .map(row => row.decision)).toContain('Only the explicit refresh sees this');
     } finally { refreshed.close(); }
