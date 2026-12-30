@@ -4,6 +4,7 @@ import { readFile, readdir } from 'node:fs/promises';
 import { DatabaseSync } from 'node:sqlite';
 import { expect } from 'e2e';
 import { parseBoard } from '../../integrations/herdr-next/mods/sympp/model.js';
+import { blood } from '../support/backend.js';
 import { Client, contract } from '../support/factory.js';
 import { test } from '../support/offline-copy.js';
 import { requestPath } from '../support/retention-history.js';
@@ -61,9 +62,13 @@ if (process.env.SYMPP_OFFLINE_ACCEPTANCE === '1') {
     const edited = await viewer.inspect('/api/v1/sympp/operator/dashboard/hydrated');
     expect(JSON.stringify(edited)).not.toContain('Synthetic online snapshot');
     expect(await orchestrator.readPackage(request, wp)).toEqual(before);
-    const exited = once(offline.process, 'exit');
-    offline.process.kill('SIGINT');
-    await exited;
+    if (blood) {
+      const exited = once(offline.process, 'exit');
+      offline.process.kill('SIGINT');
+      await exited;
+    } else {
+      await offline.stop();
+    }
 
     await orchestrator.call('record_decision', { work_request_id: request, decision: 'Only the explicit refresh sees this', rationale: 'Offline copy', scope_impact: 'None', created_by: 'acceptance' });
     await source.stop();

@@ -42,8 +42,11 @@ def validate_destination(source, destination, sandbox_root, replace):
         raise ValueError("Snapshot destination must be inside the offline ledger directory.")
     if resolved == source or (destination.exists() and os.path.samefile(source, destination)):
         raise ValueError("Snapshot source and destination must be different files.")
-    if destination.exists() and not replace:
-        raise ValueError("Sandbox ledger already exists. Stop the viewer and use --replace to replace it.")
+    if destination.exists():
+        if not marked(destination):
+            raise ValueError("Replacement requires a marked offline snapshot as the destination.")
+        if not replace:
+            raise ValueError("Sandbox ledger already exists. Stop the viewer and use --replace to replace it.")
     if not source.is_file() or source.stat().st_size == 0:
         raise ValueError("Snapshot source is missing or empty.")
     return source, resolved

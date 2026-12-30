@@ -75,7 +75,13 @@ sys.stdin.read()
                 with self.assertRaisesRegex(ValueError, "different files"):
                     snapshot.snapshot(source, destination, root, True, lambda _stage: self.fail("migration ran"))
             destination = root / "offline.sqlite3"
-            destination.write_bytes(b"previous sandbox")
+            snapshot.snapshot(source, destination, root, False, lambda _stage: None)
+            original = source.read_bytes()
+            for replace in (False, True):
+                with self.assertRaisesRegex(ValueError, "marked offline snapshot"):
+                    snapshot.snapshot(destination, source, root, replace, lambda _stage: self.fail("migration ran"))
+                self.assertEqual(source.read_bytes(), original)
+            destination.unlink()
             Path(str(destination) + "-wal").touch()
             with self.assertRaisesRegex(ValueError, "sidecars"):
                 snapshot.snapshot(source, destination, root, True, lambda _stage: self.fail("migration ran"))
