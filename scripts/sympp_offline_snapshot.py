@@ -114,7 +114,7 @@ def main():
     check.add_argument("--live", action="store_true")
     copy = commands.add_parser(
         "snapshot", description="Copy and migrate a ledger without changing the source.",
-        epilog="View with SYMPP_OFFLINE_SANDBOX=1 sympp sympp.cockpit --database DESTINATION --port 0.",
+        epilog="View with SYMPP_OFFLINE_SANDBOX=1 /path/to/sympp sympp.cockpit --database DESTINATION --port 0.",
     )
     copy.add_argument("source")
     copy.add_argument("destination")
