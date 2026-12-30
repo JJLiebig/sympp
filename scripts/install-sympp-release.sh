@@ -2,9 +2,16 @@
 set -euo pipefail
 
 [[ "$(uname -s)" == Linux ]] || { echo 'This installer requires Linux.' >&2; exit 1; }
-repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 export SYMPP_SERVICE_SOURCE="${XDG_DATA_HOME:-$HOME/.local/share}/symphony-plus-plus/source"
-service_revision="$(git -C "$repo_root" rev-parse HEAD)"
+# Run from the fetched Git object so a missing package leaves the live workflow intact.
+if [[ "${1:-}" == --managed ]]; then
+  repo_root="$SYMPP_SERVICE_SOURCE"
+  previous_revision="$(git -C "$repo_root" rev-parse HEAD)"
+  service_revision="$2"
+else
+  repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+  service_revision="$(git -C "$repo_root" rev-parse HEAD)"
+fi
 service_ref="${SYMPP_SERVICE_REF:-$(git -C "$repo_root" symbolic-ref --short -q HEAD || true)}"
 if [[ -z "$service_ref" && "$(git -C "$repo_root" config --get sympp.serviceRevision || true)" == "$service_revision" ]]; then
   service_ref="$(git -C "$repo_root" config --get sympp.serviceRef || true)"
@@ -35,7 +42,8 @@ git_status="$(git --no-optional-locks -C "$repo_root" status --porcelain)"
 [[ -z "$git_status" ]] || { echo 'Service source checkout has local changes.' >&2; exit 1; }
 release="$(mktemp -d "$SYMPP_HOME/service/releases/$(date -u +%Y%m%dT%H%M%S)-XXXXXXXX")"
 printf 'factory: downloading runtime %s\n' "${service_revision:0:12}"
-if ! python3 "$repo_root/scripts/install-sympp-linux-runtime.py" "$service_revision" "$release" >"$install_log" 2>&1; then
+if ! git -C "$repo_root" show "$service_revision:scripts/install-sympp-linux-runtime.py" |
+    python3 - "$service_revision" "$release" >"$install_log" 2>&1; then
   rm -rf "$release"
   echo "factory: cannot install $service_revision. Inspect $install_log and retry setup or sympp update when the Linux release is available." >&2
   exit 1
@@ -135,6 +143,12 @@ else:
     raise SystemExit('Service did not become ready. Inspect journalctl --user -u ' + os.environ['SYMPP_SERVICE_NAME'])
 READY
 }
+if [[ "${1:-}" == --managed ]]; then
+  git -C "$repo_root" checkout --quiet --detach "$service_revision"
+  if [[ "${SYMPP_WORKFLOW_FILE:-}" == "$repo_root/elixir/WORKFLOW.md" && -f "$repo_root/WORKFLOW.md" ]]; then
+    export SYMPP_WORKFLOW_FILE="$repo_root/WORKFLOW.md"
+  fi
+fi
 echo 'factory: restarting'
 if { write_unit &&
    ln -s "$release" "$SYMPP_HOME/service/current.new" &&
@@ -150,6 +164,9 @@ if { write_unit &&
   printf 'factory: ready (%ss)\n' "$((SECONDS-started))"
 else
   echo "factory: failed during restarting/readiness; inspect $install_log and journalctl --user -u $SYMPP_SERVICE_NAME; restoring previous release" >&2
+  if [[ "${1:-}" == --managed ]]; then
+    git -C "$repo_root" checkout --quiet --detach "$previous_revision"
+  fi
   # The previous unit can point at a different home. Restore the candidate
   # home's link separately, then use the old unit's own settings for readiness.
   if [[ -n "$previous_release" ]]; then
