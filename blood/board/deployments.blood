@@ -102,8 +102,6 @@ priv fn request_repo(request: std.json.Value) -> str {
     canonical_repo(sympp.get(sympp.domain.repo_fields(.Null, raw), "repo_remote"))
 }
 
-priv fn outcome(package: std.json.Value) -> str { sympp.text(sympp.get(package, "delivery"), "outcome") }
-
 /// One badge to show: what is known without GitHub, or the signal to look up.
 priv struct Badge {
     request: u64
@@ -116,15 +114,15 @@ priv struct Badge {
 
 /// What the ledger alone says about a request's deployment to one workflow.
 /// Null means there is nothing to deploy.
-priv fn badge(request: std.json.Value, packages: Vec<std.json.Value>, repo: str, workflow: str) -> (std.json.Value, str) {
+priv fn badge(request: std.json.Value, deliveries: Vec<std.json.Value>, repo: str, workflow: str) -> (std.json.Value, str) {
     let revisions: Vec<str> = []
-    let deployable: bool = packages.is_empty()
+    let deployable: bool = deliveries.is_empty()
     let gaps: bool = false
-    for package in packages {
-        let ended = outcome(package)
+    for delivery in deliveries {
+        let ended = sympp.text(delivery, "outcome")
         if ended != "completed_no_pr" { deployable = true }
         if ended == "pr_merged" {
-            let sha = sympp.get(sympp.get(package, "delivery"), "merge_commit_sha")
+            let sha = sympp.get(delivery, "merge_commit_sha")
             if is_sha(sha) {
                 let revision = sha.as_str() ?? ""
                 if !revisions.contains(revision) { revisions.push(revision.clone()) }
@@ -141,6 +139,15 @@ priv fn badge(request: std.json.Value, packages: Vec<std.json.Value>, repo: str,
 /// Adds deployment badges and default branches to board details. Returns what
 /// it read, so a cached board can tell when that changes.
 priv fn put_deployments(mut details: Vec<std.json.Value>, config: std.json.Value) -> std.json.Value needs { std.sys.Clock, sympp.db.Sqlite } fails { sympp.Error } {
+    let configured: Map<str, std.json.Value> = Map.new()
+    if config.get_view("repos") is .Some(repos) && repos is .Object { keys, .. } {
+        for i in 0..keys.len() {
+            let repo = keys.get(i)
+            let workflows = deploy_workflows(config, repo)
+            if !repo.is_empty() && workflows.len() > 0 { configured.insert(repo.clone(), workflows) }
+        }
+    }
+    if configured.is_empty() { return sympp.obj([]) }
     let badges: Vec<Badge> = []
     let branches: Vec<(u64, str)> = []
     let keys: Vec<str> = []
@@ -149,29 +156,36 @@ priv fn put_deployments(mut details: Vec<std.json.Value>, config: std.json.Value
         let own = request_repo(request)
         let by_repo: Map<str, Vec<std.json.Value>> = Map.new()
         let repos: Vec<str> = []
-        if own.len() > 0 { repos.push(own.clone()) }
-        for package in sympp.items(sympp.get(details[i], "work_packages")) {
-            match outcome(package) { "superseded" | "abandoned" | "skipped" => continue, _ => {} }
-            let named = canonical_repo(sympp.get(sympp.get(package, "delivery"), "pr_repository"))
-            let repo = if named.len() > 0 { named } else { request_repo(package) }
-            if repo.len() == 0 { continue }
-            if !repos.contains(repo) { repos.push(repo.clone()) }
-            let list = by_repo.remove(repo) ?? []
-            list.push(package.clone())
-            by_repo.insert(repo, list)
+        if configured.contains(own) { repos.push(own.clone()) }
+        if details[i].get_view("work_packages") is .Some(list) && list is .List { items } {
+            for j in 0..items.len() {
+                let package = items.get(j)
+                let delivery = package.get_view("delivery")
+                let named = if delivery is .Some(row) {
+                    match sympp.text(row, "outcome") { "superseded" | "abandoned" | "skipped" => continue, _ => {} }
+                    canonical_repo(sympp.get(row, "pr_repository"))
+                } else { "" }
+                let repo = if named.len() > 0 { named } else { request_repo(package) }
+                if !configured.contains(repo) { continue }
+                if !repos.contains(repo) { repos.push(repo.clone()) }
+                // A missing delivery still counts as a gap in the merge evidence.
+                let evidence: std.json.Value = if delivery is .Some(row) { only(row, ["outcome", "merge_commit_sha"]) } else { .Null }
+                by_repo.push_entry(repo, evidence)
+            }
         }
         for repo in repos {
-            if deploy_workflows(config, repo) is .Object { keys: environments, values: names } {
+            let deliveries = by_repo.remove(repo) ?? []
+            if configured.get_view(repo) is .Some(workflows) && workflows is .Object { keys: environments, values: names } {
                 for j in 0..environments.len() {
                     let workflow = names.get(j).as_str() ?? ""
-                    let (known, key) = badge(request, rows_of(by_repo, repo), repo, workflow)
+                    let (known, key) = badge(request, deliveries, repo, workflow)
                     if known.is_null() { continue }
                     if key.len() > 0 { keys.push(key.clone()) }
                     badges.push(Badge { request: i, repo: repo.clone(), environment: environments.get(j).clone(), workflow: workflow.clone(), known, key })
                 }
             }
         }
-        if own.len() > 0 && deploy_workflows(config, own).len() > 0 {
+        if configured.contains(own) {
             let key = signal_key("default_branch", own, "", [])
             keys.push(key.clone())
             branches.push((i, key))
