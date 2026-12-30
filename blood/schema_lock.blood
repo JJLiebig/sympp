@@ -1,6 +1,6 @@
 namespace sympp.schema
 
-// Share the Elixir lock protocol during mixed-version launches. SQLite's
+// Keep the historical migration lock format. SQLite's
 // write transaction also serializes callers that use different path aliases.
 pub fn migrate(db: sympp.db.Db) needs { sympp.db.Sqlite, std.sys.Clock, std.sys.Random, std.sys.Fs, std.tasks.Tasks } fails { sympp.Error } {
     migrate_at(db, "")?
@@ -9,8 +9,8 @@ pub fn migrate(db: sympp.db.Db) needs { sympp.db.Sqlite, std.sys.Clock, std.sys.
 pub fn migrate_at(db: sympp.db.Db, configured: str) needs { sympp.db.Sqlite, std.sys.Clock, std.sys.Random, std.sys.Fs, std.tasks.Tasks } fails { sympp.Error } {
     let database = sympp.text(db.one("SELECT file FROM pragma_database_list WHERE name = 'main'", [])?, "file")
     if database.is_empty() { return apply_pending(db)? }
-    // The Elixir dashboard locks the configured name. MCP uses SQLite's
-    // resolved path. A symlink on the filename creates two distinct locks.
+    // Older dashboards locked the configured name and MCP locked the resolved
+    // path. A symlink on the filename creates two distinct locks.
     let alias = ""
     if !configured.is_empty() && configured != database && !configured.starts_with("file:") {
         if (try std.sys.Fs.lstat(configured)) is .Ok(st) {
