@@ -26,11 +26,15 @@ backups of replaced panel files. On a personal desk it adds the panel button and
 agent badges; other layouts keep their own files and can open the view with
 `herdr-app do tab.new '{"name":"sympp","mod":"sympp"}'`.
 
-Close the factory’s clients before running `sympp update`. It updates the skill,
-reconnects the selected hosts and panel, then updates the factory over the saved
-SSH connection. **The factory can still restart if the skill update or client
-setup fails.** Check the output for each step, fix any reported errors and
-open fresh agent sessions afterward.
+Close the factory’s clients and run `sympp update` in a terminal. Review any
+Skills audit prompt before deciding whether to install. If the update is
+declined or blocked, setup uses the installed skill to reconnect the selected
+hosts and panel. The command reports the failed step and exits with an error.
+**The factory can still update and restart over SSH if either client step fails.**
+
+If an older updater blocks without a prompt, run `npx skills update sympp -g`
+in a terminal to review the findings. Once the skill is current, run
+`sympp update` again and open fresh agent sessions.
 
 Use `sympp update --help` to inspect usage without updating. `board`, `status`
 and `update` accept only help options and reject other arguments before connecting.
