@@ -109,6 +109,7 @@ test "remote HTTP separates MCP and board sessions across service token rotation
         defer sessions.close()
         let ctx = sympp.Context { db: sympp.db.open(":memory:")?, database: ":memory:", http: true, mode: "http" }
         defer ctx.db.close()
+        sympp.schema.migrate(ctx.db)?
         let feed = "/api/v1/sympp/operator/events"
         let bearer = "Authorization: Bearer synthetic-token"
         let cookie = ""
@@ -145,11 +146,16 @@ test "remote HTTP separates MCP and board sessions across service token rotation
             let opened = sympp.transport.request(ctx, remote("GET", feed, cookie)?)
             let topics = match opened.stream { .Some(s) => s.topics.clone(), .None => [] }
             assert opened.status == 200 && topics == ["operator"]
-            let board = agent_init("$cookie\r\nOrigin: http://factory.example:4000")?
+            let browser = "$cookie\r\nOrigin: http://factory.example:4000"
+            let board = agent_init(browser)?
             assert sympp.transport.request(ctx, board).status == 401
             assert sympp.transport.request(ctx, remote("GET", feed, "")?).status == 401
-            assert sympp.transport.request(ctx, remote("OPTIONS", feed, "$cookie\r\nOrigin: http://factory.example:4000")?).status == 204
-            assert sympp.transport.request(ctx, remote("OPTIONS", feed, "$cookie\r\nOrigin: http://other.example")?).status == 401
+            let saved = sympp.transport.request(ctx, remote_json(SETTINGS, browser, r#"{"open_dashboard_on_boot":false}"#)?)
+            assert saved.status == 200
+            assert sympp.get(sympp.get(sympp.parse(saved.body.to_str()?), "settings"), "open_dashboard_on_boot") == .Bool(false)
+            let spoof = remote_json(SETTINGS, "$cookie\r\nOrigin: http://other.example", r#"{"open_dashboard_on_boot":true}"#)?
+            assert sympp.transport.request(ctx, spoof).status == 401
+            assert sympp.get(sympp.operator.settings(ctx)?, "open_dashboard_on_boot") == .Bool(false)
         }
         let rotated = state(Options { service: true, token_hash: std.crypto.sha256("replacement").to_vec() })
         defer release(move rotated)
@@ -163,9 +169,13 @@ test "remote HTTP separates MCP and board sessions across service token rotation
 
 priv fn agent_init(headers: str) -> sympp.transport.Request fails { NotFound } {
     let body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\",\"clientInfo\":{},\"capabilities\":{}}}"
+    remote_json("/mcp", headers, body)?
+}
+
+priv fn remote_json(path: str, headers: str, body: str) -> sympp.transport.Request fails { NotFound } {
     let extra = if headers.is_empty() { "" } else { "\r\n$headers" }
-    let req = remote("POST", "/mcp", "Content-Type: application/json\r\nContent-Length: ${body.len()}$extra")?
-    req.body = body
+    let req = remote("POST", path, "Content-Type: application/json\r\nContent-Length: ${body.len()}$extra")?
+    req.body = body.clone()
     req
 }
 
