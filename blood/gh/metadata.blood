@@ -1,0 +1,115 @@
+namespace sympp.gh;
+
+priv fn clean(value: std.json.Value) -> std.json.Value {
+    let raw = string(value).trim()
+    if raw == "" { .Null } else { sympp.s(raw) }
+}
+
+priv fn optional(mut into: std.json.Value, key: str, value: std.json.Value) {
+    if !value.is_null() { sympp.put(mut into, key, value.clone()) }
+}
+
+priv fn provider_id(value: std.json.Value) -> std.json.Value {
+    if value.as_i64().is_some() { return sympp.s(value.encode()) }
+    clean(value)
+}
+
+priv fn metadata_map(raw: std.json.Value, key: str, attrs: Vec<str>) -> std.json.Value fails { sympp.Error } {
+    let map = sympp.obj([])
+    if raw.get_view(key).is_some() {
+        let value = field(raw, key)
+        if value.is_null() { return map }
+        if !value.is_object() { fail sympp.err("invalid_$key") }
+        return sympp.domain.redact(value)
+    }
+    for name in attrs { optional(mut map, name, field(raw, name)) }
+    sympp.domain.redact(map)
+}
+
+priv fn changed_file(value: std.json.Value) -> std.json.Value {
+    let file = sympp.obj([])
+    let path = if value.is_str() { value.clone() } else { first(value, ["path", "filename"]) }
+    optional(mut file, "path", clean(path))
+    optional(mut file, "previous_path", clean(first(value, ["previous_path", "previous_filename"])))
+    for key in ["status", "additions", "deletions", "changes"] {
+        if value.get_view(key).is_some() { sympp.put(mut file, key, field(value, key)) }
+    }
+    file
+}
+
+priv fn changed_files(mut result: std.json.Value, raw: std.json.Value) {
+    let values = field(raw, "changed_files")
+    let reported = field(raw, "changed_files_count").as_u64()
+    let files: Vec<std.json.Value> = []
+    for value in sympp.items(values) {
+        let file = changed_file(value)
+        if text(file, "path") != "" { files.push(move file) }
+    }
+    let count = values.as_u64() ?? std.num.max(reported ?? 0, if values.is_array() { values.len() } else { 0 })
+    let available = values.as_u64().is_some() || reported.is_some() || count > 0
+    sympp.put(mut result, "changed_files_count_available", .Bool(available))
+    sympp.put(mut result, "changed_files_available", .Bool(values.is_array() && available && count == files.len()))
+    sympp.put(mut result, "changed_files_count", sympp.n(count))
+    sympp.put(mut result, "changed_files", sympp.arr(files))
+}
+
+priv fn nested(raw: std.json.Value, key: str, side: str, subkey: str) -> std.json.Value {
+    let value = field(raw, key)
+    if value.is_null() { field(field(raw, side), subkey) } else { value }
+}
+
+pub fn metadata(raw: std.json.Value, pr_ref: std.json.Value, fallback_head: str) -> std.json.Value fails { sympp.Error } {
+    if !raw.is_object() || !pr_ref.is_object() { fail sympp.err("missing_pr_metadata") }
+    let observed = metadata_ref(raw)
+    let repo = text(observed, "repository").trim()
+    let num = positive(field(observed, "number")) ?? 0
+    if ((try repo_parts(repo)).is_ok() && lower(repo) != lower(text(pr_ref, "repository"))) ||
+        (num > 0 && sympp.n(num) != field(pr_ref, "number")) { fail sympp.err("pr_reference_mismatch") }
+    let explicit = fallback_head.trim()
+    let head = string(nested(raw, "head_sha", "head", "sha")).trim()
+    if head == "" && explicit == "" { fail sympp.err("missing_head_sha") }
+    if head != "" && explicit != "" && !head_sha_matches(explicit, head) { fail sympp.err("head_sha_mismatch") }
+    let branch = nested(raw, "branch", "head", "ref")
+    if branch.is_str() && clean(branch).is_null() { fail sympp.err("missing_branch") }
+    let base_sha = first(raw, ["base_sha", "baseRefOid"])
+    if base_sha.is_null() { base_sha = field(field(raw, "base"), "sha") }
+    let result = sympp.obj([("type", sympp.s("pr")), ("source_tool", sympp.s("attach_pr")),
+        ("branch", clean(branch)), ("base_branch", clean(nested(raw, "base_branch", "base", "ref"))),
+        ("base_sha", clean(base_sha)), ("head_sha", sympp.s(if explicit == "" { head } else { explicit })),
+        ("check_summary", metadata_map(raw, "check_summary", [])?),
+        ("review_state", metadata_map(raw, "review_state", ["draft"])?),
+        ("merge_state", metadata_map(raw, "merge_state", ["state", "mergeable", "mergeable_state", "merged"])?),
+        ("provider_reference", provider_id(field(raw, "provider_reference")))])
+    for key in ["url", "repo", "owner", "repository", "number"] { sympp.put(mut result, key, field(pr_ref, key)) }
+    for key in ["merged_at", "merge_commit_sha", "observed_at"] { sympp.put(mut result, key, clean(field(raw, key))) }
+    optional(mut result, "created_at", clean(first(raw, ["created_at", "createdAt"])))
+    optional(mut result, "updated_at", clean(first(raw, ["updated_at", "updatedAt"])))
+    changed_files(mut result, raw)
+    result
+}
+
+pub fn validate_merge_evidence(payload: std.json.Value) fails { sympp.Error } {
+    let at = text(payload, "merged_at").trim()
+    if at == "" { fail sympp.err("missing_strong_pr_evidence") }
+    if (try std.time.parse_rfc3339(at)).is_err() { fail sympp.err("invalid_strong_pr_evidence") }
+    if text(payload, "merge_commit_sha").trim() == "" { fail sympp.err("missing_strong_pr_evidence") }
+}
+
+priv fn sha_prefix(value: str) -> bool {
+    if value.len() < 7 { return false }
+    for b in std.bytes.of_str(value) {
+        if !((b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)) { return false }
+    }
+    true
+}
+
+pub fn head_sha_matches(left: str, right: str) -> bool {
+    let a = left.trim()
+    let b = right.trim()
+    a != "" && b != "" && (a == b || (sha_prefix(a) && sha_prefix(b) && (a.starts_with(b) || b.starts_with(a))))
+}
+
+pub fn conflicting(state: std.json.Value) -> bool {
+    let mergeable = text(state, "mergeable")
+    text(state, "status") == "conflicting" || mergeable == "CONFLICTING" || mergeable == "conflicting" || text(state, "mergeable_state") == "dirty"
+}

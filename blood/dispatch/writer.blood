@@ -1,0 +1,22 @@
+namespace sympp.dispatch
+
+// Concurrent dispatches hold each SQLite writer transaction for a few ms.
+// SQLite's default backoff grows to 100 ms, missing many opportunities to
+// acquire that writer. Keep the connection's original total timeout.
+priv fn begin_write(db: sympp.db.Db) needs { sympp.db.Sqlite, std.sys.Clock } fails { sympp.Error } {
+    let setting = db.one("PRAGMA busy_timeout", [])?
+    let timeout = sympp.get(setting, "timeout").as_u64() ?? 0
+    if timeout == 0 { return db.script("BEGIN IMMEDIATE")? }
+    let restore = "PRAGMA busy_timeout=$timeout"
+    db.script("PRAGMA busy_timeout=0")?
+    defer { db.script(restore) ?? () }
+    let deadline = std.sys.Clock.now() + timeout * 1_000_000
+    loop {
+        let .Err(problem) = try db.script("BEGIN IMMEDIATE") else { return }
+        let now = std.sys.Clock.now()
+        if problem.code != "database_busy" || now >= deadline { fail problem }
+        // Jitter the short sleeps so waiters do not retry in lockstep.
+        let delay = 1_000_000 + now % 4_000_000
+        std.sys.Clock.sleep(std.time.Duration { ns: std.num.min(delay, deadline - now).to_i64() })
+    }
+}

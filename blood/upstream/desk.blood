@@ -1,0 +1,106 @@
+/// What HTTP requests ask of the orchestrator loop. Each waits for its own answer only, so any number
+/// may wait at once.
+namespace sympp.upstream
+
+priv const ANSWER_NS: u64 = 15000000000
+/// How many requests may wait at once. The server gets as many workers, so each finds a seat.
+pub const SEATS: u64 = 64
+
+pub enum Answer {
+    Snap { ticket: u64, snap: Snap }
+    Refresh { ticket: u64, coalesced: bool, at: i64 }
+}
+
+/// A seat belongs to one request at a time. Its number is the ticket's remainder by `SEATS`.
+pub struct Desk {
+    priv seats: Vec<std.sync.Channel<Answer>>
+    priv free: std.sync.Mutex<Vec<u64>>
+}
+
+pub fn new_desk() -> std.sync.Shared<Desk> {
+    let seats = Vec.new_linear<std.sync.Channel<Answer>>()
+    let free: Vec<u64> = []
+    for i in 0..SEATS {
+        seats.push_linear(std.sync.Channel.unbounded<Answer>())
+        free.push(i)
+    }
+    std.sync.Shared.new(Desk { seats: move seats, free: std.sync.Mutex.new(free) })
+}
+
+pub fn release_desk(move desk: std.sync.Shared<Desk>) {
+    std.sync.Shared.release_with(move desk) { move d =>
+        let Desk { seats, free } = move d
+        Vec.drain_with(move seats, { move c => std.sync.Channel.release(move c) })
+        let _ = std.sync.Mutex.into_inner(move free)
+    }
+}
+
+pub fn give(desk: std.sync.Shared<Desk>, ticket: u64, answer: Answer) {
+    std.sync.Shared.with(desk) { d => { let _ = std.sync.Channel.send(d.seats[ticket % SEATS], answer.clone()) } }
+}
+
+/// Sends every waiting request away and lets no other wait.
+pub fn close_desk(desk: std.sync.Shared<Desk>) {
+    std.sync.Shared.with(desk) { d => for i in 0..SEATS { std.sync.Channel.close(d.seats[i]) } }
+}
+
+/// The loop's answer, or none if it takes too long or the program is stopping.
+priv fn ask(desk: std.sync.Shared<Desk>, asks: std.sync.Sink<Msg>, refresh: bool) -> Option<Answer> needs { std.sys.Clock } {
+    std.sync.Shared.with(desk) { d =>
+        let seat: Option<u64> = std.sync.Mutex.with(d.free) { mut f => try { Option.Some(f.pop()?) } catch { std.NotFound { .. } => Option.None } }
+        let .Some(ticket) = seat else { return .None }
+        let _ = asks.send(if refresh { Msg.Refresh { ticket } } else { Msg.Snapshot { ticket } })
+        let got = answer_to(d.seats[ticket % SEATS], ticket)
+        // The next holder gets another ticket, so an answer that comes too late is not taken for its own.
+        std.sync.Mutex.with(d.free) { mut f => f.push(ticket + SEATS) }
+        got
+    }
+}
+
+priv fn answer_to(seat: std.sync.Channel<Answer>, ticket: u64) -> Option<Answer> needs { std.sys.Clock } {
+    let until = std.sys.Clock.now() + ANSWER_NS
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= until { return .None }
+        match std.sync.Channel.recv_timeout(seat, until - now) {
+            .Ok(a) => {
+                let id = match a { .Snap { ticket: t, .. } => t, .Refresh { ticket: t, .. } => t }
+                if id == ticket { return .Some(a) }
+            }
+            .Err(_) => return .None
+        }
+    }
+}
+
+priv fn problem(code: str, message: str) -> std.json.Value { jobj([("code", js(code)), ("message", js(message))]) }
+
+/// The running orchestrator behind the state, refresh and issue routes.
+layer Observed(desk: std.sync.Shared<Desk>, asks: std.sync.Sink<Msg>): sympp.web.Orchestrator needs { std.sys.Clock, std.sys.Env, Daemon } {
+    fn state() -> (u64, std.json.Value) {
+        let got = ask(desk, asks, false)
+        let now = std.sys.Clock.wall().ns / 1000
+        match got {
+            .Some(.Snap { snap, .. }) => (200, state_view(snap, now)),
+            _ => (200, jobj([("generated_at", js(second_text(now))), ("error", problem("snapshot_timeout", "Snapshot timed out"))])),
+        }
+    }
+    fn refresh() -> (u64, std.json.Value) {
+        match ask(desk, asks, true) {
+            .Some(.Refresh { coalesced, at, .. }) => (202, jobj([
+                ("queued", std.json.Value.Bool(true)), ("coalesced", std.json.Value.Bool(coalesced)),
+                ("requested_at", js(std.time.format_rfc3339(std.time.Timestamp { ns: at * 1000 }))), ("operations", jlist([js("poll"), js("reconcile")])),
+            ])),
+            _ => (503, jobj([("error", problem("orchestrator_unavailable", "Orchestrator is unavailable"))])),
+        }
+    }
+    fn issue(identifier: str) -> (u64, std.json.Value) {
+        let got = ask(desk, asks, false)
+        let root = try { settings()?.root } catch { Fault { text } => {
+            oops("Invalid WORKFLOW.md config: $text")
+            return (500, jobj([("error", problem("invalid_workflow", "Workflow configuration is invalid"))]))
+        } }
+        let view: Option<std.json.Value> = match got { .Some(.Snap { snap, .. }) => issue_view(snap, identifier, root, std.sys.Clock.wall().ns / 1000), _ => Option.None }
+        match view { .Some(v) => (200, v), .None => (404, jobj([("error", problem("issue_not_found", "Issue not found"))])) }
+    }
+    fn ended() { close_desk(desk) }
+}

@@ -1,0 +1,112 @@
+namespace sympp.reads;
+
+priv fn waiting(mut result: std.json.Value, ids: Vec<std.json.Value>) {
+    if ids.is_empty() { return }
+    sympp.put(mut result, "waiting_for", sympp.arr(ids.slice(0, std.num.min(ids.len(), 8))))
+    if ids.len() > 8 { sympp.put(mut result, "more_prerequisites", sympp.n(ids.len() - 8)) }
+}
+
+priv fn plan(ctx: sympp.Context, request: std.json.Value, move payload: std.json.Value, cursor: str) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    let id = sympp.text(request, "id")
+    let packages = ctx.db.rows("SELECT id,\"group\",contract_revision AS revision,status FROM sympp_work_packages WHERE work_request_id=? AND status!='ended' ORDER BY sequence,id", [sympp.s(id)])?
+    let live_ids: Set<str> = Set.new()
+    for pkg in mut packages {
+        let _ = live_ids.insert(sympp.text(pkg, "id"))
+        if sympp.get(pkg, "group") is .Str(group) {
+            sympp.put(mut pkg, "group", clip(sympp.domain.redact_text(group), 700))
+        }
+    }
+    let revision = ctx.db.one("SELECT MAX(revision_number) AS revision FROM sympp_product_tree_revisions WHERE work_request_id=?", [sympp.s(id)])?
+    let deliveries = ctx.db.rows("SELECT work_package_id,outcome FROM sympp_work_package_deliveries WHERE work_request_id=?", [sympp.s(id)])?
+    let outcomes: Map<str,std.json.Value> = Map.new()
+    for row in deliveries { outcomes.insert(sympp.text(row, "work_package_id"), sympp.get(row, "outcome")) }
+    // Migrated group edges can overlap direct dependencies. In the plan
+    // the first non-null explanation follows dependency ID order, while
+    // the execution graph's own reason follows creation order.
+    let reasons: Map<str,std.json.Value> = Map.new()
+    for row in ctx.db.rows("SELECT id,reason FROM sympp_product_tree_dependency_edges WHERE work_request_id=? AND reason IS NOT NULL", [sympp.s(id)])? {
+        reasons.insert(sympp.text(row, "id"), sympp.get(row, "reason"))
+    }
+    let dependencies: Vec<std.json.Value> = []
+    for edge in sympp.signals.effective_edges(ctx, id)? {
+        let dependent = sympp.text(edge, "dependent_work_package_id")
+        if !live_ids.contains(dependent) { continue }
+        let input = sympp.text(edge, "prerequisite_work_package_id")
+        let dep = sympp.obj([("from", sympp.s(dependent)), ("to", sympp.s(input)), ("delivered", sympp.get(edge, "delivered"))])
+        present(mut dep, "outcome", outcomes.lookup(input) ?? .Null)
+        for key_name in sympp.items(sympp.get(edge, "dependency_ids")) {
+            if reasons.lookup(key_name.as_str() ?? "") is .Some(reason) {
+                present(mut dep, "reason", preview(reason, 120))
+                break
+            }
+        }
+        let ids: Vec<std.json.Value> = []
+        for wait in sympp.items(sympp.get(edge, "waiting_for")) { ids.push(sympp.get(wait, "work_package_id")) }
+        waiting(mut dep, ids)
+        dependencies.push(dep)
+    }
+    let data = sympp.obj([("work_packages", sympp.arr(packages)), ("dependencies", sympp.arr(dependencies))])
+    present(mut data, "revision", sympp.get(revision, "revision"))
+    sympp.put(mut payload, "plan", data)
+    row_page(payload, id, "plan", cursor, [["plan", "work_packages"], ["plan", "dependencies"]])?
+}
+
+priv fn activity(row: std.json.Value, phase: str) -> (std.json.Value, std.json.Value) {
+    if phase == "archived" { return (sympp.s("restore"), sympp.s("operator")) }
+    if row.is_null() { return (sympp.s("wait"), .Null) }
+    let state = sympp.get(row, "operational_state")
+    if sympp.text(state, "key") == "needs_closeout" { return (sympp.s("sync_pr"), sympp.s("orchestrator")) }
+    let signal = sympp.get(state, "activity_signal")
+    (sympp.get(signal, "next_action"), sympp.get(signal, "next_actor"))
+}
+
+priv fn pull_request(summary: std.json.Value) -> std.json.Value {
+    let signal = sympp.get(summary, "pr_signal")
+    if signal.is_object() && signal.len() > 1 { signal } else { sympp.get(summary, "pr") }
+}
+
+priv fn blocker_row(blocker: std.json.Value, pid: str, phase: str) -> std.json.Value needs { sympp.domain.Pcre } {
+    let result = sympp.obj([])
+    for field in ["id", "target", "state", "unknown", "next_action", "hold"] {
+        if phase == "done" && pid.is_empty() && field == "next_action" { continue }
+        let value = sympp.get(blocker, field)
+        if value.as_bool() != .Some(false) { present(mut result, field, value) }
+    }
+    present(mut result, "summary", preview(sympp.get(blocker, "summary"), 140))
+    if !pid.is_empty() { sympp.put(mut result, "work_package_id", sympp.s(pid)) }
+    result
+}
+
+priv fn blocker_rows(blockers: Vec<std.json.Value>, rows: Vec<std.json.Value>, phase: str) -> std.json.Value needs { sympp.domain.Pcre } {
+    let result: Vec<std.json.Value> = []
+    for blocker in blockers {
+        if sympp.text(blocker, "state") != "cleared" { result.push(blocker_row(blocker, "", phase)) }
+    }
+    for row in rows {
+        let package_blockers = sympp.items(sympp.get(sympp.get(row, "work_package"), "blockers"))
+        package_blockers.sort_by { a,b => sympp.text(a, "id").cmp(sympp.text(b, "id")) }
+        for blocker in package_blockers {
+            if sympp.text(blocker, "state") != "cleared" { result.push(blocker_row(blocker, sympp.text(row, "id"), phase)) }
+        }
+    }
+    sympp.arr(result)
+}
+
+priv fn live(ctx: sympp.Context, request: std.json.Value, view_name: str, cursor: str) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    let id = sympp.text(request, "id")
+    let phase = sympp.text(sympp.requests.summary_for(ctx, request)?, "phase")
+    let ended = sympp.obj([])
+    let counts = ctx.db.rows("SELECT coalesce(d.outcome,'unknown') AS outcome,COUNT(*) AS total FROM sympp_work_packages p LEFT JOIN sympp_work_package_deliveries d ON p.id=d.work_package_id WHERE p.work_request_id=? AND p.status='ended' GROUP BY coalesce(d.outcome,'unknown')", [sympp.s(id)])?
+    for row in counts { sympp.put(mut ended, sympp.text(row, "outcome"), sympp.get(row, "total")) }
+    let payload = sympp.obj([("work_request", phase_fields(request, phase)), ("ended", ended)])
+    if view_name == "plan" { return plan(ctx, request, move payload, cursor)? }
+    let rows = sympp.signals.live(ctx, request)?
+    let blockers = sympp.requests.blockers(decoded(request, "report"))
+    if cursor.is_empty() && phase == "active" && blockers.is_empty() {
+        present(mut payload, "note", costly_wait(ctx, request, rows)?)
+    }
+    if view_name == "overview" {
+        return overview(ctx, request, move payload, phase, rows, blockers, cursor)?
+    }
+    board(id, move payload, phase, rows, blockers, cursor)?
+}

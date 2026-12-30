@@ -1,0 +1,241 @@
+namespace sympp.observer
+
+priv fn reviews(ctx: sympp.Context, mut watched: Vec<Watched>, core: std.json.Value) needs { sympp.Runtime } fails { sympp.Error } {
+    let cycles: Vec<(str,str)> = []
+    let positions = Map.new<str,u64>()
+    for item in mut watched {
+        if !reviewed(item.pkg) { continue }
+        if item.absent {
+            item.review = .Str("deferred")
+            continue
+        }
+        let cycle = review_cycle(ctx, item.pkg, core)?
+        let pos = cycles.len()
+        for i in 0..cycles.len() {
+            if cycle == cycles[i] { pos = i; break }
+        }
+        if pos == cycles.len() { cycles.push(cycle.clone()) }
+        positions.insert(sympp.text(item.pkg, "id"), pos)
+    }
+    let results = sweep_reviews(cycles)?
+    for item in mut watched {
+        if positions.lookup(sympp.text(item.pkg, "id")) is .Some(i) { item.review = results[i].clone() }
+    }
+}
+
+priv fn pull_view(item: Watched) -> Pull {
+    let id = sympp.text(item.pkg, "id")
+    if item.fresh { return pull(id, item.pr) }
+    if item.failure.is_object() {
+        let owner = sympp.text(item.entry, "owner")
+        let repo = sympp.text(item.entry, "repo")
+        return pull(id, sympp.obj([("repository",.Str("$owner/$repo")),("number",sympp.get(item.entry,"number"))]))
+    }
+    pull(id, .Null)
+}
+
+priv fn apply_signals(ctx: sympp.Context, cards: Vec<std.json.Value>, blockers: Vec<std.json.Value>, results: std.json.Value) needs { sympp.Runtime } {
+    let snapshots = sympp.obj([])
+    for id in sympp.requests.pr_entries(blockers) {
+        sympp.put(mut snapshots, id, sympp.get(results, blocker_entry(id).encode()))
+    }
+    let changes = sympp.requests.publish(ctx, blockers, snapshots) ?? []
+    let dependencies = sympp.requests.publish_dependencies(ctx, false) ?? []
+    for change in dependencies { changes.push(change.clone()) }
+    if !ctx.offline { sympp.ownership.owner_notices(ctx, changes) ?? () }
+    sympp.cards.apply(ctx, cards, results) ?? ()
+}
+
+priv fn publish_ready(ctx: sympp.Context, watched: Vec<Watched>, pulls: Vec<Pull>, pending: Set<u64>, deferred: bool, pairs: Map<(u64,u64),Direction>) needs { sympp.Runtime } fails { sympp.Error } {
+    for i in 0..watched.len() {
+        if pending.contains(i) != deferred { continue }
+        let blockers: Vec<str> = []
+        let unknown = false
+        if pulls[i].state == "open" {
+            for j in 0..pulls.len() {
+                if i == j || !same_repo(pulls[i].repo, pulls[j].repo) { continue }
+                let d = if i < j { pairs.lookup((i,j)) ?? .Unknown } else { reverse(pairs.lookup((j,i)) ?? .Unknown) }
+                if d == .Left { blockers.push(pulls[j].id.clone()) }
+                if d == .Unknown { unknown = true }
+            }
+        }
+        publish(ctx, watched[i], verdict(blockers, unknown))?
+    }
+}
+
+priv fn observe(ctx: sympp.Context, round: u64) needs { sympp.Runtime } fails { sympp.Error } {
+    let watched: Vec<Watched> = []
+    let entries: Vec<std.json.Value> = []
+    for pkg in packages(ctx)? {
+        let pid = sympp.text(pkg,"id")
+        let attached = attachment(ctx, pid)?
+        let previous = observation(ctx, pid)?
+        let entry = github_entry(ctx, pkg, attached, previous)
+        add_entry(mut entries, entry)
+        watched.push(Watched { pkg: pkg.clone(), attached, previous, entry })
+    }
+    let core = sympp.ownership.current() ?? .Null
+    let cards = sympp.cards.watch(ctx, core) ?? []
+    for card in cards { add_entry(mut entries, sympp.get(card,"entry")) }
+    let blockers = sympp.requests.watch(ctx) ?? []
+    for id in sympp.requests.pr_entries(blockers) { add_entry(mut entries, blocker_entry(id)) }
+    let _ = sympp.requests.publish_dependencies(ctx, true) ?? []
+    let results = fetch(ctx, entries, false)
+    let at = sympp.iso()
+    for item in mut watched { discover(ctx, mut item, results, at) }
+    add_commits(ctx, mut watched)
+    reviews(ctx, mut watched, core)?
+
+    let pulls: Vec<Pull> = []
+    for item in watched { pulls.push(pull_view(item)) }
+    let pairs = Map.new<(u64,u64),Direction>()
+    let waiting = Set.new<u64>()
+    let pending: Vec<(u64,u64)> = []
+    for i in 0..pulls.len() {
+        for j in i + 1..pulls.len() {
+            if !same_repo(pulls[i].repo, pulls[j].repo) { continue }
+            let d = pair(ctx, pulls[i], pulls[j], "cached_only", 0)
+            pairs.insert((i,j), d)
+            if d == .Unknown && pulls[i].state == "open" && pulls[j].state == "open" {
+                pending.push((i,j))
+                let _ = waiting.insert(i)
+                let _ = waiting.insert(j)
+            }
+        }
+    }
+    publish_ready(ctx, watched, pulls, waiting, false, pairs)?
+    apply_signals(ctx, cards, blockers, results)
+    if pending.is_empty() { return }
+    // Keep the last slow repository from monopolizing the comparison budget.
+    let deadline = std.sys.Clock.now() + 12000000000
+    let start = round * 4 % pending.len()
+    let env = std.sys.Env.snapshot()
+    let compared = std.tasks.for_n_bounded(pending.len(), 4) { index =>
+        let (i,j) = pending[(start + index) % pending.len()]
+        compare_worker(ctx, pulls[i], pulls[j], deadline, env)
+    }
+    for index in 0..pending.len() {
+        pairs.insert(pending[(start + index) % pending.len()], compared[index])
+    }
+    publish_ready(ctx, watched, pulls, waiting, true, pairs)?
+}
+
+pub fn sweep(ctx: sympp.Context, round: u64) needs { sympp.Runtime } fails { sympp.Error } {
+    if ctx.offline { return }
+    schedule(0) ?? ()
+    defer advance() ?? ()
+    observe(ctx, round)?
+}
+
+pub fn terminals(ctx: sympp.Context) needs { sympp.Runtime } fails { sympp.Error } {
+    if ctx.offline { return }
+    let read_at = sympp.now()
+    let core = sympp.ownership.refresh() ?? .Null
+    let roster = sympp.get(core, "terminals")
+    if core.is_object() {
+        let ids: Vec<str> = []
+        for row in ctx.db.rows("SELECT id FROM sympp_work_packages WHERE status IN ('dispatched','ready')", [])? {
+            ids.push(sympp.text(row, "id"))
+        }
+        sympp.ownership.observe_core(ctx, core, ids, read_at)?
+        sympp.ownership.vacancies(ctx, core, read_at) ?? ()
+    } else {
+        // Partial rosters locate workers for shutdown but never prove absence.
+        roster = sympp.ownership.closeout_terminals() ?? .Null
+    }
+    let db = start()?
+    defer db.close()
+    if roster is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let id = sympp.ownership.live_worker_package_id(values.get(i))
+            if id.is_empty() { continue }
+            let ended = ctx.db.one("SELECT id FROM sympp_work_packages WHERE id=? AND status='ended' AND launch_machine IS NOT NULL", [sympp.s(id)])?
+            if !ended.is_null() {
+                let _ = db.exec("INSERT OR IGNORE INTO closeouts VALUES(?,?,?)", [sympp.s(ctx.database),sympp.s(keys.get(i)),sympp.s(id)])?
+            }
+        }
+    }
+    if !ctx.github_api.is_empty() { closeouts(ctx)? }
+}
+
+priv fn compare_worker(ctx: sympp.Context, a: Pull, b: Pull, deadline: u64, env: std.sys.EnvMap) -> Direction
+    needs { std.sys.Clock, std.sys.Process, sympp.db.Sqlite, std.tasks.Tasks } {
+    provide { std.sys.Env.Fixed(env.clone()) } { pair(ctx, a, b, "fetch", deadline) }
+}
+
+priv fn route(address: str) -> str {
+    let slash = address.find("/") ?? return ""
+    address[0..slash].clone()
+}
+
+priv enum Closeout {
+    StopFailed { id: str, at: str }
+    Finished { name: str, rows: Vec<std.json.Value> }
+}
+
+priv fn close_route(name: str, jobs: Vec<std.json.Value>, env: std.sys.EnvMap, events: std.sync.Channel<Closeout>)
+    needs { std.sys.Clock, std.sys.Process, std.sys.Fs, sympp.db.Sqlite } {
+    provide { std.sys.Env.Fixed(env.clone()) } {
+        for job in jobs {
+            let address = sympp.text(job,"address")
+            let id = sympp.text(job,"pid")
+            if route(address) == name && (try sympp.ownership.close_worker(address, id)) is .Ok(false) {
+                // Persist on the ledger owner before waiting for the rest of this route.
+                let _ = events.send(.StopFailed { id, at: sympp.now() })
+            }
+        }
+    }
+}
+
+// A single service worker drains the queue. A slow route never blocks the
+// next roster pass, and the adapter confirms each package before closing.
+pub fn closeouts(ctx: sympp.Context) needs { sympp.Runtime } fails { sympp.Error } {
+    if ctx.offline { return }
+    let db = start()?
+    defer db.close()
+    let jobs = db.rows("SELECT * FROM closeouts WHERE ledger=? ORDER BY rowid", [sympp.s(ctx.database)])?
+    if jobs.is_empty() { return }
+    let active = Set.new<str>()
+    let env = std.sys.Env.snapshot()
+    let queue = std.sync.Channel.new<(str,Vec<std.json.Value>)>(0)
+    let events = std.sync.Channel.new<Closeout>(0)
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(),std.tasks.NoError>>()
+        loop {
+            for job in jobs {
+                let name = route(sympp.text(job,"address"))
+                if !active.insert(name.clone()) { continue }
+                let group = jobs.filter { row => route(sympp.text(row,"address")) == name }
+                let _ = queue.send((name,group))
+                let task = fork {
+                    if (try queue.recv()) is .Ok(batch) {
+                        let (key, rows) = batch
+                        close_route(key, rows, env, events)
+                        let _ = events.send(.Finished { name: key, rows })
+                    }
+                }
+                tasks.push_linear(move task)
+            }
+            if active.is_empty() { break }
+            if events.recv_timeout(100000000) is .Ok(message) {
+                match message {
+                    .StopFailed { id, at } => {
+                        sympp.worktree.record_stop_failure(ctx, id, at) catch {
+                            e => std.sys.Stdio.eprintln("sympp recording failed worker stop: ${e.code}")
+                        }
+                    },
+                    .Finished { name, rows } => {
+                        let _ = active.remove(name)
+                        for row in rows {
+                            let _ = db.exec("DELETE FROM closeouts WHERE ledger=? AND address=? AND pid=?", [sympp.s(ctx.database),sympp.get(row,"address"),sympp.get(row,"pid")]) ?? 0
+                        }
+                    },
+                }
+            }
+            jobs = db.rows("SELECT * FROM closeouts WHERE ledger=? ORDER BY rowid", [sympp.s(ctx.database)]) ?? []
+        }
+        tasks.drain_with { move task => std.tasks.Task.join_ok(move task) }
+    }
+    std.sync.Channel.release(move queue)
+    std.sync.Channel.release(move events)
+}

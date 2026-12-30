@@ -1,0 +1,95 @@
+namespace sympp.reads;
+
+priv fn take(row: std.json.Value, fields: str) -> std.json.Value {
+    let result = sympp.obj([])
+    for field in fields.split(" ") {
+        if row.get_view(field).is_some() {
+            sympp.put(mut result, field, sympp.get(row, field))
+        }
+    }
+    result
+}
+
+priv fn present(mut row: std.json.Value, key_name: str, value: std.json.Value) {
+    if !value.is_null() { sympp.put(mut row, key_name, value.clone()) }
+}
+
+priv fn decoded(row: std.json.Value, field: str) -> std.json.Value {
+    let value = sympp.get(row, field)
+    if value is .Str(raw) { return sympp.parse(raw) }
+    value
+}
+
+priv fn stamp(mut payload: std.json.Value, row: std.json.Value, fields: str) {
+    for field in fields.split(" ") {
+        sympp.put(mut payload, field, sympp.board.timestamp(sympp.get(row, field)))
+    }
+}
+
+priv fn attributes(mut payload: std.json.Value, row: std.json.Value) {
+    stamp(mut payload, row, "inserted_at updated_at")
+    sympp.board.put_attribution(mut payload, "dispatched_by", decoded(row, "dispatched_by"))
+}
+
+pub fn work_request_mutation(row: std.json.Value) -> std.json.Value {
+    let result = take(row, "id")
+    stamp(mut result, row, "updated_at")
+    result
+}
+
+pub fn redacted_work_request_scope(row: std.json.Value) -> std.json.Value {
+    sympp.domain.redact_output(take(row, "repo base_branch"))
+}
+
+priv fn constraints(row: std.json.Value) -> std.json.Value {
+    let value = decoded(row, "constraints")
+    if value.is_null() { sympp.obj([]) } else { value }
+}
+
+pub fn work_request(row: std.json.Value) -> std.json.Value {
+    let result = take(row, "id title repo base_branch work_type human_description desired_dispatch_shape default_review_mode")
+    present(mut result, "approved_scope", sympp.get(row, "approved_scope"))
+    sympp.put(mut result, "constraints", constraints(row))
+    sympp.put(mut result, "creator", sympp.obj([
+        ("kind", sympp.get(row, "creator_kind")),
+        ("name", sympp.get(row, "creator_name")),
+        ("via", sympp.get(row, "created_via")),
+    ]))
+    attributes(mut result, row)
+    sympp.domain.redact_output(result)
+}
+
+priv const LIST_FIELDS: str = "allowed_file_globs forbidden_file_globs acceptance_criteria validation_steps stop_conditions"
+
+pub fn work_package(row: std.json.Value) -> std.json.Value {
+    let result = take(row, "id work_request_id group sequence title goal kind repo base_branch branch_pattern status contract_revision")
+    for field in LIST_FIELDS.split(" ") {
+        let values = decoded(row, field)
+        sympp.put(mut result, field, if values.is_array() { values } else { sympp.arr([]) })
+    }
+    sympp.put(mut result, "review", sympp.mcp.agent_safe(decoded(row, "review_requirement")))
+    stamp(mut result, row, "dispatched_at")
+    attributes(mut result, row)
+    sympp.domain.redact_output(result)
+}
+
+pub fn work_package_delivery(row: std.json.Value) -> std.json.Value {
+    let result = take(row, "id work_request_id work_package_id outcome idempotency_key recorded_by pr_url pr_number pr_repository merge_commit_sha no_pr_evidence successor_work_package_id superseded_reason abandoned_rationale")
+    stamp(mut result, row, "recorded_at pr_merged_at inserted_at updated_at")
+    sympp.domain.redact_output(result)
+}
+
+priv fn clip(value: str, limit: u64) -> std.json.Value {
+    if value.len() <= limit { return sympp.s(value) }
+    let prefix = value[0..value.floor_char_boundary(limit - 3)].clone()
+    sympp.s("${prefix}…")
+}
+
+priv fn preview(value: std.json.Value, limit: u64) -> std.json.Value needs { sympp.domain.Pcre } {
+    let .Str(raw) = value else { return .Null }
+    let words: Vec<str> = []
+    for hit in sympp.domain.regex_scan(r"(*UTF)(*UCP)\S+", sympp.domain.redact_text(raw)) {
+        words.push(hit[0].clone())
+    }
+    clip(std.text.join(words, " "), limit)
+}

@@ -1,0 +1,107 @@
+namespace sympp.reads;
+
+
+// Existing cursors hash the ETF representation of the scope. Only a small
+// subset is needed: tuples, UTF-8 binaries, the nil atom, lists and ID maps.
+priv fn binary(mut out: std.bytes.Bytes, bytes: [u8]) {
+    out.push_byte(109)
+    out.push_u32_be(bytes.len.to_u32())
+    out.push_bytes(bytes)
+}
+
+priv fn key(bytes: std.bytes.Bytes) -> str {
+    let digest = std.crypto.sha256(bytes.view_of())
+    std.enc.base64_str(digest[0..12], .UrlNoPad)
+}
+
+priv fn scope_pair(mut out: std.bytes.Bytes, id: str, view_name: str) {
+    out.push_byte(104)
+    out.push_byte(2)
+    binary(mut out, id)
+    binary(mut out, view_name)
+}
+
+priv fn flagged_key(id: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(131)
+    scope_pair(mut out, id, "flagged_decisions")
+    key(out)
+}
+
+priv fn document_key(id: str, view_name: str, subject: str, json: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(131)
+    out.push_byte(104)
+    out.push_byte(2)
+    out.push_byte(104)
+    if view_name == "flagged_decisions" {
+        out.push_byte(2)
+    } else {
+        out.push_byte(3)
+    }
+    binary(mut out, id)
+    binary(mut out, view_name)
+    if view_name != "flagged_decisions" {
+        if subject.is_empty() {
+            out.push_byte(119)
+            out.push_byte(3)
+            out.push_str("nil")
+        } else {
+            binary(mut out, subject)
+        }
+    }
+    binary(mut out, std.crypto.sha256(json))
+    key(out)
+}
+
+priv struct Section {
+    path: Vec<str>,
+    rows: Vec<std.json.Value>,
+}
+
+priv fn rows_key(id: str, view_name: str, sections: Vec<Section>, size: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(131)
+    out.push_byte(104)
+    out.push_byte(2)
+    scope_pair(mut out, id, view_name)
+    if size > 0 {
+        out.push_byte(108)
+        out.push_u32_be(size.to_u32())
+    }
+    for section in sections {
+        for row in section.rows {
+            out.push_byte(104)
+            out.push_byte(2)
+            out.push_byte(108)
+            out.push_u32_be(section.path.len().to_u32())
+            for part in section.path {
+                binary(mut out, part)
+            }
+            out.push_byte(106)
+            out.push_byte(116)
+            if row.get_view("id").is_some() {
+                out.push_u32_be(1)
+                binary(mut out, "id")
+                binary(mut out, sympp.text(row, "id"))
+            } else {
+                out.push_u32_be(2)
+                for field in ["from", "to"] {
+                    binary(mut out, field)
+                    binary(mut out, sympp.text(row, field))
+                }
+            }
+        }
+    }
+    out.push_byte(106)
+    key(out)
+}
+
+priv fn position(scope: str, cursor: str) -> u64 fails { sympp.Error } {
+    if cursor.is_empty() { return 0 }
+    let parts = cursor.split(".")
+    if parts.len() != 2 || parts[0] != scope { fail sympp.err("invalid_cursor") }
+    let offset = std.num.parse_u64(parts[1]) ?? 0
+    if offset == 0 { fail sympp.err("invalid_cursor") }
+    offset
+}

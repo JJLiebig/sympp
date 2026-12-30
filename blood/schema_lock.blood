@@ -1,0 +1,89 @@
+namespace sympp.schema
+
+// Keep the historical migration lock format. SQLite's
+// write transaction also serializes callers that use different path aliases.
+pub fn migrate(db: sympp.db.Db) needs { sympp.db.Sqlite, std.sys.Clock, std.sys.Random, std.sys.Fs, std.tasks.Tasks } fails { sympp.Error } {
+    migrate_at(db, "")?
+}
+
+pub fn migrate_at(db: sympp.db.Db, configured: str) needs { sympp.db.Sqlite, std.sys.Clock, std.sys.Random, std.sys.Fs, std.tasks.Tasks } fails { sympp.Error } {
+    let database = sympp.text(db.one("SELECT file FROM pragma_database_list WHERE name = 'main'", [])?, "file")
+    if database.is_empty() { return apply_pending(db)? }
+    // Older dashboards locked the configured name and MCP locked the resolved
+    // path. A symlink on the filename creates two distinct locks.
+    let alias = ""
+    if !configured.is_empty() && configured != database && !configured.starts_with("file:") {
+        if (try std.sys.Fs.lstat(configured)) is .Ok(st) {
+            if st.kind == .Symlink { alias = "$configured.migration.lock" }
+        }
+    }
+    locked(db, "$database.migration.lock", alias)?
+}
+
+priv fn locked(db: sympp.db.Db, path: str, alias: str) needs { sympp.db.Sqlite, std.sys.Clock, std.sys.Random, std.sys.Fs, std.tasks.Tasks } fails { sympp.Error } {
+    let token = sympp.id("migration")?
+    let fd = acquire(path, token)?
+    defer { std.sys.Fs.close_quiet(move fd) }
+    defer { release(path, token) }
+    scope {
+        let beat = fork { heartbeat(fd) }
+        let outcome = if alias.is_empty() { try apply_pending(db) } else { try locked(db, alias, "") }
+        std.tasks.Task.cancel(move beat)
+        outcome?
+    }
+}
+
+priv fn acquire(path: str, token: str) -> std.os.Fd needs { std.sys.Fs, std.sys.Clock } fails { sympp.Error } {
+    loop {
+        match try std.sys.Fs.open(path, .CreateNew) {
+            .Ok(fd) => {
+                errdefer { std.sys.Fs.close_quiet(move fd) }
+                if (try std.sys.Fs.lock(fd, .Exclusive)).is_err() {
+                    std.sys.Fs.remove(path) ?? ()
+                    fail sympp.err("migration_lock_failed")
+                }
+                if (try std.sys.Fs.write_all(fd, "$token\n")).is_err() {
+                    std.sys.Fs.remove(path) ?? ()
+                    fail sympp.err("migration_lock_failed")
+                }
+                return move fd
+            }
+            .Err(e) => {
+                if e.kind != .Exists { fail sympp.err("migration_lock_failed") }
+                if reclaim(path) { continue }
+                std.sys.Clock.sleep(std.time.millis(100))
+            }
+        }
+    }
+}
+
+// Hold the inode open across stale detection and recheck the current name
+// under flock. A second Blood reclaimer cannot remove a replacement lock.
+priv fn reclaim(path: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let .Ok(fd) = try std.sys.Fs.open(path, .ReadNonBlockNoFollow) else { return false }
+    defer std.sys.Fs.close_quiet(move fd)
+    if (try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)).is_err() { return false }
+    let .Ok(st) = try std.sys.Fs.stat_fd(fd) else { return false }
+    if st.kind != .File || std.sys.Clock.wall().ns / 1000000000 - st.modified.ns / 1000000000 <= 30 { return false }
+    remove_stale(path, st)
+}
+
+priv fn remove_stale(path: str, observed: std.sys.Stat) -> bool needs { std.sys.Fs } {
+    let .Ok(current) = try std.sys.Fs.lstat(path) else { return false }
+    if observed.file_id().is_none() || observed.file_id() != current.file_id() || observed.modified != current.modified { return false }
+    (try std.sys.Fs.remove(path)).is_ok()
+}
+
+priv fn release(path: str, token: str) needs { std.sys.Fs } {
+    let .Ok(bytes) = try std.sys.Fs.read_regular_bounded_nofollow(path,token.len()+1) else { return }
+    if (bytes.to_str() ?? "") == "$token\n" {
+        std.sys.Fs.remove(path) ?? ()
+    }
+}
+
+priv fn heartbeat(fd: std.os.Fd) needs { std.sys.Fs, std.tasks.Tasks } {
+    loop {
+        if (try std.tasks.sleep(std.time.millis(1000))).is_err() { return }
+        std.sys.Fs.set_times_fd(fd, .Omit, .Now) ?? ()
+    }
+}

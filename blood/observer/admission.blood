@@ -1,0 +1,59 @@
+namespace sympp.observer
+
+priv fn cycle_key(cycle: (str,str)) -> std.json.Value {
+    let (id, route) = cycle
+    sympp.s(sympp.arr([sympp.s(id),sympp.s(route)]).encode())
+}
+
+// Qualification waits for an active display read and then reads the cycle
+// afresh. Slots are shared across both callers, never their provider results.
+priv fn claim(db: sympp.db.Db, key: std.json.Value, sweep: bool) -> bool needs { sympp.db.Sqlite } fails { sympp.Error } {
+    db.exec("""
+        INSERT OR IGNORE INTO slots(cycle)
+        SELECT ? WHERE (SELECT COUNT(*) FROM slots)<4
+          AND (? OR NOT EXISTS (SELECT 1 FROM priority WHERE cycle NOT IN (SELECT cycle FROM slots)))
+    """, [key.clone(),.Bool(sweep)])? == 1
+}
+
+priv fn release(db: sympp.db.Db, key: std.json.Value, sweep: bool) needs { sympp.db.Sqlite, std.sys.Clock } {
+    // Other callers can hold a statement lock briefly. Don't leak a slot
+    // across refreshes if a concurrent admission happens to win that lock.
+    let sql = if sweep { "DELETE FROM priority WHERE cycle=?" } else { "DELETE FROM slots WHERE cycle=?" }
+    loop {
+        match try db.exec(sql, [key.clone()]) {
+            .Ok(_) => return,
+            .Err(e) => if e.code != "database_busy" { return },
+        }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+}
+
+priv fn run_cycle(host: Runner, cycle: (str,str), sweep: bool) -> std.json.Value
+    needs { std.sys.Process, std.sys.Clock, sympp.db.Sqlite, std.tasks.Tasks } {
+    let db = start() ?? return .Str("unknown")
+    defer db.close()
+    let key = cycle_key(cycle)
+    loop {
+        match try claim(db, key, sweep) {
+            .Ok(claimed) => if claimed { break },
+            .Err(e) => if e.code != "database_busy" { return .Str("unknown") },
+        }
+        std.tasks.sleep(std.time.millis(10)) ?? return .Str("unknown")
+    }
+    if sweep { release(db, key, true) }
+    defer release(db, key, false)
+    let (id, route) = cycle
+    resolve(host, id, route)
+}
+
+priv fn sweep_reviews(cycles: Vec<(str,str)>) -> Vec<std.json.Value> needs { sympp.Runtime } fails { sympp.Error } {
+    if cycles.is_empty() { return [] }
+    let host = runner()
+    let db = start()?
+    defer db.close()
+    defer db.script("DELETE FROM priority") ?? ()
+    for cycle in cycles {
+        let _ = db.exec("INSERT OR IGNORE INTO priority VALUES(?)", [cycle_key(cycle)])?
+    }
+    std.tasks.for_n_bounded(cycles.len(), 4) { index => run_cycle(host, cycles[index], true) }
+}

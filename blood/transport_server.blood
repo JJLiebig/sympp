@@ -1,0 +1,947 @@
+/// The HTTP/1.1 server. One thread owns every socket. Complete requests run on worker threads that
+/// each keep a database connection, and event streams cost a socket rather than a thread.
+namespace sympp.transport
+
+priv const LISTENER: u64 = 1 << 62
+priv const SIGNAL: u64 = (1 << 62) + 1000
+priv const WAKE: u64 = (1 << 62) + 1001
+priv const READ_SIZE: u64 = 65536
+priv const WRITE_SIZE: u64 = 524288
+priv const PIPELINE_CAP: u64 = 262144
+priv const STREAM_CAP: u64 = 1048576
+priv const IDLE_MS: u64 = 60000
+priv const WRITE_MS: u64 = 30000
+priv const LINGER_MS: u64 = 2000
+priv const KEEPALIVE_MS: u64 = 30000
+priv const DRAIN_MS: u64 = 2000
+priv const AFTER_WORKERS: u64 = 4
+
+priv enum Later { After(std.json.Value), Refresh(std.json.Value) }
+
+priv struct Work { id: u64, req: Request }
+priv struct Done { id: u64, reply: Reply }
+
+/// A stalled fetch must leave capacity for reads, leases and event subscriptions.
+/// Dispatches above the limit wait in arrival order without occupying a worker.
+priv struct Dispatches {
+    running: u64 = 0
+    waiting: std.VecDeque<Work> = std.VecDeque.new<Work>()
+}
+
+priv fn admit(mut d: Dispatches, limit: u64, move item: Work) -> Option<Work> {
+    if d.running < limit {
+        d.running += 1
+        return .Some(move item)
+    }
+    d.waiting.push_back(move item)
+    .None
+}
+
+priv fn next_dispatch(mut d: Dispatches) -> Option<Work> {
+    let next = d.waiting.pop_front()
+    if next.is_none() { d.running -= 1 }
+    next
+}
+
+priv struct State {
+    dispatches: Dispatches = Dispatches {}
+    done: Vec<Done>
+    frames: Vec<(u64, str)>
+    topics: Map<str, Vec<u64>>
+}
+
+/// State shared by the socket thread, workers and Hub. Create with [[core]], give [[Live]] to the
+/// App layer, then pass it to [[serve]].
+pub struct Core {
+    priv work: std.sync.Channel<Work>
+    priv later: std.sync.Channel<Later>
+    priv state: std.sync.Mutex<State>
+    priv stop: std.sync.WaitFlag
+    priv running: std.sync.Atomic<u64>
+    priv failed: std.sync.WaitFlag
+    priv waker: std.sync.Mutex<Option<std.sys.Waker>>
+    priv signals: std.sync.Mutex<Option<std.sys.SignalWatcher>>
+}
+
+priv fn wake(core: Core) {
+    let w = std.sync.Mutex.with(core.waker) { mut slot =>
+        match slot { .Some(w) => Option.Some(w.share()), .None => Option.None }
+    }
+    match move w {
+        .Some(w) => { w.wake(); w.release() },
+        .None => (),
+    }
+}
+
+/// Call before anything that may start a task, such as a migration. Only threads started after
+/// the watcher opens leave SIGTERM to it. On any other thread the signal kills the process.
+pub fn core() -> std.sync.Shared<Core> needs { std.sys.Signals } fails { sympp.Error } {
+    let signals = std.sys.Signals.open([.Int, .Term]) catch { _ => fail sympp.err("signals_unavailable") }
+    std.sync.Shared.new(Core {
+        signals: std.sync.Mutex.new<Option<std.sys.SignalWatcher>>(.Some(move signals)),
+        work: std.sync.Channel.unbounded<Work>(),
+        later: std.sync.Channel.unbounded<Later>(),
+        state: std.sync.Mutex.new(State { done: Vec.new_linear<Done>(), frames: [], topics: Map.new() }),
+        stop: std.sync.WaitFlag.new(),
+        running: std.sync.Atomic.new(0),
+        failed: std.sync.WaitFlag.new(),
+        waker: std.sync.Mutex.new<Option<std.sys.Waker>>(.None),
+    })
+}
+
+pub fn release(move core: std.sync.Shared<Core>) needs { std.sys.Signals } {
+    std.sync.Shared.release_with(move core) { move c =>
+        let Core { work, later, state, waker, signals, .. } = move c
+        work.release()
+        later.release()
+        let State { done, .. } = std.sync.Mutex.into_inner(move state)
+        done.drain_with { move d =>
+            let Done { reply, .. } = move d
+            let Reply { body, .. } = move reply
+            body.release()
+        }
+        match std.sync.Mutex.into_inner(move waker) { .Some(w) => w.release(), .None => () }
+        match std.sync.Mutex.into_inner(move signals) { .Some(s) => std.sys.Signals.close(move s) ?? (), .None => () }
+    }
+}
+
+/// Whether the program was told to stop, rather than the server failing. Until `serve` takes the signals over,
+/// this call receives them.
+pub fn stopped(core: std.sync.Shared<Core>) -> bool needs { std.sys.Signals } {
+    std.sync.Shared.with(core) { c =>
+        let told = std.sync.Mutex.with(c.signals) { mut held => match held { .Some(w) => (std.sys.Signals.try_recv(w) ?? .None) is .Some(_), .None => false } }
+        if told { c.stop.notify_all() }
+        c.stop.is_set() && !c.failed.is_set()
+    }
+}
+
+pub layer Live(core: std.sync.Shared<Core>): Hub {
+    fn publish(topic: str, frame: str) -> u64 {
+        std.sync.Shared.with(core) { c =>
+            let sent = std.sync.Mutex.with(c.state) { mut st =>
+                let ids = st.topics.get_cloned_str(topic) ?? []
+                for id in ids { st.frames.push((id, frame.clone())) }
+                ids.len()
+            }
+            if sent > 0 { wake(c) }
+            sent
+        }
+    }
+    fn subscribers(topic: str) -> u64 {
+        std.sync.Shared.with(core) { c =>
+            std.sync.Mutex.with(c.state) { mut st =>
+                match st.topics.get_view_str(topic) { .Some(ids) => ids.len(), .None => 0 }
+            }
+        }
+    }
+    fn after(work: std.json.Value) {
+        std.sync.Shared.with(core) { c =>
+            let _ = c.later.send(Later.After(work.clone()))
+        }
+    }
+    fn wait(ms: u64) -> bool {
+        std.sync.Shared.with(core) { c => c.stop.is_set() || c.stop.wait_timeout(ms * 1000000) }
+    }
+    fn stop() {
+        std.sync.Shared.with(core) { c =>
+            c.stop.notify_all()
+            wake(c)
+        }
+    }
+}
+
+@derive(Copy)
+priv enum Phase { Head, Body, Busy, Send, Stream, Linger }
+@derive(Copy)
+priv enum Io { Moved(u64), Blocked, Ended, Failed }
+
+priv struct Conn {
+    id: u64
+    fd: i32
+    peer: str
+    phase: Phase = .Head
+    rx: std.bytes.Bytes
+    scan: u64 = 0
+    tx: std.bytes.Bytes
+    /// Ordinary replies keep the body separate. sent counts across tx then payload.
+    payload: Body = .Owned(std.bytes.Bytes.new())
+    sent: u64 = 0
+    req: Request = Request {}
+    /// Body bytes still expected for a sized body, or the decoder state for a chunked one.
+    want: u64 = 0
+    chunks: Option<http.ChunkedDecoder> = .None
+    body: std.bytes.Bytes
+    limit: u64 = 0
+    keep: bool = true
+    head_only: bool = false
+    minor: u8 = 1
+    eof: bool = false
+    /// Input was refused unread. Closing at once would reset the connection and could lose the reply.
+    unread: bool = false
+    watched: bool = true
+    readable: bool = true
+    writable: bool = false
+    deadline: u64 = 0
+    last: u64 = 0
+    stream: Stream = Stream {}
+    refresh_at: u64 = 0
+}
+
+priv struct Reactor {
+    poll: std.sys.Poller
+    conns: Vec<Option<Conn>>
+    open: u64 = 0
+    gen: u64 = 0
+    date: http.DateCache
+    now: u64 = 0
+    draining: bool = false
+    paused: bool = false
+    /// When draining ends, for the sockets and then the threads.
+    until: u64 = 0
+}
+
+priv fn fd_of(id: u64) -> u64 { id & 0xffffffff }
+
+priv fn io_of(err: std.sys.IoError) -> Io {
+    match err.kind {
+        .WouldBlock => .Blocked,
+        .Other(code) => if code == std.os.EINTR || code == std.os.EAGAIN { .Blocked } else { .Failed },
+        _ => .Failed,
+    }
+}
+
+priv fn receive(fd: i32, mut into: std.bytes.Bytes, max: u64) -> Io needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    defer { let _ = std.os.into_raw(move f) }
+    try {
+        let n = std.sys.Net.recv_upto(f, mut into, max)?
+        if n == 0 { Io.Ended } else { Io.Moved(n) }
+    } catch { err => io_of(err) }
+}
+
+priv fn pending(c: Conn) -> bool { c.sent < c.tx.len() + c.payload.len() }
+
+priv fn transmit(c: Conn) -> Io needs { std.sys.Net } {
+    match c.payload {
+        .Owned(bytes) => write_bytes(c, bytes),
+        .Shared(data) => std.sync.Shared.with(data) { bytes => write_bytes(c, bytes) },
+    }
+}
+
+priv fn write_bytes(c: Conn, payload: std.bytes.Bytes) -> Io needs { std.sys.Net } {
+    let f = std.os.from_raw(c.fd)
+    defer { let _ = std.os.into_raw(move f) }
+    try {
+        if payload.len() == 0 { return Io.Moved(std.sys.Net.send_from(f, c.tx, c.sent)?) }
+        let start = std.num.min(c.sent, c.tx.len())
+        let offset = c.sent - start
+        let until = std.num.min(offset + WRITE_SIZE, payload.len())
+        Io.Moved(std.sys.Net.send_vectored2(f, c.tx.view_range(start, c.tx.len()), payload.view_range(offset, until))?)
+    } catch { err => io_of(err) }
+}
+
+priv fn peer_of(fd: i32) -> str needs { std.os.Libc } fails { std.os.Errno } {
+    let addr = std.os.sockaddr_in(0, 0)
+    let len = std.os.SockLen { len: 128 }
+    let _ = std.os.Libc.getpeername(fd, mut addr, mut len)?
+    match std.os.sockaddr_decode(addr, len.len)? {
+        .V4 { ip, .. } => ip.text(),
+        .V6 { ip, .. } => ip.text(),
+    }
+}
+
+priv fn watch(mut r: Reactor, mut c: Conn, readable: bool, writable: bool) needs { std.sys.Poll } {
+    if c.readable == readable && c.writable == writable { return }
+    let interest = std.sys.Interest.empty()
+    if readable { interest = interest.with(.Readable) }
+    if writable { interest = interest.with(.Writable) }
+    c.readable = readable
+    c.writable = writable
+    let token = std.sys.Token { raw: c.id }
+    if c.watched { std.sys.Poll.modify(mut r.poll, c.fd, token, interest) ?? () }
+    else {
+        c.watched = true
+        std.sys.Poll.register(mut r.poll, c.fd, token, interest) ?? ()
+    }
+}
+
+/// Stops all events, including the hang-up that a half-closed socket would report without end.
+priv fn unwatch(mut r: Reactor, mut c: Conn) needs { std.sys.Poll } {
+    if !c.watched { return }
+    c.watched = false
+    c.readable = false
+    c.writable = false
+    std.sys.Poll.deregister(mut r.poll, c.fd) ?? ()
+}
+
+/// Writes what is queued. False when the connection is gone.
+priv fn flush(mut r: Reactor, mut c: Conn) -> bool needs { std.sys.Poll, std.sys.Net } {
+    while pending(c) {
+        match transmit(c) {
+            .Moved(n) => {
+                c.sent += n
+                c.deadline = r.now + WRITE_MS
+                // Let the reactor serve other replies between chunks of a large board.
+                if c.phase is .Send && pending(c) {
+                    watch(mut r, mut c, false, true)
+                    return true
+                }
+            },
+            .Blocked => {
+                // An idle stream has no deadline. A reader that stops must not stay subscribed.
+                if c.deadline == 0 { c.deadline = r.now + WRITE_MS }
+                watch(mut r, mut c, c.phase is .Stream, true)
+                return true
+            },
+            _ => return false,
+        }
+    }
+    c.tx.clear()
+    std.mem.replace(mut c.payload, .Owned(std.bytes.Bytes.new())).release()
+    if c.tx.cap() > READ_SIZE { c.tx = std.bytes.Bytes.new() }
+    c.sent = 0
+    if c.phase is .Stream { c.deadline = 0 }
+    if c.writable { if c.eof { unwatch(mut r, mut c) } else { watch(mut r, mut c, true, false) } }
+    true
+}
+
+/// Answers without calling the app, then closes.
+priv fn refuse(mut r: Reactor, mut c: Conn, status: u64) needs { std.sys.Clock } {
+    c.keep = false
+    c.unread = true
+    c.head_only = false
+    write_head(mut c.tx, status, [], 0, true, c.minor, false, r.date.header(std.sys.Clock.wall()))
+    c.phase = .Send
+    c.deadline = r.now + WRITE_MS
+}
+
+priv fn submit(mut r: Reactor, core: Core, mut c: Conn) {
+    c.phase = .Busy
+    c.deadline = 0
+    let req = std.mem.replace(mut c.req, Request {})
+    let _ = r
+    let _ = core.work.send(Work { id: c.id, req })
+}
+
+/// Moves a connection as far as its buffered input allows. False when it must close.
+priv fn advance(mut r: Reactor, core: Core, mut c: Conn) -> bool needs { App, std.sys.Poll, std.sys.Net, std.sys.Clock } {
+    loop {
+        match c.phase {
+            .Head => {
+                if c.rx.len() == 0 { return !c.eof }
+                match http.next_head(c.rx, mut c.scan) {
+                    .More => return !c.eof,
+                    .Refused { status, .. } => refuse(mut r, mut c, status.to_u64()),
+                    .Whole { head, end } => {
+                        c.scan = 0
+                        c.minor = head.minor
+                        c.keep = head.keep_alive && !r.draining
+                        c.head_only = head.method is .Head
+                        let parsed = read_head(c.rx, head, c.peer)
+                        c.rx.consume(end)
+                        match parsed {
+                            .None => refuse(mut r, mut c, 400),
+                            .Some(req) => {
+                                c.req = req
+                                c.want = head.content_length
+                                c.chunks = if head.chunked { .Some(http.ChunkedDecoder.new()) } else { .None }
+                                if head.content_length == 0 && !head.chunked {
+                                    submit(mut r, core, mut c)
+                                } else {
+                                    c.limit = App.body_limit(c.req)
+                                    if c.limit == 0 || c.want > c.limit {
+                                        c.req.body_state = 1
+                                        c.unread = true
+                                        c.keep = false
+                                        submit(mut r, core, mut c)
+                                    } else {
+                                        c.phase = .Body
+                                        if head.expect_continue && (c.rx.len() == 0 || c.rx.len() < c.want) {
+                                            c.tx.push_str("HTTP/1.1 100 Continue\r\n\r\n")
+                                            if !flush(mut r, mut c) { return false }
+                                        }
+                                    }
+                                }
+                            },
+                        }
+                    },
+                }
+            },
+            .Body => {
+                let whole = match c.chunks {
+                    .None => {
+                        if c.rx.len() < c.want { return !c.eof }
+                        c.body.push_bytes(c.rx.view_range(0, c.want))
+                        c.rx.consume(c.want)
+                        true
+                    },
+                    .Some(old) => {
+                        let decoder = old
+                        let state: u64 = try {
+                            let used = decoder.feed_bounded(c.rx, mut c.body, c.limit)?
+                            c.rx.consume(used)
+                            0
+                        } catch {
+                            http.BodyTooLarge { .. } => 1,
+                            http.BadReply { .. } => 2,
+                        }
+                        c.chunks = .Some(decoder)
+                        if state == 2 {
+                            refuse(mut r, mut c, 400)
+                            continue
+                        }
+                        if state == 1 {
+                            c.req.body_state = 1
+                            c.unread = true
+                            c.keep = false
+                            c.body.clear()
+                            submit(mut r, core, mut c)
+                            continue
+                        }
+                        decoder.is_done()
+                    },
+                }
+                if !whole { return !c.eof }
+                let bytes = std.mem.replace(mut c.body, std.bytes.Bytes.new())
+                match try bytes.into_str() {
+                    .Ok(body) => { c.req.body = body },
+                    .Err(_) => { c.req.body_state = 2 },
+                }
+                submit(mut r, core, mut c)
+            },
+            .Busy => return true,
+            .Stream => return flush(mut r, mut c),
+            .Send => {
+                if !flush(mut r, mut c) { return false }
+                if pending(c) { return true }
+                if c.keep && (!c.eof || c.rx.len() > 0) {
+                    c.phase = .Head
+                    c.deadline = r.now + IDLE_MS
+                    if !c.readable && !c.eof { watch(mut r, mut c, true, false) }
+                } else {
+                    if c.eof || !c.unread { return false }
+                    let f = std.os.from_raw(c.fd)
+                    std.sys.Net.shutdown_write(f) ?? ()
+                    let _ = std.os.into_raw(move f)
+                    c.phase = .Linger
+                    c.rx.clear()
+                    c.deadline = r.now + LINGER_MS
+                    watch(mut r, mut c, true, false)
+                }
+            },
+            .Linger => {
+                c.rx.clear()
+                return !c.eof
+            },
+        }
+    }
+}
+
+priv fn on_event(mut r: Reactor, core: Core, mut c: Conn, ev: std.sys.PollEvent) -> bool needs { App, std.sys.Poll, std.sys.Net, std.sys.Clock } {
+    if ev.readable && c.readable {
+        let size = if c.phase is .Body { 4 * READ_SIZE } else { READ_SIZE / 4 }
+        match receive(c.fd, mut c.rx, size) {
+            .Moved(_) => { if c.phase is .Body { c.deadline = r.now + IDLE_MS } },
+            .Blocked => (),
+            .Ended => { c.eof = true },
+            .Failed => return false,
+        }
+        if c.phase is .Stream {
+            c.rx.clear()
+            if c.eof { return false }
+        } else if c.phase is .Busy {
+            // A half-closed client still gets its answer. Pipelined input waits its turn.
+            if c.eof { unwatch(mut r, mut c) }
+            else if c.rx.len() > PIPELINE_CAP { watch(mut r, mut c, false, false) }
+            return true
+        }
+    } else if ev.error || ev.hangup {
+        return false
+    }
+    advance(mut r, core, mut c)
+}
+
+priv fn close_conn(mut r: Reactor, core: Core, move c: Conn) needs { std.sys.Poll, std.sys.Net } {
+    if c.stream.topics.len() > 0 { unsubscribe(core, c.id, c.stream.topics) }
+    unwatch(mut r, mut c)
+    close_socket(move c)
+    r.open -= 1
+}
+
+priv fn close_socket(move c: Conn) needs { std.sys.Net } {
+    let Conn { fd, payload, .. } = move c
+    std.sys.Net.close_quiet(move std.os.from_raw(fd))
+    payload.release()
+}
+
+priv fn unsubscribe(core: Core, id: u64, topics: Vec<str>) {
+    std.sync.Mutex.with(core.state) { mut st =>
+        for topic in topics {
+            let ids = st.topics.remove(topic.clone()) ?? []
+            ids.retain({ x => x != id })
+            if ids.len() > 0 { st.topics.insert(topic.clone(), ids) }
+        }
+    }
+}
+
+/// Only newly accepted sockets and connections taken out of this slot come back here.
+priv fn put_conn(mut r: Reactor, move c: Conn) {
+    let at = fd_of(c.id)
+    match std.mem.replace(mut r.conns[at], .Some(move c)) {
+        .None => (),
+        .Some(other) => { let Conn { payload, .. } = move other; payload.release() },
+    }
+}
+
+priv fn take_conn(mut r: Reactor, id: u64) -> Option<Conn> {
+    let at = fd_of(id)
+    if at >= r.conns.len_linear() { return .None }
+    let c = std.mem.replace(mut r.conns[at], .None)
+    match move c {
+        .Some(c) => {
+            if c.id == id { return .Some(c) }
+            put_conn(mut r, move c)
+            .None
+        },
+        .None => .None,
+    }
+}
+
+priv fn settle(mut r: Reactor, core: Core, move c: Conn, alive: bool) needs { std.sys.Poll, std.sys.Net } {
+    if alive {
+        put_conn(mut r, move c)
+    } else {
+        close_conn(mut r, core, move c)
+    }
+}
+
+priv fn accept_all(mut r: Reactor, listener: std.os.Fd) needs { std.sys.Poll, std.sys.Net, std.os.Libc } {
+    for _ in 0..1024 {
+        let client = std.sys.Net.accept_nonblocking(listener) catch {
+            std.sys.IoError { kind, .. } => match kind {
+                .WouldBlock => return,
+                _ => {
+                    // The client left before it was accepted.
+                    if kind is .Other { code } && code == std.os.ECONNABORTED { continue }
+                    // Out of descriptors or memory: the queued connection would report ready without end.
+                    r.paused = true
+                    return
+                },
+            },
+        }
+        let fd = std.os.into_raw(move client)
+        let peer = peer_of(fd) catch {
+            // The client left already. Never serve a caller whose address is unknown.
+            std.os.Errno { .. } => {
+                std.sys.Net.close_quiet(move std.os.from_raw(fd))
+                continue
+            },
+        }
+        r.gen = (r.gen + 1) & 0x3fffffff
+        let id = (r.gen << 32) | fd.to_u64()
+        std.sys.Poll.register(mut r.poll, fd, std.sys.Token { raw: id }, std.sys.Interest.of(.Readable)) catch {
+            // The poller is out of room. Refuse this connection and keep the others.
+            std.sys.IoError { .. } => {
+                std.sys.Net.close_quiet(move std.os.from_raw(fd))
+                continue
+            },
+        }
+        while r.conns.len_linear() <= fd.to_u64() { r.conns.push_linear(.None) }
+        r.open += 1
+        put_conn(mut r, Conn {
+            id, fd, peer, rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(),
+            body: std.bytes.Bytes.new(), deadline: r.now + IDLE_MS,
+        })
+    }
+}
+
+priv fn deliver(mut r: Reactor, core: Core, move done: Done) needs { App, std.sys.Poll, std.sys.Net, std.sys.Clock } {
+    let Done { id, reply } = move done
+    let Reply { status, headers, body, stream, .. } = move reply
+    let .Some(c) = take_conn(mut r, id) else {
+        body.release()
+        if stream is .Some(s) { unsubscribe(core, id, s.topics) }
+        return
+    }
+    let date = r.date.header(std.sys.Clock.wall())
+    let streaming = stream is .Some(_) && !c.head_only
+    if r.draining || (c.eof && c.rx.len() == 0) { c.keep = false }
+    write_head(mut c.tx, status, headers, body.len(), !c.keep, c.minor, stream is .Some(_), date)
+    c.deadline = r.now + WRITE_MS
+    c.last = r.now
+    if stream is .Some(s) {
+        body.release()
+        if streaming {
+            c.phase = .Stream
+            c.stream = s.clone()
+            push_frame(mut c, s.first)
+            if !(s.refresh is .Null) {
+                c.refresh_at = r.now + s.refresh_ms
+                let _ = core.later.send(Later.Refresh(s.refresh.clone()))
+            }
+        } else {
+            unsubscribe(core, id, s.topics)
+            c.keep = false
+            c.phase = .Send
+        }
+    } else {
+        if !c.head_only && has_body(status) {
+            std.mem.replace(mut c.payload, move body).release()
+        } else { body.release() }
+        c.phase = .Send
+    }
+    let alive = advance(mut r, core, mut c)
+    settle(mut r, core, move c, alive)
+}
+
+priv fn push_frame(mut c: Conn, frame: str) {
+    if frame.len() == 0 { return }
+    // A slow reader may never empty the queue. Drop what it already received.
+    if c.sent > READ_SIZE {
+        c.tx.consume(c.sent)
+        c.sent = 0
+    }
+    if c.minor == 0 { c.tx.push_str(frame) } else { http.encode_chunk(mut c.tx, frame) }
+}
+
+priv fn drain(mut r: Reactor, core: Core) needs { App, std.sys.Poll, std.sys.Net, std.sys.Clock } {
+    let (done, frames) = std.sync.Mutex.with(core.state) { mut st =>
+        let done = std.mem.replace(mut st.done, Vec.new_linear<Done>())
+        let frames = std.mem.replace(mut st.frames, [])
+        (done, frames)
+    }
+    done.drain_with { move d => deliver(mut r, core, move d) }
+    for frame in move frames {
+        let (id, data) = frame
+        let .Some(c) = take_conn(mut r, id) else { continue }
+        c.last = r.now
+        push_frame(mut c, data)
+        let alive = c.tx.len() - c.sent <= STREAM_CAP && flush(mut r, mut c)
+        settle(mut r, core, move c, alive)
+    }
+}
+
+/// Once a second: expired deadlines, event-stream keep-alives and refreshes.
+priv fn sweep(mut r: Reactor, core: Core) needs { std.sys.Poll, std.sys.Net } {
+    for at in 0..r.conns.len_linear() {
+        let c = std.mem.replace(mut r.conns[at], .None)
+        let .Some(c) = move c else { continue }
+        let alive = c.deadline == 0 || r.now < c.deadline
+        if r.draining && (c.phase is .Stream || c.phase is .Head) { alive = false }
+        if alive && c.phase is .Stream {
+            if c.refresh_at > 0 && r.now >= c.refresh_at {
+                c.refresh_at = r.now + c.stream.refresh_ms
+                let _ = core.later.send(Later.Refresh(c.stream.refresh.clone()))
+            }
+            if r.now >= c.last + KEEPALIVE_MS {
+                c.last = r.now
+                push_frame(mut c, ": keep-alive\n\n")
+                alive = flush(mut r, mut c)
+            }
+        }
+        settle(mut r, core, move c, alive)
+    }
+}
+
+/// The address each thread opens. A private in-memory ledger would be empty on every connection
+/// but the one that migrated it. The caller keeps one connection open while serving.
+pub fn connection(database: str) -> str {
+    if database == ":memory:" { return "file:sympp-ledger?mode=memory&cache=shared" }
+    let .Ok(uri) = try database.strip_prefix("file:") else { return database.clone() }
+    let (path, query) = match try uri.find("?") {
+        .Ok(at) => (uri[0..at].clone(), uri[at + 1..uri.len()].clone()),
+        .Err(_) => (uri.clone(), ""),
+    }
+    let memory = path == ":memory:"
+    let kept: Vec<str> = []
+    for part in query.split("&") {
+        let lower = std.text.lower(part)
+        if lower == "mode=memory" { memory = true }
+        if part != "" && !lower.starts_with("cache=") { kept.push(part.clone()) }
+    }
+    if !memory { return database.clone() }
+    kept.push("cache=shared")
+    "file:$path?${std.text.join(kept, "&")}"
+}
+
+priv fn context(cfg: Config) -> sympp.Context needs { sympp.db.Sqlite } fails { sympp.Error } {
+    let ctx = cfg.context.clone()
+    ctx.db = sympp.db.open(connection(cfg.context.database))?
+    ctx.http = true
+    ctx
+}
+
+priv fn end(core: Core) { let _ = core.running.fetch_sub(1, .AcqRel) }
+
+/// Without its ledger connection a thread would leave requests, deliveries or a job unserved.
+priv fn thread_context(core: Core, cfg: Config) -> Option<sympp.Context> needs { sympp.db.Sqlite, std.sys.Stdio } {
+    match try context(cfg) {
+        .Ok(ctx) => .Some(ctx),
+        .Err(err) => {
+            std.sys.Stdio.eprintln("cannot open the ledger: ${err.code}")
+            core.failed.notify_all()
+            core.stop.notify_all()
+            wake(core)
+            .None
+        },
+    }
+}
+
+priv fn answer(core: Core, ctx: sympp.Context, move work: Work) needs { App } {
+    let Work { id, req } = move work
+    let reply = App.handle(ctx, req)
+    let after = std.mem.replace(mut reply.after, [])
+    std.sync.Mutex.with(core.state) { mut st =>
+        if reply.stream is .Some(s) {
+            for topic in s.topics {
+                let ids = st.topics.remove(topic.clone()) ?? []
+                ids.push(id)
+                st.topics.insert(topic.clone(), ids)
+            }
+        }
+        st.done.push_linear(Done { id, reply })
+    }
+    wake(core)
+    for item in move after { let _ = core.later.send(Later.After(item)) }
+}
+
+priv fn worker(core: Core, cfg: Config, workers: u64) needs { App, sympp.db.Sqlite, std.sys.Stdio } {
+    defer end(core)
+    let .Some(ctx) = thread_context(core, cfg) else { return }
+    // Leave a quarter of the pool available even when every checkout is waiting for Git.
+    let limit = std.num.max(1, workers * 3 / 4)
+    loop {
+        let work = core.work.recv() catch { std.sync.ChannelClosed { .. } => break }
+        if work.req.method != "POST" || work.req.body.len() > MCP_BODY || !sympp.mcp.calls_dispatch(work.req.body) {
+            answer(core, ctx, move work)
+            continue
+        }
+        let next = std.sync.Mutex.with(core.state) { mut st => admit(mut st.dispatches, limit, move work) }
+        while !core.stop.is_set() {
+            let .Some(item) = move next else { break }
+            answer(core, ctx, move item)
+            next = std.sync.Mutex.with(core.state) { mut st => next_dispatch(mut st.dispatches) }
+        }
+    }
+    ctx.db.close()
+}
+
+priv fn after_worker(core: Core, cfg: Config) needs { App, sympp.db.Sqlite, std.sys.Stdio } {
+    defer end(core)
+    let .Some(ctx) = thread_context(core, cfg) else { return }
+    loop {
+        match core.later.recv() catch { std.sync.ChannelClosed { .. } => break } {
+            .After(item) => App.after(ctx, item),
+            .Refresh(key) => App.refresh(ctx, key),
+        }
+    }
+    ctx.db.close()
+}
+
+priv fn job_worker(core: Core, cfg: Config, name: str) needs { App, sympp.db.Sqlite, std.sys.Stdio } {
+    defer end(core)
+    let .Some(ctx) = thread_context(core, cfg) else { return }
+    App.job(ctx, name)
+    ctx.db.close()
+}
+
+priv fn address(host: str, port: u64) -> std.sys.SocketAddr needs { std.sys.Dns } fails { sympp.Error } {
+    if port > 65535 { fail sympp.err("invalid_port") }
+    let name = host.trim_matches("[]")
+    if name == "" { name = "127.0.0.1" }
+    let p = port.to_u16()
+    let direct = literal(name, p)
+    if direct is .Some(addr) { return addr }
+    let found = std.sys.Dns.resolve(name) catch { _ => fail sympp.err("invalid_host") }
+    // IPv4 first, as :inet.getaddr does for the Elixir server.
+    let v6: Option<std.sys.SocketAddr> = .None
+    for text in found {
+        match literal(text, p) {
+            .Some(addr) => {
+                if addr.is_v4() { return addr }
+                if v6 is .None { v6 = .Some(addr) }
+            },
+            .None => (),
+        }
+    }
+    v6 ?? fail sympp.err("invalid_host")
+}
+
+priv fn literal(name: str, port: u16) -> Option<std.sys.SocketAddr> {
+    match try std.sys.Ipv4Addr.parse(name) {
+        .Ok(ip) => return .Some(std.sys.SocketAddr.v4(ip, port)),
+        .Err(_) => (),
+    }
+    match try std.sys.Ipv6Addr.parse(name) {
+        .Ok(ip) => .Some(std.sys.SocketAddr.v6(ip, port)),
+        .Err(_) => .None,
+    }
+}
+
+priv fn close_all(move fds: Vec<std.os.Fd>) needs { std.sys.Net } {
+    fds.drain_with { move fd => std.sys.Net.close_quiet(move fd) }
+}
+
+/// Serves until SIGTERM, SIGINT or Hub.stop. ready runs once with the bound ports.
+pub fn serve(core: std.sync.Shared<Core>, cfg: Config, ready: Vec<u64> -> ()) needs { App, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Signals, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.os.Libc, sympp.db.Sqlite, std.tasks.Tasks } fails { sympp.Error } {
+    let result = std.sync.Shared.with(core) { c => try serve_on(c, cfg, ready) }
+    match result { .Ok(_) => (), .Err(err) => fail err }
+}
+
+priv fn serve_on(core: Core, cfg: Config, ready: Vec<u64> -> ()) needs { App, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Signals, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.os.Libc, sympp.db.Sqlite, std.tasks.Tasks } fails { sympp.Error } {
+    let listeners: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+    let ports: Vec<u64> = []
+    let bound = try listen_all(cfg, mut listeners, mut ports)
+    let result: Result<(), sympp.Error> = match bound {
+        .Ok(_) => try run(core, cfg, listeners, ports, ready),
+        .Err(err) => Result.Err(err),
+    }
+    close_all(move listeners)
+    match result { .Ok(_) => (), .Err(err) => fail err }
+}
+
+priv fn listen_all(cfg: Config, mut listeners: Vec<std.os.Fd>, mut ports: Vec<u64>) needs { std.sys.Net, std.sys.Dns } fails { sympp.Error } {
+    for bind in cfg.binds {
+        let (host, port) = bind
+        let addr = address(host, port)?
+        let fd = std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 1024 }) catch { err => fail sympp.Error { code: "listen_failed", internal: "${err.kind}" } }
+        std.sys.Net.set_nonblocking(fd, true) ?? ()
+        ports.push((std.sys.Net.local_port(fd) ?? port.to_u16()).to_u64())
+        listeners.push_linear(move fd)
+    }
+}
+
+priv fn run(core: Core, cfg: Config, listeners: Vec<std.os.Fd>, ports: Vec<u64>, ready: Vec<u64> -> ()) needs { App, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.os.Libc, sympp.db.Sqlite, std.tasks.Tasks } fails { sympp.Error } {
+    let ctx = context(cfg)?
+    let jobs = App.jobs(ctx)
+    ctx.db.close()
+    let slot: Option<std.sys.SignalWatcher> = .None
+    std.sync.Mutex.with(core.signals) { mut held => std.mem.swap(mut held, mut slot) }
+    let .Some(signals) = move slot else { fail sympp.err("already_served") }
+    let result = try with_reactor(core, cfg, listeners, ports, jobs, signals, ready)
+    std.sys.Signals.close(move signals) ?? ()
+    match result { .Ok(_) => (), .Err(err) => fail err }
+}
+
+priv fn with_reactor(core: Core, cfg: Config, listeners: Vec<std.os.Fd>, ports: Vec<u64>, jobs: Vec<str>, signals: std.sys.SignalWatcher, ready: Vec<u64> -> ()) needs { App, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.os.Libc, sympp.db.Sqlite, std.tasks.Tasks } fails { sympp.Error } {
+    let poll = std.sys.Poll.open() catch { _ => fail sympp.err("poll_unavailable") }
+    let r = Reactor { poll, conns: Vec.new_linear<Option<Conn>>(), date: http.DateCache.new(), now: std.sys.Clock.now() / 1000000 }
+    defer close_reactor(move r)
+    let waker = r.poll.waker(std.sys.Token { raw: WAKE }) catch { _ => fail sympp.err("poll_unavailable") }
+    let previous: Option<std.sys.Waker> = .Some(move waker)
+    std.sync.Mutex.with(core.waker) { mut slot => std.mem.swap(mut slot, mut previous) }
+    match move previous { .Some(w) => w.release(), .None => () }
+    // Workers, delivery, jobs and this thread each occupy one thread of the pool.
+    let limit = std.tasks.Tasks.carrier_limit()
+    let spare = if limit > jobs.len() + AFTER_WORKERS + 2 { limit - jobs.len() - AFTER_WORKERS - 1 } else { 2 }
+    let workers = std.num.min(spare, if cfg.workers == 0 { 16 } else { cfg.workers })
+    let watched = try watch_sources(mut r, listeners, signals)
+    if watched is .Err(_) {
+        std.sys.Poll.close(mut r.poll) ?? ()
+        fail sympp.err("poll_unavailable")
+    }
+    // Bound sockets already queue connections, so callers can be told the ports now.
+    ready(ports)
+    // Opening every background connection ahead of the HTTP workers delayed the
+    // first request. Start all workers before opening the background connections.
+    let workers_started = std.sync.Latch.new(workers)
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        // Counted here, because a stop can come before a queued task has started.
+        let _ = core.running.fetch_add(workers + AFTER_WORKERS + jobs.len(), .AcqRel)
+        for _ in 0..AFTER_WORKERS {
+            tasks.push_linear(fork { workers_started.wait(); after_worker(core, cfg) })
+        }
+        for i in 0..jobs.len() {
+            tasks.push_linear(fork { workers_started.wait(); job_worker(core, cfg, jobs[i]) })
+        }
+        // Cancel Git transfers on stop without cancelling background jobs or after-reply work.
+        scope {
+            let requests = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for _ in 0..workers {
+                requests.push_linear(fork { workers_started.count_down(); worker(core, cfg, workers) })
+            }
+            let shutdown = std.tasks.scope_token()
+            let ended = try turns(core, mut r, listeners, signals, shutdown)
+            if ended is .Err(_) { core.failed.notify_all(); shutdown.cancel() }
+            core.stop.notify_all()
+            core.work.close()
+            core.later.close()
+            let until = if r.until > 0 { r.until } else { std.sys.Clock.now() / 1000000 + DRAIN_MS }
+            while core.running.load(.Acquire) > 0 && std.sys.Clock.now() / 1000000 < until { std.sys.Clock.sleep(std.time.Duration { ns: 5000000 }) }
+            // A provider call can outlast the shutdown budget. SQLite recovers from an abrupt exit.
+            if core.running.load(.Acquire) > 0 { std.sys.Process.exit(if core.failed.is_set() { 1 } else { 0 }) }
+            requests.drain_with { move t => std.tasks.Task.join_ok(move t) }
+        }
+        tasks.drain_with { move t => std.tasks.Task.join_ok(move t) }
+    }
+    std.sys.Poll.close(mut r.poll) ?? ()
+    if core.failed.is_set() { fail sympp.err("server_failed") }
+}
+
+priv fn close_reactor(move r: Reactor) needs { std.sys.Net } {
+    let Reactor { conns, .. } = move r
+    conns.drain_with { move entry =>
+        match move entry { .Some(c) => close_socket(move c), .None => () }
+    }
+}
+
+priv fn listen_on(mut r: Reactor, listeners: Vec<std.os.Fd>) needs { std.sys.Poll } fails { std.sys.IoError } {
+    for i in 0..listeners.len_linear() {
+        std.sys.Poll.register_fd(mut r.poll, listeners[i].borrow(), std.sys.Token { raw: LISTENER + i }, std.sys.Interest.of(.Readable))?
+    }
+}
+
+priv fn watch_sources(mut r: Reactor, listeners: Vec<std.os.Fd>, signals: std.sys.SignalWatcher) needs { std.sys.Poll, std.sys.Signals } fails { std.sys.IoError } {
+    listen_on(mut r, listeners)?
+    if std.sys.Signals.poll_fd(signals) is .Some(fd) {
+        std.sys.Poll.register_fd(mut r.poll, fd, std.sys.Token { raw: SIGNAL }, std.sys.Interest.of(.Readable))?
+    }
+}
+
+/// The socket loop. Fails when polling itself fails.
+priv fn turns(core: Core, mut r: Reactor, listeners: Vec<std.os.Fd>, signals: std.sys.SignalWatcher, shutdown: std.tasks.CancelToken) needs { App, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Clock, std.os.Libc } fails { std.sys.IoError } {
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(256)
+    let swept = r.now
+    let muted = false
+    loop {
+        let timeout: Option<u64> = if r.open > 0 || r.draining || r.paused { .Some(1000000000) } else { .None }
+        if r.draining { timeout = .Some(20000000) }
+        let _ = std.sys.Poll.wait(mut r.poll, mut events, timeout)?
+        r.now = std.sys.Clock.now() / 1000000
+        for i in 0..events.len() {
+            let ev = events[i]
+            let raw = ev.token.raw
+            if raw < LISTENER {
+                let .Some(c) = take_conn(mut r, raw) else { continue }
+                let alive = on_event(mut r, core, mut c, ev)
+                settle(mut r, core, move c, alive)
+            } else if raw == SIGNAL {
+                while (std.sys.Signals.try_recv(signals) ?? .None) is .Some(_) { core.stop.notify_all() }
+            } else if raw < SIGNAL && !r.draining {
+                accept_all(mut r, listeners[raw - LISTENER])
+            }
+        }
+        drain(mut r, core)
+        if r.paused && !r.draining && !muted {
+            muted = true
+            for i in 0..listeners.len_linear() { std.sys.Poll.deregister_fd(mut r.poll, listeners[i].borrow()) ?? () }
+        }
+        if core.stop.is_set() && !r.draining {
+            shutdown.cancel()
+            r.draining = true
+            r.until = r.now + DRAIN_MS
+            if !muted { for i in 0..listeners.len_linear() { std.sys.Poll.deregister_fd(mut r.poll, listeners[i].borrow()) ?? () } }
+            sweep(mut r, core)
+        } else if r.now >= swept + 1000 {
+            swept = r.now
+            sweep(mut r, core)
+            if muted {
+                muted = false
+                r.paused = false
+                listen_on(mut r, listeners)?
+            }
+        }
+        if r.draining && (r.open == 0 || r.now >= r.until) { break }
+    }
+}

@@ -1,0 +1,85 @@
+namespace sympp.schema
+
+// Walking up from each package handles both group membership and paths.
+// A broken chain or cycle stops at its last distinct ancestor.
+priv fn expand_groups(db: sympp.db.Db) needs { sympp.db.Sqlite, std.sys.Clock } fails { sympp.Error } {
+    let nodes: Map<str,std.json.Value> = Map.new()
+    for node in db.rows("SELECT id,parent_id,title FROM sympp_product_tree_nodes",[])? {
+        nodes.insert(sympp.text(node,"id"),node.clone())
+    }
+    let members: Map<str,Vec<str>> = Map.new()
+    for row in db.rows("SELECT id, product_tree_node_id FROM sympp_work_packages WHERE product_tree_node_id IS NOT NULL",[])? {
+        let id = sympp.text(row,"id")
+        let group = sympp.text(row,"product_tree_node_id")
+        let seen: Set<str> = Set.new()
+        let path = ""
+        while !seen.contains(group) {
+            let .Some(node) = nodes.lookup(group) else { break }
+            seen.insert(group.clone())
+            let packages = members.remove(group) ?? []
+            packages.push(id.clone())
+            members.insert(group.clone(),move packages)
+            let parts: Vec<str> = []
+            for part in sympp.text(node,"title").split("/") {
+                if !part.trim().is_empty() { parts.push(part.trim()) }
+            }
+            if !path.is_empty() { parts.push(path.clone()) }
+            path = std.text.join(parts," / ")
+            if sympp.get(node,"parent_id") is .Null { break }
+            group = sympp.text(node,"parent_id")
+        }
+        if !path.is_empty() { db.exec("UPDATE sympp_work_packages SET [group]=? WHERE id=?", [.Str(path),.Str(id)])? }
+    }
+    let now = sympp.iso()
+    for edge in db.rows("SELECT * FROM sympp_product_tree_dependency_edges WHERE source_kind='product_node' OR target_kind='product_node'",[])? {
+        let sources = endpoints(edge,"source",members)
+        let targets = endpoints(edge,"target",members)
+        let id = sympp.text(edge,"id")
+        for source in sources {
+            for target in targets {
+                if source == target || (targets.contains(source) && sources.contains(target)) { continue }
+                let hash = sympp.domain.sha256("$id\0$source\0$target")
+                let next = "ptde_${hash[0..24]}"
+                db.exec("""
+                    INSERT INTO sympp_product_tree_dependency_edges
+                    (id,work_request_id,source_kind,source_id,target_kind,target_id,kind,reason,decision_ref,
+                     created_by,created_at,candidate_head_sha,selection_updated_at,inserted_at,updated_at)
+                    SELECT ?1,work_request_id,'work_package',?2,'work_package',?3,kind,reason,decision_ref,
+                           created_by,created_at,candidate_head_sha,selection_updated_at,?4,?4
+                    FROM sympp_product_tree_dependency_edges WHERE id=?5
+                    """,[sympp.s(next),sympp.s(source),sympp.s(target),sympp.s(now),sympp.s(id)])?
+                if sympp.text(edge,"kind") == "blocks" { repoint(db,target,source,edge,next)? }
+                else { repoint(db,source,target,edge,next)? }
+            }
+        }
+        db.exec("DELETE FROM sympp_product_tree_dependency_edges WHERE id=?", [.Str(id)])?
+    }
+}
+
+priv fn endpoints(edge: std.json.Value, side: str, members: Map<str, Vec<str>>) -> Vec<str> {
+    let id = sympp.text(edge,"${side}_id")
+    match sympp.text(edge,"${side}_kind") {
+        "product_node" => members.lookup(id) ?? [],
+        "work_package" => [id],
+        _ => [],
+    }
+}
+
+priv fn repoint(db: sympp.db.Db, dependent: str, prerequisite: str, edge: std.json.Value, next: str) needs { sympp.db.Sqlite } fails { sympp.Error } {
+    let old = sympp.text(edge,"id")
+    for row in db.rows("SELECT id,payload FROM sympp_progress_events WHERE work_package_id=? AND instr(payload,?)>0", [sympp.s(dependent),sympp.s(old)])? {
+        let payload = sympp.parse(sympp.text(row,"payload"))
+        let inputs = sympp.items(sympp.get(payload,"dependency_inputs"))
+        let changed = false
+        for input in mut inputs {
+            if sympp.text(input,"dependency_id") == old && sympp.text(input,"prerequisite_work_package_id") == prerequisite {
+                sympp.put(mut input,"dependency_id",sympp.s(next))
+                changed = true
+            }
+        }
+        if changed {
+            sympp.put(mut payload,"dependency_inputs",sympp.arr(move inputs))
+            db.exec("UPDATE sympp_progress_events SET payload=? WHERE id=?", [.Str(std.json.encode(payload)),sympp.get(row,"id")])?
+        }
+    }
+}

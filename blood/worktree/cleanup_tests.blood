@@ -1,0 +1,312 @@
+namespace sympp.worktree
+
+test "worker checkout avoids tracking writes and cleanup waits for inactive, online ownership" {
+    provide { std.sys.Host, std.os.Libc, sympp.FileMode, std.tasks.Tasks.Deterministic, sympp.db.Sqlite, sympp.domain.Pcre } {
+        let tmp = std.r#test.TempDir.with_prefix("sympp-git")?
+        defer tmp.close_quiet()
+        let env = std.sys.EnvMap.from([("HOME", tmp.path()), ("CODEX_HOME", tmp.path())])?
+        provide { std.sys.Env.Fixed(move env) } {
+            let checkout = "${tmp.path()}/checkout"
+            let bare = "${tmp.path()}/origin.git"
+            let _ = require_git(tmp.path(), ["init","-b","beta", checkout.clone()])?
+            let _ = require_git(checkout, ["-c","user.email=test@example.invalid","-c","user.name=Worker","commit","--allow-empty","-m","base"])?
+            let _ = require_git(tmp.path(), ["clone","--bare", checkout.clone(), bare.clone()])?
+            let _ = require_git(checkout, ["remote","add","origin", bare.clone()])?
+            let db = sympp.db.open(":memory:")?
+            defer db.close()
+            sympp.schema.migrate(db)?
+            let ctx = sympp.Context { db: db.clone(), root: checkout.clone() }
+            let offline = sympp.Context { db: db.clone(), root: checkout.clone(), offline: true }
+            let row = db.one("INSERT INTO sympp_work_packages (id,kind,title,repo,base_branch,branch_pattern,status,inserted_at,updated_at) VALUES ('wp1','feature','dispatch',?,'beta','feat/one','dispatched',?,?) RETURNING *", [sympp.s(checkout), sympp.s(sympp.now()), sympp.s(sympp.now())])?
+            let foreign = "${tmp.path()}/foreign"
+            let _ = require_git(tmp.path(), ["init","-b","beta", foreign.clone()])?
+            let refused = try prepare(ctx, row, foreign)
+            assert refused.err().unwrap_or(sympp.err("unexpected")).code == "target_repo_root_scope_mismatch"
+            let _ = require_git(checkout, ["config","branch.autoSetupMerge","true"])?
+            // A moved checkout still reserves the unborn branch until pruned.
+            let stale = tmp.join("stale")?
+            let _ = require_git(checkout, ["worktree","add","--detach",stale.clone(),"beta"])?
+            let _ = require_git(stale, ["symbolic-ref","HEAD","refs/heads/feat/one"])?
+            std.sys.Fs.rename(stale, tmp.join("moved")?)?
+            let config = "${checkout}/.git/config"
+            let initial = std.sys.Fs.read_text(config)?
+            std.sys.write_text("${config}.lock","held")?
+            let first = prepare(ctx, row, checkout)?
+            assert std.sys.Fs.read_text(config)? == initial
+            assert std.sys.Fs.read_text("${config}.lock")? == "held"
+            std.sys.Fs.remove("${config}.lock")?
+            let path = sympp.text(first,"worktree_path")
+            assert live_branch(path)? == "feat/one"
+            let pkg = sympp.get(first,"work_package")
+            let second = prepare(ctx, pkg,"")?
+            assert sympp.text(second,"status") == "already_prepared"
+            assert sympp.text(second,"worktree_path") == path
+            let _ = require_git(path, ["-c","user.email=test@example.invalid","-c","user.name=Worker","commit","--allow-empty","-m","divergent"])?
+            std.sys.write_text("${path}/untracked","keep")?
+            let ended = db.one("UPDATE sympp_work_packages SET status='ended' RETURNING *", [])?
+            enqueue_terminal(ctx, ended)?
+            reconcile(offline)?
+            assert exists("${path}/untracked")
+            let _ = db.exec("INSERT INTO sympp_agent_runs (id,work_package_id,status,started_at,last_seen_at,inserted_at,updated_at) VALUES ('run','wp1','running',?,?,?,?)", [sympp.s(sympp.now()), sympp.s(sympp.now()), sympp.s(sympp.now()), sympp.s(sympp.now())])?
+            reconcile(ctx)?
+            assert exists(path)
+            let deferred = db.one("SELECT * FROM sympp_worktree_cleanup_queue", [])?
+            assert sympp.text(deferred,"last_error") == ":active_runtime"
+            db.script("DELETE FROM sympp_agent_runs; UPDATE sympp_worktree_cleanup_queue SET next_attempt_at=NULL")?
+            reconcile(ctx)?
+            assert !exists(path)
+            let next = db.one("UPDATE sympp_work_packages SET status='dispatched' RETURNING *", [])?
+            let result = try prepare(ctx, next, checkout)
+            assert result.err().unwrap_or(sympp.err("unexpected")).code == "stale_existing_branch"
+            let fresh = db.one("UPDATE sympp_work_packages SET branch_pattern='feat/new' RETURNING *", [])?
+            let _ = require_git(checkout, ["branch","--track","feat/new","origin/beta"])?
+            let tracked = std.sys.Fs.read_text(config)?
+            let third = prepare(ctx, fresh, checkout)?
+            assert std.sys.Fs.read_text(config)? == tracked
+            let other = sympp.text(third,"worktree_path")
+            enqueue_for_deletion(ctx, [sympp.get(third,"work_package")])?
+            db.script("DELETE FROM sympp_work_packages")?
+            reconcile(ctx)?
+            assert !exists(other)
+            assert db.one("SELECT * FROM sympp_worktree_cleanup_queue", [])?.is_null()
+        }
+    }
+}
+
+priv fn queue_checkout(ctx: sympp.Context, repo: str, id: str, machine: std.json.Value) needs { sympp.Runtime } fails { sympp.Error } {
+    let path = "${worktree_root()?}/$id"
+    let _ = require_git(repo, ["worktree","add","--detach",path.clone(),"main"])?
+    let pkg = ctx.db.one("""
+        INSERT INTO sympp_work_packages (id,kind,title,repo,base_branch,status,worktree_path,
+            worktree_target_repo_root,launch_machine,inserted_at,updated_at)
+        VALUES (?,'feature','test','repo','main','ended',?,?,?,'now','now') RETURNING *
+        """, [sympp.s(id),sympp.s(path),sympp.s(repo),machine.clone()])?
+    enqueue_terminal(ctx, pkg)?
+}
+
+test "cleanup defers attached, launched checkouts while their Herdr workers are live" {
+    provide { std.sys.Host, std.os.Libc, sympp.FileMode, std.tasks.Tasks.Deterministic, sympp.db.Sqlite, sympp.domain.Pcre } {
+        let tmp = std.test.TempDir.with_prefix("sympp-cleanup")?
+        defer tmp.close_quiet()
+        let hc = tmp.join("hc")?
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(hc), .CreateNew, 0o755)?
+        std.sys.Fs.close(move fd)?
+        std.sys.write_text(hc, r#"#!/bin/sh
+echo "$1" >> "$0.calls"
+case "$1" in
+  server) echo '{"core":{"id":"local"}}';;
+  connect)
+    read -r line
+    state=live
+    [ -f "$0.done" ] && state=finished
+    printf '{"id":1,"result":{"terminals":['
+    printf '{"address":"t1","name":"one","state":"%s","labels":{"sympp.role":"worker","sympp.work_package_id":"one"}},' "$state"
+    printf '{"address":"t2","name":"two","state":"live","labels":{"sympp.role":"worker","sympp.work_package_id":"two"}},'
+    echo '{"address":"t3","name":"other","state":"live","labels":{"sympp.role":"worker","sympp.work_package_id":"other"}}]}}';;
+esac
+"#)?
+        let env = std.sys.EnvMap.from([("CODEX_HOME", tmp.path()), ("PATH", tmp.path())])?
+        provide { std.sys.Env.Fixed(move env), std.sys.Clock.Test } {
+            let repo = tmp.join("repo")?
+            let root = worktree_root()?
+            let _ = require_git(tmp.path(), ["init", "-b", "main", repo.clone()])?
+            let _ = require_git(repo, ["-c","user.email=test@example.invalid","-c","user.name=Worker","commit","--allow-empty","-m","base"])?
+            let db = sympp.db.open(":memory:")?
+            defer db.close()
+            sympp.schema.migrate(db)?
+            let ctx = sympp.Context { db: db.clone() }
+            for id in ["one", "two", "other"] {
+                queue_checkout(ctx, repo, id, if id == "other" { .Null } else { sympp.s("local") })?
+            }
+            reconcile(ctx)?
+            assert exists("$root/one") && exists("$root/two") && !exists("$root/other")
+            assert db.rows("SELECT * FROM sympp_worktree_cleanup_queue WHERE attempts=1 AND last_error=':active_runtime'", [])?.len() == 2
+            reconcile(ctx)?
+            assert std.sys.Fs.read_text("$hc.calls")? == "server\nconnect\n"
+
+            std.sys.write_text("$hc.done","")?
+            std.sys.Clock.Test.advance(std.time.millis(1000))
+            reconcile(ctx)?
+            assert !exists("$root/one") && exists("$root/two")
+            db.script("DELETE FROM sympp_work_packages WHERE id='two'")?
+            std.sys.Clock.Test.advance(std.time.millis(2000))
+            reconcile(ctx)?
+            assert !exists("$root/two")
+            assert db.one("SELECT * FROM sympp_worktree_cleanup_queue", [])?.is_null()
+            assert std.sys.Fs.read_text("$hc.calls")? == "server\nconnect\nserver\nconnect\n"
+        }
+    }
+}
+
+test "cleanup counts five minutes from the first failed stop and still protects active agent runs" {
+    provide { std.sys.Host, std.os.Libc, sympp.FileMode, std.tasks.PoolTasks, sympp.db.Sqlite, sympp.domain.Pcre } {
+        let tmp = std.test.TempDir.with_prefix("sympp-stop")?
+        defer tmp.close_quiet()
+        let hc = tmp.join("hc")?
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(hc), .CreateNew, 0o755)?
+        std.sys.Fs.close(move fd)?
+        std.sys.write_text(hc, r#"#!/bin/sh
+worker() {
+    printf '{"address":"%s","name":"%s","state":"live","labels":{"sympp.role":"worker","sympp.work_package_id":"%s"}}' "$1" "$1" "$1"
+}
+case "$1" in
+  server) echo '{"core":{"id":"local"}}';;
+  connect)
+    read -r line
+    printf '{"id":1,"result":{"terminals":['
+    worker stuck
+    printf ','
+    worker running
+    echo ']}}';;
+  get) [ -f "$0.bound" ] && worker "$2";;
+  kill) exit 1;;
+esac
+"#)?
+        let env = std.sys.EnvMap.from([("CODEX_HOME", tmp.path()), ("PATH", tmp.path())])?
+        provide { std.sys.Env.Fixed(move env), std.sys.Clock.Test } {
+            let repo = tmp.join("repo")?
+            let root = worktree_root()?
+            let _ = require_git(tmp.path(), ["init", "-b", "main", repo.clone()])?
+            let _ = require_git(repo, ["-c","user.email=test@example.invalid","-c","user.name=Worker","commit","--allow-empty","-m","base"])?
+            let file = tmp.join("ledger.db")?
+            let db = sympp.db.open(file)?
+            sympp.schema.migrate(db)?
+            let ctx = sympp.Context { db: db.clone(), database: file.clone(), github_api: "http://127.0.0.1:1" }
+            for id in ["stuck", "running"] { queue_checkout(ctx, repo, id, sympp.s("local"))? }
+            // A failed binding check cannot start the deadline.
+            sympp.observer.terminals(ctx)?
+            std.sys.Clock.Test.advance(std.time.millis(301_000))
+            reconcile(ctx)?
+            assert exists("$root/stuck") && exists("$root/running")
+
+            std.sys.write_text("$hc.bound","")?
+            let first = sympp.now()
+            sympp.observer.terminals(ctx)?
+            db.close()
+            let reopened = sympp.db.open(file)?
+            defer reopened.close()
+            sympp.schema.migrate(reopened)?
+            ctx.db = reopened.clone()
+            std.sys.Clock.Test.advance(std.time.millis(299_999))
+            sympp.observer.terminals(ctx)?
+            reconcile(ctx)?
+            assert exists("$root/stuck") && exists("$root/running")
+            let pending = reopened.one("SELECT * FROM sympp_worktree_cleanup_queue WHERE work_package_id='stuck'", [])?
+            assert sympp.text(pending,"first_stop_failed_at") == first
+            assert sympp.text(pending,"next_attempt_at") == sympp.datetime(sympp.timestamp(first) + 300_000_000)
+
+            let _ = reopened.exec("""
+                INSERT INTO sympp_agent_runs (id,work_package_id,status,started_at,last_seen_at,inserted_at,updated_at)
+                VALUES ('run','running','running',?1,?1,?1,?1)
+                """, [sympp.s(sympp.now())])?
+            std.sys.Clock.Test.advance(std.time.millis(1))
+            reconcile(ctx)?
+            assert !exists("$root/stuck") && exists("$root/running")
+        }
+    }
+}
+
+test "cleanup removes nested read-only residue without changing linked files or following links" {
+    provide { std.sys.Host, std.os.Libc, sympp.FileMode } {
+        let tmp = std.r#test.TempDir.with_prefix("sympp-residue")?
+        defer tmp.close_quiet()
+        let path = canonical(tmp.join("checkout")?)
+        let build = "${path}/build"
+        let cache = "${build}/cache"
+        let outside = tmp.join("outside")?
+        let keep = tmp.join("keep")?
+        std.sys.Fs.create_dir_mode(outside, 0o555)?
+        let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(keep), .CreateNew, 0o444)?
+        defer std.sys.Fs.close_quiet(move file)
+        std.sys.Fs.write_all(file, "kept")?
+        let original = std.sys.Fs.stat(keep)?.mode
+        let target = std.sys.Fs.stat(outside)?.mode
+        std.sys.Fs.make_dir_all(cache)?
+        std.sys.Fs.link_os(std.path.OsPath.from_str(keep), std.path.OsPath.from_str("${cache}/object"))?
+        std.sys.Fs.symlink(outside, "${build}/link")?
+        let inner = std.os.open(cache, std.os.o_directory(), 0)?
+        defer std.os.close_quiet(move inner)
+        let outer = std.os.open(build, std.os.o_directory(), 0)?
+        defer std.os.close_quiet(move outer)
+        defer {
+            let _ = try std.os.fchmod(outer.borrow().raw_fd(), 0o700)
+            let _ = try std.os.fchmod(inner.borrow().raw_fd(), 0o700)
+        }
+        std.os.fchmod(inner.borrow().raw_fd(), 0o555)?
+        std.os.fchmod(outer.borrow().raw_fd(), 0)?
+        assert blocked_directory(build)? == build
+        remove_residue(path)?
+        assert !exists(path)
+        assert std.sys.Fs.read_text(keep)? == "kept"
+        assert std.sys.Fs.stat(keep)?.mode == original
+        assert std.sys.Fs.stat(outside)?.mode == target
+    }
+}
+
+test "residue repair rejects an owner mismatch and a redirected directory" {
+    provide { std.sys.Host, std.os.Libc, sympp.FileMode } {
+        let tmp = std.r#test.TempDir.with_prefix("sympp-owner")?
+        defer tmp.close_quiet()
+        let root = canonical(tmp.path())
+        let cache = "${root}/cache"
+        std.sys.Fs.create_dir_mode(cache, 0o555)?
+        std.sys.Fs.symlink(root, "${root}/alias")?
+        let before = std.sys.Fs.stat(cache)?.mode
+        let owner = std.os.current_euid() ?? fail sympp.err("missing_uid")
+        let other = if owner == 0 { 1u32 } else { 0u32 }
+        assert !restore_access(cache, other)
+        assert !restore_access("${root}/alias/cache", owner)
+        assert std.sys.Fs.stat(cache)?.mode == before
+        assert restore_access(cache, owner)
+        assert std.sys.Fs.stat(cache)?.mode == (before | 0o700)
+    }
+}
+
+test "residue cleanup leaves a readable empty child unchanged when its parent denies removal" {
+    provide { std.sys.Host, std.os.Libc, sympp.FileMode } {
+        let tmp = std.r#test.TempDir.with_prefix("sympp-empty")?
+        defer tmp.close_quiet()
+        let path = canonical(tmp.join("cache")?)
+        let child = "${path}/empty"
+        std.sys.Fs.make_dir_all(path)?
+        std.sys.Fs.create_dir_mode(child, 0o400)?
+        let held = std.os.open(child, std.os.o_directory(), 0)?
+        defer std.os.close_quiet(move held)
+        let parent_fd = std.os.open(path, std.os.o_directory(), 0)?
+        defer std.os.close_quiet(move parent_fd)
+        defer { let _ = try std.os.fchmod(parent_fd.borrow().raw_fd(), 0o700) }
+        std.os.fchmod(parent_fd.borrow().raw_fd(), 0o555)?
+        remove_residue(path)?
+        assert !exists(path)
+        assert std.sys.stat_mode(held.fstat()?) & 0o777 == 0o400
+    }
+}
+
+test "a replaced cleanup path cannot authorize removal outside the worktree root" {
+    provide { std.sys.Host, std.os.Libc, sympp.FileMode, std.tasks.Tasks.Deterministic, sympp.db.Sqlite, sympp.domain.Pcre } {
+        let tmp = std.r#test.TempDir.with_prefix("sympp-recovery")?
+        defer tmp.close_quiet()
+        let env = std.sys.EnvMap.from([("CODEX_HOME", tmp.path())])?
+        provide { std.sys.Env.Fixed(move env) } {
+            let path = "${worktree_root()?}/checkout"
+            let outside = "${tmp.path()}/outside"
+            std.sys.Fs.make_dir_all(parent(path))?
+            std.sys.Fs.make_dir_all(outside)?
+            std.sys.write_text("${outside}/keep","private")?
+            let db = sympp.db.open(":memory:")?
+            defer db.close()
+            sympp.schema.migrate(db)?
+            let ctx = sympp.Context { db: db.clone() }
+            let pkg = sympp.obj([
+                ("id", sympp.s("wp1")), ("worktree_path", sympp.s(path)),
+                ("worktree_target_repo_root", sympp.s(tmp.path()))
+            ])
+            enqueue_for_deletion(ctx, [pkg])?
+            std.sys.Fs.symlink(outside, path)?
+            reconcile(ctx)?
+            assert std.sys.Fs.read_text("${outside}/keep")? == "private"
+            let entry = db.one("SELECT * FROM sympp_worktree_cleanup_queue", [])?
+            assert sympp.text(entry,"last_error") == ":unsafe_worktree_path"
+        }
+    }
+}

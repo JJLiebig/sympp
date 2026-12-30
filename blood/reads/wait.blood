@@ -1,0 +1,154 @@
+namespace sympp.reads;
+
+// Only count proven time behind one live prerequisite. Later deliveries,
+// changes to the edge, resolved holds and restored work all reset the clock.
+priv struct Gates {
+    deliveries: Map<str,std.json.Value>,
+    successors: std.json.Value,
+    edges: Map<(str,str),i64>,
+    resumed: i64,
+}
+
+priv fn gates(ctx: sympp.Context, request: std.json.Value) -> Gates needs { sympp.Runtime } fails { sympp.Error } {
+    let id = sympp.text(request, "id")
+    let edges: Map<(str,str),i64> = Map.new()
+    for edge in ctx.db.rows("SELECT kind,source_id,target_id,updated_at FROM sympp_product_tree_dependency_edges WHERE work_request_id=? AND kind IN ('depends_on','blocks')", [sympp.s(id)])? {
+        let a = sympp.text(edge, "source_id")
+        let b = sympp.text(edge, "target_id")
+        let pair = if sympp.text(edge, "kind") == "blocks" { (b,a) } else { (a,b) }
+        let date = sympp.timestamp(sympp.text(edge, "updated_at"))
+        let previous = edges.lookup(pair) ?? 0
+        edges.insert(pair, std.num.max(date, previous))
+    }
+    let deliveries: Map<str,std.json.Value> = Map.new()
+    let retired: Vec<std.json.Value> = []
+    for delivery in ctx.db.rows("SELECT work_package_id,outcome,recorded_at,successor_work_package_id FROM sympp_work_package_deliveries WHERE work_request_id=?", [sympp.s(id)])? {
+        let pid = sympp.text(delivery, "work_package_id")
+        let outcome = sympp.text(delivery, "outcome")
+        if outcome == "superseded" || outcome == "skipped" {
+            retired.push(sympp.obj([("id", sympp.s(pid)), ("work_request_id", sympp.s(id))]))
+        }
+        deliveries.insert(pid, delivery.clone())
+    }
+    let successors = sympp.board.successors(ctx, retired) ?? .Null
+    let restored = sympp.timestamp(sympp.text(request, "restored_at"))
+    let resumed = sympp.timestamp(sympp.text(sympp.get(decoded(request, "report"), "parking"), "resumed_at"))
+    Gates { deliveries, successors, edges, resumed: std.num.max(restored, resumed) }
+}
+
+priv fn last_delivery(data: Gates, pid: str) -> i64 {
+    let pending: Vec<str> = [pid.clone()]
+    let visited: Set<str> = Set.new()
+    let latest: i64 = 0
+    while !pending.is_empty() {
+        let id = pending.pop() ?? ""
+        if !visited.insert(id.clone()) { continue }
+        let delivery = data.deliveries.lookup(id) ?? .Null
+        let date = sympp.timestamp(sympp.text(delivery, "recorded_at"))
+        if date == 0 { return 0 }
+        latest = std.num.max(latest, date)
+        let outcome = sympp.text(delivery, "outcome")
+        if outcome == "superseded" || outcome == "skipped" {
+            let ids = sympp.items(sympp.get(data.successors, id))
+            if outcome == "superseded" && sympp.get(delivery, "successor_work_package_id").is_str() {
+                ids.push(sympp.get(delivery, "successor_work_package_id"))
+            }
+            if ids.is_empty() { return 0 }
+            for successor in ids { pending.push(successor.as_str() ?? "") }
+        }
+    }
+    latest
+}
+
+priv fn available(row: std.json.Value) -> bool {
+    let summary = sympp.get(row, "work_package")
+    let active = sympp.get(sympp.get(summary, "blocker_state"), "active?").as_bool() ?? false
+    let reasons = sympp.items(sympp.get(sympp.get(row, "merge_eligibility"), "reason_codes"))
+    !active && sympp.items(sympp.get(summary, "stacked_on")).is_empty() && !reasons.contains(sympp.s("dependency_cycle"))
+}
+
+priv fn unmet(row: std.json.Value) -> Vec<std.json.Value> {
+    sympp.items(sympp.get(sympp.get(sympp.get(row,"work_package"),"dependency_signal"),"unmet_work_package_ids"))
+}
+
+priv fn wait_start(row: std.json.Value, source: std.json.Value, data: Gates) -> i64 {
+    let status = sympp.text(source, "raw_status")
+    if status != "dispatched" && status != "ready" { return 0 }
+    if !available(row) || !available(source) || !unmet(source).is_empty() { return 0 }
+    if !sympp.domain.branch_pattern_error(sympp.text(sympp.get(row, "work_package"), "branch_pattern")).is_empty() { return 0 }
+    let pair = (sympp.text(row, "id"), sympp.text(source, "id"))
+    let edge = data.edges.lookup(pair) ?? 0
+    let dispatched = sympp.timestamp(sympp.text(sympp.get(source, "package"), "dispatched_at"))
+    let inserted = sympp.timestamp(sympp.text(sympp.get(row, "package"), "inserted_at"))
+    if edge == 0 || dispatched == 0 || inserted == 0 { return 0 }
+    let latest = std.num.max(std.num.max(edge, dispatched), std.num.max(inserted, data.resumed))
+    for item in [row.clone(), source.clone()] {
+        let summary = sympp.get(item, "work_package")
+        latest = std.num.max(latest, sympp.timestamp(sympp.text(sympp.get(summary, "blocker_state"), "latest_gate_at")))
+        for input in sympp.items(sympp.get(sympp.get(summary, "dependency_signal"), "inputs")) {
+            if sympp.text(input, "status") != "satisfied" { continue }
+            let at = last_delivery(data, sympp.text(input, "work_package_id"))
+            if at == 0 { return 0 }
+            latest = std.num.max(latest, at)
+        }
+    }
+    latest
+}
+
+@derive(Copy)
+priv struct Delay {
+    sum: i64 = 0,
+    longest: i64 = 0,
+    count: u64 = 0,
+}
+
+priv fn costly_wait(ctx: sympp.Context, request: std.json.Value, rows: Vec<std.json.Value>) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    if ctx.terminal.is_null() { return .Null }
+    let now = sympp.timestamp(sympp.now())
+    let old = false
+    let indexes: Map<str,u64> = Map.new()
+    for i in 0..rows.len() {
+        indexes.insert(sympp.text(rows[i], "id"), i)
+        let at = sympp.timestamp(sympp.text(sympp.get(rows[i], "package"), "dispatched_at"))
+        if at > 0 && now - at >= 3600000000 { old = true }
+    }
+    if !old { return .Null }
+    if sympp.ownership.role(ctx.terminal) != "chief" {
+        let owner = sympp.ownership.owner(ctx, sympp.text(request, "id"))?
+        if owner.is_null() || sympp.text(owner, "terminal_key") != sympp.ownership.key(ctx.terminal) { return .Null }
+    }
+    let data = gates(ctx, request)?
+    let waits: Map<str,Delay> = Map.new()
+    for row in rows {
+        if sympp.text(row, "raw_status") != "planned" { continue }
+        let ids = unmet(row)
+        if ids.len() != 1 { continue }
+        let id = ids[0].as_str() ?? ""
+        let .Some(i) = indexes.lookup(id) else { continue }
+        let start = wait_start(row, rows[i], data)
+        if start <= 0 || start >= now { continue }
+        let seconds = (now - start) / 1000000
+        if seconds == 0 { continue }
+        let delay = waits.lookup(id) ?? Delay {}
+        delay.sum += seconds
+        delay.count += 1
+        delay.longest = std.num.max(delay.longest, seconds)
+        waits.insert(id, delay)
+    }
+    let best = Delay {}
+    let target = ""
+    for id in waits.keys_view() {
+        let delay = waits.lookup(id) ?? Delay {}
+        if delay.sum < 7200 || delay.longest < 3600 { continue }
+        if delay.sum < best.sum { continue }
+        if delay.sum == best.sum && (delay.longest < best.longest || (delay.longest == best.longest && id < target)) { continue }
+        best = delay
+        target = id.clone()
+    }
+    if target.is_empty() { return .Null }
+    let source = rows[indexes.lookup(target) ?? 0]
+    let pr = sympp.get(sympp.get(sympp.get(source, "work_package"), "pr_signal"), "number")
+    let label = if pr.is_null() { target.clone() } else { "$target (PR #${pr.encode()})" }
+    let noun = if best.count == 1 { "package" } else { "packages" }
+    sympp.s("$label alone blocks ${best.count} planned $noun (${best.sum / 3600} estimated task-hours). Check the plan for work that could start independently.")
+}

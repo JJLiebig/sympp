@@ -1,0 +1,50 @@
+namespace sympp.reads;
+
+test "document continuation preserves multibyte and JSON escape boundaries and rejects changed content" {
+    let body = ""
+    for i in 0..1500 { body.push("€ \"$i\" \n 😀") }
+    let input = sympp.obj([("body", sympp.s(body))])
+    let page = document(input, "wr", "request", "", "")?
+    let cursor = sympp.text(page, "next_cursor")
+    assert !cursor.is_empty()
+    assert (try document(sympp.obj([]), "wr", "request", "", cursor)).is_err()
+    assert (try document(input, "wr", "package", "wp", cursor)).is_err()
+    let json = ""
+    loop {
+        assert page.encode().len() <= MAX_BYTES
+        assert sympp.mcp.toon(page).len() <= MAX_BYTES
+        json.push(sympp.text(page, "chunk"))
+        let next = sympp.text(page, "next_cursor")
+        if next.is_empty() { break }
+        page = document(input, "wr", "request", "", next)?
+    }
+    assert sympp.parse(json) == input
+}
+
+test "overview continues across status changes and rejects reordered rows" {
+    let rows: Vec<std.json.Value> = []
+    for i in 0..150 { rows.push(sympp.obj([("id",sympp.s("wp_$i")), ("status",sympp.s("planned"))])) }
+    let payload = sympp.obj([("work_packages", sympp.arr(rows.clone()))])
+    let first = row_page(payload, "wr", "overview", "", [["work_packages"]])?
+    assert first.encode().len() <= 4096
+    let cursor = sympp.text(first, "next_cursor")
+    assert !cursor.is_empty()
+    let offset = sympp.get(first, "work_packages").len()
+    sympp.put(mut rows[0], "status", sympp.s("ready"))
+    let continuation = sympp.obj([("work_packages", sympp.arr(rows.clone()))])
+    let second = row_page(continuation, "wr", "overview", cursor, [["work_packages"]])?
+    assert sympp.get(second, "work_packages").at(0)? == rows[offset]
+    let changed = sympp.obj([("work_packages", sympp.arr(rows.slice(1, rows.len())))])
+    assert (try row_page(changed, "wr", "overview", cursor, [["work_packages"]])).is_err()
+}
+
+test "board text shortens only display SHAs" {
+    let review = sympp.obj([("accepted_head", sympp.s("0123456789"))])
+    let package_row = sympp.obj([("head_sha", sympp.s("abcdef012345")), ("review", review)])
+    let payload = sympp.obj([("delivery_board", sympp.obj([("work_packages", sympp.arr([package_row]))]))])
+    let result = board_text(payload)
+    let first = sympp.get(sympp.get(result, "delivery_board"), "work_packages").at(0)?
+    assert sympp.text(first, "head_sha") == "abcdef0"
+    assert sympp.text(sympp.get(first, "review"), "accepted_head") == "0123456"
+    assert payload.encode().contains("abcdef012345")
+}

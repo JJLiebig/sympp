@@ -1,0 +1,362 @@
+/// The board, operator API and MCP beside another command's own work. The ledger is opened by the first
+/// request that reads it, so that work goes on without one.
+namespace sympp
+
+/// The ledger that requests use now, with an empty path before the first.
+@derive(Eq)
+priv struct Active {
+    path: str
+    /// Whether this server created or migrated it. Otherwise it may only be read.
+    owned: bool
+    /// Which file it is. Another one may take its place.
+    file: str
+}
+
+priv struct Ledger {
+    active: std.sync.Mutex<Active>
+    /// Since when, in milliseconds, a request has been creating or migrating a ledger, or 0.
+    making: std.sync.Mutex<u64>
+    /// Places whose directory looked possible to make, but was not.
+    barred: std.sync.Mutex<Vec<str>>
+    /// Set once a ledger can be read, and when the server stops.
+    opened: std.sync.WaitFlag
+}
+
+priv const END: str = "mount:end"
+/// How long a request waits for another one to finish creating or migrating the ledger.
+priv const PATIENCE_MS: u64 = 3000
+
+/// Serves on `bind` until the server is told to stop. The caller opened `core` before any task started.
+pub fn host(bind: (str, u64), workers: u64, core: std.sync.Shared<sympp.transport.Core>, ready: Vec<u64> -> ()) needs { Runtime, std.os.Libc, FileMode, sympp.web.Orchestrator } fails { Error } {
+    let root = source_root()?
+    let leases = sympp.ownership.start()?
+    defer leases.close()
+    let github = sympp.gh.start()?
+    defer github.close()
+    let refresh = sympp.observer.start()?
+    defer refresh.close()
+    let repos = sympp.worktree.start()?
+    defer repos.close()
+    let badges = sympp.board.start()?
+    defer badges.close()
+    let sessions = sympp.mcp.start()?
+    defer sessions.close()
+    let none = sympp.db.open(":memory:")?
+    defer none.close()
+    let base = Context {
+        db: none.clone(), database: ":memory:", home: env("HOME"), offline: sympp.tasks.offline(), http: true,
+        version: "0.1.0", revision: source_revision(root), mode: "http", profile: "canonical",
+    }
+    let places: Vec<str> = []
+    for place in default_ledgers() { places.push(sympp.tasks.expanded(place) catch { sympp.tasks.Raise { .. } => fail err("storage_failed") }) }
+    let ledger = new_ledger()
+    defer release_ledger(move ledger)
+    let web = sympp.web.state(sympp.web.Options { static_dir: std.path.join(root, "priv/static") })
+    defer sympp.web.release(move web)
+    provide { sympp.transport.Live(core) } { provide { Mounted(web, ledger, places, base) } {
+        sympp.transport.serve(core, sympp.transport.Config { context: base.clone(), binds: [bind.clone()], workers }) { ports =>
+            sympp.web.listening(web, ports[0])
+            ready(ports)
+        }?
+    } }
+}
+
+priv fn new_ledger() -> std.sync.Shared<Ledger> {
+    std.sync.Shared.new(Ledger { active: std.sync.Mutex.new(Active { path: "", owned: false, file: "" }), making: std.sync.Mutex.new<u64>(0), barred: std.sync.Mutex.new<Vec<str>>([]), opened: std.sync.WaitFlag.new() })
+}
+
+priv fn release_ledger(move ledger: std.sync.Shared<Ledger>) {
+    std.sync.Shared.release_with(move ledger) { move l =>
+        let Ledger { active: a, making: m, barred: b, .. } = move l
+        let _ = std.sync.Mutex.into_inner(move a)
+        let _ = std.sync.Mutex.into_inner(move m)
+        let _ = std.sync.Mutex.into_inner(move b)
+    }
+}
+
+layer Mounted(web: std.sync.Shared<sympp.web.State>, ledger: std.sync.Shared<Ledger>, places: Vec<str>, base: Context): sympp.transport.App needs { Runtime, std.os.Libc, FileMode, sympp.transport.Hub, sympp.web.Orchestrator } {
+    fn body_limit(req: sympp.transport.Request) -> u64 {
+        provide { sympp.web.Live(web) } { sympp.transport.App.body_limit(req) }
+    }
+    fn handle(ctx: Context, req: sympp.transport.Request) -> sympp.transport.Reply {
+        let mcp = sympp.web.mcp_path(req.path)
+        let (route, parts): (sympp.web.Route, Vec<str>) = if mcp { (sympp.web.Route.Missing, []) } else { sympp.web.route_of(req) }
+        if !mcp && route_use(route, parts, req) == .None { return provide { sympp.web.Live(web) } { sympp.transport.App.handle(ctx, req) } }
+        // Chosen once, so the ledger a session is checked against is the one the request then uses.
+        let path = usable(ledger, places)
+        let use = if mcp { mcp_use(ledger, path, places, req, base.offline) } else { route_use(route, parts, req) }
+        for _ in places {
+            if use != .Create || path.is_empty() || (try sympp.tasks.prepared(path)).is_ok() { break }
+            // Its directory cannot be made after all, as over a quota. The next place may do, but not for an
+            // MCP session of this one.
+            std.sync.Shared.with(ledger) { l => std.sync.Mutex.with(l.barred) { mut b => if !b.contains(path) { b.push(path.clone()) } } }
+            path = usable(ledger, places)
+            if mcp { use = mcp_use(ledger, path, places, req, base.offline) }
+        }
+        let closed = ctx.clone()
+        // MCP sessions are kept by the ledger's path, so they stay valid once it opens.
+        if mcp { closed.database = if path.is_empty() { places[0].clone() } else { path.clone() } }
+        if use == .None { return provide { sympp.web.Live(web) } { sympp.transport.App.handle(closed, req) } }
+        match try opened(ledger, base, path, use) {
+            .Ok(own) => {
+                defer own.db.close()
+                let reply = provide { sympp.web.Live(web) } { sympp.transport.App.handle(own, req) }
+                // Later work belongs to this ledger, whichever is in use by then.
+                for i in 0..reply.after.len() { reply.after[i] = sympp.obj([("ledger", sympp.s(path)), ("file", sympp.s(own.file)), ("work", reply.after[i].clone())]) }
+                reply
+            },
+            .Err(e) => {
+                if mcp && use == .Create { return tool_unreadable(req) }
+                // The board's configuration only leaves its first view out.
+                if !mcp && route != .Config { return unreadable(e) }
+                provide { sympp.web.Live(web) } { sympp.transport.App.handle(closed, req) }
+            },
+        }
+    }
+    fn after(ctx: Context, work: std.json.Value) {
+        let job = get(work, "work")
+        let detach = text(job, "kind") == "detach"
+        let path = text(work, "ledger")
+        let file = text(work, "file")
+        // As on the request path, a bridge exit alone must not enable WAL.
+        let own = (if detach { attached(base, path, file)? } else { existing(base, path, file)? }) catch {
+            e => {
+                if detach { sympp.ownership.forget_detach(job) }
+                background_error("ledger", e)
+                return
+            }
+        }
+        defer own.db.close()
+        provide { sympp.web.Live(web) } { sympp.transport.App.after(own, job) }
+    }
+    fn refresh(ctx: Context, key: std.json.Value) {
+        let now = in_use(ledger)
+        // What it finds out is stored, so a ledger that may only be read has to go without.
+        if !now.owned { return }
+        let own = existing(base, now.path, now.file) catch { e => { background_error("ledger", e); return } }
+        defer own.db.close()
+        provide { sympp.web.Live(web) } { sympp.transport.App.refresh(own, key) }
+    }
+    fn jobs(ctx: Context) -> Vec<str> {
+        let names: Vec<str> = [END]
+        for name in provide { sympp.web.Live(web) } { sympp.transport.App.jobs(ctx) } {
+            // The board's own work, and review reads that a request asks for. Nothing here runs on a schedule.
+            if name == "review" || (name.starts_with("web:") && name != "web:retention") { names.push(name.clone()) }
+        }
+        names
+    }
+    fn job(ctx: Context, name: str) {
+        if name == END {
+            while !sympp.transport.Hub.wait(60000) {}
+            sympp.web.Orchestrator.ended()
+            std.sync.Shared.with(ledger) { l => l.opened.notify_all() }
+            return
+        }
+        std.sync.Shared.with(ledger) { l => while !l.opened.is_set() { let _ = l.opened.wait_timeout(60000000000) } }
+        while !sympp.transport.Hub.wait(0) {
+            let now = in_use(ledger)
+            // Building views only reads. The review job stores what it finds.
+            let own = (if now.owned { existing(base, now.path, now.file)? } else if name.starts_with("web:") { reading(base, now.path)? } else { fail err("storage_failed") }) catch { Error { .. } => {
+                // Not there at the moment. The next request that needs it says why.
+                let _ = sympp.transport.Hub.wait(1000)
+                continue
+            } }
+            provide { Following(ledger, now) } { provide { sympp.web.Live(web) } { sympp.transport.App.job(own, name) } }
+            own.db.close()
+            if in_use(ledger) == now { return }
+        }
+    }
+}
+
+/// Ends a job once requests use another ledger, or may write to this one, so that it starts again on that.
+layer Following(ledger: std.sync.Shared<Ledger>, active: Active): sympp.transport.Hub needs { sympp.transport.Hub } {
+    fn publish(topic: str, frame: str) -> u64 { sympp.transport.Hub.publish(topic, frame) }
+    fn subscribers(topic: str) -> u64 { sympp.transport.Hub.subscribers(topic) }
+    fn after(work: std.json.Value) { sympp.transport.Hub.after(work) }
+    fn wait(ms: u64) -> bool { sympp.transport.Hub.wait(ms) || in_use(ledger) != active }
+    fn stop() { sympp.transport.Hub.stop() }
+}
+
+priv fn in_use(ledger: std.sync.Shared<Ledger>) -> Active {
+    std.sync.Shared.with(ledger) { l => std.sync.Mutex.with(l.active) { mut now => now.clone() } }
+}
+
+/// Where the ledger is or could be made, or "". Makes nothing. The ledger in use stays until the directory of a
+/// better place exists, because only making that would show whether it can be made.
+priv fn usable(ledger: std.sync.Shared<Ledger>, places: Vec<str>) -> str needs { std.sys.Fs, std.os.Libc } {
+    let now = in_use(ledger).path
+    let barred = std.sync.Shared.with(ledger) { l => std.sync.Mutex.with(l.barred) { mut b => b.clone() } }
+    let there = places.filter({ path => sympp.tasks.kind_at(std.path.parent(path) ?? "/") is .Some(.Dir) })
+    if !there.is_empty() && there[0] == now { return now }
+    let possible = places.filter({ path => sympp.tasks.can_prepare(path) })
+    for path in possible { if there.contains(path) || !barred.contains(path) { return path.clone() } }
+    if possible.is_empty() { "" } else { possible[0].clone() }
+}
+
+/// What a request may do with the ledger.
+@derive(std.Eq, Copy)
+priv enum Use {
+    /// Leaves it alone.
+    None
+    /// Reads it if it was initialized before. Never writes to it.
+    Read
+    /// Uses the one that is there, without migrating it.
+    Write
+    /// Creates or migrates it first if this server has not done so yet.
+    Create
+}
+
+/// Only a tool call within a session of this very ledger may create it.
+priv fn mcp_use(ledger: std.sync.Shared<Ledger>, path: str, places: Vec<str>, req: sympp.transport.Request, offline: bool) -> Use needs { Runtime } {
+    // The transport refuses these, so a snapshot stays as it is. Readiness is still answered.
+    if offline && req.path != "/mcp/readiness" { return .None }
+    let local = req.method == "POST" && req.path != "/mcp/readiness" && sympp.transport.local_error(req, false).is_empty()
+    if local && req.path == "/mcp/client-lease" {
+        // The last bridge of a terminal ends its ownership, also in a ledger that nothing has used since a restart.
+        // That needs no migration, as a ledger too old for owners has none.
+        let body = std.json.Value.parse(req.body) catch { std.json.Bad { .. } => std.json.Value.Null }
+        if sympp.ownership.leaves_terminal(body) && !file_id(path).is_empty() { return .Write }
+    } else if local {
+        let keys = sympp.transport.header_values(req, "mcp-session-id")
+        // Without a usable place, sessions belong to the first one.
+        if keys.len() == 1 && sympp.mcp.calls_ledger(req.body) && sympp.mcp.holds(if path.is_empty() { places[0] } else { path }, keys[0]) { return .Create }
+    }
+    let now = in_use(ledger)
+    if now.owned && now.path == path { .Write } else { .None }
+}
+
+/// Requests that the routes refuse leave the ledger alone. Herdr's reads and the notification streams need an
+/// initialized one, but never create, migrate or repair it.
+priv fn route_use(route: sympp.web.Route, parts: Vec<str>, req: sympp.transport.Request) -> Use {
+    let consumer = sympp.web.consumer(req, false)
+    let browser = sympp.web.browser(sympp.web.Factory {}, req, false)
+    let (allowed, use): (bool, Use) = match route {
+        .HerdrEvents => (consumer, .Read),
+        .OperatorEvents => (browser, .Read),
+        .Board { surface } => if surface == "herdr" { (consumer, .Read) } else { (browser, .Create) },
+        .BoardEvents | .Config => (browser, .Create),
+        .Operator => if parts[3] == "operator" { (browser, .Create) }
+            else if req.method == "POST" { (sympp.web.native(req, false), .Create) } else { (consumer, .Read) },
+        _ => (false, .None),
+    }
+    if allowed { use } else { .None }
+}
+
+priv fn unreadable(e: Error) -> sympp.transport.Reply {
+    let (code, message) = if e.code == "database_busy" { (e.code.clone(), "The board is busy. Try again.") } else { ("storage_failed", "Dashboard ledger storage failed") }
+    sympp.transport.json(503, sympp.obj([("error", sympp.obj([("code", sympp.s(code)), ("message", sympp.s(message))]))]))
+}
+
+priv fn tool_unreadable(req: sympp.transport.Request) -> sympp.transport.Reply {
+    let id = get(std.json.Value.parse(req.body) catch { std.json.Bad { .. } => std.json.Value.Null }, "id")
+    if !id.is_str() && !id.is_number() { id = .Null }
+    sympp.transport.json(503, sympp.obj([("jsonrpc", sympp.s("2.0")), ("id", move id), ("error", sympp.obj([
+        ("code", std.json.Value.from_i64(-32000)), ("message", sympp.s("Server error")), ("data", sympp.obj([("reason", sympp.s("ledger_unavailable"))])),
+    ]))]))
+}
+
+/// The ledger at `path` on a connection of its own, for anything but `.None`.
+priv fn opened(ledger: std.sync.Shared<Ledger>, base: Context, path: str, use: Use) -> Context needs { Runtime } fails { Error } {
+    if path.is_empty() { fail err("storage_failed") }
+    if use == .Read {
+        let own = reading(base, path)?
+        std.sync.Shared.with(ledger) { l =>
+            std.sync.Mutex.with(l.active) { mut now => if now.path != path || now.file != own.file { now = Active { path: path.clone(), owned: false, file: own.file.clone() } } }
+            l.opened.notify_all()
+        }
+        return own
+    }
+    if use == .Write {
+        let now = in_use(ledger)
+        if now.owned && now.path == path { return existing(base, path, now.file)? }
+        return attached(base, path, if now.path == path { now.file } else { "" })?
+    }
+    loop {
+        let at = std.sys.Clock.now() / 1000000 + 1
+        let (ready, since) = std.sync.Shared.with(ledger) { l => std.sync.Mutex.with(l.making) { mut since =>
+            let now = in_use(ledger)
+            if now.owned && now.path == path && !now.file.is_empty() && now.file == file_id(path) { return (now.file.clone(), since) }
+            let before = since
+            if since == 0 { since = at }
+            ("", before)
+        } }
+        if !ready.is_empty() { return existing(base, path, ready)? }
+        if since == 0 { break }
+        // Another program may hold up the migration for long. Waiting on would take every worker from Symphony.
+        if at > since + PATIENCE_MS { fail err("database_busy") }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    let made = try created(base, path)
+    std.sync.Shared.with(ledger) { l =>
+        if made is .Ok(own) {
+            std.sync.Mutex.with(l.active) { mut now => now = Active { path: path.clone(), owned: true, file: own.file.clone() } }
+            l.opened.notify_all()
+        }
+        std.sync.Mutex.with(l.making) { mut since => since = 0 }
+    }
+    made?
+}
+
+/// Tells the file at `path` from any other, or "" without one.
+priv fn file_id(path: str) -> str needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { std.sys.IoError { .. } => return "" }
+    if st.kind == .File { "${st.dev}:${st.inode}" } else { "" }
+}
+
+/// The context for `db`, opened when `file` was at `path`, or "" if none was. Fails if another file has come there
+/// since, as `db` may then be either.
+priv fn bound(base: Context, path: str, file: str, db: sympp.db.Db) -> Context needs { std.sys.Fs } fails { Error } {
+    let own = base.clone()
+    own.db = db.clone()
+    own.database = path.clone()
+    own.file = if file.is_empty() { file_id(path) } else { file.clone() }
+    if own.file.is_empty() || own.file != file_id(path) { fail err("storage_failed") }
+    own
+}
+
+/// A ledger that is already there. Does not bring back one that is gone, nor take another file for
+/// `file`. An empty `file` stands for any. Opening it changes nothing, not even its journal mode.
+priv fn attached(base: Context, path: str, file: str) -> Context needs { Runtime } fails { Error } {
+    let now = file_id(path)
+    if now.is_empty() || (!file.is_empty() && file != now) { fail err("storage_failed") }
+    let db = sympp.db.open_existing(path)?
+    errdefer db.close()
+    sympp.tasks.verify_connection(db) catch { sympp.tasks.Raise { .. } => fail err("storage_failed") }
+    bound(base, path, now, db)?
+}
+
+/// A ledger that this server initialized.
+priv fn existing(base: Context, path: str, file: str) -> Context needs { Runtime } fails { Error } {
+    let own = attached(base, path, file)?
+    errdefer own.db.close()
+    own.db.configure()?
+    own
+}
+
+priv fn created(base: Context, path: str) -> Context needs { Runtime } fails { Error } {
+    try {
+        let _ = sympp.tasks.prepared(path)?
+        sympp.tasks.verify_snapshot(path)?
+        let file = file_id(path)
+        let db = verified(path)?
+        errdefer db.close()
+        let own = bound(base, path, file, db)?
+        sympp.schema.migrate_at(db, path)?
+        // The wait for the migration can be long.
+        bound(base, path, own.file, db)?
+    } catch { sympp.tasks.Raise { .. } => fail err("storage_failed"), Error { code, internal } => fail Error { code, internal } }
+}
+
+/// Fails unless the ledger was initialized, even if newer migrations are still to run. Every check is made
+/// on the connection that is then read, which cannot write.
+priv fn reading(base: Context, path: str) -> Context needs { Runtime } fails { Error } {
+    let file = file_id(path)
+    let db = sympp.db.open_readonly(path)?
+    errdefer db.close()
+    db.script("PRAGMA busy_timeout=2000")?
+    sympp.tasks.verify_connection(db) catch { sympp.tasks.Raise { .. } => fail err("storage_failed") }
+    if db.one("SELECT version FROM schema_migrations LIMIT 1", [])?.is_null() { fail err("storage_failed") }
+    let own = bound(base, path, file, db)?
+    own.read_only = true
+    own
+}

@@ -1,0 +1,548 @@
+/// Liquid values: truth, comparison, text and the standard filters.
+namespace sympp.upstream
+
+pub fn lq_nil(v: Lq) -> bool { match v { .J(x) => x.is_null(), _ => false } }
+
+pub fn lq_truthy(v: Lq) -> bool {
+    match v { .J(x) => !x.is_null() && x.as_bool() != .Some(false), _ => true }
+}
+
+pub fn lq_json(v: Lq) -> std.json.Value {
+    match v {
+        .J(x) => x.clone()
+        .Range { .. } => jlist(lq_each(v).map({ x => lq_json(x) }))
+        _ => std.json.Value.Null
+    }
+}
+
+pub fn lq_each(v: Lq) -> Vec<Lq> {
+    let out: Vec<Lq> = []
+    match v {
+        .Range { first, last } => {
+            let i = first
+            while i <= last {
+                out.push(.J(ji(i)))
+                i += 1
+            }
+        }
+        .J(x) => {
+            if x.is_array() { for item in items_of(x) { out.push(.J(item.clone())) } }
+            else if x.is_object() { for p in pairs_of(x) { out.push(.J(jlist([js(p.0), p.1.clone()]))) } }
+            else if lq_truthy(v) { out.push(v.clone()) }
+        }
+        _ => out.push(v.clone())
+    }
+    out
+}
+
+priv fn flat(v: std.json.Value) -> Vec<std.json.Value> {
+    if !v.is_array() { return [v.clone()] }
+    let out: Vec<std.json.Value> = []
+    for x in items_of(v) { for y in flat(x) { out.push(y.clone()) } }
+    out
+}
+
+/// Solid converts a float to its shortest decimal before rounding. Keep
+/// the digits and decimal point separate so exponent notation works too.
+priv fn decimal_parts(x: f64) -> (str, i64) {
+    let s = ""
+    s.push_f64_shortest(std.f64.abs(x))
+    let e = s.find("e") ?? s.len()
+    let exponent = if e < s.len() { leading_int(cut(s, e + 1, s.len())) ?? 0 } else { 0 }
+    let mantissa = cut(s, 0, e)
+    let point = mantissa.find(".") ?? mantissa.len()
+    (mantissa.replace(".", ""), point.to_i64() + exponent)
+}
+
+/// A float in plain decimal notation, as `Decimal.to_string(:xsd)` writes it.
+priv fn plain_float(x: f64) -> str {
+    let (digits, point) = decimal_parts(x)
+    let sign = if x < 0.0 { "-" } else { "" }
+    if point <= 0 { return "${sign}0.${"0".repeat((0 - point).to_u64())}$digits" }
+    let i = point.to_u64()
+    if i >= digits.len() { return "$sign$digits${"0".repeat(i - digits.len())}.0" }
+    "$sign${cut(digits, 0, i)}.${cut(digits, i, digits.len())}"
+}
+
+priv fn rounded_decimal(x: f64, places: i64) -> f64 {
+    let (digits, point) = decimal_parts(x)
+    if places >= digits.len().to_i64() - point { return x }
+    if places < 0 - point { return 0.0 }
+    let keep = (point + places).to_u64()
+    // A shortest f64 has at most 17 significant digits. Round the magnitude
+    // up at a tie, then restore its sign and scale in a single conversion.
+    let coefficient = cut(digits, 0, keep).parse_u64() ?? 0
+    if digits.byte(keep) >= '5' { coefficient += 1 }
+    if coefficient == 0 { return 0.0 }
+    let result = parse_float("${coefficient}e${0 - places}")
+    if x < 0.0 { 0.0 - result } else { result }
+}
+
+/// Text as a template prints it: lists are flattened and joined, objects are inspected.
+pub fn lq_text(v: Lq) -> str {
+    match v {
+        .Range { first, last } => "$first..$last"
+        .J(x) => json_text(x)
+        _ => ""
+    }
+}
+
+priv fn json_text(x: std.json.Value) -> str {
+    match x {
+        .Null => ""
+        .Bool(value) => if value { "true" } else { "false" }
+        .Str(value) => value.clone()
+        .Number(_) => match x.as_i64() { .Some(n) => "$n", .None => plain_float(x.as_f64() ?? 0.0) }
+        .List { .. } => {
+            let out = ""
+            for y in flat(x) { out.push(json_text(y)) }
+            out
+        }
+        .Object { .. } => inspect(x)
+    }
+}
+
+/// Text as a filter reads its input: lists are inspected too.
+priv fn filter_text(v: Lq) -> str {
+    match v { .J(x) => if x.is_array() { inspect(x) } else { json_text(x) }, _ => lq_text(v) }
+}
+
+pub fn lq_int(v: Lq) -> Option<i64> {
+    match v {
+        .J(x) => match x.as_i64() {
+            .Some(i) => .Some(i)
+            .None => leading_int(json_text(x))
+        }
+        _ => .None
+    }
+}
+
+/// The integer `s` starts with, as `Integer.parse` reads it.
+pub fn leading_int(s: str) -> Option<i64> {
+    let from: u64 = if s.starts_with("-") || s.starts_with("+") { 1 } else { 0 }
+    let to = from
+    while to < s.len() && std.text.is_ascii_digit(s.byte(to)) { to += 1 }
+    if to == from { return .None }
+    let n = cut(s, from, to).parse_i64() ?? 0
+    .Some(if s.starts_with("-") { 0 - n } else { n })
+}
+
+pub fn lq_same(a: Lq, b: Lq) -> bool {
+    match a {
+        .J(x) => match b { .J(y) => json_same(x, y), _ => false }
+        .Range { first, last } => match b { .Range { first: f, last: l } => first == f && last == l, _ => false }
+        .Empty => b is .Empty
+        .Blank => b is .Blank
+    }
+}
+
+pub fn json_same(a: std.json.Value, b: std.json.Value) -> bool {
+    if a.is_number() && b.is_number() { return (a.as_f64() ?? 0.0) == (b.as_f64() ?? 1.0) }
+    inspect(a) == inspect(b)
+}
+
+/// Erlang's order of types: numbers, atoms, maps, lists, then binaries.
+priv fn rank(v: std.json.Value) -> u64 {
+    match v { .Number(_) => 0, .Null => 1, .Bool(_) => 1, .Object { .. } => 2, .List { .. } => 3, .Str(_) => 4 }
+}
+
+pub fn json_order(a: std.json.Value, b: std.json.Value) -> std.Ordering {
+    let (ra, rb) = (rank(a), rank(b))
+    if ra != rb { return ra.cmp(rb) }
+    if a.is_number() {
+        let (x, y) = (a.as_f64() ?? 0.0, b.as_f64() ?? 0.0)
+        return if x < y { .Less } else if x > y { .Greater } else { .Equal }
+    }
+    if a.is_array() {
+        let (xs, ys) = (items_of(a), items_of(b))
+        for i in 0..xs.len() {
+            if i >= ys.len() { return .Greater }
+            let o = json_order(xs[i], ys[i])
+            if !(o is .Equal) { return o }
+        }
+        return if xs.len() < ys.len() { .Less } else { .Equal }
+    }
+    if a.is_str() { return (a.as_str() ?? "").cmp(b.as_str() ?? "") }
+    inspect(a).cmp(inspect(b))
+}
+
+pub fn lq_compare(a: Lq, op: str, b: Lq) -> Result<bool, str> {
+    let a_mark = a is .Empty || a is .Blank
+    let b_mark = b is .Empty || b is .Blank
+    if a_mark != b_mark {
+        let other = if a_mark { lq_json(b) } else { lq_json(a) }
+        let mark = if a_mark { a.clone() } else { b.clone() }
+        if other.is_object() { return .Ok(op == "==" && other.len() == 0) }
+        if op == "==" {
+            if other.is_array() { return .Ok(other.len() == 0) }
+            if other.is_str() { return .Ok((other.as_str() ?? "").is_empty()) }
+            return .Ok(other.is_null() && mark is .Blank)
+        }
+        return .Ok(op == "!=" || op == "<>")
+    }
+    if a_mark { return .Ok(if op == "==" { lq_same(a, b) } else { !lq_same(a, b) }) }
+    let (x, y) = (lq_json(a), lq_json(b))
+    if x.is_object() || y.is_object() { return .Ok(false) }
+    if op == "contains" {
+        if x.is_null() || y.is_null() { return .Ok(false) }
+        if x.is_array() { return .Ok(items_of(x).any({ item => json_same(item, y) })) }
+        if x.is_str() { return .Ok((x.as_str() ?? "").contains(json_text(y))) }
+        return .Ok(false)
+    }
+    if op == "==" { return .Ok(json_same(x, y)) }
+    if op == "!=" || op == "<>" { return .Ok(!json_same(x, y)) }
+    if x.is_number() && y.is_null() && (op == "<" || op == "<=") { return .Ok(false) }
+    if x.is_null() && y.is_number() && (op == ">" || op == ">=") { return .Ok(false) }
+    if x.is_str() && y.as_i64() is .Some(n) { return .Err("comparison of String with $n failed") }
+    if x.is_number() && y.is_str() { return .Err("comparison of ${if x.as_i64() is .Some(_) { "Integer" } else { "Float" }} with String failed") }
+    let o = json_order(x, y)
+    if op == "<" { return .Ok(o is .Less) }
+    if op == "<=" { return .Ok(!(o is .Greater)) }
+    if op == ">" { return .Ok(o is .Greater) }
+    .Ok(!(o is .Less))
+}
+
+pub enum Filtered { Done { v: Lq }, Failed { reason: str }, Unknown }
+
+/// A filter's number and whether it was written as a float.
+priv fn num(v: Lq) -> (f64, bool) {
+    match v {
+        .J(x) => {
+            if x.is_number() { return (x.as_f64() ?? 0.0, x.as_i64() is .None) }
+            let s = x.as_str() ?? ""
+            if is_float_text(s) { return (parse_float(s), true) }
+            match leading_int(s) { .Some(i) => (i.to_f64(), false), .None => (0.0, false) }
+        }
+        _ => (0.0, false)
+    }
+}
+
+priv fn is_float_text(s: str) -> bool {
+    let body = if s.starts_with("-") { cut(s, 1, s.len()) } else { s.clone() }
+    let pair = try { body.split_once(".")? } catch { std.NotFound {} => return false }
+    digits(pair.before) && digits(pair.after)
+}
+
+pub fn digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() { if !std.text.is_ascii_digit(s.byte(i)) { return false } }
+    true
+}
+
+/// Decimal arithmetic keeps no binary rounding noise, so results are rounded to 12 places.
+priv fn number(x: f64, real: bool) -> Filtered {
+    let whole = std.f64.round(x)
+    if !real && whole == x { return .Done(Lq.J(ji(x.to_i64()))) }
+    .Done(Lq.J(std.json.Value.from_f64(parse_float(std.text.fmt_f64_fixed(x, 12)))))
+}
+
+priv fn words(s: str) -> Filtered { .Done(Lq.J(js(s))) }
+priv fn list_of(items: Vec<std.json.Value>) -> Filtered { .Done(Lq.J(jlist(items))) }
+
+priv fn enumerate(v: Lq) -> Vec<std.json.Value> {
+    match v { .J(x) => flat(x), .Range { .. } => lq_each(v).map({ x => lq_json(x) }), _ => [] }
+}
+
+priv fn clip(s: str, from: i64, len: i64) -> str {
+    let total = s.char_count().to_i64()
+    let start = if from < 0 { from + total } else { from }
+    if start < 0 || start >= total || len <= 0 { return "" }
+    let out = ""
+    let i: i64 = 0
+    for c in s.chars() {
+        if i >= start && i < start + len { out.push_char(c) }
+        i += 1
+    }
+    out
+}
+
+priv fn escape_html(s: str) -> str {
+    s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;").replace("'", "&#39;")
+}
+
+/// `args` follow the filter's input; a wrong count reports the filter as undefined.
+/// How many values each filter takes, the filtered one included. The last is the number an error names.
+priv fn filter_takes(name: str) -> Vec<u64> {
+    let one = " abs capitalize ceil upcase downcase first floor last lstrip reverse rstrip size sort sort_natural strip uniq strip_newlines newline_to_br strip_html url_encode url_decode escape escape_once base64_encode base64_decode base64_url_safe_encode base64_url_safe_decode "
+    let two = " append at_least at_most date divided_by concat split map minus modulo plus prepend remove remove_first remove_last times "
+    let key = " $name "
+    if one.contains(key) { return [1] }
+    if two.contains(key) { return [2] }
+    if " compact join round sum ".contains(key) { return [1, 2] }
+    if " replace replace_first where ".contains(key) { return [2, 3] }
+    if " replace_last slice ".contains(key) { return [3] }
+    if " default truncate truncatewords ".contains(key) { return [1, 2, 3] }
+    []
+}
+
+/// Deletes from every `open` to the `close` after it.
+priv fn drop_spans(s: str, open: str, close: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    loop {
+        let from = s.find_from(open, at) catch { std.NotFound {} => break }
+        let to = s.find_from(close, from + open.len()) catch { std.NotFound {} => break }
+        out.push(cut(s, at, from))
+        at = to + close.len()
+    }
+    out.push(cut(s, at, s.len()))
+    out
+}
+
+/// Escapes HTML, leaving entities that are already there.
+priv fn escape_once(s: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) != 38 {
+            let next = i + 1
+            while next < s.len() && s.byte(next) != 38 { next += 1 }
+            out.push(escape_html(cut(s, i, next)))
+            i = next
+            continue
+        }
+        let n = i + 1
+        let number = n < s.len() && s.byte(n) == 35
+        if number { n += 1 }
+        let from = n
+        while n < s.len() && (if number { std.text.is_ascii_digit(s.byte(n)) } else { std.text.is_ascii_alpha(s.byte(n)) }) { n += 1 }
+        let entity = n > from && n < s.len() && s.byte(n) == 59
+        out.push(if entity { "&" } else { "&amp;" })
+        i += 1
+    }
+    out
+}
+
+priv fn from_base64(s: str, alphabet: std.enc.Base64, name: str) -> Filtered {
+    let raw = std.enc.base64_decode_vec(std.bytes.of_str(s).view_of(), alphabet) catch { std.Malformed { .. } => return .Failed("invalid base64 provided to $name") }
+    words(std.text.from_utf8_lossy(raw))
+}
+
+pub fn lq_filter(name: str, v: Lq, args: Vec<Lq>, named: Vec<(str, Lq)>, now_us: i64) -> Filtered {
+    let takes = filter_takes(name)
+    let given = args.len() + 1 + (if named.is_empty() { 0 } else { 1 })
+    if !takes.is_empty() && !takes.contains(given) { return .Failed("wrong number of arguments (given $given, expected ${takes[0]})") }
+    if name == "date" { return .Done(lq_date(v, args[0], now_us)) }
+    let n = args.len()
+    let j = lq_json(v)
+    let a0: Lq = if n > 0 { args[0].clone() } else { .J(std.json.Value.Null) }
+    let a1: Lq = if n > 1 { args[1].clone() } else { .J(std.json.Value.Null) }
+    let t = filter_text(v)
+    let t0 = filter_text(a0)
+    if n == 0 {
+        if name == "upcase" { return words(t.upper()) }
+        if name == "downcase" { return words(t.lower()) }
+        if name == "capitalize" { return words(clip(t, 0, 1).upper().concat(clip(t, 1, t.char_count().to_i64()).lower())) }
+        if name == "strip" { return words(t.trim()) }
+        if name == "lstrip" { return words(t.trim_start()) }
+        if name == "rstrip" { return words(t.trim_end()) }
+        if name == "strip_newlines" { return words(t.replace("\r\n", "").replace("\n", "")) }
+        if name == "newline_to_br" { return words(t.replace("\r\n", "\n").replace("\n", "<br />\n")) }
+        if name == "escape" { return words(escape_html(t)) }
+        if name == "escape_once" { return words(escape_once(t)) }
+        if name == "strip_html" { return words(drop_spans(drop_spans(drop_spans(drop_spans(t, "<script", "</script>"), "<!--", "-->"), "<style", "</style>"), "<", ">")) }
+        if name == "url_decode" {
+            let plain = ""
+            std.enc.push_percent_decode_form_lossy(mut plain, t)
+            return words(plain)
+        }
+        if name == "base64_encode" { return words(std.enc.base64_str(std.bytes.of_str(t).view_of(), .Standard)) }
+        if name == "base64_url_safe_encode" { return words(std.enc.base64_str(std.bytes.of_str(t).view_of(), .Url)) }
+        if name == "base64_decode" { return from_base64(t, .Standard, name) }
+        if name == "base64_url_safe_decode" { return from_base64(t, .Url, name) }
+        if name == "abs" {
+            let (x, real) = num(v)
+            return number(if x < 0.0 { 0.0 - x } else { x }, real)
+        }
+        if name == "ceil" { return number(std.f64.ceil(num(v).0), false) }
+        if name == "floor" { return number(std.f64.floor(num(v).0), false) }
+        if name == "size" {
+            let size: u64 = match v {
+                .J(x) => if x.is_str() { (x.as_str() ?? "").char_count() } else if x.is_array() || x.is_object() { x.len() } else { 0 }
+                .Range { .. } => lq_each(v).len()
+                _ => 0
+            }
+            return .Done(Lq.J(ju(size)))
+        }
+        if name == "first" || name == "last" {
+            if j.is_str() {
+                if t.is_empty() { return .Done(Lq.J(std.json.Value.Null)) }
+                return words(clip(t, if name == "first" { 0 } else { -1 }, 1))
+            }
+            let each = lq_each(v)
+            let usable = j.is_array() || (j.is_object() && name == "first")
+            if !usable || each.is_empty() { return .Done(Lq.J(std.json.Value.Null)) }
+            return .Done(each[if name == "first" { 0 } else { each.len() - 1 }].clone())
+        }
+        if name == "reverse" {
+            let xs = enumerate(v)
+            xs.reverse()
+            return list_of(xs)
+        }
+        if name == "sort" {
+            let xs = enumerate(v)
+            xs.sort_by { a, b => json_order(a, b) }
+            return list_of(xs)
+        }
+        if name == "sort_natural" {
+            if !j.is_array() { return words(t) }
+            let xs = enumerate(v)
+            xs.sort_by { a, b => json_text(a).lower().cmp(json_text(b).lower()) }
+            return list_of(xs)
+        }
+        if name == "uniq" {
+            let xs: Vec<std.json.Value> = []
+            for x in enumerate(v) { if !xs.any({ y => json_same(x, y) }) { xs.push(x.clone()) } }
+            return list_of(xs)
+        }
+        if name == "compact" {
+            let xs: Vec<std.json.Value> = if j.is_array() { items_of(j) } else { [j.clone()] }
+            return list_of(xs.filter({ x => !x.is_null() }))
+        }
+        if name == "url_encode" { return words(form_encode(t)) }
+    }
+    if n <= 1 {
+        if name == "join" {
+            let glue = if n == 0 { " " } else { t0.clone() }
+            return words(std.text.join(enumerate(v).map({ x => filter_text(.J(x.clone())) }), glue))
+        }
+        if name == "default" {
+            let keep_false = match named.find({ p => p.0 == "allow_false" }) { .Some(p) => lq_truthy(p.1), .None => false }
+            let is_false = j.as_bool() == .Some(false)
+            if is_false && keep_false { return .Done(v.clone()) }
+            let hollow = v is .Empty || v is .Blank || j.is_null() || is_false || (j.is_str() && t.is_empty()) || ((j.is_array() || j.is_object()) && j.len() == 0)
+            if hollow { return .Done(if n == 0 { Lq.J(js("")) } else { a0 }) }
+            return .Done(v.clone())
+        }
+        if name == "round" {
+            let places = lq_int(a0) ?? 0
+            let (x, real) = num(v)
+            if j.as_i64() is .Some(_) { return .Done(v.clone()) }
+            if !real && (!j.is_str() || places >= 0) { return number(x, false) }
+            let result = rounded_decimal(x, places)
+            if places == 0 || (places < 0 && j.is_str()) { return number(result, false) }
+            return .Done(Lq.J(std.json.Value.from_f64(result)))
+        }
+        if name == "sum" {
+            let total: f64 = 0.0
+            let any_real = false
+            for x in enumerate(v) {
+                let item = if n == 0 { x.clone() } else if x.is_object() { field(x, t0) } else if x.is_number() || x.is_array() { return .Failed("cannot select the property '$t0'") } else { ji(0) }
+                let (value, real) = num(.J(item))
+                total += value
+                if real { any_real = true }
+            }
+            return number(total, any_real)
+        }
+    }
+    if n == 1 {
+        if name == "append" { return words(t.concat(t0)) }
+        if name == "prepend" { return words(t0.concat(t)) }
+        if name == "remove" { return words(t.replace(t0, "")) }
+        if name == "remove_first" { return words(replace_one(t, t0, "", false)) }
+        if name == "remove_last" { return words(replace_one(t, t0, "", true)) }
+        if name == "split" {
+            if t0.is_empty() {
+                let xs: Vec<std.json.Value> = []
+                for c in t.chars() {
+                    let one = ""
+                    one.push_char(c)
+                    xs.push(js(one))
+                }
+                return list_of(xs)
+            }
+            return list_of(t.split(t0).filter({ x => !x.is_empty() }).map({ x => js(x) }))
+        }
+        if name == "map" {
+            if j.is_object() { return .Done(Lq.J(field(j, t0))) }
+            if j.is_str() { return words("") }
+            if !j.is_array() { return .Failed("cannot select the property '$t0'") }
+            let xs: Vec<std.json.Value> = []
+            for x in flat(j) {
+                if x.as_i64() is .Some(_) { return .Failed("cannot select the property '$t0'") }
+                xs.push(field(x, t0))
+            }
+            return list_of(xs)
+        }
+        if name == "compact" { return list_of(items_of(j).filter({ x => !field(x, t0).is_null() })) }
+        if name == "concat" {
+            let more = lq_json(a0)
+            if !more.is_array() { return .Failed("concat filter requires an array argument") }
+            let xs = if j.is_null() { [] } else { enumerate(v) }
+            for x in items_of(more) { xs.push(x.clone()) }
+            return list_of(xs)
+        }
+        let sums: Vec<str> = ["plus", "minus", "times", "divided_by", "modulo", "at_least", "at_most"]
+        if sums.contains(name) {
+            let (x, rx) = num(v)
+            let (y, ry) = num(a0)
+            let real = rx || ry
+            if name == "plus" { return number(x + y, real) }
+            if name == "minus" { return number(x - y, real) }
+            if name == "times" { return number(x * y, real) }
+            if name == "at_least" { return if x <= y { number(y, ry) } else { number(x, rx) } }
+            if name == "at_most" { return if x >= y { number(y, ry) } else { number(x, rx) } }
+            if y == 0.0 { return .Failed("divided by 0") }
+            if name == "divided_by" { return if real { number(x / y, true) } else { number(std.f64.trunc(x / y), false) } }
+            return number(x - y * std.f64.trunc(x / y), real)
+        }
+    }
+    if n == 1 || n == 2 {
+        if name == "replace" { return words(t.replace(t0, filter_text(a1))) }
+        if name == "replace_first" { return words(replace_one(t, t0, filter_text(a1), false)) }
+        if name == "replace_last" && n == 2 { return words(replace_one(t, t0, filter_text(a1), true)) }
+        if name == "slice" {
+            let from = match lq_int(a0) { .Some(i) => i, .None => return .Failed("invalid integer") }
+            let len = if n == 1 { 1 } else { lq_int(a1) ?? 0 }
+            if j.is_array() {
+                let xs = items_of(j)
+                let total = xs.len().to_i64()
+                let start = if from < 0 { from + total } else { from }
+                let out: Vec<std.json.Value> = []
+                for i in 0..xs.len() { if start >= 0 && i.to_i64() >= start && i.to_i64() < start + len { out.push(xs[i].clone()) } }
+                return list_of(out)
+            }
+            return words(clip(t, from, len))
+        }
+        if name == "where" {
+            let want = lq_json(a1)
+            let xs: Vec<std.json.Value> = []
+            for x in enumerate(v) {
+                if x.as_i64() is .Some(_) && want.is_null() { return .Failed("cannot select the property '$t0'") }
+                if has_key(x, t0) && (want.is_null() || json_same(field(x, t0), want)) { xs.push(x.clone()) }
+            }
+            return list_of(xs)
+        }
+    }
+    if n <= 2 && (name == "truncate" || name == "truncatewords") {
+        let whole = name == "truncate"
+        let limit = if n == 0 { if whole { 50 } else { 15 } } else { match lq_int(a0) { .Some(i) => i, .None => return .Failed("invalid integer") } }
+        let tail = if n == 2 { filter_text(a1) } else { "..." }
+        if whole {
+            if t.char_count().to_i64() <= limit { return words(t) }
+            return words(clip(t, 0, limit - tail.char_count().to_i64()).concat(tail))
+        }
+        let ws = t.replace("\n", " ").replace("\t", " ").split(" ").filter({ w => !w.is_empty() })
+        let keep = if limit < 1 { 1 } else { limit.to_u64() }
+        if ws.len() <= keep { return words(t) }
+        return words(std.text.join(ws.slice(0, keep), " ").concat(tail))
+    }
+    .Unknown
+}
+
+priv fn replace_one(s: str, what: str, with: str, last: bool) -> str {
+    if what.is_empty() { return if last { s.concat(with) } else { with.concat(s) } }
+    let at = try { if last { s.rfind(what)? } else { s.find(what)? } } catch { std.NotFound {} => return s.clone() }
+    "${cut(s, 0, at)}$with${cut(s, at + what.len(), s.len())}"
+}
+
+pub fn form_encode(s: str) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if std.text.is_ascii_alnum(b) || b == 45 || b == 46 || b == 95 || b == 126 { out.push(cut(s, i, i + 1)) }
+        else if b == 32 { out.push("+") }
+        else { out.push("%${std.text.fmt_hex_u64_upper(b.to_u64(), 2)}") }
+    }
+    out
+}

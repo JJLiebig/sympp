@@ -1,0 +1,60 @@
+namespace sympp.planning
+
+/// Blocker declarations check cycles after writing. Ordinary plan edits permit
+/// purely structural cycles, reported later by dispatch.
+pub fn change_edge(ctx: sympp.Context, id: str, dependent: str, prerequisite: str, active: bool, summary: str, created_by: str) -> bool needs { sympp.Runtime } fails { sympp.Error } {
+    if dependent == prerequisite { fail sympp.err("blocker_cycle") }
+    let _ = resolve(ctx, id, prerequisite, Map.new())?
+    write_edge(ctx, id, dependent, prerequisite, active, summary, created_by, false)?
+}
+
+priv fn write_edge(ctx: sympp.Context, id: str, dependent: str, prerequisite: str, active: bool,
+                   summary: str, actor: str, editing: bool) -> bool needs { sympp.Runtime } fails { sympp.Error } {
+    let edges = ctx.db.rows("""
+        SELECT id,reason FROM sympp_product_tree_dependency_edges
+        WHERE work_request_id=?1 AND
+            ((kind='depends_on' AND source_id=?2 AND target_id=?3)
+            OR (kind='blocks' AND target_id=?2 AND source_id=?3))
+        ORDER BY created_at,id
+        """, [sympp.s(id), sympp.s(dependent), sympp.s(prerequisite)])?
+    if !active {
+        if edges.is_empty() { return false }
+        for edge in edges {
+            let _ = ctx.db.exec("DELETE FROM sympp_product_tree_dependency_edges WHERE id=?", [sympp.get(edge, "id")])?
+        }
+        record_release(ctx, id, dependent, prerequisite)?
+        return true
+    }
+    if edges.len() == 1 && sympp.text(edges[0], "reason") == summary { return false }
+    let reason = sympp.domain.redact_text(summary)
+    if !edges.is_empty() {
+        // A changed explanation preserves when the edge began blocking.
+        for edge in edges {
+            let _ = ctx.db.exec("UPDATE sympp_product_tree_dependency_edges SET reason=? WHERE id=?", [sympp.s(reason), sympp.get(edge, "id")])?
+        }
+        return true
+    }
+    let target = sympp.obj([("kind", sympp.s("work_package")), ("id", sympp.s(prerequisite))])
+    if editing { sympp.requests.require_acyclic(ctx, "work_package", dependent, [target.clone()], true)? }
+    let state = sympp.requests.state(ctx, target, sympp.obj([]))?
+    let _ = ctx.db.exec("""
+        INSERT INTO sympp_product_tree_dependency_edges
+            (id,work_request_id,source_kind,source_id,target_kind,target_id,kind,reason,created_by,blocker_state,created_at,inserted_at,updated_at)
+        VALUES (?1,?2,'work_package',?3,'work_package',?4,'depends_on',?5,?6,?7,?8,?8,?8)
+        """, [sympp.s(sympp.id("ptde")?), sympp.s(id), sympp.s(dependent), sympp.s(prerequisite), sympp.s(reason),
+               sympp.s(sympp.domain.redact_text(actor)), sympp.s(state), sympp.s(sympp.now())])?
+    true
+}
+
+priv fn record_release(ctx: sympp.Context, id: str, dependent: str, removed: str) needs { sympp.Runtime } fails { sympp.Error } {
+    let delivery = ctx.db.one("""
+        SELECT recorded_at FROM sympp_work_package_deliveries
+        WHERE work_package_id=? AND outcome IN ('pr_merged','completed_no_pr')
+        """, [sympp.s(removed)])?
+    let released = delivery.get("recorded_at") ?? sympp.s(sympp.now())
+    let _ = ctx.db.exec("""
+        UPDATE sympp_product_tree_dependency_edges SET updated_at=?1
+        WHERE work_request_id=?2 AND updated_at < ?1 AND
+            ((kind='depends_on' AND source_id=?3) OR (kind='blocks' AND target_id=?3))
+        """, [released, sympp.s(id), sympp.s(dependent)])?
+}

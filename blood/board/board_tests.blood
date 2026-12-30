@@ -1,0 +1,238 @@
+namespace sympp.board
+
+priv fn reply(db: sympp.db.Db, path: str, body: str) needs { sympp.Runtime } fails { sympp.Error } {
+    let _ = db.exec("INSERT OR REPLACE INTO replies VALUES(?, ?, ?, ?)", [sympp.s(path), int(mono_ms()), sympp.s(body), .Str("2026-12-28T10:00:00.000000Z")])?
+}
+
+test "a deployment badge needs a run that contains every merged revision" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sympp.db.Sqlite, sympp.domain.Pcre } {
+        let db = start()?
+        defer db.close()
+        let merged = "a".repeat(40)
+        let head = "b".repeat(40)
+        let config = sympp.parse("{\"repos\":{\"acme/app\":{\"deploy_workflows\":{\"prod\":\"prod.yml\"}}}}")
+        let details: Vec<std.json.Value> = [sympp.parse("{\"work_request\":{\"id\":\"wr\",\"repo\":\"acme/app\",\"completed_at\":\"2026-12-28T09:00:00Z\"},\"work_packages\":[{\"repo\":\"acme/app\",\"delivery\":{\"outcome\":\"pr_merged\",\"merge_commit_sha\":\"$merged\"}}]}")]
+        let run = "\"event\":\"push\",\"status\":\"completed\",\"updated_at\":\"2026-12-28T09:30:00Z\",\"repository\":{\"full_name\":\"acme/app\"},\"head_repository\":{\"full_name\":\"acme/app\"}"
+        reply(db, "repos/acme/app", "{\"default_branch\":\"trunk\"}")?
+        reply(db, "repos/acme/app/actions/workflows/prod.yml/runs?per_page=100&page=1", "{\"total_count\":1,\"workflow_runs\":[{\"id\":7,\"conclusion\":\"success\",\"head_sha\":\"$head\",$run}]}")?
+        reply(db, "repos/acme/app/compare/$merged...$head?per_page=1", "{\"status\":\"behind\"}")?
+
+        let before = put_deployments(mut details, config)?
+        assert refresh_deployments(sympp.Context { db: db.clone() })?
+        let after = put_deployments(mut details, config)?
+        assert before != after
+        let request = sympp.get(details[0], "work_request")
+        assert sympp.text(request, "default_branch") == "trunk"
+        let badge = sympp.get(sympp.get(sympp.get(request, "deployments"), "acme/app"), "prod")
+        assert sympp.text(badge, "status") == "pending"
+        assert sympp.text(badge, "reason") == "not_deployed"
+        // Nothing is due any more, so the next call has no work and no news.
+        assert !refresh_deployments(sympp.Context { db: db.clone() })?
+        // Evidence older than ten minutes is not shown again, even before a refresh.
+        let _ = db.exec("UPDATE signals SET read_at = read_at - 600001", [])?
+        assert put_deployments(mut details, config)? == before
+    }
+}
+
+test "repository workers share the refresh budget and can still use cached replies" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sympp.db.Sqlite, sympp.domain.Pcre } {
+        let db = start()?
+        defer db.close()
+        let _ = db.exec("INSERT INTO claims(id, until, remaining) VALUES(1, 0, 1)", [])?
+        reply(db, "repos/acme/cached", "{\"default_branch\":\"trunk\"}")?
+
+        // Exercise the workers directly. A refused lookup spends its slot without contacting a provider.
+        let ctx = sympp.Context { db: db.clone(), offline: true }
+        let env = std.sys.Env.snapshot()
+        let repos: Vec<str> = ["acme/one", "acme/two", "acme/three", "acme/cached"]
+        let results = std.tasks.for_n_bounded(repos.len(), 4) { index =>
+            let key = signal_key("default_branch", repos[index], "", [])
+            try refresh_repo(ctx, [key], env)
+        }
+        for result in results { assert result.is_ok() }
+        assert db.rows("SELECT path FROM replies", [])?.len() == 2
+        assert db.rows("SELECT key FROM signals", [])?.len() == 2
+        let cached = signal_key("default_branch", "acme/cached", "", [])
+        assert sympp.text(db.one("SELECT value FROM signals WHERE key=?", [sympp.s(cached)])?, "value") == "\"trunk\""
+    }
+}
+
+test "a package that still needs closeout keeps a finished request open" {
+    let request = sympp.obj([("id", .Str("wr"))])
+    let merged = sympp.obj([("key", .Str("delivered")), ("label", .Str("Delivered")), ("delivery_outcome", .Str("pr_merged"))])
+    let closeout = sympp.obj([("key", .Str("needs_closeout")), ("label", .Str("Needs closeout"))])
+    assert sympp.text(request_state(request, [merged.clone(), closeout], "done"), "key") == "needs_closeout"
+    assert sympp.text(request_state(request, [merged.clone()], "unresolved"), "key") == "unresolved"
+    assert sympp.text(request_state(request, [merged], "done"), "key") == "delivered"
+    assert sympp.text(request_state(request, [], "done"), "key") == "completed"
+}
+
+test "archive refresh keeps oversized and cached package blockers current until restore" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sympp.db.Sqlite, sympp.domain.Pcre } {
+        let ctx = sympp.Context { db: sympp.db.open(":memory:")?, offline: true }
+        defer ctx.db.close()
+        sympp.schema.migrate(ctx.db)?
+        let cache = std.sync.Mutex.new(Archive {})
+        defer { let _ = std.sync.Mutex.into_inner(move cache) }
+        ctx.db.script("""
+            INSERT INTO sympp_work_requests
+              (id,title,repo,base_branch,work_type,human_description,desired_dispatch_shape,inserted_at,updated_at,archived_at)
+            VALUES ('wr','Plan','a/b','main','feature','Plan','single_package','now','now','now'),
+                   ('other','Settled','a/b','main','feature','Plan','single_package','now','now','now');
+            INSERT INTO sympp_work_packages
+              (id,work_request_id,sequence,kind,title,repo,base_branch,status,inserted_at,updated_at)
+            VALUES ('large','wr',1,'task','First','a/b','main','planned','now','now'),
+                   ('small','wr',2,'task','Second','a/b','main','planned','now','now'),
+                   ('p1','other',1,'task','A','a/b','main','planned','now','now'),
+                   ('p2','other',2,'task','B','a/b','main','planned','now','now');
+            INSERT INTO sympp_worked_on
+              (id,subject_kind,subject_id,terminal_key,display_address,role,state,started_at,inserted_at,updated_at)
+            VALUES ('w','work_package','small','a/worker','worker','worker','live','now','now','now');
+            INSERT INTO sympp_progress_events
+              (id,work_package_id,summary,status,sequence,created_at,inserted_at,updated_at,body,payload)
+            VALUES ('hold','large','Waiting','planned',1,'now','now','now',printf('%*s',$HISTORY_BUDGET,''),
+                    '{"type":"blocker","source_tool":"set_blocker","blocker_id":"first-hold","active":true}');
+            """)?
+        let cold = sympp.get(payload(ctx, "archived", .Some(cache))?.payload, "archived_work_requests")
+        assert cold.encode().contains("first-hold")
+        assert cold == sympp.get(payload(ctx, "archived", .Some(cache))?.payload, "archived_work_requests")
+        ctx.db.script("""
+            INSERT INTO sympp_progress_events
+              (id,work_package_id,summary,status,sequence,created_at,inserted_at,updated_at,payload)
+            VALUES ('new','small','Waiting','planned',1,'now','now','now',
+                    '{"type":"blocker","source_tool":"set_blocker","blocker_id":"second-hold","active":true}');
+            """)?
+        let details = payload(ctx, "herdr", .Some(cache))?.payload.encode()
+        assert details.contains("first-hold") && details.contains("second-hold")
+        // Only the request with a live worker needs projecting again. It
+        // needs both its cached blocker and the oversized one from SQLite.
+        let warm = payload(ctx, "herdr", .Some(cache))?.payload.encode()
+        assert warm.contains("first-hold") && warm.contains("second-hold")
+        ctx.db.script("UPDATE sympp_work_requests SET archived_at=NULL WHERE id='wr'")?
+        let archive = sympp.get(payload(ctx, "archived", .Some(cache))?.payload, "archived_work_requests")
+        assert sympp.get(archive, "total_count") == sympp.n(1) && archive.encode().contains("Settled")
+    }
+}
+
+test "Herdr refreshes open questions and ownership on an unchanged archive" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sympp.db.Sqlite, sympp.domain.Pcre } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let file = dir.join("board.json")?
+        std.sys.write_text(file, r#"{"repos":{"a/b":{"deploy_workflows":{"prod":"ship.yml"}}}}"#)?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("SYMPP_OPERATOR_CONFIG", file)
+            std.sys.Env.Test.set("PATH", "")
+            let ctx = sympp.Context { db: sympp.db.open(":memory:")? }
+            defer ctx.db.close()
+            sympp.schema.migrate(ctx.db)?
+            let cache = std.sync.Mutex.new(Archive {})
+            defer { let _ = std.sync.Mutex.into_inner(move cache) }
+            ctx.db.script("""
+                INSERT INTO sympp_work_requests
+                  (id,title,repo,base_branch,work_type,human_description,desired_dispatch_shape,inserted_at,updated_at,archived_at)
+                VALUES ('a','First','a/b','main','feature','Plan','single_package','now','now','now'),
+                       ('b','Second','a/b','main','feature','Plan','single_package','now','now',NULL);
+                INSERT INTO sympp_work_packages
+                  (id,work_request_id,sequence,kind,title,repo,base_branch,status,inserted_at,updated_at)
+                VALUES ('merged','a',1,'task','Done','a/b','main','ended','now','now'),
+                       ('live','b',1,'task','Active','a/b','main','dispatched','now','now');
+                INSERT INTO sympp_work_package_deliveries
+                  (id,work_request_id,work_package_id,outcome,idempotency_key,recorded_at,pr_repository,merge_commit_sha,inserted_at,updated_at)
+                VALUES ('d1','a','merged','pr_merged','key1','2026-12-28T09:00:00Z','a/b','aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa','now','now');
+                INSERT INTO sympp_asks (id,work_request_id,question,state,inserted_at,updated_at)
+                VALUES ('prompt','a','Original question','open','now','now');
+                INSERT INTO sympp_worked_on
+                  (id,subject_kind,subject_id,terminal_key,display_address,role,state,started_at,inserted_at,updated_at)
+                VALUES ('owner','work_request','a','terminal','old-owner','chief','live','now','now','now');
+                """)?
+            let before = payload(ctx, "herdr", .Some(cache))?.payload.encode()
+            assert before.contains("old-owner") && before.contains("Original question")
+            ctx.db.script("""
+                UPDATE sympp_asks SET question='Updated question' WHERE id='prompt';
+                UPDATE sympp_worked_on SET state='finished' WHERE id='owner';
+                UPDATE sympp_work_requests SET title='Active change' WHERE id='b';
+                """)?
+            let retained = payload(ctx, "herdr", .Some(cache))?
+            let after = sympp.get(retained.payload, "work_request_details").encode()
+            assert retained.deployments.encode().contains("a".repeat(40))
+            assert after.contains("ship.yml") && after.contains("pr_merged") && !after.contains("merge_commit_sha")
+            assert after.contains("Updated question") && after.contains("Active change") && !after.contains("old-owner")
+            let cold = payload(ctx, "herdr")?
+            assert after == sympp.get(cold.payload, "work_request_details").encode()
+            assert retained.deployments == cold.deployments
+            ctx.db.script("""
+                UPDATE sympp_work_packages SET status='ended' WHERE id='live';
+                INSERT INTO sympp_work_package_deliveries
+                  (id,work_request_id,work_package_id,outcome,idempotency_key,recorded_at,successor_work_package_id,inserted_at,updated_at)
+                VALUES ('d2','b','live','superseded','key2','2026-12-29T09:00:00Z','merged','now','now');
+                """)?
+            let linked = payload(ctx, "herdr", .Some(cache))?
+            assert sympp.get(linked.payload, "work_request_details").encode() == sympp.get(payload(ctx, "herdr")?.payload, "work_request_details").encode()
+        }
+    }
+}
+
+test "boards ignore unrelated terminals but refresh owner leases, worker status and previews" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sympp.db.Sqlite, sympp.domain.Pcre } {
+        provide { std.sys.Clock.Test, std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH","")
+            let ctx = sympp.Context { db: sympp.db.open(":memory:")?, offline: true }
+            defer ctx.db.close()
+            sympp.schema.migrate(ctx.db)?
+            let cache = std.sync.Mutex.new(Archive {})
+            defer { let _ = std.sync.Mutex.into_inner(move cache) }
+            let roster = sympp.ownership.start()?
+            defer roster.close()
+            roster.script("""
+                INSERT INTO roster VALUES (1,0,0,'{"core_id":"a","terminals":{"worker":{"state":"live","status":"busy"}}}');
+                INSERT INTO leases VALUES ('client','b/owner',15000);
+                """)?
+            ctx.db.script("""
+                INSERT INTO sympp_work_requests
+                  (id,title,repo,base_branch,work_type,human_description,desired_dispatch_shape,inserted_at,updated_at)
+                VALUES ('wr','Plan','a/b','main','feature','Plan','single_package','now','now');
+                INSERT INTO sympp_work_packages
+                  (id,work_request_id,sequence,kind,title,repo,base_branch,status,inserted_at,updated_at)
+                VALUES ('wp','wr',1,'task','First','a/b','main','planned','now','now');
+                INSERT INTO sympp_worked_on
+                  (id,subject_kind,subject_id,terminal_key,display_address,role,state,started_at,inserted_at,updated_at)
+                VALUES ('o','work_request','wr','b/owner','owner','chief','live','now','now','now'),
+                       ('w','work_package','wp','a/worker','worker','worker','live','now','now','now');
+                """)?
+            let before = snapshot(ctx,"herdr",cache)?
+            let hydrated = snapshot(ctx,"hydrated",cache)?
+            let archived = snapshot(ctx,"archived",cache)?
+            assert before.payload.encode().contains("busy")
+            std.sys.Clock.Test.advance(std.time.millis(15000))
+            roster.script("""
+                UPDATE roster SET good=15000, sampled=15000,
+                  snapshot='{"core_id":"a","terminals":{"other":{"state":"live"},"worker":{"state":"live","status":{"state":"busy"}}}}';
+                """)?
+            let noise = sympp.ownership.revision()?
+            assert inputs_current(ctx,before.inputs,"herdr",noise)?
+            assert inputs_current(ctx,hydrated.inputs,"hydrated",noise)?
+            assert inputs_current(ctx,archived.inputs,"archived",noise)?
+            std.sys.Clock.Test.advance(std.time.millis(1))
+            let expiry = sympp.ownership.revision()?
+            assert !inputs_current(ctx,before.inputs,"herdr",expiry)?
+            assert !inputs_current(ctx,hydrated.inputs,"hydrated",expiry)?
+            assert inputs_current(ctx,archived.inputs,"archived",expiry)?
+            let expired = snapshot(ctx,"herdr",cache)?
+            assert expired.payload.encode().contains("\"liveness\":\"unknown\"")
+            roster.script("UPDATE roster SET snapshot=replace(snapshot,'busy','idle')")?
+            assert !inputs_current(ctx,expired.inputs,"herdr",sympp.ownership.revision()?)?
+            assert snapshot(ctx,"herdr",cache)?.payload.encode().contains("idle")
+            let live = snapshot(ctx,"hydrated",cache)?
+            roster.script("""
+                UPDATE roster SET snapshot=json_set(snapshot,'$.terminals.worker.labels',json('{"sympp.preview_url":"https://example.org/demo"}'));
+                """)?
+            assert !inputs_current(ctx,live.inputs,"hydrated",sympp.ownership.revision()?)?
+            assert snapshot(ctx,"hydrated",cache)?.payload.encode().contains("example.org/demo")
+            ctx.db.script("UPDATE sympp_work_requests SET archived_at='now' WHERE id='wr'")?
+            let moved = snapshot(ctx,"archived",cache)?
+            roster.script("UPDATE roster SET snapshot=replace(snapshot,'idle','busy')")?
+            assert !inputs_current(ctx,moved.inputs,"archived",sympp.ownership.revision()?)?
+        }
+    }
+}

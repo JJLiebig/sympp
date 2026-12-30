@@ -1,0 +1,52 @@
+namespace sympp.worktree
+
+test "an interrupted first clone leaves the checkout ready to retry" {
+    provide { std.sys.Host, sympp.db.Sqlite, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("sympp-transfer")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let _ = require_git(root, ["init", "-b", "main", "--bare", "origin.git"])?
+        let pipe = tmp.join("started")?
+        let fifo = std.sys.command("mkfifo")
+        fifo.args = [pipe.clone()]
+        let _ = std.sys.Process.run(fifo)?
+        // Wait for Git to create the checkout and start its peer before stopping the service.
+        let peer = "--upload-pack=timeout --foreground 15 sh -c 'echo ready > started; read line'"
+        let args: Vec<str> = ["clone", "--no-local", peer, "origin.git", "work"]
+        let notice = std.sys.command("cat")
+        notice.args = [pipe]
+        notice.timeout_ns = 15_000_000_000
+        let ctx = sympp.Context { db: sympp.db.open(":memory:")?, http: true }
+        defer ctx.db.close()
+        let (ready, result) = scope {
+            let job = fork { transfer(ctx, root, args) }
+            let ready = try std.sys.Process.run_status(notice)
+            std.tasks.scope_token().cancel()
+            (ready, std.tasks.Task.join_ok(move job))
+        }
+        assert ready?.stdout.trim() == "ready" && result.code == 143
+        assert transfer(ctx, root, ["clone", "--no-local", "origin.git", "work"]).code == 0
+    }
+}
+
+test "adding from a linked checkout excludes another reader of the shared worktree registry" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("sympp-registry")?
+        defer tmp.close_quiet()
+        let repo = tmp.join("repo")?
+        let linked = tmp.join("linked")?
+        let worker = tmp.join("worker")?
+        let _ = require_git(tmp.path(), ["init", "-b", "main", repo.clone()])?
+        let _ = require_git(repo, ["config", "--local", "core.hooksPath", tmp.path()])?
+        let _ = require_git(repo, ["-c", "user.email=test@example.invalid", "-c", "user.name=Worker", "commit", "--allow-empty", "-m", "base"])?
+        let _ = require_git(repo, ["worktree", "add", "--detach", linked.clone(), "main"])?
+
+        // Probe from Git itself so the check does not rely on thread timing.
+        let hook = tmp.join("post-checkout")?
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(hook), .CreateNew, 0o755)?
+        std.sys.Fs.close(move fd)?
+        std.sys.write_text(hook, "#!/bin/sh\nflock -ns -E 42 \"$$(git rev-parse --git-common-dir)\" true\necho $$? > lock-result\n")?
+        let _ = require_git(linked, ["worktree", "add", "--no-track", "-b", "worker", worker.clone(), "main"])?
+        assert std.sys.Fs.read_text("$worker/lock-result")?.trim() == "42"
+    }
+}

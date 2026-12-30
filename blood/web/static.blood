@@ -1,0 +1,129 @@
+namespace sympp.web
+
+const IMMUTABLE: str = "public, max-age=31536000, immutable"
+
+/// Serves /assets/* and the two root images, or None when the router should answer.
+priv fn static_file(dir: str, req: sympp.transport.Request) -> Option<sympp.transport.Reply> needs { std.sys.Fs } {
+    if req.method != "GET" && req.method != "HEAD" { return .None }
+    let raw = segments(req.path)
+    if raw.is_empty() { return .None }
+    let asset = raw[0] == "assets"
+    if !asset && raw[0] != "favicon.ico" && raw[0] != "splusplus-logo.png" { return .None }
+    let .Ok(parts) = try decode_path(req.path) else { return .Some(plain_error(400)) }
+    let path = dir.clone()
+    for part in parts {
+        if unsafe_segment(part) { return .Some(plain_error(400)) }
+        path.push("/")
+        path.push(part)
+    }
+    let .Ok(info) = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) else { return .None }
+    if info.kind != .File { return .None }
+    let .Ok(content) = try std.sys.Fs.read(path) else { return .None }
+    .Some(file_reply(req, path, asset, "\"${info.len}-${info.modified.ns}\"", content))
+}
+
+priv fn unsafe_segment(part: str) -> bool {
+    part == "." || part == ".." || part.contains("/") || part.contains("\\") || part.contains(":") || part.contains("\0")
+}
+
+priv fn file_reply(req: sympp.transport.Request, path: str, asset: bool, etag: str, content: Vec<u8>) -> sympp.transport.Reply {
+    let headers: Vec<(str, str)> = [("accept-ranges", "bytes")]
+    if req.query.starts_with("vsn=") {
+        headers.push(("cache-control", "public, max-age=31536000"))
+    } else {
+        headers.push(("cache-control", if asset { IMMUTABLE } else { "public" }))
+        headers.push(("etag", etag.clone()))
+        if none_match(req, etag) { return sympp.transport.Reply { status: 304, headers } }
+    }
+    headers.push(("content-type", content_type(path)))
+    let size = content.len()
+    let body = std.bytes.Bytes.new()
+    if byte_range(only(req, "range"), size) is .Some(range) {
+        headers.push(("content-range", "bytes ${range.0}-${range.1}/$size"))
+        body.push_bytes(content[range.0..range.1 + 1])
+        return sympp.transport.Reply { status: 206, headers, body: .Owned(body) }
+    }
+    body.push_bytes(content)
+    sympp.transport.Reply { status: 200, headers, body: .Owned(body) }
+}
+
+/// Whether If-None-Match names this entity.
+priv fn none_match(req: sympp.transport.Request, etag: str) -> bool {
+    for line in sympp.transport.header_values(req, "if-none-match") {
+        for item in line.split(",") {
+            if item.trim() == etag || item.trim() == "*" { return true }
+        }
+    }
+    false
+}
+
+/// One satisfiable byte range, inclusive. Anything else gets the whole file.
+priv fn byte_range(value: str, size: u64) -> Option<(u64, u64)> {
+    if !value.starts_with("bytes=") || size == 0 { return .None }
+    let .Ok(pair) = try std.text.split_once(value[6..], "-") else { return .None }
+    let first: Option<u64> = try std.num.parse_u64(pair.before)
+    let last: Option<u64> = try std.num.parse_u64(pair.after)
+    if pair.before.is_empty() {
+        let .Some(tail) = last else { return .None }
+        return if tail == 0 || tail > size { .None } else { .Some((size - tail, size - 1)) }
+    }
+    let .Some(from) = first else { return .None }
+    let to = if pair.after.is_empty() { size - 1 } else { last ?? return .None }
+    if from > to || from >= size { return .None }
+    .Some((from, std.num.min(to, size - 1)))
+}
+
+priv fn content_type(path: str) -> str {
+    let ext = std.text.ascii_lower_str(std.path.extension(path) ?? "")
+    match ext {
+        "js" | "mjs" => "text/javascript",
+        "css" => "text/css",
+        "html" => "text/html",
+        "json" => "application/json",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "ico" => "image/vnd.microsoft.icon",
+        "woff" => "font/woff",
+        "woff2" => "font/woff2",
+        "txt" => "text/plain",
+        _ => "application/octet-stream",
+    }
+}
+
+const UNBUILT: str = "<!doctype html>\n<html lang=\"en\">\n  <head><meta charset=\"utf-8\"><title>sympp Dashboard</title></head>\n  <body><main id=\"root\">Dashboard assets have not been built yet.</main></body>\n</html>\n"
+
+/// The board page, or a redirect to the development dashboard.
+priv fn shell(options: Options, req: sympp.transport.Request) -> sympp.transport.Reply needs { std.sys.Fs } {
+    let origin = trim_slashes(options.dashboard_origin.trim())
+    if !origin.is_empty() {
+        let query = if req.query.is_empty() { "" } else { "?${req.query}" }
+        let reply = sympp.transport.text(302, "text/html; charset=utf-8", "")
+        reply.headers.push(("location", "$origin${req.path}$query"))
+        return reply
+    }
+    let .Ok(page) = try std.sys.Fs.read("${options.static_dir}/index.html") else {
+        return sympp.transport.text(503, "text/html; charset=utf-8", UNBUILT)
+    }
+    let html = std.text.from_utf8_lossy(page)
+    let script = "<script>window.SYMPP_DASHBOARD_CONFIG = ${runtime_config().encode()};</script>"
+    let at = html.find("</head>") ?? return sympp.transport.text(200, "text/html; charset=utf-8", html)
+    sympp.transport.text(200, "text/html; charset=utf-8", "${html[0..at]}    $script\n  ${html[at..]}")
+}
+
+priv fn trim_slashes(text: str) -> str {
+    let end = text.len()
+    while end > 0 && text[0..end].ends_with("/") { end -= 1 }
+    text[0..end].clone()
+}
+
+priv fn runtime_config() -> std.json.Value {
+    sympp.obj([("apiBase", sympp.s("/api/v1/sympp/operator")), ("basePath", sympp.s("")), ("logoUrl", sympp.s("/splusplus-logo.png"))])
+}
+
+/// An error raised before routing, as Phoenix renders it.
+priv fn plain_error(status: u64) -> sympp.transport.Reply {
+    let message = if status == 413 { "Request Entity Too Large" } else { "Bad Request" }
+    sympp.transport.json(status, sympp.obj([("error", sympp.obj([("code", sympp.s("request_failed")), ("message", sympp.s(message))]))]))
+}

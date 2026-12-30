@@ -1,0 +1,87 @@
+namespace sympp.process;
+
+pub struct Response {
+    status: u64,
+    body: str,
+    headers: Vec<(str, str)>,
+}
+
+// curl config requires each directive to occupy one physical line.
+priv fn quoted(value: str) -> str fails { sympp.Error } {
+    if value.contains("\0") { fail sympp.err("http_failed") }
+    let escaped = value.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r")
+    "\"$escaped\""
+}
+
+priv fn token(value: str) -> bool {
+    if value.is_empty() { return false }
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if c > 126 || c <= 32 || "()<>@,;:\\\"/[]?={}".contains(value[i..i+1]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn config(method: str, url: str, headers: Vec<(str, str)>, body: str) -> str fails { sympp.Error } {
+    if !token(method) || !(url.starts_with("https://") || url.starts_with("http://")) {
+        fail sympp.err("http_failed")
+    }
+    let target = quoted(url)?
+    let config = "url = $target\nrequest = \"$method\"\n"
+    for (name, value) in headers {
+        if !token(name) || value.contains("\r") || value.contains("\n") { fail sympp.err("http_failed") }
+        let header = quoted(if value.is_empty() { "$name;" } else { "$name: $value" })?
+        config.push("header = $header\n")
+    }
+    if !body.is_empty() {
+        let data = quoted(body)?
+        config.push("data-raw = $data\n")
+    }
+    config
+}
+
+priv fn response(move output: Output) -> Response fails { sympp.Error } {
+    if output.status != 0 { fail sympp.err("http_failed") }
+    let split = output.stderr.find("\n") ?? fail sympp.err("http_failed")
+    let status = std.num.parse_u64(output.stderr[0..split]) ?? fail sympp.err("http_failed")
+    let meta = std.json.Value.parse(output.stderr[split+1..output.stderr.len()]) ?? fail sympp.err("http_failed")
+    let .Object { keys, values } = meta else { fail sympp.err("http_failed") }
+    let headers: Vec<(str, str)> = []
+    for i in 0..keys.len() {
+        let .List(entries) = values[i] else { fail sympp.err("http_failed") }
+        for j in 0..entries.len() {
+            let .Str(value) = entries[j] else { fail sympp.err("http_failed") }
+            headers.push((std.text.ascii_lower_str(keys[i]), value.clone()))
+        }
+    }
+    Response { status, body: output.stdout, headers: move headers }
+}
+
+// --noproxy replaces curl's environment exclusions. Preserve the effective
+// list, including the standalone wildcard, when adding local peers.
+priv fn exclusions(lower: str, upper: str) -> str {
+    let current = if lower.is_empty() { upper.clone() } else { lower.clone() }
+    if current == "*" { return "*" }
+    if current.is_empty() { return "localhost,127.0.0.1,::1" }
+    "localhost,127.0.0.1,::1,$current"
+}
+
+/// Callers select the destination. Never follow redirects or read a user
+/// curlrc. Keep request data off argv and response metadata off stdout.
+pub fn request(method: str, url: str, headers: Vec<(str, str)>, body: str, timeout_ms: u64) -> Response needs { std.sys.Process, std.sys.Env } fails { sympp.Error } {
+    let input = config(method, url, headers, body)?
+    let excluded = exclusions(std.sys.Env.var("no_proxy") ?? "", std.sys.Env.var("NO_PROXY") ?? "")
+    let bypass = quoted(excluded)?
+    input.push("noproxy = $bypass\n")
+    let args: Vec<str> = ["--disable", "--silent", "--globoff", "--proto", "=http,https",
+        "--write-out", "%{stderr}%{response_code}\n%{header_json}", "--config", "-"]
+    let output = run("/usr/bin/curl", args, "", [], input, timeout_ms) catch {
+        sympp.Error { code, .. } => {
+            if code == "process_timeout" { fail sympp.err("http_timeout") }
+            fail sympp.err("http_failed")
+        }
+    }
+    response(move output)?
+}

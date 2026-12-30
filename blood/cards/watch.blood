@@ -1,0 +1,149 @@
+namespace sympp.cards
+
+pub fn card_id(key: str) -> str {
+    let hash = sympp.domain.sha256(key)
+    "card_${hash[0..16]}"
+}
+
+priv fn git(cwd: str, args: Vec<str>) -> str needs { sympp.Runtime } fails { sympp.Error } {
+    let argv: Vec<str> = ["-C", cwd.clone()]
+    for arg in args { argv.push(arg.clone()) }
+    let output = sympp.process.run("git", argv, "", [], "", 2000)?
+    // Git exits 128 outside a checkout. A signal reports 128 plus the signal number.
+    if output.status > 128 { fail sympp.err("process_failed") }
+    if output.status == 0 { output.stdout.trim() } else { "" }
+}
+
+priv fn base_branch(cwd: str) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    let head = git(cwd, ["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"])?
+    if head.starts_with("origin/") && head.len() > 7 { return .Str(head[7..head.len()].clone()) }
+    for branch in ["main", "master"] {
+        if git(cwd, ["rev-parse", "--verify", "--quiet", "refs/remotes/origin/$branch"])? != "" {
+            return .Str(branch.clone())
+        }
+    }
+    .Null
+}
+
+// Cache confirmed results for five minutes. Retry interrupted commands on the
+// next sweep, and read the local branch every time.
+priv fn checkout(ctx: sympp.Context, cwd: str) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    let now = std.sys.Clock.now() / 1000000
+    let row = ctx.db.one("SELECT repository, base_branch FROM temp.card_repos WHERE cwd=? AND read_at+300000>?", [.Str(cwd.clone()), sympp.n(now)])?
+    if row.is_null() {
+        let origin = git(cwd, ["remote", "get-url", "origin"]) catch {
+            sympp.Error { .. } => return .Null
+        }
+        let repo = sympp.domain.github_repository(origin)
+        let base: std.json.Value = if repo == "" { .Null } else {
+            base_branch(cwd) catch { sympp.Error { .. } => return .Null }
+        }
+        let _ = ctx.db.exec("INSERT OR REPLACE INTO temp.card_repos VALUES(?,?,?,?)",
+            [.Str(cwd.clone()), sympp.s(repo), base.clone(), sympp.n(now)])?
+        row = sympp.obj([("repository", sympp.s(repo)), ("base_branch", base)])
+    }
+    if sympp.text(row, "repository") == "" { return .Null }
+    let branch = git(cwd, ["symbolic-ref", "--quiet", "--short", "HEAD"]) ?? ""
+    if branch != "" { sympp.put(mut row, "branch", .Str(branch)) }
+    row
+}
+
+priv fn eligible(record: std.json.Value, terminals: std.json.Value, core: str, owners: Set<str>, addresses: Set<str>) -> bool {
+    let labels = sympp.get(record, "labels")
+    if sympp.text(record, "state") != "live" || sympp.text(record, "cwd") == "" || sympp.text(labels, "sympp.role") == "worker" {
+        return false
+    }
+    if sympp.text(labels, "sympp.card") == "1" { return true }
+    let parent = sympp.text(record, "parent")
+    if parent == "" { return false }
+    if sympp.text(sympp.get(sympp.get(terminals, parent), "labels"), "sympp.role") == "chief" { return true }
+    if parent.contains("/") { addresses.contains(parent) } else { owners.contains("$core/$parent") }
+}
+
+priv fn working_branch(git_info: std.json.Value) -> bool {
+    let branch = sympp.text(git_info, "branch")
+    let base = sympp.text(git_info, "base_branch")
+    branch != "" && base != "" && sympp.domain.base_branch(branch) != sympp.domain.base_branch(base)
+}
+
+priv fn active(state: str) -> bool {
+    state == "working" || state == "review_ci"
+}
+
+priv fn lookup_entry(repository: str, ref_key: str, value: std.json.Value) -> std.json.Value {
+    let parts = repository.split("/")
+    if parts.len() != 2 || parts[0] == "" || parts[1] == "" || value.is_null() { return .Null }
+    sympp.obj([("owner", sympp.s(parts[0])), ("repo", sympp.s(parts[1])), (ref_key.clone(), value.clone())])
+}
+
+priv fn entry(card: std.json.Value, info: std.json.Value) -> std.json.Value {
+    let state = sympp.text(card, "state")
+    if state == "review_ci" {
+        let pr = sympp.parse(sympp.text(card, "pr"))
+        let number = sympp.get(pr, "number")
+        if number.as_i64().is_some() { return lookup_entry(sympp.text(pr, "repository"), "number", number) }
+    }
+    let branch = sympp.get(info, "branch")
+    if active(state) {
+        if !working_branch(info) { branch = sympp.get(card, "branch") }
+    } else if branch == sympp.get(card, "branch") {
+        return .Null
+    }
+    let repo = if info.is_null() { card } else { info }
+    lookup_entry(sympp.text(repo, "repository"), "branch", branch)
+}
+
+pub fn watch(ctx: sympp.Context, snapshot: std.json.Value) -> Vec<std.json.Value> needs { sympp.Runtime } fails { sympp.Error } {
+    let cards = ctx.db.rows("SELECT * FROM sympp_cards", [])?
+    let by_key: Map<str, std.json.Value> = Map.new()
+    for card in cards { by_key.insert(sympp.text(card, "terminal_key"), card.clone()) }
+    let owners: Set<str> = Set.new()
+    let addresses: Set<str> = Set.new()
+    let finished: Set<str> = Set.new()
+    for row in ctx.db.rows("SELECT terminal_key,display_address FROM sympp_worked_on WHERE role IN ('chief','orchestrator')", [])? {
+        let _ = owners.insert(sympp.text(row, "terminal_key"))
+        let _ = addresses.insert(sympp.text(row, "display_address"))
+    }
+    for row in ctx.db.rows("SELECT subject_id FROM sympp_worked_on WHERE subject_kind='card' GROUP BY subject_id HAVING max(state='live')=0 AND max(state='finished' AND finish_reason='terminal_finished')=1", [])? {
+        let _ = finished.insert(sympp.text(row, "subject_id"))
+    }
+    let items: Vec<std.json.Value> = []
+    let seen: Set<str> = Set.new()
+    let reads: Map<str, std.json.Value> = Map.new()
+    let core = sympp.text(snapshot, "core_id")
+    let name = sympp.text(snapshot, "core_name")
+    let terminals = sympp.get(snapshot, "terminals")
+    if !ctx.offline && core != "" && terminals.is_object() {
+        ctx.db.script("CREATE TEMP TABLE IF NOT EXISTS card_repos(cwd TEXT PRIMARY KEY,repository TEXT,base_branch TEXT,read_at INTEGER)")?
+        if terminals is .Object { keys, values: records } {
+            for i in 0..keys.len() {
+                let record = records[i].clone()
+                if !eligible(record, terminals, core, owners, addresses) { continue }
+                let cwd = sympp.text(record, "cwd")
+                if !reads.contains(cwd) { reads.insert(cwd.clone(), checkout(ctx, cwd)?) }
+                let info = reads.get(cwd) ?? std.json.Value.Null
+                if info.is_null() { continue }
+                let address = keys[i].clone()
+                let key = "$core/$address"
+                let _ = seen.insert(key.clone())
+                let card = by_key.get(key) ?? std.json.Value.Null
+                let display = if name == "" { address } else { "$name/$address" }
+                let title = sympp.domain.trim(sympp.text(record, "title"))
+                if title == "" { title = sympp.domain.trim(sympp.text(record, "name")) }
+                items.push(sympp.obj([
+                    ("key", sympp.s(key)), ("terminal", sympp.s("live")), ("address", sympp.s(display)),
+                    ("title", if title == "" { .Null } else { sympp.s(title) }), ("cwd", sympp.s(cwd)),
+                    ("review_id", sympp.get(sympp.get(record, "labels"), "sympp.review_id")),
+                    ("entry", entry(card, info)), ("card", card), ("git", info)
+                ]))
+            }
+        }
+    }
+    for card in cards {
+        let key = sympp.text(card, "terminal_key")
+        if !active(sympp.text(card, "state")) || seen.contains(key) { continue }
+        let state = if finished.contains(sympp.text(card, "id")) { "finished" } else { "unknown" }
+        items.push(sympp.obj([("key", sympp.s(key)), ("terminal", sympp.s(state)), ("entry", entry(card, .Null)), ("card", card.clone())]))
+    }
+    items
+}

@@ -1,0 +1,225 @@
+namespace sympp.domain;
+
+priv const REDACTED: str = "[REDACTED]"
+
+pub fn normalize_sensitive_key(key: str) -> str {
+    let snake = ""
+    let start: u64 = 0
+    for i in 1..key.len() {
+        if !std.text.is_ascii_upper(key.byte(i)) || !std.text.is_ascii_alnum(key.byte(i - 1)) { continue }
+        // fooAPIKey becomes foo_api_key, keeping acronyms together.
+        if !std.text.is_ascii_upper(key.byte(i - 1)) ||
+            (i + 1 < key.len() && std.text.is_ascii_lower(key.byte(i + 1))) {
+            snake.push(key[start..i])
+            snake.push("_")
+            start = i
+        }
+    }
+    snake.push(key[start..key.len()])
+    let lower = std.text.lower(snake)
+    let out = ""
+    let separator = false
+    for i in 0..lower.len() {
+        let c = lower.byte(i)
+        if !std.text.is_ascii_alnum(c) {
+            separator = !out.is_empty()
+            continue
+        }
+        if separator { out.push("_") }
+        separator = false
+        std.text.push_ascii(mut out, std.text.Ascii(c))
+    }
+    return out
+}
+
+pub fn sensitive_key(key: str) -> bool {
+    return classified_key(normalize_sensitive_key(key))
+}
+
+priv fn classified_key(k: str) -> bool {
+    match k {
+        "api_key" | "apikey" | "authorization" | "bearer" | "password" | "private_key" |
+        "private_payload" | "secret" | "secret_hash" | "secret_key" | "token" | "work_key" => true,
+        _ => k.ends_with("_secret") || k.ends_with("_token") || k.ends_with("_password") ||
+            k.ends_with("_authorization") || k.ends_with("_api_key") || k.ends_with("_apikey"),
+    }
+}
+
+priv fn sensitive_query(key: str) -> bool {
+    let k = normalize_sensitive_key(decoded(key))
+    match k {
+        "access_key_id" | "aws_access_key_id" | "credential" | "sig" | "signature" |
+        "x_amz_credential" | "x_goog_credential" => true,
+        _ => classified_key(k) || k.ends_with("_signature") || k.ends_with("_sig"),
+    }
+}
+
+pub fn redact(v: std.json.Value) -> std.json.Value {
+    return scrub(v, false)
+}
+
+pub fn redact_output(v: std.json.Value) -> std.json.Value {
+    return scrub(v, true)
+}
+
+priv fn scrub(v: std.json.Value, text: bool) -> std.json.Value {
+    match v {
+        .Object {keys, values} => {
+            let out = std.json.object()
+            let used = Set.new<str>()
+            for i in 0..keys.len() {
+                let base = if text { redact_text(keys[i]) } else { keys[i].clone() }
+                let name = base.clone()
+                let suffix: u64 = 2
+                while used.contains(name) {
+                    name = "$base#$suffix"
+                    suffix += 1
+                }
+                let _ = used.insert(name.clone())
+                if sensitive_key(keys[i]) {
+                    out.push(name, .Str(REDACTED))
+                } else {
+                    out.push(name, scrub(values[i], text))
+                }
+            }
+            std.json.ObjectBuilder.finish(move out)
+        },
+        .List {items} => {
+            let out: Vec<std.json.Value> = []
+            for i in 0..items.len() { out.push(scrub(items[i], text)) }
+            std.json.Value.List { items: out.items }
+        },
+        .Str(s) if text => .Str(redact_text(s)),
+        _ => v.clone(),
+    }
+}
+
+priv fn space(c: u8) -> bool {
+    return c == 32 || (c >= 9 && c <= 13)
+}
+
+priv fn member(s: str, c: u8) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) == c { return true }
+    }
+    return false
+}
+
+priv fn token_end(s: str, start: u64, min: u64, extra: str) -> u64 {
+    let end = start
+    while end < s.len() && (std.text.is_ascii_alnum(s.byte(end)) || member(extra, s.byte(end))) {
+        end += 1
+    }
+    if end - start < min { return 0 }
+    return end
+}
+
+priv fn at(s: str, i: u64, prefix: str) -> bool {
+    if i + prefix.len() > s.len() { return false }
+    for j in 0..prefix.len() {
+        if s.byte(i+j) != prefix.byte(j) { return false }
+    }
+    return true
+}
+
+priv fn secret_end(s: str, i: u64) -> u64 {
+    if !std.text.is_ascii_lower(s.byte(i)) { return 0 }
+    if at(s, i, "bearer") && s.len() > i+6 && space(s.byte(i+6)) {
+        let p = i+7
+        while p < s.len() && space(s.byte(p)) { p += 1 }
+        return token_end(s, p, 8, "._~+/=-")
+    }
+    if at(s, i, "wk_") { return token_end(s, i + 3, 43, "_-") }
+    if at(s, i, "raw") {
+        let p = i + 3
+        if p < s.len() && member("-_", s.byte(p)) { p += 1 }
+        if p + 7 < s.len() && at(s, p, "secret") && member("-_", s.byte(p+6)) {
+            return token_end(s, p + 7, 1, "_-")
+        }
+    }
+    if at(s, i, "sk-") {
+        if i == 0 || !(std.text.is_ascii_alnum(s.byte(i-1)) || member("_/\\.-", s.byte(i-1))) {
+            return token_end(s, i + 3, 20, "_-")
+        }
+        if i >= 3 && at(s, i-3, "://") {
+            let end = token_end(s, i + 3, 20, "_-")
+            if end < s.len() && member(":@", s.byte(end)) { return end }
+        }
+    }
+    if at(s, i, "github_pat_") { return token_end(s, i + 11, 8, "_") }
+    if s.len() >= i+4 && at(s, i, "gh") && member("pousr", s.byte(i+2)) && s.byte(i+3) == '_' {
+        return token_end(s, i + 4, 8, "_")
+    }
+    if s.len() >= i+5 && at(s, i, "xox") && member("baprs", s.byte(i+3)) && s.byte(i+4) == '-' {
+        return token_end(s, i + 5, 8, "-")
+    }
+    return 0
+}
+
+priv fn decoded(s: str) -> str {
+    let out = ""
+    std.enc.push_percent_decode_form_lossy(mut out, s)
+    return out
+}
+
+priv fn query_part(part: str) -> str {
+    let cut = part.find("=") ?? part.len()
+    let key = part[0..cut]
+    if sensitive_query(key) { return "$key=$REDACTED" }
+    if cut < part.len() {
+        let value = part[cut + 1..part.len()]
+        let plain = decoded(value)
+        if replace_matches(value, false) != value || replace_matches(plain, false) != plain {
+            return "$key=$REDACTED"
+        }
+    }
+    return part.clone()
+}
+
+priv fn redact_url(url: str) -> str {
+    let stop = url.find("#") ?? url.len()
+    let start = url.find("?") ?? url.len()
+    if start >= stop { return url.clone() }
+    let out = url[0..start+1].clone()
+    let parts = url[start+1..stop].clone().split("&")
+    for i in 0..parts.len() {
+        if i > 0 { out.push("&") }
+        out.push(query_part(parts[i]))
+    }
+    out.push(url[stop..url.len()])
+    return out
+}
+
+priv fn replace_matches(value: str, urls: bool) -> str {
+    let lower = std.text.ascii_lower_str(value)
+    let out = ""
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < value.len() {
+        let end: u64 = 0
+        if urls {
+            if at(lower, i, "http://") || at(lower, i, "https://") {
+                end = i
+                while end < lower.len() && !space(lower.byte(end)) && !member("<>\"'", lower.byte(end)) {
+                    end += 1
+                }
+            }
+        } else {
+            end = secret_end(lower, i)
+        }
+        if end > i {
+            out.push(value[start..i])
+            out.push(if urls { redact_url(value[i..end].clone()) } else { REDACTED })
+            i = end
+            start = i
+        } else {
+            i += 1
+        }
+    }
+    out.push(value[start..value.len()])
+    return out
+}
+
+pub fn redact_text(value: str) -> str {
+    return replace_matches(replace_matches(value, true), false)
+}

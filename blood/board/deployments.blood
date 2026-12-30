@@ -1,0 +1,470 @@
+namespace sympp.board
+
+// Deployment badges come from GitHub Actions. Board reads only see the last
+// stored observation and ask for a new one. refresh_deployments fetches it
+// outside the ledger transaction.
+
+const FRESH_MS: i64 = 60000
+/// Older evidence is not shown while its replacement is fetched.
+const KEEP_MS: i64 = 600000
+const SIGNAL_TIMEOUT_MS: i64 = 5000
+const REQUEST_LIMIT: u64 = 30
+
+/// Opens the process-wide observation store. It lives while a connection is
+/// open, so the runtime keeps one from start to exit.
+pub fn start() -> sympp.db.Db needs { sympp.db.Sqlite } fails { sympp.Error } {
+    // Use normal SQLite locking. Shared-cache table locks bypass busy_timeout
+    // when a board reads a badge while the refresh publishes one.
+    let db = sympp.db.open("file:/sympp-deployments?vfs=memdb")?
+    errdefer db.close()
+    if db.one("SELECT 1 FROM sqlite_master WHERE name = 'claims'", [])?.is_null() {
+        db.script("""
+            BEGIN IMMEDIATE;
+            CREATE TABLE IF NOT EXISTS signals(key TEXT PRIMARY KEY, read_at INTEGER NOT NULL, value TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS replies(path TEXT PRIMARY KEY, read_at INTEGER NOT NULL, value TEXT NOT NULL, observed_at TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS wanted(key TEXT PRIMARY KEY);
+            CREATE TABLE IF NOT EXISTS claims(id INTEGER PRIMARY KEY, until INTEGER NOT NULL, remaining INTEGER NOT NULL);
+            COMMIT;
+            """)?
+    }
+    db
+}
+
+priv fn mono_ms() -> i64 needs { std.sys.Clock } { (std.sys.Clock.now() / 1000000).to_i64() }
+
+priv fn int(value: i64) -> std.json.Value { std.json.Value.from_i64(value) }
+
+priv fn signal_key(kind: str, repo: str, workflow: str, revisions: Vec<str>) -> str {
+    sympp.arr([sympp.s(kind), sympp.s(repo), sympp.s(workflow), strs(revisions)]).encode()
+}
+
+/// The stored signals among keys, at most ten minutes old. Those older than a
+/// minute or missing are queued for refresh.
+priv fn stored_signals(keys: Vec<str>) -> Map<str, std.json.Value> needs { std.sys.Clock, sympp.db.Sqlite } fails { sympp.Error } {
+    let out: Map<str, std.json.Value> = Map.new()
+    if keys.is_empty() { return out }
+    let db = start()?
+    defer db.close()
+    let now = mono_ms()
+    let due: Vec<str> = []
+    let fresh: Set<str> = Set.new()
+    for row in db.rows("SELECT key, read_at, value FROM signals WHERE key IN (SELECT value FROM json_each(?))", [id_param(keys)])? {
+        let key = sympp.text(row, "key")
+        let age = now - (sympp.get(row, "read_at").as_i64() ?? 0)
+        if age < FRESH_MS { let _ = fresh.insert(key.clone()) }
+        if age <= KEEP_MS { out.insert(key, sympp.parse(sympp.text(row, "value"))) }
+    }
+    for key in keys { if !fresh.contains(key) { due.push(key.clone()) } }
+    if !due.is_empty() { let _ = db.exec("INSERT OR IGNORE INTO wanted(key) SELECT value FROM json_each(?)", [id_param(due)])? }
+    out
+}
+
+/// An observation without its read time. Only the first one is news.
+priv fn signal_value(v: std.json.Value) -> std.json.Value {
+    if v.get_view("observed_at").is_none() { return v.clone() }
+    let out = without(v, "observed_at")
+    sympp.put(mut out, "observed", .Bool(!sympp.get(v, "observed_at").is_null()))
+    out
+}
+
+priv fn pending(workflow: str, reason: str, observed_at: std.json.Value) -> std.json.Value {
+    sympp.obj([
+        ("status", .Str("pending")), ("at", .Null), ("revision", .Null), ("workflow", sympp.s(workflow)), ("run_id", .Null),
+        ("url", .Null), ("observed_at", observed_at.clone()), ("reason", sympp.s(reason)),
+    ])
+}
+
+priv fn is_sha(v: std.json.Value) -> bool {
+    let .Str(text) = v else { return false }
+    if text.len() != 40 { return false }
+    for i in 0..40 {
+        let c: u8 = text.byte(i)
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) { return false }
+    }
+    true
+}
+
+/// owner/name in lower case, or empty.
+priv fn canonical_repo(v: std.json.Value) -> str {
+    let .Str(text) = v else { return "" }
+    let slashes: u64 = 0
+    for i in 0..text.len() {
+        let c: u8 = text.byte(i)
+        if c == '/' { slashes += 1 } else if !(is_alnum(c) || c == '_' || c == '.' || c == '-') { return "" }
+    }
+    if slashes != 1 || text.starts_with("/") || text.ends_with("/") { return "" }
+    std.text.lower(text)
+}
+
+priv fn request_repo(request: std.json.Value) -> str {
+    let remote = sympp.get(request, "repo_remote")
+    let raw = if remote.is_null() { sympp.text(request, "repo") } else { remote.as_str() ?? "" }
+    canonical_repo(sympp.get(sympp.domain.repo_fields(.Null, raw), "repo_remote"))
+}
+
+/// One badge to show: what is known without GitHub, or the signal to look up.
+priv struct Badge {
+    request: u64
+    repo: str
+    environment: str
+    workflow: str
+    known: std.json.Value
+    key: str
+}
+
+/// What the ledger alone says about a request's deployment to one workflow.
+/// Null means there is nothing to deploy.
+priv fn badge(request: std.json.Value, deliveries: Vec<std.json.Value>, repo: str, workflow: str) -> (std.json.Value, str) {
+    let revisions: Vec<str> = []
+    let deployable: bool = deliveries.is_empty()
+    let gaps: bool = false
+    for delivery in deliveries {
+        let ended = sympp.text(delivery, "outcome")
+        if ended != "completed_no_pr" { deployable = true }
+        if ended == "pr_merged" {
+            let sha = sympp.get(delivery, "merge_commit_sha")
+            if is_sha(sha) {
+                let revision = sha.as_str() ?? ""
+                if !revisions.contains(revision) { revisions.push(revision.clone()) }
+            } else { gaps = true }
+        } else if ended != "completed_no_pr" { gaps = true }
+    }
+    if !deployable { return (.Null, "") }
+    if sympp.get(request, "completed_at").is_null() { return (pending(workflow, "unfinished", .Null), "") }
+    if revisions.is_empty() || gaps { return (pending(workflow, "missing_merge_evidence", .Null), "") }
+    revisions.sort()
+    (pending(workflow, "unavailable", .Null), signal_key("deployment", repo, workflow, revisions))
+}
+
+/// Adds deployment badges and default branches to board details. Returns what
+/// it read, so a cached board can tell when that changes.
+priv fn put_deployments(mut details: Vec<std.json.Value>, config: std.json.Value) -> std.json.Value needs { std.sys.Clock, sympp.db.Sqlite } fails { sympp.Error } {
+    let configured: Map<str, std.json.Value> = Map.new()
+    if config.get_view("repos") is .Some(repos) && repos is .Object { keys, .. } {
+        for i in 0..keys.len() {
+            let repo = keys.get(i)
+            let workflows = deploy_workflows(config, repo)
+            if !repo.is_empty() && workflows.len() > 0 { configured.insert(repo.clone(), workflows) }
+        }
+    }
+    if configured.is_empty() { return sympp.obj([]) }
+    let badges: Vec<Badge> = []
+    let branches: Vec<(u64, str)> = []
+    let keys: Vec<str> = []
+    for i in 0..details.len() {
+        let request = sympp.get(details[i], "work_request")
+        let own = request_repo(request)
+        let by_repo: Map<str, Vec<std.json.Value>> = Map.new()
+        let repos: Vec<str> = []
+        if configured.contains(own) { repos.push(own.clone()) }
+        if details[i].get_view("work_packages") is .Some(list) && list is .List { items } {
+            for j in 0..items.len() {
+                let package = items.get(j)
+                let delivery = package.get_view("delivery")
+                let named = if delivery is .Some(row) {
+                    match sympp.text(row, "outcome") { "superseded" | "abandoned" | "skipped" => continue, _ => {} }
+                    canonical_repo(sympp.get(row, "pr_repository"))
+                } else { "" }
+                let repo = if named.len() > 0 { named } else { request_repo(package) }
+                if !configured.contains(repo) { continue }
+                if !repos.contains(repo) { repos.push(repo.clone()) }
+                // A missing delivery still counts as a gap in the merge evidence.
+                let evidence: std.json.Value = if delivery is .Some(row) { only(row, ["outcome", "merge_commit_sha"]) } else { .Null }
+                by_repo.push_entry(repo, evidence)
+            }
+        }
+        for repo in repos {
+            let deliveries = by_repo.remove(repo) ?? []
+            if configured.get_view(repo) is .Some(workflows) && workflows is .Object { keys: environments, values: names } {
+                for j in 0..environments.len() {
+                    let workflow = names.get(j).as_str() ?? ""
+                    let (known, key) = badge(request, deliveries, repo, workflow)
+                    if known.is_null() { continue }
+                    if key.len() > 0 { keys.push(key.clone()) }
+                    badges.push(Badge { request: i, repo: repo.clone(), environment: environments.get(j).clone(), workflow: workflow.clone(), known, key })
+                }
+            }
+        }
+        if configured.contains(own) {
+            let key = signal_key("default_branch", own, "", [])
+            keys.push(key.clone())
+            branches.push((i, key))
+        }
+    }
+    if keys.is_empty() && badges.is_empty() { return sympp.obj([]) }
+    let stored = stored_signals(keys)?
+    let deployments: Map<u64, std.json.Value> = Map.new()
+    for b in badges {
+        let seen = if stored.get_view(b.key) is .Some(v) { v.to_owned() } else { b.known.clone() }
+        let repos = deployments.remove(b.request) ?? sympp.obj([])
+        let environments = or_object(sympp.get(repos, b.repo))
+        sympp.put(mut environments, b.environment, seen)
+        sympp.put(mut repos, b.repo, environments)
+        deployments.insert(b.request, repos)
+    }
+    for i in 0..details.len() {
+        let request = sympp.get(details[i], "work_request")
+        if deployments.get_view(i) is .Some(found) { sympp.put(mut request, "deployments", found.to_owned()) }
+        for (at, key) in branches {
+            if at == i {
+                if stored.get_view(key) is .Some(name) { if name.is_str() { sympp.put(mut request, "default_branch", name.to_owned()) } }
+            }
+        }
+        sympp.put(mut details[i], "work_request", request)
+    }
+    signal_state(keys, stored)
+}
+
+priv fn signal_state(keys: Vec<str>, stored: Map<str, std.json.Value>) -> std.json.Value {
+    let out = sympp.obj([])
+    for key in keys { sympp.put(mut out, key, if stored.get_view(key) is .Some(v) { signal_value(v) } else { .Null }) }
+    out
+}
+
+/// Copies badges from board details to the request cards of the same payload.
+priv fn copy_deployments(mut cards: Vec<std.json.Value>, details: Vec<std.json.Value>) {
+    let seen: Map<str, std.json.Value> = Map.new()
+    for detail in details {
+        let request = sympp.get(detail, "work_request")
+        seen.insert(sympp.text(request, "id"), only(request, ["deployments", "default_branch"]))
+    }
+    for i in 0..cards.len() {
+        if seen.get_view(sympp.text(cards[i], "id")) is .Some(found) { merge(mut cards[i], found) }
+    }
+}
+
+// Refresh
+
+priv bundle Observe = { std.sys.Process, std.sys.Env, std.sys.Clock, sympp.db.Sqlite, std.tasks.Tasks }
+
+priv struct Refresh {
+    db: sympp.db.Db
+    deadline: i64 = 0
+    exhausted: bool = false
+}
+
+/// A GitHub reply and when it was read, at most a minute old. Null after an
+/// error. Errors are remembered as well, so a failing path is not hammered.
+priv fn fetch(ctx: sympp.Context, mut state: Refresh, path: str) -> (std.json.Value, std.json.Value) needs { Observe } fails { sympp.Error } {
+    let row = state.db.one("SELECT read_at, value, observed_at FROM replies WHERE path = ?", [sympp.s(path)])?
+    if !row.is_null() && mono_ms() - (sympp.get(row, "read_at").as_i64() ?? 0) < FRESH_MS {
+        return (sympp.parse(sympp.text(row, "value")), sympp.get(row, "observed_at"))
+    }
+    // Each repository has a connection. Spend one shared slot only on a cache miss.
+    if mono_ms() >= state.deadline || state.db.exec("UPDATE claims SET remaining=remaining-1 WHERE remaining>0", [])? == 0 {
+        state.exhausted = true
+        return (.Null, .Null)
+    }
+    let reply = sympp.gh.get_json_until(ctx, path, state.deadline.to_u64() * 1000000) ?? .Null
+    let at = sympp.now()
+    let _ = state.db.exec("INSERT OR REPLACE INTO replies(path, read_at, value, observed_at) VALUES(?, ?, ?, ?)", [sympp.s(path), int(mono_ms()), .Str(reply.encode()), sympp.s(at)])?
+    (reply, .Str(at))
+}
+
+priv fn oldest(a: std.json.Value, b: std.json.Value) -> std.json.Value {
+    if a.is_null() { return b.clone() }
+    if b.is_null() || sympp.timestamp(a.as_str() ?? "") <= sympp.timestamp(b.as_str() ?? "") { a.clone() } else { b.clone() }
+}
+
+priv struct Runs {
+    rows: Vec<std.json.Value> = []
+    observed_at: std.json.Value = .Null
+    complete: bool = false
+}
+
+/// Every run of a workflow. Pages that change between reads do not count.
+priv fn workflow_runs(ctx: sympp.Context, mut state: Refresh, repo: str, workflow: str) -> Runs needs { Observe } fails { sympp.Error } {
+    let out = Runs {}
+    let ids: Set<str> = Set.new()
+    let expected: i64 = -1
+    let page: u64 = 1
+    loop {
+        let (reply, at) = fetch(ctx, mut state, "repos/$repo/actions/workflows/${segment(workflow, "%20")}/runs?per_page=100&page=$page")?
+        out.observed_at = oldest(out.observed_at, at)
+        let total = sympp.get(reply, "total_count").as_i64() ?? -1
+        let batch = sympp.get(reply, "workflow_runs")
+        if total < 0 || !batch.is_array() || (expected >= 0 && expected != total) { return out }
+        expected = total
+        for run in sympp.items(batch) {
+            if !ids.insert(sympp.get(run, "id").encode()) { return out }
+            out.rows.push(run.clone())
+        }
+        let count = out.rows.len().to_i64()
+        if count > total { return out }
+        if count == total {
+            out.complete = true
+            return out
+        }
+        if batch.len() == 0 { return out }
+        page += 1
+    }
+}
+
+priv fn valid_run(run: std.json.Value, repo: str) -> bool {
+    let event = sympp.get(run, "event")
+    canonical_repo(sympp.get(sympp.get(run, "repository"), "full_name")) == repo &&
+        canonical_repo(sympp.get(sympp.get(run, "head_repository"), "full_name")) == repo &&
+        event.is_str() && event != sympp.s("pull_request") && event != sympp.s("pull_request_target") &&
+        is_sha(sympp.get(run, "head_sha")) && sympp.get(run, "id").as_i64() is .Some(_) &&
+        sympp.timestamp(sympp.text(run, "updated_at")) != 0
+}
+
+/// Newest first by update time, attempt and id.
+priv fn newer_run(a: std.json.Value, b: std.json.Value) -> std.Ordering {
+    let by_time = sympp.timestamp(sympp.text(b, "updated_at")).cmp(sympp.timestamp(sympp.text(a, "updated_at")))
+    if !(by_time is .Equal) { return by_time }
+    let by_attempt = (sympp.get(b, "run_attempt").as_i64() ?? 1).cmp(sympp.get(a, "run_attempt").as_i64() ?? 1)
+    if !(by_attempt is .Equal) { return by_attempt }
+    (sympp.get(b, "id").as_i64() ?? 0).cmp(sympp.get(a, "id").as_i64() ?? 0)
+}
+
+@derive(Copy)
+enum Contains { Yes, No, Unknown }
+
+/// Whether a run's commit includes every merged revision.
+priv fn contains_all(ctx: sympp.Context, mut state: Refresh, run: std.json.Value, repo: str, revisions: Vec<str>) -> Contains needs { Observe } fails { sympp.Error } {
+    let head = sympp.text(run, "head_sha")
+    for revision in revisions {
+        if revision == head { continue }
+        let (reply, _) = fetch(ctx, mut state, "repos/$repo/compare/$revision...$head?per_page=1")?
+        match sympp.text(reply, "status") {
+            "ahead" | "identical" => {},
+            "behind" | "diverged" => return .No,
+            _ => return .Unknown,
+        }
+    }
+    .Yes
+}
+
+priv fn run_time(v: std.json.Value) -> std.json.Value {
+    let .Str(text) = v else { return .Null }
+    let us = sympp.timestamp(text)
+    if us == 0 { return .Null }
+    if text.ends_with("Z") { v.clone() } else { .Str(sympp.datetime(us)) }
+}
+
+priv fn observation(status: str, run: std.json.Value, workflow: str, observed_at: std.json.Value) -> std.json.Value {
+    let begun = sympp.get(run, "run_started_at")
+    let at = if str_is(run, "status", "completed") { sympp.get(run, "updated_at") } else if begun.is_null() { sympp.get(run, "created_at") } else { begun }
+    let id = sympp.get(run, "id")
+    sympp.obj([
+        ("status", sympp.s(status)), ("at", run_time(at)), ("revision", sympp.get(run, "head_sha")), ("workflow", sympp.s(workflow)), ("run_id", id.clone()),
+        ("url", .Str("https://github.com/${canonical_repo(sympp.get(sympp.get(run, "repository"), "full_name"))}/actions/runs/${id.encode()}")),
+        ("observed_at", observed_at.clone()),
+    ])
+}
+
+/// The newest successful run that has every revision, else the newest attempt
+/// since then that has them.
+priv fn read_deployment(ctx: sympp.Context, mut state: Refresh, repo: str, workflow: str, revisions: Vec<str>) -> std.json.Value needs { Observe } fails { sympp.Error } {
+    let found = workflow_runs(ctx, mut state, repo, workflow)?
+    let at = found.observed_at
+    if !found.complete { return pending(workflow, "unavailable", at) }
+    let runs: Vec<std.json.Value> = []
+    for run in found.rows { if valid_run(run, repo) { runs.push(run.clone()) } }
+    runs.sort_by(newer_run)
+    for run in runs {
+        let done = str_is(run, "status", "completed")
+        let ended = sympp.text(run, "conclusion")
+        if done && ended == "success" {
+            return match contains_all(ctx, mut state, run, repo, revisions)? {
+                .Yes => observation("ok", run, workflow, at),
+                .Unknown => pending(workflow, "unavailable", at),
+                .No => newest_attempt(ctx, mut state, runs, repo, workflow, revisions, at)?,
+            }
+        }
+    }
+    newest_attempt(ctx, mut state, runs, repo, workflow, revisions, at)?
+}
+
+priv fn newest_attempt(ctx: sympp.Context, mut state: Refresh, runs: Vec<std.json.Value>, repo: str, workflow: str, revisions: Vec<str>, at: std.json.Value) -> std.json.Value needs { Observe } fails { sympp.Error } {
+    for run in runs {
+        let done = str_is(run, "status", "completed")
+        let ended = sympp.text(run, "conclusion")
+        if done && ended == "success" { break }
+        match contains_all(ctx, mut state, run, repo, revisions)? {
+            .Yes => {
+                let failed = done && (ended == "failure" || ended == "timed_out" || ended == "action_required")
+                return observation(if failed { "failed" } else { "pending" }, run, workflow, at)
+            },
+            .Unknown => return pending(workflow, "unavailable", at),
+            .No => {},
+        }
+    }
+    pending(workflow, "not_deployed", at)
+}
+
+priv fn read_signal(ctx: sympp.Context, mut state: Refresh, key: str) -> std.json.Value needs { Observe } fails { sympp.Error } {
+    let parts = sympp.items(sympp.parse(key))
+    if parts.len() != 4 { return .Null }
+    let repo = parts[1].as_str() ?? ""
+    if parts[0] == sympp.s("default_branch") {
+        let (reply, _) = fetch(ctx, mut state, "repos/$repo")?
+        let name = sympp.get(reply, "default_branch")
+        return if sympp.text(reply, "default_branch").len() > 0 { name } else { .Null }
+    }
+    read_deployment(ctx, mut state, repo, parts[2].as_str() ?? "", [v.as_str() ?? "" for v in sympp.items(parts[3])])?
+}
+
+/// Fetches the observations boards asked for. Call it outside any ledger
+/// transaction. One caller works at a time. True when a badge changed.
+pub fn refresh_deployments(ctx: sympp.Context) -> bool needs { Observe } fails { sympp.Error } {
+    if ctx.offline { return false }
+    let db = start()?
+    defer db.close()
+    let now = mono_ms()
+    if db.one("SELECT 1 FROM wanted LIMIT 1", [])?.is_null() { return false }
+    // A claim outlives the longest batch, so a caller that died is replaced.
+    let claimed = db.exec("""
+        INSERT INTO claims(id, until, remaining) VALUES(1, ?1, ?2)
+        ON CONFLICT(id) DO UPDATE SET until = excluded.until, remaining = excluded.remaining
+        WHERE until <= ?3
+        """, [int(now + 300000), sympp.n(REQUEST_LIMIT), int(now)])?
+    if claimed == 0 { return false }
+    defer { let _ = db.exec("DELETE FROM claims", []) ?? 0 }
+    for table in ["signals", "replies"] { let _ = db.exec("DELETE FROM $table WHERE read_at < ?", [int(now - KEEP_MS)])? }
+    // Keep each repository's lookups together so that badges using the same
+    // workflow or commit comparison reuse the reply, even on the first refresh.
+    let groups: Map<str, Vec<str>> = Map.new()
+    for row in db.rows("SELECT key, json_extract(key, '$[1]') AS repo FROM wanted ORDER BY key", [])? {
+        groups.push_entry(sympp.text(row, "repo"), sympp.text(row, "key"))
+    }
+    let repos = groups.values()
+    let env = std.sys.Env.snapshot()
+    let results = std.tasks.for_n_bounded(repos.len(), 8) { index =>
+        try refresh_repo(ctx, repos[index], env)
+    }
+    let changed: bool = false
+    for result in move results {
+        match result {
+            .Ok(found) => { changed = changed || found },
+            .Err(e) => fail e,
+        }
+    }
+    changed
+}
+
+priv fn refresh_repo(ctx: sympp.Context, keys: Vec<str>, env: std.sys.EnvMap) -> bool
+    needs { std.sys.Process, std.sys.Clock, sympp.db.Sqlite, std.tasks.Tasks } fails { sympp.Error } {
+    provide { std.sys.Env.Fixed(env.clone()) } { refresh_keys(ctx, keys)? }
+}
+
+priv fn refresh_keys(ctx: sympp.Context, keys: Vec<str>) -> bool needs { Observe } fails { sympp.Error } {
+    let db = start()?
+    defer db.close()
+    let state = Refresh { db: db.clone() }
+    let changed: bool = false
+    for key in keys {
+        let _ = db.exec("DELETE FROM wanted WHERE key = ?", [sympp.s(key)])?
+        let row = db.one("SELECT read_at, value FROM signals WHERE key = ?", [sympp.s(key)])?
+        if !row.is_null() && mono_ms() - (sympp.get(row, "read_at").as_i64() ?? 0) < FRESH_MS { continue }
+        state.deadline = mono_ms() + SIGNAL_TIMEOUT_MS
+        state.exhausted = false
+        let value = read_signal(ctx, mut state, key)?
+        // Half an answer is worse than the previous one. The next read asks again.
+        if state.exhausted { continue }
+        if row.is_null() || signal_value(sympp.parse(sympp.text(row, "value"))) != signal_value(value) { changed = true }
+        let _ = db.exec("INSERT OR REPLACE INTO signals(key, read_at, value) VALUES(?, ?, ?)", [sympp.s(key), int(mono_ms()), .Str(value.encode())])?
+    }
+    changed
+}

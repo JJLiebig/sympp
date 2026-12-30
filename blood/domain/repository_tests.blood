@@ -1,0 +1,30 @@
+namespace sympp.domain;
+
+test "scope never trusts a bare name across owner conflicts" {
+    let url = "https://github.com/Alpha/Shared.git"
+    assert(!scope_match("shared", url))
+    assert(!scope_match("beta/shared", url))
+    assert(scope_match("alpha/shared", url))
+    assert(scope_match("git@github.com:alpha/shared.git", url))
+    assert(repo_match("shared", url, ["alpha/shared"], .Null))
+    assert(!repo_match("shared", url, ["alpha/shared", "beta/shared"], .Null))
+    assert(!scope_match("alpha/shared", "https://other.example/alpha/shared.git"))
+}
+
+test "path-derived trust stays local and qualifies conflicting owners" {
+    let origins = std.json.Value.parse(r#"{"/src/local":"https://github.com/Alpha/Shared.git"}"#) ?? .Null
+    let catalog = repo_catalog(["shared", "/src/local"], [], origins)
+    let bare = repo_fields(catalog, "shared")
+    assert((bare.get("repo_remote") ?? .Null).is_null())
+    let other = repo_catalog(["shared", "/src/local", "beta/shared"], [], origins)
+    let path = repo_fields(other, "/src/local")
+    assert((path.get("repo_key") ?? .Null) == .Str("alpha/shared"))
+    assert(repo_match("/src/local", "alpha/shared", [], origins))
+    assert(!repo_match("/src/local", "beta/shared", [], origins))
+}
+
+test "github repository keeps owner spelling and rejects non-GitHub hosts" {
+    assert(github_repository("acme/demo") == "acme/demo")
+    assert(github_repository("git@github.com:Acme/Demo.git") == "Acme/Demo")
+    assert(github_repository("https://example.test/acme/demo") == "")
+}

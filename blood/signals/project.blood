@@ -1,0 +1,732 @@
+namespace sympp.signals
+
+/// Preloaded inputs and limits for a board. Null inputs are loaded.
+pub struct Options {
+    /// Rows carry only their operational state, without documents.
+    pub operational: bool = false
+    /// Read worker terminals and repository checks outside the ledger.
+    pub live_signals: bool = true
+    pub include_graph: bool = false
+    /// Packages the caller may see. None shows all.
+    pub visible: Option<Vec<str>> = .None
+    /// Packages that get rows and counts. The graph still covers the others.
+    pub row_ids: Option<Vec<str>> = .None
+    /// An array of raw delivery rows.
+    pub deliveries: std.json.Value = .Null
+    /// Arrays of raw dependency edges keyed by WorkRequest id.
+    pub edges: std.json.Value = .Null
+    /// Arrays of successor ids keyed by package id.
+    pub lineage: std.json.Value = .Null
+    /// `sympp.worktree.repo_signals` results keyed by repository.
+    pub repos: std.json.Value = .Null
+}
+
+/// Everything a row reads, loaded once for all rows.
+priv struct View {
+    packages: Map<str, std.json.Value>
+    deliveries: Map<str, std.json.Value>
+    events: Map<str, Vec<std.json.Value>>
+    progress: Map<str, Progress>
+    activity: Map<str, std.json.Value>
+    metadata: Map<str, std.json.Value>
+    observations: Map<str, std.json.Value>
+    workers: Map<str, std.json.Value>
+    /// What each repository's factory checkout shows, keyed by repository.
+    repos: std.json.Value
+    hidden: Set<str>
+    eligibility: Map<str, std.json.Value>
+    incoming: Map<str, Vec<std.json.Value>>
+    unmet: Map<str, Vec<str>>
+    now_ns: i64
+}
+
+priv fn row_ids_of(rows: Vec<std.json.Value>) -> Vec<str> { [sympp.text(row, "id") for row in rows] }
+
+priv fn ids_param(ids: Vec<str>) -> std.json.Value { .Str(strings(ids).encode()) }
+
+priv fn keyed(rows: Vec<std.json.Value>, key: str) -> Map<str, std.json.Value> {
+    let out: Map<str, std.json.Value> = Map.new()
+    for row in rows { out.insert(sympp.text(row, key), row.clone()) }
+    out
+}
+
+priv fn found_in(rows: Map<str, std.json.Value>, id: str) -> std.json.Value {
+    if rows.get_view(id) is .Some(row) { row.to_owned() } else { .Null }
+}
+
+/// Copy the array from its view without also copying the surrounding JSON value.
+priv fn array_field(value: std.json.Value, key: str) -> Vec<std.json.Value> {
+    if value.get_view(key) is .Some(field) { sympp.items(field) } else { [] }
+}
+
+priv fn load_deliveries(ctx: sympp.Context, ids: Vec<str>) -> Vec<std.json.Value> needs { sympp.Runtime } fails { sympp.Error } {
+    if ids.is_empty() { return [] }
+    ctx.db.rows("""
+        SELECT d.* FROM sympp_work_package_deliveries d
+        JOIN sympp_work_packages p ON p.id=d.work_package_id AND p.work_request_id=d.work_request_id
+        WHERE d.work_package_id IN (SELECT value FROM json_each(?))
+        """, [ids_param(ids)])?
+}
+
+priv fn load_edges(ctx: sympp.Context, ids: Vec<str>) -> Map<str, Vec<std.json.Value>> needs { sympp.Runtime } fails { sympp.Error } {
+    let out: Map<str, Vec<std.json.Value>> = Map.new()
+    if ids.is_empty() { return out }
+    let rows = ctx.db.rows("""
+        SELECT * FROM sympp_product_tree_dependency_edges
+        WHERE work_request_id IN (SELECT value FROM json_each(?)) ORDER BY work_request_id,kind,created_at,id
+        """, [ids_param(ids)])?
+    for row in rows { out.push_entry(sympp.text(row, "work_request_id"), row.clone()) }
+    out
+}
+
+/// Dependency resolution needs package identity and status, even for ended
+/// packages. Contracts and other documents stay in the ledger.
+priv fn graph_inputs(ctx: sympp.Context, id: str) -> (Endings, Vec<std.json.Value>) needs { sympp.Runtime } fails { sympp.Error } {
+    let packages = ctx.db.rows("SELECT id,work_request_id,status FROM sympp_work_packages WHERE work_request_id=? ORDER BY sequence,id", [sympp.s(id)])?
+    let deliveries = load_deliveries(ctx, row_ids_of(packages))?
+    let edges = load_edges(ctx, [id.clone()])?
+    (endings(packages, deliveries, successors_of(ctx, packages, .Null)?), edges.lookup(id) ?? [])
+}
+
+/// The dependency graph of one WorkRequest, with every package visible.
+pub fn graph(ctx: sympp.Context, id: str) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    let (all, edges) = graph_inputs(ctx, id)?
+    full_graph(all, edges)
+}
+
+/// One edge per prerequisite and dependent, with whether it is delivered.
+pub fn effective_edges(ctx: sympp.Context, id: str) -> Vec<std.json.Value> needs { sympp.Runtime } fails { sympp.Error } {
+    let (all, edges) = graph_inputs(ctx, id)?
+    resolved_edges(all, edges)
+}
+
+priv fn successors_of(ctx: sympp.Context, packages: Vec<std.json.Value>, given: std.json.Value) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    if given.is_object() { return given.clone() }
+    let ended: Vec<std.json.Value> = []
+    for package in packages { if sympp.text(package, "status") == "ended" { ended.push(package.clone()) } }
+    if ended.is_empty() { return .Null }
+    sympp.board.successors(ctx, ended)?
+}
+
+priv fn visible_ids(opts: Options) -> Set<str> {
+    let out: Set<str> = Set.new()
+    if opts.visible is .Some(ids) { for id in ids { let _ = out.insert(id.clone()) } }
+    out
+}
+
+priv fn build_graphs(ctx: sympp.Context, requests: Vec<std.json.Value>, packages: Vec<std.json.Value>, deliveries: Map<str, std.json.Value>, opts: Options) -> Map<str, std.json.Value> needs { sympp.Runtime } fails { sympp.Error } {
+    let missing: Vec<str> = []
+    for id in row_ids_of(requests) { if opts.edges.get_view(id).is_none() { missing.push(id.clone()) } }
+    let loaded = load_edges(ctx, missing)?
+    let successors = successors_of(ctx, packages, opts.lineage)?
+    let visible = visible_ids(opts)
+    let grouped: Map<str, Vec<std.json.Value>> = Map.new()
+    // Match graph_inputs. Resolving edges never reads a contract or a review document.
+    for package in packages {
+        let id = sympp.text(package, "work_request_id")
+        grouped.push_entry(id.clone(), sympp.obj([
+            ("id", sympp.get(package, "id")),
+            ("work_request_id", .Str(id)),
+            ("status", .Str(status_of(package))),
+        ]))
+    }
+    let out: Map<str, std.json.Value> = Map.new()
+    for id in row_ids_of(requests) {
+        let own = grouped.lookup(id) ?? []
+        let ended: Vec<std.json.Value> = []
+        for package in own {
+            let pid = sympp.text(package, "id")
+            if deliveries.get_view(pid) is .Some(row) { ended.push(row.to_owned()) }
+        }
+        let edges = if opts.edges.get_view(id) is .Some(value) { sympp.items(value) } else { loaded.lookup(id) ?? [] }
+        let full = evaluate(edges, own, ended, successors)
+        out.insert(id.clone(), if opts.visible.is_some() { scoped(full, visible) } else { full })
+    }
+    out
+}
+
+/// The packages whose state the rows read: their own, their successors and
+/// the prerequisites they still wait for.
+priv fn context_ids(packages: Vec<std.json.Value>, deliveries: Map<str, std.json.Value>, unmet: Map<str, Vec<str>>, rows: Option<Vec<str>>) -> Vec<str> {
+    let wanted: Set<str> = Set.new()
+    if rows is .Some(ids) {
+        for id in ids {
+            let _ = wanted.insert(id.clone())
+            for prerequisite in unmet.lookup(id) ?? [] { let _ = wanted.insert(prerequisite.clone()) }
+        }
+    }
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for package in packages {
+        let id = sympp.text(package, "id")
+        if rows.is_some() && !wanted.contains(id) { continue }
+        for next in [id.clone(), row_text(deliveries, id, "successor_work_package_id")] {
+            if !next.is_empty() && seen.insert(next.clone()) { out.push(next.clone()) }
+        }
+    }
+    out
+}
+
+/// Board projections have already processed the full event history.
+pub struct Progress {
+    pub last: std.json.Value = .Null
+    pub blockers: Vec<std.json.Value> = []
+}
+
+/// Evidence already read for a package, keyed by its id in the projection.
+pub struct Evidence {
+    pub package: std.json.Value
+    pub progress: Progress
+    pub activity: std.json.Value = .Null
+    pub metadata: std.json.Value = .Null
+}
+
+priv fn load_view(ctx: sympp.Context, packages: Vec<std.json.Value>, known: Map<str, std.json.Value>, move deliveries: Map<str, std.json.Value>, graphs: Map<str, std.json.Value>, move inputs: Map<str, Evidence>, opts: Options) -> View needs { sympp.Runtime } fails { sympp.Error } {
+    let view = View {
+        packages: Map.new(), deliveries, events: Map.new(), progress: Map.new(), activity: Map.new(), metadata: Map.new(),
+        observations: Map.new(), workers: Map.new(), repos: .Null, hidden: Set.new(), eligibility: Map.new(), incoming: Map.new(), unmet: Map.new(),
+        now_ns: std.time.wall_ns()
+    }
+    for request in graphs.keys() {
+        let .Some(graph) = graphs.get_view(request) else { continue }
+        for row in move array_field(graph, "merge_eligibility") {
+            view.eligibility.insert(sympp.text(row, "work_package_id"), row)
+        }
+        for edge in move array_field(graph, "effective_edges") { view.incoming.push_entry(sympp.text(edge, "dependent_work_package_id"), edge) }
+        for row in array_field(graph, "unmet_dependencies") { view.unmet.insert(sympp.text(row, "work_package_id"), texts(row, "prerequisite_work_package_ids")) }
+    }
+    let ids: Vec<str> = []
+    let visible = visible_ids(opts)
+    for id in context_ids(packages, view.deliveries, view.unmet, opts.row_ids) {
+        let shown = opts.visible.is_none() || visible.contains(id)
+        if shown { ids.push(id.clone()) } else { let _ = view.hidden.insert(id.clone()) }
+    }
+    if ids.is_empty() { return view }
+    let unknown: Vec<str> = []
+    let silent: Vec<str> = []
+    let idle: Vec<str> = []
+    for id in ids {
+        let package: std.json.Value = .Null
+        if inputs.remove(id) is .Some(input) {
+            package = input.package
+            view.progress.insert(id.clone(), input.progress)
+            if !input.activity.is_null() { view.activity.insert(id.clone(), input.activity) }
+            if input.metadata.is_object() && input.metadata.len() > 0 { view.metadata.insert(id.clone(), input.metadata) }
+        }
+        if !package.is_object() { package = found_in(known, id) }
+        if package.is_object() { view.packages.insert(id.clone(), package) } else { unknown.push(id.clone()) }
+        if !view.progress.contains(id) { silent.push(id.clone()) }
+        if !view.activity.contains(id) { idle.push(id.clone()) }
+    }
+    if !unknown.is_empty() {
+        for row in ctx.db.rows("SELECT * FROM sympp_work_packages WHERE id IN (SELECT value FROM json_each(?))", [ids_param(unknown)])? {
+            view.packages.insert(sympp.text(row, "id"), row.clone())
+        }
+    }
+    if !silent.is_empty() {
+        let rows = ctx.db.rows("""
+            SELECT * FROM sympp_progress_events WHERE work_package_id IN (SELECT value FROM json_each(?))
+            ORDER BY work_package_id,sequence,created_at,id
+            """, [ids_param(silent)])?
+        for event in sympp.board.events(rows) { view.events.push_entry(sympp.text(event, "work_package_id"), event.clone()) }
+    }
+    load_activity(ctx, mut view, idle)?
+    for row in move ctx.db.rows("SELECT * FROM sympp_work_package_observations WHERE work_package_id IN (SELECT value FROM json_each(?))", [ids_param(ids)])? {
+        view.observations.insert(sympp.text(row, "work_package_id"), row)
+    }
+    if opts.live_signals { load_workers(ctx, mut view, ids)? }
+    if opts.live_signals && !opts.operational {
+        view.repos = if opts.repos.is_object() { opts.repos.clone() } else {
+            sympp.worktree.repo_signals(repos_of(view, packages, opts.row_ids)) catch { sympp.Error { .. } => .Null }
+        }
+    }
+    view
+}
+
+priv fn load_activity(ctx: sympp.Context, mut view: View, ids: Vec<str>) needs { sympp.Runtime } fails { sympp.Error } {
+    if ids.is_empty() { return }
+    let rows: Vec<std.json.Value> = []
+    let events = std.json.object()
+    for id in ids {
+        if view.packages.get_view(id) is .Some(package) { rows.push(package.to_owned()) }
+        events.push(id, sympp.arr(view.events.lookup(id) ?? []))
+    }
+    let loaded = sympp.board.activity_contexts(ctx, rows, events.finish())?
+    for id in ids {
+        let context = sympp.get(loaded, id)
+        if context.is_object() { view.activity.insert(id.clone(), context) }
+    }
+}
+
+/// The repositories of the packages that get rows, each once.
+priv fn repos_of(view: View, packages: Vec<std.json.Value>, rows: Option<Vec<str>>) -> Vec<str> {
+    let out: Vec<str> = []
+    for package in packages {
+        let id = sympp.text(package, "id")
+        let wanted = if rows is .Some(ids) { ids.contains(id) } else { true }
+        let repo = sympp.text(package, "repo")
+        if wanted && view.packages.contains(id) && !out.contains(repo) { out.push(repo) }
+    }
+    out
+}
+
+/// The live worker of each package, or else the one that started last.
+priv fn load_workers(ctx: sympp.Context, mut view: View, ids: Vec<str>) needs { sympp.Runtime } fails { sympp.Error } {
+    let rows = ctx.db.rows("""
+        SELECT * FROM sympp_worked_on WHERE subject_kind='work_package' AND role='worker'
+        AND subject_id IN (SELECT value FROM json_each(?)) ORDER BY state='live',started_at,rowid DESC
+        """, [ids_param(ids)])?
+    for row in move rows { view.workers.insert(sympp.text(row, "subject_id"), row) }
+}
+
+/// The activity of a package without runs or blocker events.
+priv fn no_activity() -> std.json.Value {
+    sympp.obj([
+        ("blocker_state", sympp.obj([("active?", .Bool(false)), ("active_ids", sympp.arr([])), ("latest_gate_at", .Null), ("reason_codes", sympp.arr([]))])),
+        ("runtime_state", sympp.obj([
+            ("active?", .Bool(false)), ("stale?", .Bool(false)), ("terminal?", .Bool(false)),
+            ("active_agent_run_ids", sympp.arr([])), ("stale_agent_run_ids", sympp.arr([])),
+            ("lifecycle_state", .Str("idle")), ("latest_gate_at", .Null), ("reason_codes", sympp.arr([])),
+        ])),
+        ("worker_signal", .Null),
+        ("current_worker_session", .Null),
+    ])
+}
+
+priv fn activity_of(view: View, id: str) -> std.json.Value {
+    let found = found_in(view.activity, id)
+    if found.is_null() { no_activity() } else { found }
+}
+
+/// What the Observer stored under this column, decoded.
+priv fn observed(view: View, id: str, key: str) -> std.json.Value {
+    if view.observations.get_view(id) is .Some(row) { decoded(row, key) } else { .Null }
+}
+
+priv fn observed_list(view: View, id: str, key: str) -> std.json.Value {
+    let found = observed(view, id, key)
+    if found.is_array() { found } else { sympp.arr([]) }
+}
+
+priv fn observed_object(view: View, id: str, key: str) -> std.json.Value {
+    let found = observed(view, id, key)
+    if found.is_object() { found } else { .Null }
+}
+
+priv fn latest_payload(events: Vec<std.json.Value>, kind: str, tools: Vec<str>) -> std.json.Value {
+    let i: u64 = events.len()
+    while i > 0 {
+        i -= 1
+        let payload = sympp.get(events[i], "payload")
+        if payload.is_object() && sympp.text(payload, "type") == kind && tools.contains(sympp.text(payload, "source_tool")) { return payload }
+    }
+    .Null
+}
+
+priv fn metadata_of(view: View, id: str, events: Vec<std.json.Value>) -> std.json.Value {
+    let given = found_in(view.metadata, id)
+    if !given.is_null() { return given }
+    sympp.obj([
+        ("branch", latest_payload(events, "branch", ["attach_branch"])),
+        ("pr", sympp.get(sympp.board.metadata(events), "pr")),
+        ("legacy_pr", latest_payload(events, "pr", ["attach_pr", "sync_pr"])),
+    ])
+}
+
+priv fn worker_terminal(row: std.json.Value) -> std.json.Value needs { sympp.Runtime } {
+    if row.is_null() { return .Null }
+    let state = sympp.get(row, "state")
+    let seen: std.json.Value = if sympp.text(row, "state") == "live" {
+        // Display state only, so an unreadable core must not fail the board.
+        sympp.ownership.board_worker(sympp.text(row, "terminal_key")) catch {
+            sympp.Error { .. } => sympp.obj([("status_state", .Str("unknown"))]),
+        }
+    } else { sympp.obj([("status_state", state.clone())]) }
+    sympp.obj([
+        ("address", sympp.get(row, "display_address")),
+        ("state", state),
+        ("status", sympp.get(seen, "status_state")),
+        ("preview_url", sympp.get(seen, "preview_url")),
+    ])
+}
+
+/// How each prerequisite stands, or null for a package without any.
+priv fn dependency_signal(view: View, id: str) -> std.json.Value {
+    let ids: Vec<str> = []
+    for edge in view.incoming.lookup(id) ?? [] {
+        let prerequisite = sympp.text(edge, "prerequisite_work_package_id")
+        if !ids.contains(prerequisite) { ids.push(prerequisite) }
+    }
+    if ids.is_empty() { return .Null }
+    ids.sort()
+    let missing: Vec<str> = view.unmet.lookup(id) ?? []
+    let inputs: Vec<std.json.Value> = []
+    let unmet: Vec<str> = []
+    let active: u64 = 0
+    let blocked: u64 = 0
+    for prerequisite in ids {
+        let activity = activity_of(view, prerequisite)
+        let status = if !missing.contains(prerequisite) { "satisfied" }
+            else if flag(sympp.get(activity, "blocker_state"), "active?") { "blocked" }
+            else if flag(sympp.get(activity, "runtime_state"), "active?") { "active" }
+            else { "waiting" }
+        if status == "blocked" { blocked += 1 }
+        if status == "active" { active += 1 }
+        if status != "satisfied" { unmet.push(prerequisite.clone()) }
+        inputs.push(sympp.obj([("work_package_id", sympp.s(prerequisite)), ("status", .Str(status))]))
+    }
+    sympp.obj([
+        ("satisfied", sympp.n(ids.len() - unmet.len())),
+        ("required", sympp.n(ids.len())),
+        ("active", sympp.n(active)),
+        ("blocked", sympp.n(blocked)),
+        ("unmet_work_package_ids", strings(unmet)),
+        ("inputs", sympp.arr(inputs)),
+    ])
+}
+
+/// Recorded blockers, then one for each dependency.
+priv fn blockers_of(view: View, package: std.json.Value, events: Vec<std.json.Value>) -> Vec<std.json.Value> {
+    if sympp.text(package, "status") == "ended" { return [] }
+    let out = if view.progress.get_view(sympp.text(package, "id")) is .Some(progress) {
+        progress.blockers.clone()
+    } else { sympp.board.blockers(events) }
+    for edge in view.incoming.lookup(sympp.text(package, "id")) ?? [] {
+        let target = sympp.obj([("kind", .Str("work_package")), ("id", sympp.get(edge, "prerequisite_work_package_id"))])
+        let waiting = sympp.items(sympp.get(edge, "waiting_for"))
+        let row = sympp.requests.present(target, sympp.requests.dependency_state(waiting), short(edge, "reason"))
+        sympp.put(mut row, "id", .Str(sympp.requests.target_id(target)))
+        sympp.put(mut row, "waiting_for", sympp.arr([sympp.get(item, "work_package_id") for item in waiting]))
+        out.push(row)
+    }
+    out
+}
+
+/// What the ledger and the Observer say about a package. Null when hidden.
+priv fn summarize(view: View, id: str, delivery: std.json.Value, events: Vec<std.json.Value>, opts: Options) -> std.json.Value needs { sympp.Runtime } {
+    let .Some(package) = view.packages.get_view(id) else { return .Null }
+    let activity = activity_of(view, id)
+    let metadata = metadata_of(view, id, events)
+    let status = sympp.text(package, "status")
+    let full = !opts.operational
+    let ending: std.json.Value = if full { delivery.clone() } else { .Null }
+    let hold: std.json.Value = if status == "dispatched" || status == "ready" { sympp.observer.github_hold(found_in(view.observations, id)) } else { .Null }
+    let out = sympp.obj([
+        ("id", sympp.s(id)),
+        ("raw_status", sympp.s(status)),
+        ("merge_required", .Bool(sympp.board.merge_required(package))),
+        ("pr_required", .Bool(sympp.board.pr_required(package))),
+        ("pr", pr_summary(either(sympp.get(metadata, "legacy_pr"), sympp.get(metadata, "pr")), ending)),
+        ("pr_signal", pr_signal(metadata, ending, if full { observed_object(view, id, "pr") } else { .Null })),
+        ("dependency_signal", dependency_signal(view, id)),
+        ("worker_signal", sympp.get(activity, "worker_signal")),
+        ("worker_terminal", worker_terminal(found_in(view.workers, id))),
+        ("observation_stale", observed_list(view, id, "stale")),
+        ("github_hold", hold),
+        ("stacked_on", observed_list(view, id, "stacked_on")),
+        ("review_signal", review_signal(package, observed_object(view, id, "review"))),
+        ("blocker_state", sympp.get(activity, "blocker_state")),
+        ("runtime_state", sympp.get(activity, "runtime_state")),
+    ])
+    if full {
+        for key in ["title", "kind", "repo", "base_branch", "branch_pattern", "status"] { sympp.put(mut out, key, sympp.get(package, key)) }
+        sympp.put(mut out, "branch", branch_summary(sympp.get(metadata, "branch")))
+        let repo = sympp.get(view.repos, sympp.text(package, "repo"))
+        sympp.put(mut out, "repo_signal", if repo.is_object() { repo } else { sympp.obj([]) })
+        sympp.put(mut out, "ci_override", ci_override(package))
+    }
+    out
+}
+
+/// A state's label, tone and reason.
+priv struct Shown { key: str, label: str, tone: str, reason: str, codes: Vec<str> = [] }
+
+priv fn shown(key: str, label: str, tone: str, reason: str, codes: Vec<str>) -> Shown {
+    Shown { key: key.clone(), label: label.clone(), tone: tone.clone(), reason: reason.clone(), codes: codes.clone() }
+}
+
+priv fn delivered_state(outcome: str) -> Shown {
+    match outcome {
+        "pr_merged" => shown("delivered", "Delivered", "success", "Recorded delivery outcome says the linked PR merged.", []),
+        "completed_no_pr" => shown(outcome, "Completed Without PR", "success", "Recorded delivery outcome says the WorkPackage completed without a PR.", []),
+        "superseded" => shown(outcome, "Superseded", "neutral", "Recorded delivery outcome says this WorkPackage was superseded by a successor.", []),
+        "abandoned" => shown(outcome, "Abandoned", "neutral", "Recorded delivery outcome says this WorkPackage was abandoned.", []),
+        "finished" => shown(outcome, "Finished", "success", "Recorded delivery outcome says the WorkPackage was finished while its PR waits on someone else.", []),
+        "skipped" => shown(outcome, "Skipped", "neutral", "Recorded delivery outcome says this WorkPackage was skipped.", []),
+        _ => shown("legacy", "Ended", "neutral", "The WorkPackage ended before ending rows recorded how.", []),
+    }
+}
+
+priv fn attention_item(code: str) -> std.json.Value {
+    let item = match code {
+        "active_blocker" => shown(code, "Blocker", "critical", "Active blocker.", []),
+        "active_runtime" => shown(code, "Active", "info", "Worker activity is still current.", []),
+        "unmet_dependencies" => shown(code, "Dependency Blocked", "warning", "Required WorkPackages are not resolved.", []),
+        "pr_closed" => shown(code, "Closed", "warning", "The PR closed without merging.", []),
+        "work_package_active_after_delivery" => shown(code, "Active After Delivery", "warning", "Worker activity remains after delivery closeout.", []),
+        "pr_merged_without_delivery_outcome" => shown(code, "Needs Closeout", "warning", "Merged PR needs delivery closeout.", []),
+        _ => shown(code, "Needs Closeout", "warning", "Terminal package needs delivery closeout.", []),
+    }
+    sympp.obj([("key", .Str(item.key)), ("label", .Str(item.label)), ("tone", .Str(item.tone)), ("reason", .Str(item.reason))])
+}
+
+priv fn open_state(package: std.json.Value, summary: std.json.Value, hidden: bool) -> Shown {
+    let status = sympp.text(package, "status")
+    if summary.is_null() {
+        if hidden { return shown("dispatched", "Dispatched", "neutral", "WorkPackage is hidden by the current scope.", []) }
+        if status == "planned" { return shown("planned", "Planned", "neutral", "WorkPackage is planned and has not been dispatched.", []) }
+        return shown("dispatched", "Dispatched", "warning", "WorkPackage projection is unavailable.", [])
+    }
+    let pr = sympp.get(summary, "pr")
+    if pr.is_object() && sympp.gh.merged(pr) {
+        return shown("needs_closeout", "Needs Closeout", "warning", "Merged PR needs delivery closeout.", ["pr_merged_without_delivery_outcome"])
+    }
+    if status == "ended" {
+        return shown("needs_closeout", "Needs Closeout", "warning", "Terminal package needs delivery closeout.", ["terminal_package_without_delivery_outcome"])
+    }
+    if sympp.text(sympp.get(summary, "pr_signal"), "status") == "closed" {
+        return shown("pr_closed", "Closed", "warning", "The PR closed without merging.", ["pr_closed"])
+    }
+    if flag(sympp.get(summary, "blocker_state"), "active?") { return shown("blocked", "Blocked", "critical", "Active blocker.", ["active_blocker"]) }
+    if flag(sympp.get(summary, "runtime_state"), "active?") { return shown("active", "Active", "info", "Worker activity is current.", ["active_runtime"]) }
+    if status == "ready" {
+        if flag(summary, "merge_required") { return shown("merge_ready", "Ready", "success", "Ready for merge.", []) }
+        return shown("ready_to_finish", "Ready To Finish", "success", "Ready to finish with closeout evidence.", [])
+    }
+    if status == "dispatched" {
+        let unmet = texts(sympp.get(summary, "dependency_signal"), "unmet_work_package_ids")
+        if unmet.is_empty() { return shown("dispatched", "Dispatched", "neutral", "Dispatched; waiting for its worker.", []) }
+        let id = sympp.text(package, "id")
+        return shown("dependency_blocked", "Dependency Blocked", "warning", "WorkPackage $id is waiting for prerequisites: ${std.text.join(unmet, ", ")}.", ["unmet_dependencies"])
+    }
+    shown("planned", "Planned", "neutral", "Package status: planned.", [])
+}
+
+priv fn operational_state(package: std.json.Value, delivery: std.json.Value, summary: std.json.Value, hidden: bool) -> std.json.Value {
+    let state = if delivery.is_null() { open_state(package, summary, hidden) } else { delivered_state(sympp.text(delivery, "outcome")) }
+    if !delivery.is_null() && flag(sympp.get(summary, "runtime_state"), "active?") { state.codes = ["work_package_active_after_delivery"] }
+    sympp.obj([
+        ("key", .Str(state.key.clone())),
+        ("label", .Str(state.label.clone())),
+        ("tone", .Str(state.tone.clone())),
+        ("reason", .Str(state.reason.clone())),
+        ("raw_status", sympp.get(package, "status")),
+        ("delivery_outcome", sympp.get(delivery, "outcome")),
+        ("work_package_status", sympp.get(summary, "raw_status")),
+        ("merge_required", sympp.get(summary, "merge_required")),
+        ("pr_required", sympp.get(summary, "pr_required")),
+        ("attention_reason_codes", strings(state.codes)),
+        ("attention_items", sympp.arr([attention_item(code) for code in state.codes])),
+    ])
+}
+
+/// Withdraws eligibility for a reason the graph doesn't know.
+priv fn withhold(mut eligibility: std.json.Value, reason: str, action: str) {
+    let codes: Vec<str> = [reason.clone()]
+    for code in texts(eligibility, "reason_codes") { if code != reason { codes.push(code.clone()) } }
+    sympp.put(mut eligibility, "eligible", .Bool(false))
+    sympp.put(mut eligibility, "reason_codes", strings(codes))
+    sympp.put(mut eligibility, "next_action", .Str(action.clone()))
+}
+
+priv fn merge_eligibility(view: View, package: std.json.Value, key: str, blockers: Vec<std.json.Value>, pr: std.json.Value) -> std.json.Value {
+    let id = sympp.text(package, "id")
+    let out = view.eligibility.lookup(id) ?? sympp.obj([("eligible", .Bool(false)), ("reason_codes", strings(["dependencies_unavailable"]))])
+    let action = blocker_action(blockers)
+    let held = if view.activity.get_view(id) is .Some(activity) { flag(sympp.get(activity, "blocker_state"), "active?") } else { false }
+    if key == "pr_closed" { withhold(mut out, "pr_closed", "close_work_package") }
+    else if held { withhold(mut out, "active_blocker", if action.is_empty() { "wait" } else { action }) }
+    else if action == "replan" { sympp.put(mut out, "next_action", .Str(action)) }
+    // Unread GitHub or review state holds the merge until the Observer reads it.
+    else if !sympp.items(observed_list(view, id, "stale")).is_empty() { withhold(mut out, "observation_stale", "wait") }
+    else if flag(out, "eligible") && sympp.text(pr, "status") == "open" && flag(pr, "head_matches") && flag(pr, "conflicting") {
+        withhold(mut out, "merge_conflict", "resolve_merge_conflict")
+        sympp.put(mut out, "reason_codes", strings(["merge_conflict"]))
+    }
+    out
+}
+
+priv fn visible_id(view: View, id: str) -> std.json.Value {
+    if id.is_empty() || view.hidden.contains(id) { .Null } else { .Str(id.clone()) }
+}
+
+priv fn delivery_summary(view: View, delivery: std.json.Value) -> std.json.Value {
+    if delivery.is_null() { return .Null }
+    let out = std.json.object()
+    for key in ["id", "outcome", "legacy_status", "recorded_by", "pr_url", "pr_number", "pr_repository", "merge_commit_sha"] { out.push(key, sympp.get(delivery, key)) }
+    for key in ["recorded_at", "pr_merged_at"] { out.push(key, sympp.board.timestamp(sympp.get(delivery, key))) }
+    for key in ["no_pr_evidence", "superseded_reason", "abandoned_rationale"] { out.push(key, short(delivery, key)) }
+    out.push("successor_work_package_id", visible_id(view, sympp.text(delivery, "successor_work_package_id")))
+    out.finish()
+}
+
+priv fn successor_of(view: View, delivery: std.json.Value, siblings: Map<str, std.json.Value>) -> std.json.Value {
+    if sympp.text(delivery, "outcome") != "superseded" { return .Null }
+    let id = sympp.text(delivery, "successor_work_package_id")
+    let package = found_in(siblings, id)
+    let same = !package.is_null() && sympp.text(package, "work_request_id") == sympp.text(delivery, "work_request_id")
+    let summary: std.json.Value = if same {
+        sympp.obj([
+            ("id", sympp.s(id)),
+            ("sequence", sympp.get(package, "sequence")),
+            ("title", sympp.get(package, "title")),
+            ("raw_status", sympp.get(package, "status")),
+            ("work_package_id", visible_id(view, id)),
+        ])
+    } else { .Null }
+    sympp.obj([("work_package_id", visible_id(view, id)), ("work_package", summary)])
+}
+
+priv fn project_row(view: View, package: std.json.Value, siblings: Map<str, std.json.Value>, opts: Options) -> std.json.Value needs { sympp.Runtime } {
+    if view.events.get_view(sympp.text(package, "id")) is .Some(events) {
+        row_with_events(view, package, siblings, opts, events)
+    } else {
+        row_with_events(view, package, siblings, opts, [])
+    }
+}
+
+priv fn row_with_events(view: View, package: std.json.Value, siblings: Map<str, std.json.Value>, opts: Options, events: Vec<std.json.Value>) -> std.json.Value needs { sympp.Runtime } {
+    let id = sympp.text(package, "id")
+    let delivery = found_in(view.deliveries, id)
+    let hidden = view.hidden.contains(id)
+    let summary = summarize(view, id, delivery, events, opts)
+    let blockers = blockers_of(view, package, events)
+    if !summary.is_null() { sympp.put(mut summary, "blockers", sympp.arr(blockers.clone())) }
+    let state = operational_state(package, delivery, summary, hidden)
+    let key = sympp.text(state, "key")
+    let eligibility = merge_eligibility(view, package, key, blockers, sympp.get(summary, "pr_signal"))
+    let facts = if summary.is_null() { sympp.obj([]) } else { summary.clone() }
+    sympp.put(mut facts, "merge_eligibility", eligibility.clone())
+    let last: std.json.Value = if view.progress.get_view(id) is .Some(progress) {
+        progress.last.clone()
+    } else if events.is_empty() { .Null } else { events[events.len() - 1].clone() }
+    let activity = activity_signal(package, facts, key, last, view.now_ns)
+    sympp.put(mut state, "activity_signal", activity.clone())
+    let codes = texts(state, "attention_reason_codes")
+    if texts(eligibility, "reason_codes").contains("delivery_order_violation") { codes.push("delivery_order_violation") }
+    let out = sympp.obj([
+        ("id", sympp.s(id)),
+        ("work_request_id", sympp.get(package, "work_request_id")),
+        ("raw_status", sympp.get(package, "status")),
+        ("delivery_outcome", sympp.get(delivery, "outcome")),
+        ("operational_state", state),
+        ("merge_eligibility", eligibility),
+        ("attention_reason_codes", strings(codes)),
+    ])
+    if opts.operational {
+        sympp.put(mut out, "successor_work_package_id", visible_id(view, sympp.text(delivery, "successor_work_package_id")))
+        return out
+    }
+    if !summary.is_null() {
+        sympp.put(mut summary, "activity_signal", activity)
+        sympp.put(mut summary, "board_state", board_state(package, summary, delivery))
+    }
+    sympp.put(mut out, "sequence", sympp.get(package, "sequence"))
+    sympp.put(mut out, "title", sympp.get(package, "title"))
+    sympp.put(mut out, "delivery", delivery_summary(view, delivery))
+    sympp.put(mut out, "work_package", summary)
+    sympp.put(mut out, "work_package_hidden?", .Bool(hidden))
+    sympp.put(mut out, "successor", successor_of(view, delivery, siblings))
+    out
+}
+
+priv fn counts_of(rows: Vec<std.json.Value>) -> std.json.Value {
+    let out = sympp.obj([])
+    for row in rows {
+        let key = sympp.text(sympp.get(row, "operational_state"), "key")
+        let count = sympp.get(out, key).as_u64() ?? 0
+        sympp.put(mut out, key, sympp.n(count + 1))
+    }
+    out
+}
+
+priv fn request_rows(view: View, packages: Map<str, Vec<std.json.Value>>, id: str, known: Map<str, std.json.Value>, opts: Options) -> Vec<std.json.Value> needs { sympp.Runtime } {
+    let .Some(list) = packages.get_view(id) else { return [] }
+    let rows: Vec<std.json.Value> = []
+    for package in list {
+        if opts.row_ids is .Some(ids) {
+            if !ids.contains(sympp.text(package, "id")) { continue }
+        }
+        rows.push(project_row(view, package, known, opts))
+    }
+    rows
+}
+
+/// The delivery boards of several WorkRequests, keyed by request id.
+/// `packages` holds each request's raw package rows under its id.
+pub fn project_many(ctx: sympp.Context, requests: Vec<std.json.Value>, packages: Map<str, Vec<std.json.Value>>, move inputs: Map<str, Evidence>, opts: Options) -> Map<str, std.json.Value> needs { sympp.Runtime } fails { sympp.Error } {
+    let all: Vec<std.json.Value> = []
+    for request in requests {
+        let id = sympp.text(request, "id")
+        let .Some(rows) = packages.get_view(id) else { continue }
+        for package in rows {
+            if sympp.text(package, "work_request_id") != id { fail sympp.err("not_found") }
+            all.push(package.clone())
+        }
+    }
+    let known = keyed(all, "id")
+    let ended = if opts.deliveries.is_array() { sympp.items(opts.deliveries) } else { load_deliveries(ctx, row_ids_of(all))? }
+    for delivery in ended {
+        let id = sympp.text(delivery, "work_package_id")
+        if !known.contains(id) || row_text(known, id, "work_request_id") != sympp.text(delivery, "work_request_id") { fail sympp.err("not_found") }
+    }
+    let deliveries = keyed(ended, "work_package_id")
+    let graphs = build_graphs(ctx, requests, all, deliveries, opts)?
+    let view = load_view(ctx, all, known, deliveries, graphs, inputs, opts)?
+    let out: Map<str, std.json.Value> = Map.new()
+    for request in requests {
+        let id = sympp.text(request, "id")
+        let rows = request_rows(view, packages, id, known, opts)
+        let board = sympp.obj([
+            ("work_request_id", sympp.s(id)),
+            ("blockers", sympp.arr(sympp.requests.blockers(decoded(request, "report")))),
+            ("work_package_count", sympp.n(rows.len())),
+            ("counts", counts_of(rows)),
+            ("work_packages", sympp.arr(rows)),
+        ])
+        if opts.include_graph { sympp.put(mut board, "execution_graph", found_in(graphs, id)) }
+        out.insert(id, board)
+    }
+    out
+}
+
+/// Board rows of the packages that have not ended. Load the fields used by
+/// live signals and the read views in one pass, keeping historical contracts
+/// out of memory. Ended packages resolve dependencies.
+pub fn live(ctx: sympp.Context, request: std.json.Value) -> Vec<std.json.Value> needs { sympp.Runtime } fails { sympp.Error } {
+    let id = sympp.get(request, "id")
+    let packages = ctx.db.rows("""
+        SELECT id,work_request_id,sequence,title,"group",status,contract_revision,inserted_at,updated_at,
+               dispatched_at,owner_id,review_mode,kind,repo,base_branch,branch_pattern,policy_template,
+               review_id,ci_override,CASE WHEN status!='ended' THEN review_requirement END AS review_requirement
+        FROM sympp_work_packages WHERE work_request_id=? ORDER BY sequence,id
+        """, [id])?
+    let open: Vec<str> = []
+    let ended: Map<str, Evidence> = Map.new()
+    let known: Map<str, std.json.Value> = Map.new()
+    for package in packages {
+        let id = sympp.text(package, "id")
+        if sympp.text(package, "status") == "ended" {
+            ended.insert(id, Evidence { package: package.clone(), progress: Progress {} })
+        } else {
+            known.insert(id.clone(), package.clone())
+            open.push(id)
+        }
+    }
+    if open.is_empty() { return [] }
+    let opts = Options {
+        visible: .Some(row_ids_of(packages))
+        row_ids: .Some(open)
+    }
+    let deliveries = keyed(load_deliveries(ctx, row_ids_of(packages))?, "work_package_id")
+    let graphs = build_graphs(ctx, [request.clone()], packages, deliveries, opts)?
+    let view = load_view(ctx, packages, known, deliveries, graphs, ended, opts)?
+    let out: Vec<std.json.Value> = []
+    for package in move packages {
+        if sympp.text(package, "status") == "ended" { continue }
+        let row = project_row(view, package, known, opts)
+        sympp.put(mut row, "package", package)
+        out.push(row)
+    }
+    out
+}

@@ -1,0 +1,96 @@
+namespace sympp
+
+// A watcher fixture drives the same two observer passes as the installed
+// service, on demand. The standalone cockpit has no automatic sweep.
+pub fn jobs(ctx: Context) -> Vec<str> needs { std.sys.Env } {
+    if ctx.offline { return [] }
+    let names: Vec<str> = ["review"]
+    let watcher = !ctx.github_api.is_empty()
+    if watcher { names.push("watcher") }
+    if ctx.packaged {
+        names.push("cleanup")
+        if !watcher {
+            names.push("sweep")
+            names.push("closeouts")
+            names.push("terminals")
+        }
+    }
+    if !enabled("SYMPP_SERVICE_MODE") && enabled("SYMPP_MCP_SHUTDOWN_ON_IDLE") {
+        names.push("idle")
+    }
+    names
+}
+
+priv fn background_error(name: str, error: Error) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("sympp $name failed: ${error.code}")
+}
+
+priv fn sweep_loop(ctx: Context) needs { Runtime, sympp.transport.Hub } {
+    let round: u64 = 0
+    let delay: u64 = 5000
+    loop {
+        sympp.observer.schedule(delay) catch { e => background_error("observer schedule", e) }
+        if sympp.transport.Hub.wait(delay) { return }
+        sympp.observer.sweep(ctx, round) catch { e => background_error("observer sweep", e) }
+        round += 1
+        delay = 60000
+    }
+}
+
+priv fn terminal_loop(ctx: Context) needs { Runtime, sympp.transport.Hub } {
+    let delay: u64 = 1000
+    while !sympp.transport.Hub.wait(delay) {
+        sympp.observer.terminals(ctx) catch { e => background_error("terminal observation", e) }
+        delay = 15000
+    }
+}
+
+priv fn cleanup_loop(ctx: Context) needs { Runtime, std.os.Libc, FileMode, sympp.transport.Hub } {
+    loop {
+        sympp.worktree.reconcile(ctx) catch { e => background_error("worktree cleanup", e) }
+        if sympp.transport.Hub.wait(1000) { return }
+    }
+}
+
+pub fn job(ctx: Context, name: str) needs { Runtime, std.os.Libc, FileMode, sympp.transport.Hub } {
+    match name {
+        "watcher" => sympp.transport.watch_input(ctx) catch {
+            e => { background_error("watcher", e); sympp.transport.Hub.stop() },
+        },
+        "idle" => sympp.transport.watch_idle(),
+        "sweep" => sweep_loop(ctx),
+        "terminals" => terminal_loop(ctx),
+        "cleanup" => cleanup_loop(ctx),
+        "closeouts" => {
+            while !sympp.transport.Hub.wait(100) {
+                sympp.observer.closeouts(ctx) catch { e => background_error("closeout", e) }
+            }
+        },
+        "review" => {
+            while !sympp.transport.Hub.wait(50) {
+                sympp.observer.pump(ctx) catch { e => background_error("review refresh", e) }
+            }
+        },
+        _ => (),
+    }
+}
+
+priv fn pump_stdio(ctx: Context) needs { Runtime } fails { Error } {
+    let conn = sympp.db.open(ctx.database)?
+    defer conn.close()
+    let worker = ctx.clone()
+    worker.db = conn.clone()
+    while (try std.tasks.sleep(std.time.millis(50))).is_ok() {
+        sympp.observer.pump(worker) catch { e => background_error("review refresh", e) }
+    }
+}
+
+priv fn stdio(ctx: Context) needs { Runtime } fails { Error } {
+    if ctx.offline || ctx.database == ":memory:" { return sympp.transport.stdio(ctx)? }
+    scope {
+        let pump = fork { pump_stdio(ctx) catch { e => background_error("review refresh", e) } }
+        let result = try sympp.transport.stdio(ctx)
+        std.tasks.Task.cancel(move pump)
+        result?
+    }
+}

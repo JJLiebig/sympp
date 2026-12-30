@@ -1,0 +1,279 @@
+namespace sympp.delivery
+
+priv fn existing_delivery(ctx: sympp.Context, pid: str) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    ctx.db.one("SELECT * FROM sympp_work_package_deliveries WHERE work_package_id=?",[sympp.s(pid)])?
+}
+
+priv fn allowed(status: str, kind: str) -> bool {
+    let active = status=="dispatched" || status=="ready"
+    match kind {
+        "skipped" => status=="planned",
+        "completed_no_pr" | "superseded" => active || status=="planned",
+        "abandoned" | "pr_merged" | "finished" => active,
+        _ => false,
+    }
+}
+
+priv fn ending_error(status: str, kind: str) -> sympp.Error {
+    let data = sympp.obj([("state",sympp.s(status)),("outcome",sympp.s(kind))])
+    let choices = Vec.new<std.json.Value>()
+    for option in ["skipped","completed_no_pr","superseded","abandoned"] {
+        if allowed(status,option) { choices.push(sympp.s(option)) }
+    }
+    if status != "ended" { sympp.put(mut data,"allowed_outcomes",sympp.arr(move choices)) }
+    sympp.detail("ending_not_allowed",move data)
+}
+
+priv fn close_attrs(ctx: sympp.Context, pid: str, args: std.json.Value) -> std.json.Value fails { sympp.Error } {
+    let kind = sympp.text(args,"outcome")
+    let key = optional(args,"idempotency_key")?
+    if key.is_empty() { key = "close_work_package:$pid:$kind" }
+    let attrs = sympp.obj([("outcome",sympp.s(kind)),("recorded_by",sympp.s(terminal_name(ctx))),("idempotency_key",sympp.s(key))])
+    let missing = Vec.new<std.json.Value>()
+    let unused = Vec.new<std.json.Value>()
+    for arg in ["evidence","rationale","successor_work_package_id"] {
+        let field = match kind {
+            "completed_no_pr" if arg=="evidence" => "no_pr_evidence",
+            "superseded" if arg=="successor_work_package_id" => "successor_work_package_id",
+            "superseded" if arg=="rationale" => "superseded_reason",
+            "abandoned" if arg=="rationale" => "abandoned_rationale",
+            "skipped" | "completed_no_pr" | "superseded" | "abandoned" => "",
+            _ => fail sympp.err("invalid_outcome"),
+        }
+        let value = optional(args,arg)?
+        if field.is_empty() {
+            if !value.is_empty() { unused.push(sympp.s(arg)) }
+        } else if value.is_empty() {
+            missing.push(sympp.s(arg))
+        } else {
+            sympp.put(mut attrs,field,sympp.s(value))
+        }
+    }
+    if !missing.is_empty() || !unused.is_empty() {
+        let reason = if missing.is_empty() { "argument_not_used" } else { "missing_${missing[0].as_str() ?? ""}" }
+        let fields = if missing.is_empty() { sympp.arr(move unused) } else { sympp.arr(move missing) }
+        fail sympp.detail(reason,sympp.obj([("outcome",sympp.s(kind)),("arguments",move fields)]))
+    }
+    attrs
+}
+
+
+pub fn terminal_effects(ctx: sympp.Context, pid: str) needs { sympp.Runtime } fails { sympp.Error } {
+    let pkg = package_row(ctx,pid)?
+    sympp.ownership.end_subject(ctx,"work_package",pid)?
+    let request = ctx.db.one("SELECT archived_at FROM sympp_work_requests WHERE id=?",[sympp.get(pkg,"work_request_id")])?
+    if sympp.get(request,"archived_at").is_null() {
+        for blocker in sympp.board.blockers(events(ctx,pid)?) {
+            if sympp.get(blocker,"active") == .Bool(true) {
+                let item = blocker.clone()
+                let description = sympp.get(item,"summary").as_str() ?? sympp.text(item,"id")
+                sympp.put(mut item,"summary",.Str("Cleared blocker when the package ended: $description"))
+                let _ = sympp.asks.append(ctx,pid,item,"cleared")?
+            }
+        }
+    }
+    sympp.asks.withdraw(ctx,"work_package",pid)?
+    sympp.worktree.enqueue_terminal(ctx,pkg)?
+}
+
+priv fn closeout_payload(pkg: std.json.Value, delivery: std.json.Value, activity: std.json.Value) -> std.json.Value {
+    let previous = sympp.text(pkg,"status")
+    let payload = pick(delivery,["work_request_id","work_package_id","outcome","pr_url","pr_number","pr_repository","merge_commit_sha","successor_work_package_id"])
+    sympp.put(mut payload,"type",.Str("work_request_delivery_closeout"))
+    sympp.put(mut payload,"source_tool",.Str("record_work_package_delivery"))
+    sympp.put(mut payload,"delivery_id",sympp.get(delivery,"id"))
+    sympp.put(mut payload,"previous_status",sympp.s(previous))
+    sympp.put(mut payload,"next_status",.Str("ended"))
+    sympp.put(mut payload,"status_changed",.Bool(previous!="ended"))
+    sympp.put(mut payload,"pr_merged_at",sympp.board.timestamp(sympp.get(delivery,"pr_merged_at")))
+    let blockers = sympp.get(activity,"blocker_state")
+    let runtime = sympp.get(activity,"runtime_state")
+    for (name,value) in [
+        ("active_blocker_ids",sympp.get(blockers,"active_ids")),
+        ("blocker_reason_codes",sympp.get(blockers,"reason_codes")),
+        ("runtime_reason_codes_before_closeout",sympp.get(runtime,"reason_codes")),
+        ("ignored_stale_agent_run_ids",sympp.get(runtime,"stale_agent_run_ids"))
+    ] {
+        if value.len()>0 { sympp.put(mut payload,name,value.clone()) }
+    }
+    payload
+}
+
+priv fn record_progress(ctx: sympp.Context, pkg: std.json.Value, delivery: std.json.Value, activity: std.json.Value) needs { sympp.Runtime } fails { sympp.Error } {
+    let pid = sympp.text(pkg,"id")
+    let id = sympp.text(pkg,"work_request_id")
+    let kind = sympp.text(delivery,"outcome")
+    let key = sympp.text(delivery,"idempotency_key")
+    let payload = closeout_payload(pkg,delivery,activity)
+    let by = sympp.text(delivery,"recorded_by")
+    let summary = "Recorded WorkRequest delivery closeout: $kind"
+    if key=="complete_work_request:$pid" {
+        summary = "WorkRequest completed by $by. Package ended as $kind."
+    } else if sympp.get(payload,"active_blocker_ids").len() > 0 {
+        summary.push(" (active blockers cleared)")
+    }
+    let attrs = sympp.obj([("summary",sympp.s(summary)),("status",.Str("ended")),("payload",payload.clone()),
+        ("actor_id",.Null),("actor_type",.Null),("idempotency_scope",.Str("direct")),
+        ("idempotency_key",.Str("work_request_delivery_closeout:$id:$pid:$key"))])
+    let event = sympp.planning.append_event(ctx,pid,attrs)?
+    let recorded = sympp.parse(sympp.text(event,"payload"))
+    for field in ["type","source_tool","work_request_id","work_package_id","delivery_id","outcome"] {
+        if sympp.get(recorded,field)!=sympp.get(payload,field) { fail sympp.err("idempotency_key_conflict") }
+    }
+}
+
+
+priv fn check_evidence(ctx: sympp.Context, id: str, pid: str, attrs: std.json.Value) needs { sympp.Runtime } fails { sympp.Error } {
+    let kind = sympp.text(attrs,"outcome")
+    let required: Vec<str> = match kind {
+        "pr_merged" => ["pr_url","pr_merged_at","merge_commit_sha"],
+        "completed_no_pr" => ["no_pr_evidence"],
+        "abandoned" => ["abandoned_rationale"],
+        "superseded" => ["successor_work_package_id","superseded_reason"],
+        "skipped" | "finished" => [],
+        _ => fail sympp.err("invalid_work_package_delivery"),
+    }
+    for field in required {
+        if sympp.text(attrs,field).trim().is_empty() { fail sympp.err("invalid_work_package_delivery") }
+    }
+    if sympp.text(attrs,"idempotency_key").trim().is_empty() { fail sympp.err("invalid_work_package_delivery") }
+    if kind=="superseded" {
+        let successor = sympp.text(attrs,"successor_work_package_id")
+        if pid == successor {
+            fail sympp.detail("invalid_work_package_delivery",sympp.obj([("fields",sympp.obj([("successor_work_package_id",sympp.arr([.Str("must be different from work_package_id")]))]))]))
+        }
+        let row = ctx.db.one("SELECT id FROM sympp_work_packages WHERE id=? AND work_request_id=?",[sympp.s(successor),sympp.s(id)])?
+        if row.is_null() { fail sympp.err("successor_work_package_out_of_scope") }
+    }
+    if kind=="pr_merged" {
+        let link = sympp.text(attrs,"pr_url").trim()
+        // The URL parser repairs an empty authority (https:///path) into a host.
+        // Evidence must already be absolute before that normalization.
+        let parts = link.split("://")
+        if parts.len()<2 || parts[1].starts_with("/") || parts[1].starts_with("\\") { fail sympp.err("malformed_pr_evidence") }
+        let parsed = try std.url.parse(link)
+        let .Ok(url) = parsed else { fail sympp.err("malformed_pr_evidence") }
+        if (url.scheme != "http" && url.scheme != "https") || url.host.is_empty() { fail sympp.err("malformed_pr_evidence") }
+        // Only GitHub links have a known shape. Any other web address is accepted as given.
+        let host = std.text.ascii_lower_str(url.host)
+        if host != "github.com" && host != "www.github.com" { return }
+        let reference = sympp.gh.parse(sympp.obj([("url",.Str("https://github.com${url.path}"))]),"") ?? .Null
+        let repository = sympp.text(attrs,"pr_repository")
+        let number = sympp.get(attrs,"pr_number")
+        if reference.is_null() || (!number.is_null() && number != sympp.get(reference,"number")) ||
+            (!repository.is_empty() && std.text.lower(repository) != std.text.lower(sympp.text(reference,"repository"))) {
+            fail sympp.err("malformed_pr_evidence")
+        }
+    }
+}
+
+priv fn insert_delivery(ctx: sympp.Context, id: str, pid: str, attrs: std.json.Value) needs { sympp.Runtime } fails { sympp.Error } {
+    let now = sympp.s(sympp.now())
+    let params: Vec<std.json.Value> = [sympp.s(sympp.id("wrsd")?),sympp.s(id),sympp.s(pid)]
+    for field in ["outcome","idempotency_key","recorded_by","pr_url","pr_number","pr_repository","pr_merged_at","merge_commit_sha","no_pr_evidence","successor_work_package_id","superseded_reason","abandoned_rationale"] {
+        params.push(sympp.get(attrs,field))
+    }
+    for _i in 0..3 { params.push(now.clone()) }
+    let _ = ctx.db.exec("INSERT INTO sympp_work_package_deliveries(id,work_request_id,work_package_id,outcome,idempotency_key,recorded_by,pr_url,pr_number,pr_repository,pr_merged_at,merge_commit_sha,no_pr_evidence,successor_work_package_id,superseded_reason,abandoned_rationale,recorded_at,inserted_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",params)?
+}
+
+priv fn same_delivery(existing: std.json.Value, candidate: std.json.Value, manual: bool) -> bool {
+    for field in ["outcome","pr_url","pr_number","pr_repository","pr_merged_at","merge_commit_sha","no_pr_evidence","successor_work_package_id","superseded_reason","abandoned_rationale"] {
+        if sympp.get(existing,field) != sympp.get(candidate,field) { return false }
+    }
+    manual || (sympp.get(existing,"recorded_by")==sympp.get(candidate,"recorded_by") && sympp.get(existing,"idempotency_key")==sympp.get(candidate,"idempotency_key"))
+}
+
+
+// Caller owns the write transaction. An ending and its effects are atomic.
+pub fn record(ctx: sympp.Context, id: str, pid: str, attrs: std.json.Value) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    let _ = sympp.requests.writable(ctx,id)?
+    let pkg = package_row(ctx,pid)?
+    if sympp.text(pkg,"work_request_id") != id { fail sympp.err("not_found") }
+    check_evidence(ctx,id,pid,attrs)?
+    let existing = existing_delivery(ctx,pid)?
+    let status = sympp.text(pkg,"status")
+    let kind = sympp.text(attrs,"outcome")
+    let correction = status=="ended" && sympp.text(existing,"outcome")=="skipped" && kind=="completed_no_pr"
+    if !existing.is_null() && !correction {
+        if !same_delivery(existing,attrs,false) {
+            fail sympp.detail("delivery_outcome_conflict",sympp.obj([("state",.Str("ended")),("outcome",sympp.get(existing,"outcome")),("next_action",.Str("none"))]))
+        }
+        if status=="ended" { return existing }
+    }
+    if !correction && !allowed(status,kind) { fail ending_error(status,kind) }
+    let runs = ctx.db.rows("SELECT * FROM sympp_agent_runs WHERE work_package_id=?",[sympp.s(pid)])?
+    let activity = sympp.board.activity(runs,events(ctx,pid)?,pkg,std.time.wall_ns()/1000)
+    if !correction && kind != "pr_merged" && !sympp.text(pkg,"worktree_path").is_empty() && sympp.text(pkg,"worktree_target_repo_root").is_empty() {
+        sympp.worktree.backfill_roots(ctx, [pkg.clone()])?
+    }
+    if correction {
+        let now = sympp.s(sympp.now())
+        let _ = ctx.db.exec("UPDATE sympp_work_package_deliveries SET outcome=?, idempotency_key=?, recorded_by=?, no_pr_evidence=?, recorded_at=?, updated_at=? WHERE work_package_id=?",
+            [sympp.s(kind),sympp.get(attrs,"idempotency_key"),sympp.get(attrs,"recorded_by"),sympp.get(attrs,"no_pr_evidence"),now.clone(),move now,sympp.s(pid)])?
+    } else {
+        if existing.is_null() { insert_delivery(ctx,id,pid,attrs)? }
+        let _ = transition(ctx,pkg,"ended")?
+        terminal_effects(ctx,pid)?
+    }
+    let delivery = existing_delivery(ctx,pid)?
+    record_progress(ctx,pkg,delivery,activity)?
+    delivery
+}
+
+priv fn persist_close(ctx: sympp.Context, request: std.json.Value, pid: str, attrs: std.json.Value) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    // An identical committed ending needs no writer. Recheck after a busy
+    // writer or an outcome race, then retry only transient contention.
+    let current = existing_delivery(ctx,pid)?
+    if same_delivery(current,attrs,true) { return current }
+    for attempt in 0..3 {
+        let result = try write_close(ctx,request,pid,attrs)
+        match result {
+            .Ok(row) => return row,
+            .Err(error) => {
+                if error.code!="database_busy" && error.code!="delivery_outcome_conflict" { fail error }
+                let row = existing_delivery(ctx,pid)?
+                if same_delivery(row,attrs,true) { return row }
+                if error.code!="database_busy" || attempt==2 { fail error }
+            },
+        }
+    }
+    fail sympp.err("database_busy")
+}
+
+priv fn write_close(ctx: sympp.Context, request: std.json.Value, pid: str, attrs: std.json.Value) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    let id = sympp.text(request,"id")
+    sympp.worktree.begin_cleanup(ctx,"work_package",pid)?
+    errdefer { sympp.rollback(ctx.db) }
+    let delivery = existing_delivery(ctx,pid)?
+    if !same_delivery(delivery,attrs,true) {
+        delivery = record(ctx,id,pid,attrs)?
+        sympp.planning.record_revision(ctx,id,"WorkPackage closed through MCP.",terminal_name(ctx))?
+    }
+    ctx.db.script("COMMIT")?
+    delivery
+}
+
+priv fn close_package(ctx: sympp.Context, request: std.json.Value, pid: str, attrs: std.json.Value) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    let delivery = persist_close(ctx,request,pid,attrs)?
+    sympp.obj([("work_package",pick(package_row(ctx,pid)?,["id","kind","status"])),
+        ("work_package_delivery",sympp.reads.work_package_delivery(delivery)),
+        ("work_request",sympp.reads.work_request_mutation(request))])
+}
+
+pub fn call(ctx: sympp.Context, name: str, args: std.json.Value) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    if name=="approve_review" { return approve(ctx,args)? }
+    let pid = sympp.text(args,"work_package_id")
+    let attrs = if name=="close_work_package" { close_attrs(ctx,pid,args)? } else { std.json.Value.Null }
+    let pkg = package_row(ctx,pid)?
+    let id = sympp.text(pkg,"work_request_id")
+    let requested = sympp.text(args,"work_request_id")
+    if !requested.is_empty() && requested!=id { fail sympp.err("not_found") }
+    let request = ctx.db.one("SELECT * FROM sympp_work_requests WHERE id=?",[sympp.s(id)])?
+    if request.is_null() { fail sympp.err("not_found") }
+    match name {
+        "close_work_package" => close_package(ctx,request,pid,attrs)?,
+        "sync_pr" => sync_result(ctx,pkg,request,sync(ctx,pkg,args)?)?,
+        _ => fail sympp.err("unknown_tool"),
+    }
+}

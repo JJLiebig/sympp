@@ -1,5 +1,5 @@
 {
-  "files": ["elixir/assets/index.html"],
+  "files": ["assets/index.html"],
   "insertBefore": "</body>",
   "commentSyntax": "html",
   "cspChecked": true

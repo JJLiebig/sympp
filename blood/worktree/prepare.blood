@@ -1,0 +1,134 @@
+namespace sympp.worktree;
+
+priv fn choose_path(pkg: std.json.Value, repo: str, branch: str, reserved: str) -> str needs { sympp.Runtime } fails { sympp.Error } {
+    let root = worktree_root()?
+    let factory = enabled()?
+    let dir = if factory { std.path.join(root, leaf(repo)) } else { root.clone() }
+    let id = sympp.text(pkg,"id")
+    let name = slug(branch)
+    if name.is_empty() || slug(id).is_empty() { fail sympp.err("invalid_worktree_path") }
+    let prefix = if factory { "${name[0..std.num.min(name.len(),80)]}-" } else { "" }
+    let hash = fingerprint(repo, id, branch)
+    let record = sympp.text(pkg,"worktree_path")
+    let path = ""
+    let lengths: Vec<u64> = [8, 12, 16]
+    for length in lengths {
+        let candidate = std.path.join(dir,"${prefix}${hash[0..length]}")
+        if record != candidate && (exists(candidate) || listed(reserved, candidate)) { continue }
+        path = canonical(candidate)
+        if root.is_empty() || !inside(path, dir) { fail sympp.err("unsafe_worktree_path") }
+        break
+    }
+    if path.is_empty() { fail sympp.err("worktree_path_exists") }
+    if record.is_empty() { return path }
+    let recorded = canonical(record)
+    if recorded == path { return path }
+    if inside(recorded, dir) && ((parent(recorded) == dir && current_path(repo, id, branch, recorded)) || legacy_path(dir, repo, id, branch, recorded)) {
+        return recorded
+    }
+    // Git worktree repair can preserve a linked worktree across a repo move.
+    if !sympp.text(pkg,"worktree_target_repo_root").is_empty() && inside(recorded, root) && listed(reserved, recorded) { return recorded }
+    fail sympp.err("worktree_path_already_recorded")
+}
+
+priv fn materialize(ctx: sympp.Context, c: Checkout, reserved: str) -> bool needs { sympp.Runtime } fails { sympp.Error } {
+    if exists(c.path) { fail sympp.err("worktree_path_exists") }
+    std.sys.Fs.make_dir_all(parent(c.path)) catch { std.sys.IoError { .. } => fail sympp.err("invalid_worktree_path") }
+    let fetch: Vec<str> = ["fetch","origin","+refs/heads/${c.base}:refs/remotes/origin/${c.base}"]
+    // A competing fetch can win Git's compare-and-swap on origin.
+    if transfer(ctx, c.repo, fetch).code != 0 {
+        let retried = transfer(ctx, c.repo, fetch)
+        if retried.code != 0 { fail git_failure(c, fetch, retried) }
+    }
+    let probe: Vec<str> = ["show-ref","--verify","--quiet","refs/heads/${c.branch}"]
+    let result = run_git(c.repo, probe)
+    // A stale registration can reserve the branch even after its ref was deleted.
+    // Skip the exclusive prune only for new branches with a clean listing.
+    if result.code == 0 || reserved.is_empty() || reserved.contains("\nprunable") {
+        let _ = checked(c, ["worktree","prune"])?
+    }
+    let base = "origin/${c.base}"
+    if result.code == 1 {
+        // The remote base is a starting point. Avoid writing shared tracking
+        // configuration while other packages create their own branches.
+        let _ = checked(c, ["worktree","add","--no-track","-b", c.branch.clone(), c.path.clone(), base])?
+        return true
+    }
+    if result.code != 0 { fail git_failure(c, probe, result) }
+    let existing = checked(c, ["rev-parse","--verify", c.branch.clone()])?
+    let revision = checked(c, ["rev-parse","--verify", base.clone()])?
+    if existing != revision {
+        fail sympp.detail("stale_existing_branch", sympp.obj([
+            ("branch", sympp.s(c.branch)), ("existing_revision", sympp.s(existing)),
+            ("base_revision", sympp.s(revision)), ("base_ref", sympp.s(base)),
+            ("remediation", sympp.s("The package branch already exists in the factory checkout with commits that are not on the base. Remove or rename that branch, or change the package branch_pattern, then dispatch again."))
+        ]))
+    }
+    let add: Vec<str> = ["worktree","add", c.path.clone(), c.branch.clone()]
+    let added = run_git(c.repo, add)
+    if added.code == 128 && added.error.contains("already used by worktree") { fail sympp.err("worktree_path_exists") }
+    if added.code != 0 { fail git_failure(c, add, added) }
+    false
+}
+
+priv fn record(ctx: sympp.Context, pkg: std.json.Value, c: Checkout, replay: bool) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    if replay && sympp.text(pkg,"worktree_target_repo_root") == c.repo { return pkg.clone() }
+    record_checkout(ctx, pkg, c.path, c.repo)?
+}
+
+priv fn record_checkout(ctx: sympp.Context, pkg: std.json.Value, path: str, repo: str) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    // Register only if the package still owns this dispatch. An earlier close
+    // could not have queued cleanup for a worktree created after it.
+    let row = ctx.db.one("UPDATE sympp_work_packages SET worktree_path=?,worktree_target_repo_root=?,worktree_cleanup_proof=NULL,updated_at=? WHERE id=? AND contract_revision=? AND worktree_path IS ? AND worktree_target_repo_root IS ? AND (worktree_path IS NOT NULL OR status IN ('dispatched','ready')) RETURNING *", [
+        sympp.s(path), sympp.s(repo), sympp.s(sympp.now()), sympp.get(pkg,"id"), sympp.get(pkg,"contract_revision"), sympp.get(pkg,"worktree_path"), sympp.get(pkg,"worktree_target_repo_root")
+    ])?
+    if row is .Null { fail sympp.err("stale_dispatch") }
+    row
+}
+
+priv fn verify_ref(repo: str, value: str, reason: str) needs { std.sys.Process, std.sys.Fs } fails { sympp.Error } {
+    if value.is_empty() { fail sympp.err(reason) }
+    let result = run_git(repo, ["check-ref-format","--branch", value.clone()])
+    if result.code == 127 { fail sympp.err("git_not_found") }
+    if result.code != 0 { fail sympp.err(reason) }
+}
+
+pub fn prepare(ctx: sympp.Context, package: std.json.Value, explicit_root: str) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    let repo = target(ctx, package, explicit_root)?
+    let pkg = ctx.db.one("SELECT * FROM sympp_work_packages WHERE id=?", [sympp.get(package,"id")])?
+    if pkg is .Null { fail sympp.err("not_found") }
+    if sympp.get(pkg,"contract_revision") != sympp.get(package,"contract_revision") { fail sympp.err("stale_contract_revision") }
+    let recorded = sympp.text(pkg,"worktree_path")
+    let replay = !recorded.is_empty()
+    let live = live_branch(recorded)?
+    let branch = if live.is_empty() { prepare_branch(package)? } else { live }
+    let requested = sympp.text(package,"base_branch").trim()
+    verify_ref(repo, requested,"invalid_base_branch")?
+    let base = sympp.domain.base_branch(requested)
+    if base != sympp.domain.base_branch(sympp.text(pkg,"base_branch")) { fail sympp.err("invalid_base_branch") }
+    verify_ref(repo, branch,"invalid_branch")?
+    let reserved = worktrees(repo)
+    let path = choose_path(pkg, repo, branch, reserved)?
+    let c = Checkout { repo, path, branch, base }
+    let created = false
+    if replay {
+        if !directory(c.path) { fail sympp.err("recorded_worktree_missing") }
+        verify_worktree(c.path, c.repo)?
+    } else {
+        created = materialize(ctx, c, reserved)?
+    }
+    let updated = record(ctx, pkg, c, replay) catch {
+        sympp.Error { code, .. } => {
+            if replay { fail sympp.err(code) }
+            let _ = run_git(c.repo, ["worktree","remove", c.path.clone()])
+            let _ = run_git(c.repo, ["worktree","prune"])
+            if created { let _ = run_git(c.repo, ["branch","-D", c.branch.clone()]) }
+            fail sympp.err("worktree_record_failed")
+        }
+    }
+    sympp.obj([
+        ("work_package", updated), ("status", sympp.s(if replay { "already_prepared" } else { "prepared" })),
+        ("worktree_path", sympp.s(c.path)), ("branch", sympp.s(c.branch)), ("base_branch", sympp.s(c.base)),
+        ("repo_root", sympp.s(c.repo)), ("target_repo_root", sympp.s(c.repo))
+    ])
+}

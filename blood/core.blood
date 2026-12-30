@@ -1,0 +1,138 @@
+namespace sympp
+
+/// Capabilities of a service request. Each concurrent handler owns its own
+/// connection. Mutable process state belongs to explicit service layers.
+pub bundle Runtime = {
+    std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Unix,
+    std.sys.Dns, std.sys.Poll, std.sys.Signals, std.sys.Env, std.sys.Stdio,
+    std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, sympp.db.Sqlite, sympp.domain.Pcre
+}
+
+pub shareable extern service FileMode {
+    fn chmod(path: std.ffi.CStr, mode: u32) -> i32 fails { std.os.Errno } = "chmod"
+}
+
+pub fn set_mode(path: str, mode: u32) needs { FileMode } fails { std.Malformed, std.os.Errno } {
+    provide { std.mem.Arena } {
+        let _ = FileMode.chmod(std.ffi.CStr.from_str(path)?, mode)?
+    }
+}
+
+pub struct Context {
+    pub db: sympp.db.Db
+    pub database: str = ""
+    /// Which file `database` was when `db` was opened, where another may take its place.
+    pub file: str = ""
+    pub home: str = ""
+    pub root: str = ""
+    pub offline: bool = false
+    /// Whether `db` cannot write, so nothing that would be stored may be asked for.
+    pub read_only: bool = false
+    pub terminal: std.json.Value = .Null
+    pub session: str = ""
+    pub http: bool = false
+    pub packaged: bool = false
+    pub launch: bool = false
+    pub explicit_database: bool = false
+    pub github_api: str = ""
+    pub mode: str = ""
+    pub profile: str = ""
+    pub version: str = ""
+    pub revision: str = ""
+}
+
+/// Only code and data cross the public API boundary. Internal diagnostics
+/// can describe the underlying failure without appearing in a tool result.
+pub struct Error {
+    pub code: str
+    pub data: std.json.Value = .Null
+    pub internal: str = ""
+}
+
+pub fn err(code: str) -> Error { Error { code: code.clone() } }
+pub fn detail(code: str, move data: std.json.Value) -> Error { Error { code: code.clone(), data } }
+
+pub fn rollback(db: sympp.db.Db) needs { sympp.db.Sqlite } {
+    // Preserve the original error even if SQLite already aborted the transaction.
+    db.script("ROLLBACK") ?? ()
+}
+
+pub fn s(value: str) -> std.json.Value { .Str(value.clone()) }
+pub fn n(value: u64) -> std.json.Value { std.json.Value.from_u64(value) }
+
+pub fn obj(move pairs: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let keys = std.buf.new<str>()
+    let values = std.buf.new<std.json.Value>()
+    for pair in move pairs {
+        let (key, value) = pair
+        keys.push(key)
+        values.push(value)
+    }
+    .Object { keys, values }
+}
+
+pub fn arr(move values: Vec<std.json.Value>) -> std.json.Value { .List(values.items) }
+
+pub fn get(v: std.json.Value, key: str) -> std.json.Value { v.get(key) ?? .Null }
+
+pub fn text(v: std.json.Value, key: str) -> str {
+    let .Some(value) = v.get_view(key) else { return "" }
+    value.as_str() ?? ""
+}
+
+pub fn items(v: std.json.Value) -> Vec<std.json.Value> {
+    match v {
+        .List { items: entries } => Vec { items: entries.clone() },
+        _ => [],
+    }
+}
+
+pub fn put(mut v: std.json.Value, key: str, move value: std.json.Value) {
+    let prev = std.mem.replace(mut v, .Null)
+    let (keys, values) = match prev {
+        .Object { keys, values } => (keys, values),
+        _ => (std.buf.new<str>(), std.buf.new<std.json.Value>()),
+    }
+    let i = keys.len()
+    while i > 0 {
+        i -= 1
+        if keys.get(i) == key {
+            values.set(i, value)
+            v = .Object { keys, values }
+            return
+        }
+    }
+    keys.push(key.clone())
+    values.push(value)
+    v = .Object { keys, values }
+}
+
+pub fn parse(src: str) -> std.json.Value { std.json.Value.parse(src) ?? .Null }
+
+pub fn id(prefix: str) -> str needs { std.sys.Random } fails { Error } {
+    let bytes = std.sys.Random.bytes(10) catch { _ => fail err("random_unavailable") }
+    let suffix = std.text.ascii_lower_str(std.enc.base32_str(bytes, .StandardNoPad))
+    "${prefix}_$suffix"
+}
+
+/// Ecto utc_datetime_usec uses six digits and an explicit UTC timezone.
+/// Imports from earlier ledgers may lack the timezone suffix.
+pub fn datetime(micros: i64) -> str {
+    if micros < std.i64.MIN / 1000 || micros > std.i64.MAX / 1000 { return "" }
+    let stamp = std.time.format_rfc3339(std.time.Timestamp { ns: micros * 1000 })
+    let out = stamp[0..stamp.len() - 1].clone()
+    if out.len() == 19 { out.push(".") }
+    while out.len() < 26 { out.push("0") }
+    out.push("Z")
+    out
+}
+
+pub fn timestamp(value: str) -> i64 {
+    // SQLite CURRENT_TIMESTAMP uses a space; Ecto writes ISO 8601.
+    let stamp = if value.len() > 10 && value.byte(10) == ' ' { value.replace(" ", "T") } else { value.clone() }
+    let parsed = std.time.parse_rfc3339(stamp) ?? (std.time.parse_rfc3339("${stamp}Z") ?? std.time.Timestamp { ns: 0 })
+    parsed.ns / 1000
+}
+
+pub fn now() -> str needs { std.sys.Clock } { datetime(std.time.wall_ns() / 1000) }
+pub fn iso() -> str needs { std.sys.Clock } { now() }

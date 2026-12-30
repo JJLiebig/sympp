@@ -1,0 +1,127 @@
+namespace sympp.mcp
+
+pub struct Reply {
+    pub status: u64,
+    pub body: str,
+    pub session: str = "",
+    pub binding: str = "",
+}
+
+// A daemon holds the anchor connection. Session keys expire after 24 hours
+// of inactivity or when the process exits. No session is written to a ledger.
+priv fn session_store() -> sympp.db.Db needs { sympp.db.Sqlite } fails { sympp.Error } {
+    sympp.db.open("file:sympp-mcp-sessions?mode=memory&cache=shared")?
+}
+
+pub fn start() -> sympp.db.Db needs { sympp.db.Sqlite } fails { sympp.Error } {
+    let db = session_store()?
+    errdefer db.close()
+    db.script("CREATE TABLE IF NOT EXISTS sessions (key TEXT PRIMARY KEY, ledger TEXT NOT NULL, expires INTEGER NOT NULL); CREATE INDEX IF NOT EXISTS expiry ON sessions(expires)")?
+    db
+}
+
+priv fn touch(ctx: sympp.Context, key: str, create: bool) -> bool needs { sympp.Runtime } fails { sympp.Error } {
+    let db = session_store()?
+    defer db.close()
+    let now = std.sys.Clock.now() / 1000000
+    let expires = sympp.n(now + 86400000)
+    if create {
+        let _ = db.exec("DELETE FROM sessions WHERE expires <= ?", [sympp.n(now)])?
+        return db.exec("INSERT INTO sessions(key, ledger, expires) VALUES(?, ?, ?)", [
+            sympp.s(key), sympp.s(ctx.database), move expires
+        ])? == 1
+    }
+    db.exec("UPDATE sessions SET expires=? WHERE key=? AND ledger=? AND expires>?", [
+        move expires, sympp.s(key), sympp.s(ctx.database), sympp.n(now)
+    ])? == 1
+}
+
+/// Whether `key` names a live session of the ledger at `database`.
+pub fn holds(database: str, key: str) -> bool needs { sympp.db.Sqlite, std.sys.Clock } {
+    if !valid_key(key) { return false }
+    let db = session_store() catch { sympp.Error { .. } => return false }
+    defer db.close()
+    // Connections share one cache, where a read lock would make another request's update fail at once.
+    db.script("PRAGMA read_uncommitted=ON") catch { sympp.Error { .. } => return false }
+    let now = std.sys.Clock.now() / 1000000
+    let row = db.one("SELECT 1 AS held FROM sessions WHERE key=? AND ledger=? AND expires>?", [sympp.s(key), sympp.s(database), sympp.n(now)]) ?? .Null
+    !row.is_null()
+}
+
+priv fn valid_key(key: str) -> bool {
+    if key.is_empty() || key.len() > 256 { return false }
+    if key == "__sympp_mcp_client_lock__" || key == "__sympp_mcp_current_state__" || key == "__sympp_mcp_unbound__" { return false }
+    for i in 0..key.len() {
+        if key.byte(i) < 33 || key.byte(i) > 126 { return false }
+    }
+    true
+}
+
+priv fn endpoint_error(id: std.json.Value, reason: str) -> std.json.Value {
+    let data = reason_data(reason)
+    match reason {
+        "offline_sandbox" => failure(id, -32003, "Offline beta sandbox", data)
+        "method_not_allowed" => failure(id, -32601, "Method not found", data)
+        "invalid_json" => failure(id, -32700, "Parse error", data)
+        "ledger_unavailable" => failure(id, -32000, "Server error", data)
+        _ => invalid(id, reason)
+    }
+}
+
+pub fn http_error(reason: str) -> str {
+    endpoint_error(.Null, reason).encode()
+}
+
+priv fn refused(ctx: sympp.Context, request: std.json.Value, status: u64, reason: str) -> Reply needs { sympp.Runtime } {
+    let id = sympp.get(request, "id")
+    if status != 404 || request.get_view("id").is_some() {
+        record(ctx, request, reason, if status == 404 { "bridge" } else { "endpoint" })
+    }
+    let body = if valid_id(id) { endpoint_error(id, reason).encode() } else { http_error(reason) }
+    Reply { status, body }
+}
+
+priv fn binding(ctx: sympp.Context, request: std.json.Value, reply: std.json.Value) -> str needs { sympp.Runtime } {
+    if !tool_request(request) || reply.get_view("result").is_none() { return "" }
+    let params = sympp.get(request, "params")
+    let terminal = sympp.get(sympp.get(params, "_meta"), "herdr")
+    if sympp.ownership.role(terminal) != "orchestrator" || !owner_gated(sympp.text(params, "name")) { return "" }
+    let args = sympp.get(params, "arguments")
+    let payload = sympp.get(sympp.get(reply, "result"), "structuredContent")
+    let id = sympp.text(args, "work_request_id")
+    if id.trim().is_empty() { id = sympp.text(sympp.get(payload, "work_request"), "id") }
+    if id.trim().is_empty() { id = sympp.text(payload, "work_request_id") }
+    if id.trim().is_empty() {
+        let package = sympp.text(args, "work_package_id")
+        if package.trim().is_empty() { return "" }
+        let row = ctx.db.one("SELECT work_request_id FROM sympp_work_packages WHERE id = ?", [sympp.s(package)]) ?? .Null
+        id = sympp.text(row, "work_request_id")
+    }
+    if id.trim().is_empty() { return "" }
+    sympp.domain.base64url(sympp.obj([
+        ("role", sympp.s("orchestrator")), ("work_request_id", sympp.s(id)), ("show_inspector", .Bool(true))
+    ]).encode())
+}
+
+pub fn http(ctx: sympp.Context, headers: std.json.Value, body: str) -> Reply needs { sympp.Runtime } fails { sympp.Error } {
+    if ctx.offline { return Reply { status: 403, body: http_error("offline_sandbox") } }
+    let .Ok(v) = try std.json.Value.parse(body) else { return Reply { status: 400, body: http_error("invalid_json") } }
+    if v.is_array() { return refused(ctx, v, 400, "batch_not_supported") }
+    let existing = headers.get_view("mcp-session-id").is_some()
+    let local = ctx.clone()
+    local.session = sympp.text(headers, "mcp-session-id")
+    if existing {
+        if !valid_key(local.session) { return refused(ctx, v, 400, "invalid_session_id") }
+        if !touch(ctx, local.session, false)? { return refused(ctx, v, 404, "unknown_state_key") }
+    } else if !init_request(v) {
+        return refused(ctx, v, 400, "missing_session_id")
+    }
+    let reply = handle(local, existing, v)
+    if !existing && reply.get_view("result").is_some() {
+        let .Ok(bytes) = try std.sys.Random.bytes(32) else { fail sympp.err("random_unavailable") }
+        local.session = std.enc.base64_str(bytes, .UrlNoPad)
+        if !touch(ctx, local.session, true)? { return refused(ctx, v, 503, "ledger_unavailable") }
+    }
+    if reply.is_null() { return Reply { status: 202, session: local.session.clone(), body: "" } }
+    Reply { status: 200, session: local.session.clone(), body: reply.encode(), binding: binding(local, v, reply) }
+}

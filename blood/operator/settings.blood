@@ -1,0 +1,94 @@
+namespace sympp.operator
+
+priv fn hidden_ids(raw: str) -> Vec<str> {
+    let result: Vec<str> = []
+    for item in sympp.items(sympp.parse(raw)) {
+        let .Str(id) = item else { return [] }
+        if !result.contains(id) { result.push(id.clone()) }
+    }
+    result
+}
+
+pub fn settings(ctx: sympp.Context) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    let row = ctx.db.one("SELECT * FROM sympp_operator_settings WHERE id = 'local_operator'", [])?
+    let hidden: Vec<std.json.Value> = []
+    for id in hidden_ids(sympp.text(row, "hidden_work_package_ids")) { hidden.push(sympp.s(id)) }
+    let missing = row is .Null
+    sympp.obj([
+        ("work_request_archive_after_days", if missing { sympp.n(3) } else { sympp.get(row, "work_request_archive_after_days") }),
+        ("work_request_never_started_archive_after_days", if missing { sympp.n(30) } else { sympp.get(row, "work_request_never_started_archive_after_days") }),
+        ("card_retention_days", if missing { sympp.n(30) } else { sympp.get(row, "card_retention_days") }),
+        ("open_dashboard_on_boot", .Bool(missing || sympp.get(row, "open_dashboard_on_boot") == sympp.n(1))),
+        ("hidden_work_package_ids", sympp.arr(move hidden))
+    ])
+}
+
+priv fn invalid_setting(field: str, message: str) -> sympp.Error {
+    sympp.detail("invalid_request", sympp.obj([("message", sympp.s("$field: $message"))]))
+}
+
+priv fn setting_value(value: std.json.Value, field: str) -> std.json.Value fails { sympp.Error } {
+    let raw = if value is .Str(txt) { txt.clone() } else { std.json.encode(value) }
+    if value is .Null { fail invalid_setting(field, "can't be blank") }
+    if raw.trim().is_empty() {
+        if field == "open_dashboard_on_boot" { return .Bool(true) }
+        return sympp.n(if field == "work_request_archive_after_days" { 3 } else { 30 })
+    }
+    if field == "open_dashboard_on_boot" {
+        if value is .Number(_) { fail invalid_setting(field, "is invalid") }
+        if raw == "true" || raw == "1" { return .Bool(true) }
+        if raw == "false" || raw == "0" { return .Bool(false) }
+        fail invalid_setting(field, "is invalid")
+    }
+    let days = std.num.parse_i64(raw) catch { _ => fail invalid_setting(field, "is invalid") }
+    if days < 1 { fail invalid_setting(field, "must be greater than or equal to %{number}") }
+    if days > 3650 { fail invalid_setting(field, "must be less than or equal to %{number}") }
+    sympp.n(days.to_u64())
+}
+
+priv fn save(ctx: sympp.Context, value: std.json.Value) needs { sympp.Runtime } fails { sympp.Error } {
+    let now = sympp.now()
+    let sql = """
+        INSERT INTO sympp_operator_settings (
+          id, work_request_archive_after_days, work_request_never_started_archive_after_days,
+          card_retention_days, open_dashboard_on_boot, hidden_work_package_ids, inserted_at, updated_at
+        ) VALUES ('local_operator', ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+          work_request_archive_after_days = excluded.work_request_archive_after_days,
+          work_request_never_started_archive_after_days = excluded.work_request_never_started_archive_after_days,
+          card_retention_days = excluded.card_retention_days,
+          open_dashboard_on_boot = excluded.open_dashboard_on_boot,
+          hidden_work_package_ids = excluded.hidden_work_package_ids,
+          updated_at = excluded.updated_at
+        """
+    let _ = ctx.db.exec(sql, [
+        sympp.get(value, "work_request_archive_after_days"),
+        sympp.get(value, "work_request_never_started_archive_after_days"),
+        sympp.get(value, "card_retention_days"),
+        sympp.get(value, "open_dashboard_on_boot"),
+        sympp.s(std.json.encode(sympp.get(value, "hidden_work_package_ids"))),
+        sympp.s(now), sympp.s(now)
+    ])?
+}
+
+priv fn update_settings(ctx: sympp.Context, params: std.json.Value) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    let value = settings(ctx)?
+    for key in ["work_request_archive_after_days", "work_request_never_started_archive_after_days", "card_retention_days", "open_dashboard_on_boot"] {
+        if params.get_view(key).is_some() {
+            sympp.put(mut value, key, setting_value(sympp.get(params, key), key)?)
+        }
+    }
+    save(ctx, value)?
+    value
+}
+
+pub fn hide_packages(ctx: sympp.Context, ids: Vec<str>) needs { sympp.Runtime } fails { sympp.Error } {
+    if ids.is_empty() { return }
+    let value = settings(ctx)?
+    let hidden = sympp.items(sympp.get(value, "hidden_work_package_ids"))
+    for id in ids {
+        if !hidden.contains(sympp.s(id)) { hidden.push(sympp.s(id)) }
+    }
+    sympp.put(mut value, "hidden_work_package_ids", sympp.arr(move hidden))
+    save(ctx, value)?
+}

@@ -1,0 +1,47 @@
+namespace sympp.planning
+
+// Snapshot equality is structural. JSON object order may differ between
+// runtimes or between successive projections.
+priv fn equivalent(left: std.json.Value, right: std.json.Value) -> bool {
+    if left == right { return true }
+    if left.len() != right.len() { return false }
+    if left is .Object { keys, values } {
+        if !right.is_object() { return false }
+        for i in 0..keys.len() {
+            let .Some(other) = right.get_view(keys[i]) else { return false }
+            if !equivalent(values[i], other) { return false }
+        }
+        return true
+    }
+    if left.is_array() && right.is_array() {
+        for i in 0..left.len() {
+            if !equivalent(left.at(i) ?? .Null, right.at(i) ?? .Null) { return false }
+        }
+        return true
+    }
+    false
+}
+
+pub fn record_revision(ctx: sympp.Context, id: str, reason: str, created_by: str) needs { sympp.Runtime } fails { sympp.Error } {
+    let tree = sympp.get(sympp.board.work_request(ctx, id, false, .Null)?, "product_tree")
+    let snapshot = sympp.obj([])
+    if tree is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] != "latest_revision" && keys[i] != "execution_graph" {
+                sympp.put(mut snapshot, keys[i], values[i].clone())
+            }
+        }
+    } else { fail sympp.err("product_tree_unavailable") }
+    let latest = ctx.db.one("""
+        SELECT revision_number,tree_snapshot FROM sympp_product_tree_revisions
+        WHERE work_request_id=? ORDER BY revision_number DESC LIMIT 1
+        """, [sympp.s(id)])?
+    if equivalent(sympp.parse(sympp.text(latest, "tree_snapshot")), snapshot) { return }
+    let revision = (sympp.get(latest, "revision_number").as_u64() ?? 0) + 1
+    let _ = ctx.db.exec("""
+        INSERT INTO sympp_product_tree_revisions
+            (id,work_request_id,revision_number,tree_snapshot,reason,created_by,created_at,inserted_at,updated_at)
+        VALUES (?1,?2,?3,?4,?5,?6,?7,?7,?7)
+        """, [sympp.s(sympp.id("ptr")?), sympp.s(id), sympp.n(revision), sympp.s(sympp.domain.redact(snapshot).encode()),
+               sympp.s(sympp.domain.redact_text(reason)), sympp.s(sympp.domain.redact_text(created_by)), sympp.s(sympp.now())])?
+}

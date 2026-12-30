@@ -1,0 +1,117 @@
+namespace sympp.asks
+
+priv fn setup_ledger(db: sympp.db.Db) -> sympp.Context needs { sympp.Runtime } fails { sympp.Error } {
+    sympp.schema.migrate(db)?
+    db.script("""
+        INSERT INTO sympp_work_requests(id,title,repo,base_branch,work_type,human_description,
+        desired_dispatch_shape,inserted_at,updated_at,approved_scope)
+        VALUES('wr','Report','example/repo','main','feature','Download','single','now','now','CSV only.');
+    """)?
+    let terminal = sympp.obj([("core_id", .Str("core")), ("terminal_id", .Str("pane")), ("labels", sympp.obj([("sympp.role", .Str("chief"))]))])
+    sympp.Context { db: db.clone(), terminal }
+}
+
+test "a refused decision rolls back the answer and a retry records it once" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sympp.db.Sqlite, sympp.domain.Pcre } {
+        let db = sympp.db.open(":memory:")?
+        defer db.close()
+        let ctx = setup_ledger(db)?
+        let opened = call(ctx, "ask", sympp.obj([("work_request_id", .Str("wr")), ("question", .Str("Include archived rows?"))]))?
+        let id = sympp.text(sympp.get(opened, "ask"), "id")
+        let decision = sympp.obj([("decision", .Str("Exclude archives.")), ("scope_impact", .Str("Download only."))])
+        let answer = sympp.obj([("ask_id", sympp.s(id)), ("to", .Str("answered")), ("answer", .Str("No.")), ("decision", decision.clone())])
+        assert (try call(ctx, "resolve_ask", answer)).is_err()
+        assert sympp.text(ask_row(ctx, id)?, "state") == "open"
+        sympp.put(mut decision, "rationale", .Str("Keep download sizes manageable."))
+        sympp.put(mut answer, "decision", move decision)
+        let receipt = call(ctx, "resolve_ask", answer)?
+        let entry = sympp.get(receipt, "decision_log_entry")
+        assert sympp.text(entry, "source_id") == id
+        assert sympp.text(entry, "created_by") == "pane"
+        sympp.put(mut answer, "answer", .Str("Yes."))
+        let replay = call(ctx, "resolve_ask", answer)?
+        assert sympp.text(sympp.get(replay, "ask"), "answer") == "No."
+        assert sympp.get(replay, "decision_log_entry").is_null()
+        assert db.rows("SELECT * FROM sympp_work_request_decision_logs", [])?.len() == 1
+    }
+}
+
+test "approval is bound to the stored scope digest and excludes the operator note" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sympp.db.Sqlite, sympp.domain.Pcre } {
+        let db = sympp.db.open(":memory:")?
+        defer db.close()
+        let ctx = setup_ledger(db)?
+        let proposal = sympp.parse("""
+            {"work_request_id":"wr","question":"Include archives?",
+             "scope_change":{"change":"Include  archives.","example":"One row","evidence":"Missing",
+             "consequence":"Bigger files","unaffected":"UI","recommendation":"Include"}}
+        """)
+        let opened = call(ctx, "ask", proposal)?
+        let id = sympp.text(sympp.get(opened, "ask"), "id")
+        let row = ask_row(ctx, id)?
+        assert sympp.text(row, "scope_base") == sympp.domain.sha256("CSV only.")
+        let answer = sympp.obj([("ask_id", sympp.s(id)), ("answer_choice", .Str("approve_change")), ("answer_note", .Str("Add PDF too."))])
+        let (_, changed) = operator_answer(ctx, answer)?
+        assert changed
+        let request = sympp.requests.writable(ctx, "wr")?
+        assert sympp.text(request, "approved_scope") == "CSV only.\nInclude archives."
+        let .Err(error) = try apply_scope(ctx, row, json_column(row, "decision_prompt"), answer) else { assert false; return }
+        assert error.code == "stale_scope"
+    }
+}
+
+test "a late observation cannot clear a redeclared blocker" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sympp.db.Sqlite, sympp.domain.Pcre } {
+        let db = sympp.db.open(":memory:")?
+        defer db.close()
+        let ctx = setup_ledger(db)?
+        db.script("""
+            INSERT INTO sympp_work_packages(id,work_request_id,sequence,kind,title,repo,base_branch,status,inserted_at,updated_at)
+            VALUES('wp','wr',1,'task','Download','example/repo','main','planned','now','now');
+        """)?
+        let args = sympp.parse("""
+            {"work_package_id":"wp","active":true,"blocked_step":"Download","summary":"input",
+             "target":{"kind":"ask","id":"a"}}
+        """)
+        let result = call(ctx, "set_blocker", args)?
+        let bid = sympp.text(sympp.get(result, "blocker"), "id")
+        let before = current(ctx, "wp", bid)?
+        assert sympp.get(call(ctx, "set_blocker", args)?, "changed") == .Bool(false)
+        sympp.put(mut args, "summary", .Str("new input"))
+        assert sympp.get(call(ctx, "set_blocker", args)?, "changed") == .Bool(true)
+        assert !observe(ctx, "wp", before, "cleared")?
+        let latest = current(ctx, "wp", bid)?
+        assert sympp.get(latest, "active") == .Bool(true)
+        assert observe(ctx, "wp", latest, "cleared")?
+        assert sympp.get(current(ctx, "wp", bid)?, "active") == .Bool(false)
+    }
+}
+
+test "pending feedback survives interruption and can only be dismissed after the send window" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sympp.db.Sqlite, sympp.domain.Pcre } {
+        provide { std.sys.Clock.Test } {
+            std.sys.Clock.TestControl.advance(std.time.Duration { ns: 1000000000 })
+            let db = sympp.db.open(":memory:")?
+            defer db.close()
+            let ctx = setup_ledger(db)?
+            let args = sympp.parse("""
+                {"work_request_id":"wr","decision":"Limit rows","rationale":"Download time",
+                 "scope_impact":"Export","flag":true}
+            """)
+            let entry = sympp.get(call(ctx, "record_decision", args)?, "decision_log_entry")
+            let id = sympp.text(entry, "id")
+            assert sympp.text(entry, "review_state") == "recorded"
+            let params = sympp.obj([("decision_id", sympp.s(id)), ("text", .Str("Check the limit."))])
+            let result = operator(ctx, "feedback", params)?
+            assert sympp.text(sympp.get(result, "delivery"), "state") == "pending"
+            assert (try operator(ctx, "dismiss", params)).is_err()
+            std.sys.Clock.TestControl.advance(std.time.Duration { ns: 90001000000 })
+            assert sympp.text(review(decision_row(ctx, id)?)?, "undelivered_reason") == "delivery_interrupted"
+            operator(ctx, "dismiss", params)?
+            let row = decision_row(ctx, id)?
+            assert sympp.text(row, "feedback") == "Check the limit."
+            assert sympp.get(row, "undelivered_reason").is_null()
+            assert (try operator(ctx, "ack", params)).is_err()
+        }
+    }
+}

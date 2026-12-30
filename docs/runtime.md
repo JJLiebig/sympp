@@ -1,71 +1,69 @@
 # Install And Run
 
-Use [Skills installation](portable-skills.md) for Codex and Claude Code. Main is
-the only runtime channel and publishes the stable artifacts used by Windows local
-factories. Linux factories use the [service installer](linux-service.md).
+One always-on Linux `x86-64-v3` factory runs the native Blood runtime
+(`blood/bin/sympp start`) as a `systemd --user` service and owns the SQLite
+ledger and worktrees; see [Linux factory service](linux-service.md). Desktop
+clients on Windows, macOS, and Linux connect over HTTP using the installed
+Skills bundle; see [Portable skills](portable-skills.md).
 
-Close the factory's clients before updating, run `sympp update`, and open fresh
-sessions. A cold local factory selects the latest successfully published stable
-artifact. Healthy clients share their existing runtime until they close. Checksums,
-MCP contract compatibility and the actual source SHA remain verified. Publication
-can lag main; check the running SHA before relying on a newly merged feature.
+## Channel, publication, and updates
 
-## Local Checkout Loop (Windows)
+`main` is the only runtime release channel (`sympp-runtime-stable`). GitHub
+Actions builds and qualifies the Linux `x86-64-v3` archive
+(`sympp-runtime-<sha>-linux-x64.tar.gz`) and its `.sha256` checksum. Only
+pushes to `main` publish to that release; if publication fails, rerun the
+failed `publish-runtime` job on that same `main` push run.
 
-From any checkout, set `$env:SYMPP_HOME` to the existing factory's absolute home
-(for example `C:\sympp-factory`), then run `just install`.
-It uses the toolchain in `elixir/mise.toml`, builds current files including uncommitted
-changes, regenerates Skills, and replaces the runtime on the same endpoint and ledger.
-The previous runtime is retained for rollback. Herdr and agent sessions stay running;
-open fresh agent sessions only when the command reports a Skills/contract change.
-`HERDR_APP_HOME` selects a non-default Herdr home; setup leaves desk mods and layouts untouched.
+Publication can lag `main`. Check the running factory revision (via
+`/mcp/readiness` or `sympp.health`) before relying on a newly merged change.
 
-The checkout build stays selected through idle shutdown and reboot. Its commit,
-dirty flag and install time appear in `artifact.checkout` and the factory's
-`runtime/checkout-artifacts.json`. The pin applies while the Skills path and
-MCP contract match. An update that changes the MCP contract selects the published
-runtime. Use one Skills installation
-per factory; sharing its directory between independent factories is unsupported.
-Restart briefly loses client leases; the panel restarts an idle factory within about
-25 seconds, and bridges cold-start it on their next request.
+Run `sympp update` in a terminal to update the global skill, reconnect hosts
+and the Herdr panel, and update the Linux factory over SSH (or locally on Linux
+loopback). Open fresh host sessions after updates that change tools or schemas.
+If the skill update step is declined, skipped, or blocked, run
+`npx skills update sympp -g` in a terminal to review it, then run `sympp update`
+again.
 
-`just test` runs fast launcher/bridge and native-view behavior tests, checkout-pin
-selection, dashboard type/lint checks and Vitest, plus Skills mirror validation.
-It excludes backend ExUnit, native acceptance and release qualification; run those
-when changing their surfaces. `just install` also compiles the backend release.
+## Open the board
 
-## Open The Board
+From any configured client:
 
-The packaged backend serves the dashboard; no separate frontend is needed.
-Read the actual URL after the first connection:
-
-```powershell
-$symppRuntime = Get-Content (Join-Path $env:SYMPP_HOME 'runtime/codex-plugin.json') -Raw | ConvertFrom-Json
-$symppRuntime.frontend.url
-$symppRuntime.backend.mcp_url
+```sh
+sympp status
+sympp board
 ```
 
-The launcher prefers loopback port `19998` and tries higher available ports
-when needed. `SYMPP_BACKEND_PORT` requests a preferred port. Use the recorded
-URL. See [Operations](operations.md) for the Work board and starting a request.
+`sympp status` confirms the saved factory responds on `/mcp/readiness` with a
+reachable ledger. On SSH-configured clients, `sympp board` exchanges the saved token for a 60-second
+one-time sign-in code (without printing either) and opens `/sympp/board` in
+your default browser. Direct tailnet browsers using a [recognized address](operator-board-api.md#access) can also open
+`http://<factory-host>:19998/sympp/board` without sign-in. See
+[Operations](operations.md) for using the Work board and Herdr views.
 
-## Attach, Close And Recover
+## Connect, recover, and inspect offline
 
-The first local client starts the runtime; clients with matching settings attach.
-Closing one host leaves the other usable. The backend stops after the last client
-detaches. The verified archive cache avoids downloading unchanged bytes.
+The Linux factory stays running with zero clients and restarts automatically on
+process failure. Each host session spawns its own STDIO MCP bridge
+(`start-sympp-mcp-bridge.js`) pointing at the saved factory origin and private
+token file.
 
-For a connection failure, keep healthy sessions running. Check the recorded
-endpoint and host error, then reconnect the affected host. Ownership stays with
-the same Herdr terminal across reconnects; read the canonical history before
-retrying an uncertain write. The
-[connection guide](../skills/sympp/connection.md#recovery) covers that recovery.
+For a connection or authentication failure:
 
-For inspection, [Copy and View](portable-skills.md#copy-convert-and-view-an-offline-ledger)
-uses SQLite online backup, a durable offline marker and a separate home and port.
-The viewer has no MCP or agent access. Stop it before refreshing; never promote
-the copy to a live ledger.
+1. Keep healthy sessions running.
+2. Run `sympp status` and inspect the host's startup error.
+3. If the factory endpoint or token changed, rerun `sympp --server <ssh-host>`
+   (or `--server http://127.0.0.1:19998` on the factory machine) and open a
+   fresh session.
+4. Check ownership after reconnecting. Never replay
+   an ambiguous write blindly; read current canonical state first. See
+   [connection recovery](../skills/sympp/connection.md#recovery).
 
-Installed agents use the installed skill bundle. `SYMPP_REPO_ROOT` is only for
-explicit developer validation. Do not overwrite runtime state or stop another
-healthy host to repair one failed attachment.
+For safe offline inspection on Linux, see
+[Copy, convert, and view an offline ledger](portable-skills.md#copy-convert-and-view-an-offline-ledger).
+The offline viewer disables MCP, leases, dispatch, worktrees, and external
+probes; stop it before refreshing and never promote a copy to live.
+
+Installed agents must run scripts from the installed skill bundle
+(`~/.agents/skills/sympp`), never from a developer checkout. `SYMPP_REPO_ROOT`
+is only for explicit developer validation. Keep local source builds
+(`make build`, `make release`) separate from `just install`.

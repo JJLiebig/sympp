@@ -1,0 +1,134 @@
+namespace sympp.ownership
+
+priv fn valid_client(value: str) -> bool {
+    if value == "" || value.len() > 160 { return false }
+    for c in value.chars() {
+        if c < 33 || c > 126 { return false }
+    }
+    true
+}
+
+priv fn lease_live(target: str) -> bool needs { sympp.Runtime } fails { sympp.Error } {
+    if target == "" { return false }
+    let db = start()?
+    defer db.close()
+    let row = cache_attempt() { try db.one("SELECT 1 FROM leases WHERE terminal=? AND expires>=? LIMIT 1",[sympp.s(target),sympp.n(now_ms())]) }?
+    !row.is_null()
+}
+
+priv fn lease_deadlines() -> Map<str,u64> needs { sympp.Runtime } fails { sympp.Error } {
+    let db = start()?
+    defer db.close()
+    let rows = cache_attempt() {
+        try db.rows("SELECT terminal, max(expires) AS expires FROM leases WHERE terminal IS NOT NULL AND expires>=? GROUP BY terminal", [sympp.n(now_ms())])
+    }?
+    let deadlines: Map<str,u64> = Map.new()
+    for row in rows { deadlines.insert(sympp.text(row,"terminal"),stamp(row,"expires")) }
+    deadlines
+}
+
+pub fn active_count(ctx: sympp.Context) -> u64 needs { sympp.Runtime } fails { sympp.Error } {
+    let db = start()?
+    defer db.close()
+    let row = cache_attempt() { try db.one("SELECT count(*) AS total FROM leases WHERE expires>=?",[sympp.n(now_ms())]) }?
+    stamp(row,"total")
+}
+
+priv fn update_leases(client: str, target: str, action: str) -> (std.json.Value, std.json.Value) needs { sympp.Runtime } fails { sympp.Error } {
+    let db = start()?
+    defer db.close()
+    let now = now_ms()
+    db.script("BEGIN IMMEDIATE")?
+    errdefer sympp.rollback(db)
+    let _ = db.exec("DELETE FROM leases WHERE expires<?",[sympp.n(now)])?
+    let work: std.json.Value = .Null
+    if action == "detach" {
+        let _ = db.exec("DELETE FROM leases WHERE client_id=?",[sympp.s(client)])?
+        if target != "" {
+            // Serialise the last departure with renewals. A new departure
+            // gets a distinct id even if the terminal already left once.
+            // The deadline bounds idle shutdown only. Slow deliveries
+            // ahead of the retry may occupy the queue for longer.
+            let ticket = db.one("""
+                INSERT OR REPLACE INTO pending_detach(terminal,hold_until)
+                SELECT ?1,?2 WHERE NOT EXISTS(SELECT 1 FROM leases WHERE terminal=?1)
+                RETURNING id
+                """,[sympp.s(target),sympp.n(now+30000)])?
+            if !ticket.is_null() {
+                work = sympp.obj([("kind",.Str("detach")),("id",sympp.get(ticket,"id")),
+                    ("terminal",sympp.s(target)),("at",.Str(sympp.now()))])
+            }
+        }
+        let _ = db.exec("UPDATE activity SET idle=coalesce(idle,?) WHERE seen=1 AND NOT EXISTS(SELECT 1 FROM leases)",[sympp.n(now)])?
+    } else {
+        let _ = db.exec("INSERT INTO leases(client_id,terminal,expires) VALUES(?,?,?) ON CONFLICT(client_id) DO UPDATE SET terminal=coalesce(excluded.terminal,terminal),expires=excluded.expires",
+            [sympp.s(client),if target=="" { .Null } else { sympp.s(target) },sympp.n(now+180000)])?
+        // Cancel permanently, even if the renewed lease expires before the
+        // queued task runs. A heartbeat without metadata keeps its old key.
+        let _ = db.exec("DELETE FROM pending_detach WHERE terminal=(SELECT terminal FROM leases WHERE client_id=?)",[sympp.s(client)])?
+        db.script("UPDATE activity SET idle=NULL, seen=1")?
+    }
+    let count = stamp(db.one("SELECT count(*) AS total FROM leases",[])?,"total")
+    db.script("COMMIT")?
+    (sympp.obj([("active_client_count",sympp.n(count)),("stale_after_ms",sympp.n(180000))]),work)
+}
+
+/// Whether `lease` may have to end a terminal's ownership for `payload`. It finds out under its own lock
+/// whether this is the terminal's last bridge, as two may leave at once.
+pub fn leaves_terminal(payload: std.json.Value) -> bool {
+    valid_client(sympp.text(payload,"client_id").trim()) && sympp.text(payload,"action") == "detach" && key(sympp.get(payload,"terminal")) != ""
+}
+
+pub fn lease(ctx: sympp.Context, payload: std.json.Value) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    if !payload.is_object() { fail sympp.err("invalid_request") }
+    let client = sympp.text(payload,"client_id").trim()
+    if !valid_client(client) { fail sympp.err("invalid_client_id") }
+    let action = sympp.text(payload,"action")
+    if action != "attach" && action != "detach" && action != "heartbeat" { fail sympp.err("invalid_action") }
+    let (summary,work) = cache_attempt() { try update_leases(client,key(sympp.get(payload,"terminal")),action) } catch {
+        _ => fail sympp.err("client_lease_unavailable")
+    }
+    if !work.is_null() && needs_retry(ctx,work) {
+        sympp.put(mut summary,"retry",move work)
+    }
+    summary
+}
+
+pub fn shutdown_due() -> bool needs { sympp.Runtime } fails { sympp.Error } {
+    let enabled = std.text.lower((std.sys.Env.var("SYMPP_MCP_SHUTDOWN_ON_IDLE") ?? "").trim())
+    if enabled != "1" && enabled != "on" && enabled != "true" && enabled != "yes" { return false }
+    let db = start()?
+    defer db.close()
+    let now = now_ms()
+    let _ = db.exec("UPDATE activity SET idle=? WHERE seen=1 AND idle IS NULL AND NOT EXISTS(SELECT 1 FROM leases WHERE expires>=?)",[sympp.n(now),sympp.n(now)])?
+    let row = db.one("SELECT idle FROM activity WHERE idle IS NOT NULL AND NOT EXISTS(SELECT 1 FROM pending_detach WHERE hold_until>=?)",[sympp.n(now)])?
+    !row.is_null() && now >= stamp(row,"idle") + 1000
+}
+
+pub fn revision() -> u64 needs { sympp.Runtime } fails { sympp.Error } {
+    cache_attempt() { try read_revision() }?
+}
+
+priv fn read_revision() -> u64 needs { sympp.Runtime } fails { sympp.Error } {
+    let db = start()?
+    defer db.close()
+    // Concurrent warm boards need only a shared read lock. Clean expired
+    // inputs once so their triggers invalidate the board without a ledger write.
+    let now = sympp.n(now_ms())
+    let row = db.one("""
+        SELECT rev,
+               EXISTS(SELECT 1 FROM leases WHERE expires<?1) AS stale_lease,
+               EXISTS(SELECT 1 FROM roster WHERE snapshot IS NOT NULL AND good+120000<=?1) AS stale_roster
+        FROM activity
+        """,[now.clone()])?
+    let stale_lease = stamp(row,"stale_lease") != 0
+    let stale_roster = stamp(row,"stale_roster") != 0
+    if !stale_lease && !stale_roster { return stamp(row,"rev") }
+    if stale_lease {
+        let _ = db.exec("DELETE FROM leases WHERE expires<?",[now.clone()])?
+    }
+    if stale_roster {
+        let _ = db.exec("UPDATE roster SET good=NULL,snapshot=NULL WHERE snapshot IS NOT NULL AND good+120000<=?",[now])?
+    }
+    stamp(db.one("SELECT rev FROM activity",[])?,"rev")
+}

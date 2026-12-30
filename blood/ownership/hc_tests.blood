@@ -1,0 +1,88 @@
+namespace sympp.ownership
+
+test "hc delivery uses only the local roster and worker closeout rechecks the binding" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sympp.db.Sqlite, sympp.domain.Pcre } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("hc")?
+        let script = r#"#!/bin/sh
+case "$1" in
+    server) echo '{"core":{"id":"local","name":"machine"}}';;
+    connect)
+        read -r line
+        case "$line" in
+            *terminal.list*) echo '{"id":1,"result":{"terminals":[{"address":"a","state":"live","argv":["sensitive"]},{"address":"chief","state":"live","labels":{"sympp.role":"chief"}}]}}';;
+        esac
+        read -r more;;
+    send) printf '%s\n' "$2" "$3" "$4" > "$0.sent";;
+    get) echo '{"address":"w","state":"live","name":"wp-a","labels":{"sympp.role":"worker","sympp.work_package_id":"wp-a"}}';;
+    kill) echo "$2" > "$0.killed"; echo '{"state":"finished"}';;
+esac
+"#
+        std.sys.write_text(path,script)?
+        let setup = sympp.process.run("/bin/chmod",["700",path.clone()],"",[],"",5000)?
+        assert setup.status == 0
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH",std.path.parent(path)?)
+            assert command_path()? == path
+            let anchor = start()?
+            defer anchor.close()
+            let core = refresh()?
+            assert sympp.text(core,"core_name") == "machine"
+            assert !core.encode().contains("sensitive")
+            assert deliver_result("remote/a","message")? == "terminal_unreachable"
+            assert deliver_result("local/gone","message")? == "terminal_finished"
+            assert !std.sys.Fs.exists("$path.sent")?
+            assert deliver("local/a","value <> &")?
+            assert std.sys.Fs.read_text("$path.sent")? == "--raw\na\nvalue <> &\n"
+            let ctx = sympp.Context { db: sympp.db.open(":memory:")? }
+            defer ctx.db.close()
+            sympp.schema.migrate(ctx.db)?
+            ctx.db.script("""
+                INSERT INTO sympp_work_requests(id,title,repo,base_branch,work_type,human_description,
+                    desired_dispatch_shape,inserted_at,updated_at)
+                VALUES ('work','Test','repo','main','task','description','shape','now','now');
+            """)?
+            ctx.terminal = sympp.parse(r#"{"core_id":"local","terminal_id":"old"}"#)
+            acquire(ctx,"work")?
+            observe_core(ctx,core,[],"9999")?
+            vacancies(ctx,core,"9999")?
+            assert std.sys.Fs.read_text("$path.sent")? == "--raw\nchief\n<sympp> work No owner. Assign an orchestrator.</sympp>\n"
+            std.sys.write_text("$path.sent","")?
+            vacancies(ctx,core,"9999")?
+            assert std.sys.Fs.read_text("$path.sent")? == ""
+            ctx.terminal = sympp.parse(r#"{"core_id":"local","terminal_id":"a"}"#)
+            acquire(ctx,"work")?
+            let transition = sympp.parse(r#"{"work_request_id":"work","target":{"id":"wp"},"state":"impossible"}"#)
+            owner_notices(ctx,[transition.clone(),transition])?
+            assert std.sys.Fs.read_text("$path.sent")? == "--raw\na\n<sympp> work wp impossible. Replan.</sympp>\n"
+            assert close_worker("w","wp-b")?
+            assert !std.sys.Fs.exists("$path.killed")?
+            assert close_worker("w","wp-a")?
+            assert std.sys.Fs.read_text("$path.killed")? == "w\n"
+        }
+    }
+}
+
+test "an expired last-good roster and identical recovery each invalidate the board once" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sympp.db.Sqlite, sympp.domain.Pcre } {
+        provide { std.sys.Clock.Test, std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH","")
+            let db = start()?
+            defer db.close()
+            let sample = r#"{"core_id":"a","terminals":{"t":{"state":"live"}}}"#
+            let _ = db.exec("INSERT INTO roster VALUES (1,0,0,?)",[sympp.s(sample)])?
+            let live = revision()?
+            std.sys.Clock.Test.advance(std.time.millis(119999))
+            assert view("a/t",false)? == "live"
+            assert revision()? == live
+            std.sys.Clock.Test.advance(std.time.millis(1))
+            assert revision()? == live+1
+            assert view("a/t",false)? == "unknown"
+            assert revision()? == live+1
+            let _ = db.exec("UPDATE roster SET good=120000,sampled=120000,snapshot=?",[sympp.s(sample)])?
+            assert revision()? == live+2
+            assert view("a/t",false)? == "live"
+        }
+    }
+}

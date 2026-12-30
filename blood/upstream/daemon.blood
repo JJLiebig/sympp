@@ -1,0 +1,181 @@
+/// Process-wide state of one upstream run: the log, the live workflow file and worker stop flags.
+namespace sympp.upstream
+
+/// Work that belongs to no worker, and the stop that ends all work.
+pub const EVERY: u64 = 0
+/// Work that no stop ends.
+pub const NEVER: u64 = 18446744073709551615
+
+pub shareable service Daemon {
+    /// Writes one line to the log at `level`.
+    fn log(level: str, message: str)
+    /// The current workflow, reloading a changed file and keeping the last good one when it is bad.
+    fn workflow() -> Workflow fails { Fault }
+    /// Asks worker `run` to end, or all work when it is `EVERY`.
+    fn stop(run: u64)
+    fn stopped(run: u64) -> bool
+    /// Drops the stop request of a worker that has ended.
+    fn forget(run: u64)
+}
+
+priv const LOG_BYTES: u64 = 10485760
+priv const LOG_FILES: u64 = 5
+
+@derive(Copy)
+priv struct LogState { index: u64, size: u64 }
+
+priv struct WorkflowState { stamp: str, settled: bool, content: str, workflow: Workflow }
+
+/// `log_file` empty drops log lines, `path` is the workflow file.
+pub layer Daemon.Live(path: str, log_file: str, initial: Workflow, env: std.sys.EnvMap): Daemon needs { std.sys.Fs, std.sys.Clock } {
+    let sink: std.sync.Shared<std.sync.Mutex<LogState>> = shared_log(log_file)
+    let flow: std.sync.Shared<std.sync.Mutex<WorkflowState>> = shared_workflow(initial)
+    let stops: std.sync.Shared<std.sync.Mutex<Set<u64>>> = shared_stops()
+
+    fn log(level: str, message: str) {
+        if !log_file.is_empty() {
+            let line = log_line(level, message)
+            std.sync.Shared.with_mutex(sink, { mut s => append_log(log_file, mut s, line) })
+        }
+    }
+
+    fn workflow() -> Workflow fails { Fault } {
+        let failure = ""
+        let found = std.sync.Shared.with_mutex(flow, { mut s =>
+            failure = refresh(path, mut s, env)
+            s.workflow.clone()
+        })
+        if !failure.is_empty() && !log_file.is_empty() {
+            let line = log_line("error", "Failed to reload workflow path=$path reason=$failure; keeping last known good configuration")
+            std.sync.Shared.with_mutex(sink, { mut s => append_log(log_file, mut s, line) })
+        }
+        found
+    }
+
+    fn stop(run: u64) { std.sync.Shared.with_mutex(stops, { mut s => { let _ = s.insert(run) } }) }
+    fn forget(run: u64) { std.sync.Shared.with_mutex(stops, { mut s => { let _ = s.remove(run) } }) }
+    fn stopped(run: u64) -> bool { run != NEVER && std.sync.Shared.with_mutex(stops, { mut s => s.contains(run) || s.contains(EVERY) }) }
+}
+
+pub fn info(message: str) needs { Daemon } { Daemon.log("info", message) }
+pub fn warn(message: str) needs { Daemon } { Daemon.log("warning", message) }
+pub fn oops(message: str) needs { Daemon } { Daemon.log("error", message) }
+
+pub fn settings() -> Settings needs { Daemon, std.sys.Env } fails { Fault } { read_settings(Daemon.workflow()?.config)? }
+
+priv fn stamp_of(path: str) -> std.sys.Stat needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+}
+
+/// Reloads `s` when the file changed. Answers why a reload failed, or an empty text.
+priv fn refresh(path: str, mut s: WorkflowState, env: std.sys.EnvMap) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let stat = try { stamp_of(path)? } catch { std.sys.IoError { kind, .. } => return ":${posix(kind)}" }
+    let stamp = "${stat.modified.ns} ${stat.changed.ns} ${stat.len}"
+    if s.settled && stamp == s.stamp { return "" }
+    // A write in the same clock second can keep the stamp, so it is trusted only once that second is over.
+    let second = std.sys.Clock.wall().ns / 1000000000
+    let settled = stat.modified.ns / 1000000000 < second && stat.changed.ns / 1000000000 < second
+    let content = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind, .. } => return "{:missing_workflow_file, ${inspect_str(path)}, :${posix(kind)}}"
+        std.Malformed { .. } => return "{:workflow_parse_error, \"invalid UTF-8\"}"
+    }
+    if content != s.content {
+        let next = try {
+            let parsed = parse_workflow(content)?
+            if parsed.config.encode() != s.workflow.config.encode() {
+                let next = provide { std.sys.Env.Fixed(env.clone()) } { read_settings(parsed.config)? }
+                check_settings(next)?
+            }
+            parsed
+        } catch { Fault { text } => return text }
+        s.workflow = next
+        s.content = content
+    }
+    s.stamp = stamp
+    s.settled = settled
+    ""
+}
+
+pub fn load_workflow(path: str) -> Workflow needs { std.sys.Fs } fails { Fault } {
+    let content = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind, .. } => fail fault("{:missing_workflow_file, ${inspect_str(path)}, :${posix(kind)}}")
+        std.Malformed { .. } => fail fault("{:workflow_parse_error, \"invalid UTF-8\"}")
+    }
+    parse_workflow(content)?
+}
+
+priv fn log_line(level: str, message: str) -> str needs { std.sys.Clock } {
+    let stamp = std.time.format_rfc3339(std.time.Timestamp { ns: std.sys.Clock.wall().ns / 1000 * 1000 })
+    let base = cut(stamp, 0, 19)
+    let part = if stamp.len() > 20 { cut(stamp, 20, stamp.len() - 1) } else { "" }
+    while part.len() < 6 { part.push("0") }
+    let flat = scrub(message).replace("\r\n", ", ").replace("\n", ", ")
+    "$base.$part+00:00 $level: $flat\n"
+}
+
+/// Continues the newest file of the ring, as a wrapping disk log does.
+priv fn open_log(log_file: str) -> LogState needs { std.sys.Fs } {
+    if log_file.is_empty() { return LogState { index: 1, size: 0 } }
+    std.sys.Fs.make_dir_all(std.path.parent(log_file) ?? ".") ?? ()
+    let best = LogState { index: 1, size: 0 }
+    let newest = std.i64.MIN
+    for i in 1..(LOG_FILES + 1) {
+        let stat = try { std.sys.Fs.stat("$log_file.$i")? } catch { std.sys.IoError { .. } => continue }
+        if stat.modified.ns > newest {
+            newest = stat.modified.ns
+            best = LogState { index: i, size: stat.len }
+        }
+    }
+    best
+}
+
+priv fn shared_log(log_file: str) -> std.sync.Shared<std.sync.Mutex<LogState>> needs { std.sys.Fs } { std.sync.Shared.new_mutex<LogState>(open_log(log_file)) }
+
+priv fn shared_workflow(workflow: Workflow) -> std.sync.Shared<std.sync.Mutex<WorkflowState>> {
+    std.sync.Shared.new_mutex<WorkflowState>(WorkflowState { stamp: "", settled: false, content: "", workflow: workflow.clone() })
+}
+
+priv fn shared_stops() -> std.sync.Shared<std.sync.Mutex<Set<u64>>> { std.sync.Shared.new_mutex<Set<u64>>(Set.new()) }
+
+priv fn append_log(log_file: str, mut s: LogState, line: str) needs { std.sys.Fs } {
+    let fresh = false
+    if s.size > 0 && s.size + line.len() > LOG_BYTES {
+        s.index = if s.index == LOG_FILES { 1 } else { s.index + 1 }
+        s.size = 0
+        fresh = true
+    }
+    let how: std.sys.OpenHow = if fresh { .Truncate } else { .Append }
+    let fd = try { std.sys.Fs.open("$log_file.${s.index}", how)? } catch { std.sys.IoError { .. } => return }
+    std.sys.Fs.write_all(fd, std.bytes.of_str(line).view_of()) ?? ()
+    std.sys.Fs.close_quiet(move fd)
+    s.size += line.len()
+}
+
+priv fn service_log(path: str) -> std.sync.Shared<std.sync.Mutex<LogState>> needs { std.sys.Fs, std.sys.Clock } {
+    let sink = shared_log(path)
+    if path.is_empty() { return sink }
+    let line = log_line("info", "Starting sympp service")
+    std.sync.Shared.with_mutex(sink, { mut state => append_log(path, mut state, line) })
+    sink
+}
+
+/// Packaged servers share the upstream log format and rotation. Cockpits
+/// and watchers use only their console. Losing a console reader must not
+/// terminate the HTTP service with SIGPIPE.
+pub layer ServiceLog(path: str): std.sys.Stdio needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+    let sink: std.sync.Shared<std.sync.Mutex<LogState>> = service_log(path)
+    fn eprintln(s: str) {
+        if !path.is_empty() {
+            let line = log_line("warning", s)
+            std.sync.Shared.with_mutex(sink, { mut state => append_log(path, mut state, line) })
+        }
+        std.sys.Stdio.write_err_bytes_no_sigpipe("${scrub(s)}\n") ?? ()
+    }
+    fn is_tty(fd: i32) -> bool { std.sys.Stdio.is_tty(fd) }
+    fn read_in(mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { std.sys.Stdio.read_in(mut into)? }
+    fn read_in_max(mut into: std.bytes.Bytes, limit: u64) -> u64 fails { std.sys.IoError } { std.sys.Stdio.read_in_max(mut into, limit)? }
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } { std.sys.Stdio.write_out_no_sigpipe(bytes)? }
+    fn write_err_bytes(bytes: [u8]) fails { std.sys.IoError } { std.sys.Stdio.write_err_bytes_no_sigpipe(bytes)? }
+    fn write_out_no_sigpipe(bytes: [u8]) fails { std.sys.IoError } { std.sys.Stdio.write_out_no_sigpipe(bytes)? }
+    fn write_err_bytes_no_sigpipe(bytes: [u8]) fails { std.sys.IoError } { std.sys.Stdio.write_err_bytes_no_sigpipe(bytes)? }
+}

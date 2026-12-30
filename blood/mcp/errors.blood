@@ -1,0 +1,201 @@
+namespace sympp.mcp
+
+priv fn error_code(name: str, reason: str) -> i64 {
+    let unauthorized: Vec<str> = [
+        "local_daemon_trust_required", "local_mcp_session_required", "local_database_required",
+        "file_backed_database_required", "database_required", "read_only_outside_herdr", "terminal_not_live"
+    ]
+    let forbidden: Vec<str> = [
+        "owned_by_other_terminal", "work_request_unowned", "chief_only", "not_owned", "work_request_owner_required",
+        "not_asker_or_owner", "review_owner_required", "work_request_owner_changed"
+    ]
+    let conflict: Vec<str> = [
+        "work_request_archived", "contract_revision_conflict", "work_package_terminal", "contract_frozen",
+        "work_request_terminal", "work_request_completed", "work_package_ended", "ask_not_open", "no_open_card",
+        "blocker_not_found", "delivery_outcome_conflict", "ending_not_allowed", "review_changed", "ci_failing",
+        "stale_pr_snapshot", "attached_pull_requests", "ambiguous_source_repository", "work_request_scope_changed",
+        "review_in_progress", "unmet_work_package_dependencies", "worktree_cleanup_failed"
+    ]
+    if unauthorized.contains(reason) { return -32001 }
+    if forbidden.contains(reason) { return -32003 }
+    if conflict.contains(reason) || (name == "dispatch_work_package" && reason == "invalid_work_package_status") { return -32009 }
+    if reason == "not_found" { return -32004 }
+    if reason == "method_not_found" { return -32601 }
+    if reason == "ledger_unavailable" || reason == "database_busy" { return -32000 }
+    -32602
+}
+
+priv fn names_text(data: std.json.Value, key: str) -> str {
+    let values: Vec<str> = []
+    for value in sympp.items(sympp.get(data, key)) { values.push(value.as_str() ?? "") }
+    std.text.join(values, ", ")
+}
+
+priv fn blocker_help() -> str {
+    "Pass target as an object with kind and id. To clear, use active: false with the same target. For holds without a target, use blocker_id instead."
+}
+
+priv fn class_message(code: i64) -> str {
+    match code {
+        -32602 => "The arguments are invalid."
+        -32601 => "No such tool."
+        -32004 => "Not found."
+        -32001 => "This caller may not make this call."
+        -32003 => "Refused."
+        -32009 => "Not allowed in the current state."
+        _ => "The ledger is unavailable; retry."
+    }
+}
+
+priv fn detail_message(name: str, code: i64, reason: str, data: std.json.Value) -> str {
+    let outcome = sympp.text(data, "outcome")
+    match reason {
+        "owned_by_other_terminal" => "Another terminal works on this WorkRequest."
+        "work_request_archived" => "The WorkRequest is archived."
+        "worktree_cleanup_failed" => "Check the worktree and its repository before retrying cleanup."
+        "work_request_unowned" => "This WorkRequest has no owner."
+        "not_owned" => "This WorkRequest has no live owner."
+        "read_only_outside_herdr" => "Writes need a Herdr terminal identity from the sympp bridge. Run this agent in a Herdr terminal; reads still work here."
+        "delivery_outcome_conflict" => "The package already ended as $outcome."
+        "ending_not_allowed" => "This package can't close as $outcome in its current state."
+        "not_found" => "Nothing with that id exists."
+        "blank_ci_override" => "ci_override needs a reason: why CI can be skipped for this head."
+        "ci_failing" => "CI is failing on this head; ci_override never skips failing checks."
+        "unexpected_argument" => "Unknown arguments: ${names_text(data, "arguments")}."
+        "invalid_field" if data.get_view("field").is_some() => "${sympp.text(data,"field")} has an invalid value."
+        "invalid_blocker_target" if name == "set_blocker" => blocker_help()
+        _ if code == -32602 && reason.starts_with("missing_") => "${reason[8..reason.len()]} is required."
+        _ if code == -32602 && reason.starts_with("invalid_") => "${reason[8..reason.len()]} has an invalid value."
+        _ => class_message(code)
+    }
+}
+
+priv fn conflict_message(name: str, reason: str, data: std.json.Value) -> str {
+    let state = sympp.text(data, "state")
+    if reason == "ending_not_allowed" && sympp.get(data, "allowed_outcomes").len() > 0 {
+        return "Precondition Failed: package is $state and cannot close as ${sympp.text(data, "outcome")}; allowed outcomes: ${names_text(data, "allowed_outcomes")}"
+    }
+    let prefix = match reason {
+        "review_changed" if name == "approve_review" => "No matching review decision"
+        "review_in_progress" => "Keep the current review"
+        "invalid_work_package_status" => "WorkPackage is $state; only a planned package dispatches, and a dispatched or ready one replays"
+        "unmet_work_package_dependencies" => "WorkPackage ${sympp.text(data, "work_package_id")} depends on undelivered work: ${names_text(data, "prerequisite_work_package_ids")}"
+        _ if name == "move_work_request" && reason != "work_request_archived" => "Move blocked"
+        _ => "Precondition Failed"
+    }
+    let detail = sympp.text(data, "message")
+    if detail == class_message(-32009) { detail = reason.replace("_", " ") }
+    "$prefix: $detail Next step: ${sympp.text(data, "next_action")}"
+}
+
+priv fn rpc_message(name: str, code: i64, reason: str, data: std.json.Value) -> str {
+    match code {
+        -32602 if reason == "invalid_view" && name == "read_work_request" => "Invalid params: choose a view from overview, plan, board, package, request, ask, decision, flagged_decisions."
+        -32602 if reason == "invalid_blocker_target" && name == "set_blocker" => "Invalid params: ${blocker_help()}"
+        -32602 if reason == "invalid_completion_action" => "Invalid params: then must be archive or delete."
+        -32602 => "Invalid params"
+        -32601 => "Method not found"
+        -32004 => "Not found"
+        -32001 => "Unauthorized"
+        -32003 if reason == "chief_only" && name == "complete_work_request" => "Only chiefs can archive or delete a WorkRequest."
+        -32003 => "Forbidden"
+        -32009 => conflict_message(name, reason, data)
+        _ if reason == "database_busy" => "Ledger busy"
+        _ => "Server error"
+    }
+}
+
+// State is best-effort and only read after authorization. Prefer the
+// narrowest object named by the caller, even when its lookup fails.
+priv fn target(ctx: sympp.Context, name: str, args: std.json.Value) -> (std.json.Value, str) needs { sympp.Runtime } {
+    if name != "complete_work_request" && name != "release_work_request" {
+        let package_id = sympp.text(args, "work_package_id")
+        if !package_id.is_empty() {
+            let row = ctx.db.one("SELECT status FROM sympp_work_packages WHERE id=?", [sympp.s(package_id)]) ?? .Null
+            let action = match sympp.text(row, "status") {
+                "planned" => "dispatch_work_package"
+                "dispatched" => "wait"
+                "ready" => "merge_pr"
+                _ if row.is_null() => "read_work_request"
+                _ => "none"
+            }
+            return (sympp.get(row, "status"), action)
+        }
+        let ask = sympp.text(args, "ask_id")
+        if !ask.is_empty() {
+            let row = ctx.db.one("SELECT state FROM sympp_asks WHERE id=?", [sympp.s(ask)]) ?? .Null
+            return (sympp.get(row, "state"), "read_work_request")
+        }
+    }
+    let request_id = sympp.text(args, "work_request_id")
+    if name == "release_work_request" { request_id = request_id.trim() }
+    if !request_id.is_empty() {
+        let phase = sympp.requests.phase(ctx, request_id) ?? ""
+        if !phase.is_empty() {
+            let action = match phase {
+                "archived" => "restore"
+                "unresolved" => "complete_or_archive"
+                _ => "read_work_request"
+            }
+            return (sympp.s(phase), action)
+        }
+    }
+    (.Null, "read_work_request")
+}
+
+priv fn default_action(name: str, code: i64, reason: str, action: str) -> str {
+    match reason {
+        "work_request_owner_required" => "Ask the owning orchestrator or a chief to complete the WorkRequest."
+        "work_request_unowned" => "Ask a chief to move this WorkRequest or take ownership through a plan write."
+        "chief_only" if name == "release_work_request" => "Ask a chief to release this WorkRequest."
+        "review_changed" if name == "approve_review" => "Refresh with sync_pr and check the review on the board."
+        "review_changed" => "sync_pr"
+        "ci_failing" => "fix the failing checks, then sync_pr"
+        "stale_pr_snapshot" => "sync_pr"
+        "contract_revision_conflict" | "worktree_cleanup_failed" => "read_work_request"
+        "work_package_terminal" => "create_successor"
+        "contract_frozen" => "supersede_with_successor"
+        "work_request_terminal" => "no_change"
+        "work_request_archived" => "restore"
+        _ => match code {
+            -32009 => action.clone()
+            -32602 => "fix_arguments"
+            -32004 => "check_id"
+            -32601 => "list_tools"
+            -32001 => "run_in_herdr_terminal"
+            -32003 => "read_work_request"
+            _ => "retry"
+        }
+    }
+}
+
+priv fn tool_error(ctx: sympp.Context, id: std.json.Value, name: str, args: std.json.Value, error: sympp.Error) -> std.json.Value needs { sympp.Runtime } {
+    let reason = match error.code {
+        "database_error" => "ledger_unavailable"
+        "storage_failed" => "ledger_unavailable"
+        "migration_failed" => "ledger_unavailable"
+        _ => error.code.clone()
+    }
+    let code = error_code(name, reason)
+    let data = omit(error.data, ["reason", "tool", "resource"])
+    let lookup = code != -32000 && code != -32001 && code != -32601 &&
+        (data.get_view("state").is_none() || sympp.get(data, "next_action").is_null())
+    let (state, action) = if lookup { target(ctx, name, args) } else { (std.json.Value.Null, "") }
+    sympp.put(mut data, "code", sympp.s(reason))
+    if sympp.get(data, "state").is_null() {
+        if reason == "work_request_archived" { state = sympp.s("archived") }
+        if reason == "owned_by_other_terminal" { state = sympp.s("owned") }
+        sympp.put(mut data, "state", move state)
+    }
+    if sympp.get(data, "next_action").is_null() {
+        sympp.put(mut data, "next_action", sympp.s(default_action(name, code, reason, action)))
+    }
+    if sympp.get(data, "message").is_null() {
+        let message = detail_message(name, code, reason, data)
+        sympp.put(mut data, "message", sympp.s(message))
+    }
+    if reason == "database_busy" && data.get_view("remediation").is_none() {
+        sympp.put(mut data, "remediation", sympp.s("Another ledger writer held the lock. Retry the call."))
+    }
+    failure(id, code, rpc_message(name, code, reason, data), data)
+}

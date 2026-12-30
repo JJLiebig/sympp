@@ -1,0 +1,197 @@
+namespace sympp.web
+
+const SECOND: u64 = 1_000_000_000
+
+priv fn entry(generation: str, etag: str) -> Entry {
+    Entry { generation: generation.clone(), body: std.sync.Shared.new(std.text.into_bytes("{\"v\":\"$etag\"}")), etag: etag.clone() }
+}
+
+test "one build runs at a time and readers join only the build they need" {
+    let slot = Slot {}
+    assert captured(offer(slot, true), "priority", "").status == 202
+    assert slot.start("1", 0)
+    assert !slot.start("1", 0) && !slot.start("2", 0)
+    assert slot.joinable("1", 2 * SECOND - 1)
+    assert !slot.joinable("1", 2 * SECOND) && !slot.joinable("2", 0)
+    assert slot.succeed(entry("1", "a"))
+    assert slot.fresh("1", 5) && !slot.fresh("2", 5)
+    assert slot.start("2", 0)
+    let held = offer(slot, true)
+    assert !slot.succeed(entry("2", "a"))
+    assert slot.start("3", 0) && slot.succeed(entry("3", "b"))
+    slot.release()
+    let prior = captured(move held, "priority", "")
+    assert value(prior, "etag") == "W/a" && prior.body.to_str()? == "{\"v\":\"a\"}"
+    assert value(prior, "x-sympp-board-refresh") == "pending"
+}
+
+test "a view expires by time alone" {
+    let slot = Slot {}
+    let timed = entry("1", "a")
+    timed.expires_us = 100
+    assert slot.start("1", 0)
+    assert slot.succeed(move timed)
+    assert slot.fresh("1", 99) && !slot.fresh("1", 100)
+    slot.release()
+}
+
+test "failures keep the last view, are announced once and back off to thirty seconds" {
+    let slot = Slot {}
+    defer slot.release()
+    let now: u64 = 0
+    for wait in [2u64, 4, 8, 16, 30, 30] {
+        assert slot.start("1", now)
+        assert slot.fail_build("storage_failed", now) == (now == 0)
+        assert captured(offer(slot, true), "priority", "").body.to_str()?.contains("storage_failed")
+        assert !slot.start("1", now + wait * SECOND - 1)
+        now += wait * SECOND
+    }
+    assert slot.start("1", now) && slot.succeed(entry("1", "a"))
+    assert slot.start("2", now) && !slot.fail_build("database_busy", now)
+    let prior = captured(offer(slot, true), "priority", "")
+    assert value(prior, "etag") == "W/a" && prior.body.to_str()? == "{\"v\":\"a\"}"
+    assert !slot.start("2", now + 2 * SECOND - 1) && slot.start("2", now + 2 * SECOND)
+}
+
+priv fn deployed(generated: str, observed: str) -> str {
+    identity(sympp.parse("{\"generated_at\":\"$generated\",\"work_requests\":{\"work_requests\":[{\"id\":\"wr_1\",\"deployments\":{\"repo\":{\"prod\":{\"status\":\"ok\",\"observed_at\":$observed}}}}]}}")).encode()
+}
+
+test "read times leave a board's identity alone and a first deployment observation changes it" {
+    let first = deployed("1", "\"10:00\"")
+    assert deployed("2", "\"10:05\"") == first && deployed("2", "null") != first
+    assert first.contains("wr_1")
+}
+
+priv fn reading(etag: str) -> sympp.transport.Request {
+    sympp.transport.Request { headers: [("if-none-match", etag.clone())] }
+}
+
+priv fn value(reply: sympp.transport.Captured, name: str) -> str {
+    for h in reply.headers { if h.0 == name { return h.1.clone() } }
+    ""
+}
+
+priv fn captured(move view: Answer, surface: str, held: str) -> sympp.transport.Captured {
+    sympp.transport.capture(view_reply(move view, surface, reading(held)))
+}
+
+priv fn ready(stale: bool) -> Answer {
+    .Ready { body: std.sync.Shared.new(std.text.into_bytes("{\"a\":1}")), etag: "\"e\"", stale, gzip: false }
+}
+
+test "board replies validate by etag and say when a refresh is pending" {
+    let full = captured(ready(false), "hydrated", "")
+    assert full.status == 200 && full.body.to_str()? == "{\"a\":1}" && value(full, "etag") == "W/\"e\""
+    assert value(full, "cache-control") == "private, no-cache, no-transform" && value(full, "retry-after") == ""
+    assert captured(ready(false), "hydrated", "\"e\"").status == 304
+    let old = captured(ready(true), "hydrated", "\"e\"")
+    assert old.status == 304 && value(old, "x-sympp-board-refresh") == "pending" && value(old, "retry-after") == "1"
+    assert captured(ready(true), "herdr", "").body.to_str()? == "{\"refresh_pending\":true,\"a\":1}"
+    assert captured(ready(true), "herdr", "\"e\"").status == 202
+    assert captured(.Building, "priority", "").status == 202
+    assert captured(.Failed { code: "database_busy" }, "priority", "").status == 503
+}
+
+priv fn archived_review(status: str) -> Entry {
+    let detail = sympp.parse("{\"work_request\":{\"phase\":\"archived\"},\"work_packages\":[{\"id\":\"p\",\"review_signal\":{\"status\":\"$status\"}}]}")
+    let payload = sympp.obj([("work_request_details", sympp.arr([detail]))])
+    entry_of("herdr", status, sympp.board.Snapshot { payload })
+}
+
+test "Herdr summaries signal pending refreshes and invalidate an open archive on a hidden review change" {
+    let slot = Slot {}
+    assert slot.start("old", 0) && slot.succeed(archived_review("old"))
+    let summary = captured(offer(slot, false, .ArchiveSummary), "herdr", "")
+    let tag = value(summary, "etag")
+    let stale = offer(slot, true, .ArchiveSummary)
+    assert captured(offer(slot, true, .ArchiveSummary), "herdr", tag).status == 202
+    assert slot.start("new", 1) && slot.succeed(archived_review("new"))
+    let fresh = captured(offer(slot, false, .ArchiveSummary), "herdr", tag)
+    slot.release()
+    let prior = captured(move stale, "herdr", "")
+    assert value(prior, "etag") == tag && value(prior, "x-sympp-board-refresh") == "pending"
+    assert prior.body.to_str()?.contains("\"refresh_pending\":true")
+    assert fresh.status == 200 && value(fresh, "etag") != tag
+    assert !fresh.body.to_str()?.contains("review_signal")
+    let before = sympp.items(sympp.get(sympp.parse(summary.body.to_str()?), "work_request_details"))[0]
+    let after = sympp.items(sympp.get(sympp.parse(fresh.body.to_str()?), "work_request_details"))[0]
+    assert sympp.text(before, "detail_revision") != sympp.text(after, "detail_revision")
+    assert sympp.get(before, "work_packages") == sympp.get(after, "work_packages")
+}
+
+test "a negotiated browser download survives a rebuild and revalidates across encodings" {
+    let req = sympp.transport.Request { headers: [("accept-encoding", "br, *;q=0"), ("accept-encoding", "GZIP; q=0.8")] }
+    assert browser_coding(req) == .Gzip
+    let slot = Slot {}
+    let snap = sympp.board.Snapshot { payload: sympp.parse("{\"v\":1}") }
+    assert slot.start("1", 0) && slot.succeed(entry_of("hydrated", "1", move snap))
+    let pending = offer(slot, true, browser_coding(req))
+    let plain = captured(offer(slot, false), "hydrated", "")
+    let tag = value(plain, "etag")
+    let confirmed = captured(offer(slot, true, .Gzip), "hydrated", "\"older\", $tag")
+    assert confirmed.status == 304 && confirmed.body.len() == 0
+    assert value(confirmed, "content-encoding") == "" && value(confirmed, "vary") == "accept-encoding"
+    assert value(confirmed, "retry-after") == "1" && value(confirmed, "etag") == tag
+    assert slot.start("2", 1) && slot.succeed(entry("2", "new"))
+    slot.release()
+    let zipped = captured(move pending, "hydrated", "")
+    assert value(zipped, "content-encoding") == "gzip" && value(zipped, "etag") == tag
+    assert value(zipped, "x-sympp-board-refresh") == "pending"
+    let restored = std.bytes.Bytes.from_vec(std.compress.gzip.decompress(zipped.body.view_of(), 64)?)
+    assert restored.to_str()? == plain.body.to_str()?
+}
+
+test "browser snapshots honor explicit preferences and refusals" {
+    for (field, expected) in [
+        ("", Representation.Identity), (", gzip", .Gzip), ("gzip;q=0, *", .Identity),
+        ("*;q=0", .Unacceptable), ("br, identity;q=0", .Unacceptable), ("*;q=0, identity", .Identity),
+        ("gzip;q=0.5, identity", .Identity), ("gzip, identity;q=0", .Gzip),
+    ] {
+        assert browser_coding(sympp.transport.Request { headers: [("accept-encoding", field.clone())] }) == expected
+    }
+}
+
+test "a checkout check preserves both Herdr representations and never postpones an overdue heartbeat" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sympp.db.Sqlite, sympp.domain.Pcre } {
+        provide { std.sys.Clock.Test, std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH","")
+            std.sys.Clock.Test.advance(std.time.millis(600000))
+            let ctx = sympp.Context { db: sympp.db.open(":memory:")? }
+            defer ctx.db.close()
+            sympp.schema.migrate(ctx.db)?
+            let stamp = sympp.datetime(now_us() - 239000000)
+            ctx.db.script("""
+                INSERT INTO sympp_work_requests
+                  (id,title,repo,base_branch,work_type,human_description,desired_dispatch_shape,inserted_at,updated_at)
+                VALUES ('wr','Plan','a/b','main','feature','Plan','single_package','now','now');
+                INSERT INTO sympp_work_packages
+                  (id,work_request_id,sequence,kind,title,repo,base_branch,status,inserted_at,updated_at)
+                VALUES ('wp','wr',1,'task','First','a/b','main','dispatched','now','now');
+                INSERT INTO sympp_agent_runs
+                  (id,work_package_id,status,started_at,last_seen_at,inserted_at,updated_at)
+                VALUES ('run','wp','running','$stamp','$stamp','$stamp','$stamp');
+                """)?
+            let cache = std.sync.Mutex.new(sympp.board.Archive {})
+            defer { let _ = std.sync.Mutex.into_inner(move cache) }
+            let snap = sympp.board.snapshot(ctx, "herdr", cache)?
+            let slot = Slot {}
+            defer slot.release()
+            assert slot.succeed(entry_of("herdr", "1", snap.clone()))
+            let full = captured(offer(slot, false), "herdr", "")
+            let summary = captured(offer(slot, false, .ArchiveSummary), "herdr", "")
+            std.sys.Clock.Test.advance(std.time.millis(30000))
+            assert !slot.fresh("1", now_us())
+            assert slot.start("1", std.sys.Clock.now())
+            assert sympp.board.unchanged(ctx, "herdr", snap.checkout, snap.inputs)?
+            assert renew(mut slot, "1", now_us(), now_us()) && slot.fresh("1", now_us())
+            assert captured(offer(slot, false), "herdr", value(full, "etag")).status == 304
+            assert captured(offer(slot, false, .ArchiveSummary), "herdr", value(summary, "etag")).status == 304
+            std.sys.Clock.Test.advance(std.time.millis(30000))
+            let start = now_us()
+            assert slot.start("1", std.sys.Clock.now())
+            std.sys.Clock.Test.advance(std.time.millis(1000))
+            assert !renew(mut slot, "1", start, now_us()) && !slot.fresh("1", now_us())
+        }
+    }
+}

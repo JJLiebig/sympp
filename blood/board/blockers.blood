@@ -1,0 +1,71 @@
+namespace sympp.board
+
+pub fn is_blocker_event(event: std.json.Value) -> bool { payload_is(event, "blocker", "set_blocker") }
+
+pub fn actor(event: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    out.push("id", sympp.get(event, "actor_id"))
+    out.push("type", sympp.get(event, "actor_type"))
+    out.finish()
+}
+
+priv fn present(v: std.json.Value) -> bool { !v.is_null() && !(v is .Bool(false)) }
+
+/// The first of these that is set, as trimmed text.
+priv fn blocker_id(event: std.json.Value) -> str {
+    let id = sympp.get(payload_of(event), "blocker_id")
+    if !present(id) { id = sympp.get(event, "idempotency_key") }
+    if !present(id) { id = sympp.get(event, "id") }
+    if id is .Str(text) { text.trim() } else { id.encode() }
+}
+
+/// A blocker recorded before targets existed holds its package until reclassified.
+priv fn legacy_hold(summary: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    out.push("target", .Null)
+    out.push("summary", summary)
+    out.push("state", .Str("waiting"))
+    out.push("unknown", .Bool(false))
+    out.push("hold", .Str("legacy"))
+    out.push("next_action", .Str("reclassify"))
+    out.finish()
+}
+
+/// The latest state of every blocker, active ones first, then oldest first.
+pub fn blockers(events: Vec<std.json.Value>) -> Vec<std.json.Value> {
+    let latest: Map<str, u64> = Map.new()
+    for o in orders(events) {
+        if is_blocker_event(events[o.index]) { latest.insert(blocker_id(events[o.index]), o.index) }
+    }
+    let out: Vec<std.json.Value> = []
+    latest.for_each { id, index => out.push(blocker(events[index], id)) }
+    out.sort_by { a, b =>
+        let a_active = is_true(a, "active")
+        if a_active != is_true(b, "active") { return if a_active { .Less } else { .Greater } }
+        let by_time = sympp.text(a, "updated_at").cmp(sympp.text(b, "updated_at"))
+        if by_time is .Equal { sympp.text(a, "id").cmp(sympp.text(b, "id")) } else { by_time }
+    }
+    out
+}
+
+priv fn blocker(event: std.json.Value, id: str) -> std.json.Value {
+    let payload = payload_of(event)
+    let active = is_true(payload, "active")
+    let summary = redacted_text(sympp.get(event, "summary"))
+    let target = sympp.get(payload, "target")
+    let out = if target.is_object() && payload.get_view("state").is_some() {
+        sympp.requests.present(target, sympp.text(payload, "state"), summary)
+    } else if active {
+        legacy_hold(summary)
+    } else {
+        sympp.requests.present(.Null, "cleared", summary)
+    }
+    sympp.put(mut out, "id", .Str(id.clone()))
+    sympp.put(mut out, "active", .Bool(active))
+    sympp.put(mut out, "body", redacted_text(sympp.get(event, "body")))
+    sympp.put(mut out, "status", sympp.get(event, "status"))
+    sympp.put(mut out, "actor", actor(event))
+    sympp.put(mut out, "event_id", sympp.get(event, "id"))
+    sympp.put(mut out, "updated_at", timestamp(sympp.get(event, "created_at")))
+    out
+}

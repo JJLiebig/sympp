@@ -1,0 +1,31 @@
+namespace sympp.requests
+
+test "a finished successor closes the request but still blocks dependencies" {
+    let successors = Map.new<str,Vec<str>>()
+    successors.insert("old",["new","extra"])
+    let g = Graph { successors, rows: [
+        sympp.parse(r#"{"id":"old","status":"ended","outcome":"superseded","successor_work_package_id":"new"}"#),
+        sympp.parse(r#"{"id":"new","status":"ended","outcome":"pr_merged"}"#),
+        sympp.parse(r#"{"id":"extra","status":"ended","outcome":"finished"}"#)
+    ] }
+    assert work_phase(g) == "done"
+    let waiting = waits(g,"old")
+    assert waiting.len() == 1
+    assert sympp.text(waiting[0],"work_package_id") == "extra"
+    assert sympp.text(waiting[0],"successor_of") == "old"
+    assert sympp.text(waiting[0],"ended_as") == "finished"
+}
+
+test "skips alone and cyclic recuts never resolve" {
+    let g = Graph { successors: Map.new(), rows: [
+        sympp.parse(r#"{"id":"a","status":"ended","outcome":"skipped"}"#),
+        sympp.parse(r#"{"id":"b","status":"ended","outcome":"skipped"}"#)
+    ] }
+    assert work_phase(g) == "unresolved"
+    g.successors.insert("a",["b"])
+    g.successors.insert("b",["a"])
+    assert work_phase(g) == "unresolved"
+    let waiting = waits(g,"a")
+    assert waiting.len() == 1
+    assert sympp.text(waiting[0],"ended_as") == "skipped"
+}

@@ -1,0 +1,90 @@
+namespace sympp.mcp
+
+priv fn agent_key(key: str) -> bool {
+    let name = sympp.domain.normalize_sensitive_key(key)
+    let sensitive: Vec<str> = [
+        "access_key", "api_key", "apikey", "authorization", "aws_access_key_id", "bearer",
+        "claim_lease_id", "claim_secret", "client_secret", "credential", "grant_verifier",
+        "handoff", "password", "private_key", "private_payload", "proof_hash", "raw_secret",
+        "refresh_token", "secret", "secret_hash", "secret_key", "security_token",
+        "session_token", "token", "verifier", "work_key", "work_key_secret"
+    ]
+    let suffixes: Vec<str> = [
+        "_access_key", "_api_key", "_apikey", "_authorization", "_credential",
+        "_handoff", "_password", "_secret", "_token", "_verifier"
+    ]
+    if sensitive.contains(name) { return true }
+    for suffix in suffixes {
+        if name.ends_with(suffix) { return true }
+    }
+    false
+}
+
+pub fn payload_overview(v: std.json.Value) -> std.json.Value {
+    if v.is_array() {
+        return sympp.obj([("type", sympp.s("list")), ("item_count", sympp.n(v.len()))])
+    }
+    if v.is_object() {
+        let count: u64 = 0
+        for key in fields(v) {
+            if agent_key(key) { count += 1 }
+        }
+        return sympp.obj([
+            ("type", sympp.s("object")), ("key_count", sympp.n(v.len())),
+            ("sensitive_key_count", sympp.n(count)),
+            ("omitted_keys", sympp.n(if v.len() > 20 { v.len() - 20 } else { 0 }))
+        ])
+    }
+    let kind = if v.is_bool() { "boolean" } else if v.is_number() { "number" } else if v.is_str() { "string" } else { "null" }
+    sympp.obj([("type", sympp.s(kind))])
+}
+
+priv fn scrub(v: std.json.Value) -> std.json.Value {
+    if v.is_array() {
+        let values: Vec<std.json.Value> = []
+        for item in sympp.items(v) { values.push(scrub(item)) }
+        return sympp.arr(move values)
+    }
+    if !v.is_object() { return v.clone() }
+    let obj = sympp.obj([])
+    for key in fields(v) {
+        let field = if agent_key(key) { sympp.s("[REDACTED]") } else { scrub(sympp.get(v, key)) }
+        sympp.put(mut obj, key, move field)
+    }
+    obj
+}
+
+pub fn agent_safe(v: std.json.Value) -> std.json.Value {
+    scrub(sympp.domain.redact_output(v))
+}
+
+priv fn ambiguous(v: std.json.Value) -> bool {
+    if v.is_array() {
+        let printable = v.len() > 0
+        for item in sympp.items(v) {
+            if ambiguous(item) { return true }
+            let n = item.as_u64() ?? 0
+            if !((n >= 32 && n <= 126) || (n >= 7 && n <= 13) || n == 27) { printable = false }
+        }
+        return printable
+    }
+    for key in fields(v) {
+        if ambiguous(sympp.get(v, key)) { return true }
+    }
+    false
+}
+
+pub fn encode(v: std.json.Value) -> str {
+    let event = sympp.get(v, "progress_event")
+    let payload = v.clone()
+    if event.is_object() {
+        let overview = payload_overview(event.get("payload") ?? sympp.obj([]))
+        sympp.put(mut event, "payload", move overview)
+        sympp.put(mut payload, "progress_event", move event)
+    }
+    let safe = agent_safe(payload)
+    if ambiguous(safe) {
+        return toon(sympp.obj([("format", sympp.s("compact_json_fallback")), ("json", sympp.s(safe.encode()))]))
+    }
+    toon(safe)
+}

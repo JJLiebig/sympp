@@ -1,0 +1,254 @@
+namespace sympp.board
+
+/// Successor and oracle links recorded between packages.
+priv struct Lineage {
+    by_source: Map<str, Vec<std.json.Value>>
+    by_target: Map<str, Vec<std.json.Value>>
+    /// The WorkRequest of every package a link names.
+    requests: Map<str, str>
+    /// Why the links could not be read, or empty.
+    error: str
+}
+
+/// Ids as one bound JSON array, so a query takes any number of them.
+priv fn id_param(ids: Vec<str>) -> std.json.Value { .Str(strs(ids).encode()) }
+
+priv fn ids_in(rows: Vec<std.json.Value>) -> Vec<str> { [sympp.text(row, "id") for row in rows] }
+
+const LINKS: str = """
+WITH ids AS (SELECT value FROM json_each(?1))
+SELECT id, work_package_id, payload, created_at FROM sympp_progress_events
+WHERE status = 'operational_lineage_recorded'
+  AND json_extract(payload, '$.type') = 'operational_lineage'
+  AND json_extract(payload, '$.source_tool') = 'record_operational_lineage'
+  AND json_extract(payload, '$.relationship') IN ('superseded_by', 'recut_as', 'oracle_for')
+  AND (work_package_id IN ids
+    OR json_extract(payload, '$.source_work_package_id') IN ids
+    OR json_extract(payload, '$.target_work_package_id') IN ids)
+ORDER BY created_at, sequence, id
+"""
+
+priv fn source_of(event: std.json.Value, payload: std.json.Value) -> std.json.Value {
+    let source = sympp.get(payload, "source_work_package_id")
+    if present(source) { source } else { sympp.get(event, "work_package_id") }
+}
+
+/// The branch recorded with the link, else the package's own pattern.
+priv fn link_branch(recorded: std.json.Value, package: std.json.Value) -> std.json.Value {
+    if recorded is .Str(text) { if text.len() > 0 { return sympp.domain.redact_output(recorded) } }
+    let own = sympp.get(package, "branch_pattern")
+    if own is .Str(text) { if text.len() > 0 { return sympp.domain.redact_output(own) } }
+    .Null
+}
+
+priv fn truthy(v: std.json.Value) -> bool {
+    match v {
+        .Bool(on) => on,
+        .Str(text) => text == "true" || text == "yes" || text == "1",
+        _ => false
+    }
+}
+
+priv fn link(event: std.json.Value, payload: std.json.Value, packages: Map<str, std.json.Value>) -> std.json.Value {
+    let source = source_of(event, payload)
+    let target = sympp.get(payload, "target_work_package_id")
+    let from = packages.get(source.as_str() ?? "") ?? .Null
+    let to = packages.get(target.as_str() ?? "") ?? .Null
+    let decision = sympp.get(payload, "decision")
+    if !present(decision) { decision = sympp.obj([]) }
+    sympp.obj([
+        ("relationship", sympp.get(payload, "relationship")),
+        ("source_work_package_id", source),
+        ("source_branch", link_branch(sympp.get(payload, "source_branch"), from)),
+        ("source_status", sympp.get(from, "status")),
+        ("target_work_package_id", target),
+        ("target_branch", link_branch(sympp.get(payload, "target_branch"), to)),
+        ("target_status", sympp.get(to, "status")),
+        ("reason", sympp.domain.redact_output(sympp.get(payload, "reason"))),
+        ("decision", sympp.domain.redact_output(decision)),
+        ("oracle_preserved", .Bool(truthy(sympp.get(payload, "oracle_preserved")))),
+        ("event_id", sympp.get(event, "id")),
+        ("recorded_at", timestamp(sympp.get(event, "created_at"))),
+    ])
+}
+
+priv fn add_link(mut into: Map<str, Vec<std.json.Value>>, id: str, entry: std.json.Value) {
+    let list = into.remove(id) ?? []
+    list.push(entry.clone())
+    into.insert(id.clone(), list)
+}
+
+priv fn read_lineage(ctx: sympp.Context, ids: Vec<str>) -> Lineage needs { sympp.Runtime } fails { sympp.Error } {
+    let out = Lineage { by_source: Map.new(), by_target: Map.new(), requests: Map.new(), error: "" }
+    if ids.is_empty() { return out }
+    let rows = events(ctx.db.rows(LINKS, [id_param(ids)])?)
+    if rows.is_empty() { return out }
+    let named: Vec<str> = []
+    for row in rows {
+        let payload = payload_of(row)
+        for id in [source_of(row, payload), sympp.get(payload, "target_work_package_id")] {
+            if id is .Str(text) { named.push(text.clone()) }
+        }
+    }
+    let packages: Map<str, std.json.Value> = Map.new()
+    for package in ctx.db.rows("SELECT id, branch_pattern, status, work_request_id FROM sympp_work_packages WHERE id IN (SELECT value FROM json_each(?))", [id_param(named)])? {
+        out.requests.insert(sympp.text(package, "id"), sympp.text(package, "work_request_id"))
+        packages.insert(sympp.text(package, "id"), package.clone())
+    }
+    for row in rows {
+        let payload = payload_of(row)
+        let source = source_of(row, payload)
+        let target = sympp.get(payload, "target_work_package_id")
+        let .Str(from) = source else { continue }
+        let .Str(to) = target else { continue }
+        let entry = link(row, payload, packages)
+        add_link(mut out.by_source, from, entry)
+        add_link(mut out.by_target, to, entry)
+    }
+    out
+}
+
+/// Like read_lineage, but an unreadable ledger is recorded instead of raised.
+priv fn try_lineage(ctx: sympp.Context, ids: Vec<str>) -> Lineage needs { sympp.Runtime } {
+    read_lineage(ctx, ids) catch {
+        e => Lineage {
+            by_source: Map.new(), by_target: Map.new(), requests: Map.new()
+            error: if e.code == "database_busy" { "database_busy" } else { "storage_failed" }
+        }
+    }
+}
+
+priv fn is_successor(entry: std.json.Value) -> bool {
+    let kind = sympp.text(entry, "relationship")
+    kind == "superseded_by" || kind == "recut_as"
+}
+
+/// Packages that took over this one's work, inside its own WorkRequest.
+priv fn successors_of(lineage: Lineage, package: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(links) = lineage.by_source.get_view(sympp.text(package, "id")) else { return out }
+    for entry in links {
+        if !is_successor(entry) { continue }
+        let id = sympp.text(entry, "target_work_package_id")
+        if lineage.requests.get_view(id) is .Some(request) {
+            if request != sympp.text(package, "work_request_id") { continue }
+        }
+        if !out.contains(id) { out.push(id) }
+    }
+    out
+}
+
+priv fn successor_map(lineage: Lineage, packages: Vec<std.json.Value>) -> std.json.Value {
+    let out = std.json.object()
+    for package in packages {
+        let ids = successors_of(lineage, package)
+        if !ids.is_empty() { out.push(sympp.text(package, "id"), strs(ids)) }
+    }
+    out.finish()
+}
+
+/// The packages that took over each of these packages' work, by package id.
+pub fn successors(ctx: sympp.Context, packages: Vec<std.json.Value>) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    successor_map(read_lineage(ctx, ids_in(packages))?, packages)
+}
+
+/// A link seen from one end: the other package's id, branch and status.
+priv fn seen_from(entry: std.json.Value, end: str) -> std.json.Value {
+    let out = entry.clone()
+    sympp.put(mut out, "work_package_id", sympp.get(entry, "${end}_work_package_id"))
+    sympp.put(mut out, "branch", sympp.get(entry, "${end}_branch"))
+    sympp.put(mut out, "status", sympp.get(entry, "${end}_status"))
+    out
+}
+
+priv fn is_open(status: str) -> bool { status.len() > 0 && status != "ended" }
+
+priv fn still_open(key: str, reason: str, field: str, ids: Vec<std.json.Value>) -> std.json.Value {
+    sympp.obj([
+        ("key", .Str(key.clone())), ("label", .Str("Original Work Still Open")), ("tone", .Str("warning")),
+        ("reason", .Str(reason.clone())), (field.clone(), sympp.arr(ids.clone())),
+    ])
+}
+
+priv fn visible_links(links: Map<str, Vec<std.json.Value>>, id: str, end: str, visible: Option<Set<str>>) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if links.get_view(id) is .Some(list) {
+        for entry in list {
+            if visible is .Some(ids) { if !ids.contains(sympp.text(entry, end)) { continue } }
+            out.push(entry.clone())
+        }
+    }
+    out
+}
+
+/// A package's links and the originals left open. visible limits the links to
+/// packages in the same view.
+priv fn package_lineage(lineage: Lineage, package: std.json.Value, visible: Option<Set<str>>) -> std.json.Value {
+    let id = sympp.text(package, "id")
+    let original: Vec<std.json.Value> = []
+    let successor: Vec<std.json.Value> = []
+    let superseded: Vec<std.json.Value> = []
+    let recut: Vec<std.json.Value> = []
+    let oracle_for: Vec<std.json.Value> = []
+    let oracle_work: Vec<std.json.Value> = []
+    let successor_ids: Vec<std.json.Value> = []
+    let open_ids: Vec<std.json.Value> = []
+    let oracle_for_ids: Vec<std.json.Value> = []
+    let oracle_ids: Vec<std.json.Value> = []
+    for entry in visible_links(lineage.by_source, id, "target_work_package_id", visible) {
+        let seen = seen_from(entry, "target")
+        let other = sympp.get(entry, "target_work_package_id")
+        if !is_successor(entry) {
+            oracle_for_ids.push(other)
+            oracle_for.push(seen)
+            continue
+        }
+        successor_ids.push(other)
+        if str_is(entry, "relationship", "recut_as") { recut.push(seen.clone()) } else { superseded.push(seen.clone()) }
+        successor.push(seen)
+    }
+    for entry in visible_links(lineage.by_target, id, "source_work_package_id", visible) {
+        let seen = seen_from(entry, "source")
+        let other = sympp.get(entry, "source_work_package_id")
+        if is_successor(entry) {
+            if is_open(sympp.text(entry, "source_status")) { open_ids.push(other) }
+            original.push(seen)
+        } else {
+            oracle_ids.push(other)
+            oracle_work.push(seen)
+        }
+    }
+    let cleanup: Vec<std.json.Value> = []
+    let status = sympp.text(package, "status")
+    if !successor_ids.is_empty() && is_open(status) {
+        cleanup.push(still_open("original_work_still_open", "This package has explicit successor lineage but raw status remains $status.", "successor_work_package_ids", successor_ids))
+    }
+    if !open_ids.is_empty() {
+        cleanup.push(still_open("successor_original_work_still_open", "One or more original packages that point to this successor remain open.", "original_work_package_ids", open_ids))
+    }
+    let unread = lineage.error.len() > 0
+    if unread {
+        cleanup.push(sympp.obj([
+            ("key", .Str("lineage_unavailable")), ("label", .Str("Lineage Unavailable")), ("tone", .Str("warning")),
+            ("reason", .Str("Operational lineage could not be read.")), ("error", .Str(lineage.error.clone())),
+        ]))
+    }
+    let out = sympp.obj([
+        ("work_package_id", .Str(id)),
+        ("original_work", sympp.arr(move original)),
+        ("successor_work", sympp.arr(move successor)),
+        ("superseded_by", sympp.arr(move superseded)),
+        ("recut_as", sympp.arr(move recut)),
+        ("oracle_for", sympp.arr(move oracle_for)),
+        ("oracle_work", sympp.arr(move oracle_work)),
+        ("oracle_status", sympp.obj([
+            ("preserved", .Bool(!oracle_for_ids.is_empty())), ("oracle_for_work_package_ids", sympp.arr(oracle_for_ids.clone())),
+            ("has_oracle", .Bool(!oracle_ids.is_empty())), ("oracle_work_package_ids", sympp.arr(oracle_ids.clone())),
+        ])),
+        ("available", .Bool(!unread)),
+        ("unavailable", .Bool(unread)),
+        ("cleanup_attention", sympp.arr(move cleanup)),
+    ])
+    if unread { sympp.put(mut out, "error", .Str(lineage.error.clone())) }
+    out
+}

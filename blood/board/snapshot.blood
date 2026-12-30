@@ -1,0 +1,102 @@
+namespace sympp.board
+
+/// A board payload with what makes it outdated besides ledger writes.
+pub struct Snapshot {
+    pub payload: std.json.Value
+    /// Unix microseconds after which time alone changes the payload. 0 is never.
+    pub expires_us: i64 = 0
+    pub recheck_us: i64 = 0
+    pub checkout: Checkout = Checkout {}
+    /// What the payload read outside the ledger, for inputs_current.
+    pub inputs: std.json.Value = .Null
+}
+
+const HEARTBEAT_US: i64 = 300000000
+const DELIVERY_US: i64 = 90001000
+const RECHECK_US: i64 = 30000000
+
+/// The origin and workflow signals Herdr used, or the archive catalog hash.
+/// An empty key requires normal projection at the next repository check.
+pub struct Checkout {
+    pub key: str = ""
+    signals: std.json.Value = .Null
+}
+
+pub fn next_check(now: i64) -> i64 { now + RECHECK_US }
+
+/// Only a builder may call this. Reading Git or sampling terminals can block.
+pub fn unchanged(ctx: sympp.Context, view: str, checkout: Checkout, inputs: std.json.Value) -> bool needs { sympp.Runtime } fails { sympp.Error } {
+    if checkout.key.is_empty() { return false }
+    if view == "herdr" {
+        if sympp.domain.sha256(sympp.domain.local_git_origin_remote(ctx, ctx.root)) != checkout.key { return false }
+        let .Object { keys, .. } = checkout.signals else { return false }
+        let names: Vec<str> = []
+        for i in 0..keys.len() { names.push(keys.get(i).clone()) }
+        if sympp.worktree.repo_signals(names)? != checkout.signals { return false }
+    } else if view == "archived" {
+        if sympp.domain.sha256(stored_catalog(ctx)?.encode()) != checkout.key { return false }
+    } else { return false }
+    // Standalone cockpits have no observer. A full projection would have
+    // sampled the roster for live assignments, including archived workers.
+    if sympp.get(inputs, "terminal_signals") != .Str("") { let _ = sympp.ownership.current()? }
+    inputs_current(ctx, inputs, view, sympp.ownership.revision()?)?
+}
+
+/// The earliest future deadline: earliest row time plus a span.
+priv fn deadline(ctx: sympp.Context, sql: str, span: i64, now: i64) -> i64 needs { sympp.Runtime } fails { sympp.Error } {
+    // Stored times sort as text down to the microsecond, with or without Z.
+    let since = sympp.datetime(now - span)
+    let at = sympp.timestamp(sympp.text(ctx.db.one(sql, [.Str(since[0..since.len() - 1].clone())])?, "at"))
+    if at == 0 { 0 } else { at + span }
+}
+
+priv fn soonest(a: i64, b: i64) -> i64 { if a == 0 { b } else if b == 0 { a } else { std.num.min(a, b) } }
+
+/// When a heartbeat turns stale, a card leaves the board, a delivery counts as
+/// interrupted. Keep this deadline even when we recheck a checkout.
+priv fn expiry(ctx: sympp.Context, view: str) -> i64 needs { sympp.Runtime } fails { sympp.Error } {
+    let now = wall_us()
+    let out: i64 = 0
+    if view == "priority" { return out }
+    out = soonest(out, deadline(ctx, "SELECT min(last_seen_at) AS at FROM sympp_agent_runs WHERE status IN ('starting', 'running', 'retrying') AND last_seen_at > ?", HEARTBEAT_US, now)?)
+    if view == "archived" { return out }
+    out = soonest(out, deadline(ctx, "SELECT min(resolved_at) AS at FROM sympp_asks WHERE undelivered_reason = 'delivering' AND delivered_at IS NULL AND resolved_at > ?", DELIVERY_US, now)?)
+    out = soonest(out, deadline(ctx, "SELECT min(reviewed_at) AS at FROM sympp_work_request_decision_logs WHERE undelivered_reason = 'delivering' AND reviewed_at > ?", DELIVERY_US, now)?)
+    soonest(out, deadline(ctx, "SELECT min(ended_at) AS at FROM sympp_cards WHERE state NOT IN ('working', 'review_ci') AND ended_at > ?", card_days(ctx)?.to_i64() * 86400000000, now)?)
+}
+
+/// One board payload: priority, deferred, hydrated, archived or herdr. The
+/// caller holds a read transaction.
+pub fn snapshot(ctx: sympp.Context, view: str, archive: std.sync.Mutex<Archive>) -> Snapshot needs { sympp.Runtime } fails { sympp.Error } {
+    // Read before the payload, so a change during the build shows up afterwards.
+    let inputs = sympp.obj([("config", .Str(config_revision(ctx))), ("terminals", sympp.n(sympp.ownership.revision()?))])
+    let recheck_us = if ctx.offline { 0 } else { next_check(wall_us()) }
+    let expires_us = expiry(ctx, view)?
+    let built = payload(ctx, view, .Some(archive))?
+    // Only compare projected terminal values if the roster and leases stayed
+    // stable throughout the build. Otherwise the next read must rebuild.
+    let seen = sympp.ownership.board_terminals(ctx,view) ?? .Null
+    if !seen.is_null() && (try sympp.ownership.revision()) is .Ok(after) && sympp.get(inputs, "terminals") == sympp.n(after) {
+        sympp.put(mut inputs, "terminal_signals", seen)
+    }
+    sympp.put(mut inputs, "deployments", built.deployments)
+    Snapshot { payload: built.payload, expires_us, recheck_us, checkout: built.checkout, inputs }
+}
+
+pub fn dashboard(ctx: sympp.Context, view: str) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } { payload(ctx, view)?.payload }
+
+/// Whether everything a snapshot read outside the ledger is unchanged. Starts
+/// no process and does not use the network.
+pub fn inputs_current(ctx: sympp.Context, inputs: std.json.Value, surface: str, revision: u64, verified: Option<u64> = .None) -> bool needs { sympp.Runtime } fails { sympp.Error } {
+    if sympp.get(inputs, "config") != sympp.s(config_revision(ctx)) { return false }
+    if verified != .Some(revision) && sympp.get(inputs, "terminals") != sympp.n(revision) {
+        let seen = sympp.get(inputs, "terminal_signals")
+        if seen.is_null() || seen != sympp.ownership.board_terminals(ctx,surface)? { return false }
+    }
+    let seen = sympp.get(inputs, "deployments")
+    let .Object { keys, .. } = seen else { return true }
+    if keys.len() == 0 { return true }
+    let names: Vec<str> = []
+    for i in 0..keys.len() { names.push(keys.get(i).clone()) }
+    signal_state(names, stored_signals(names)?) == seen
+}

@@ -1,0 +1,300 @@
+/// The upstream command: its options, and the loop that ties workers together.
+namespace sympp.upstream
+
+/// How long a request to end may wait for the loop.
+priv const SIGNAL_MS: u64 = 200
+priv const DRAIN_NS: u64 = 5000000000
+priv const PAINT_NS: u64 = 500000000
+priv const USAGE: str = "Usage: blood/bin/sympp upstream --i-understand-that-this-will-be-running-without-the-usual-guardrails [--logs-root <path>] [--port <port>] [path-to-WORKFLOW.md]"
+priv const ACKNOWLEDGE: str = "--i-understand-that-this-will-be-running-without-the-usual-guardrails"
+
+priv struct Options { port: Option<i64>, logs: str, workflow: str }
+
+/// Reads the arguments. The failure is what to print.
+priv fn read_options(args: Vec<str>) -> Options fails { Fault } {
+    let port: Option<str> = .None
+    let logs: Option<str> = .None
+    let rest: Vec<str> = []
+    let agreed = false
+    let n: u64 = 0
+    while n < args.len() {
+        let a = args[n].clone()
+        n += 1
+        if a == "--" {
+            while n < args.len() {
+                rest.push(args[n].clone())
+                n += 1
+            }
+            break
+        }
+        if !a.starts_with("-") || a == "-" {
+            rest.push(a)
+            continue
+        }
+        let name = a.clone()
+        let value: Option<str> = .None
+        if a.contains("=") {
+            let at = a.find("=") ?? 0
+            name = cut(a, 0, at)
+            value = .Some(cut(a, at + 1, a.len()))
+        }
+        if name == ACKNOWLEDGE || name == "--no-${cut(ACKNOWLEDGE, 2, ACKNOWLEDGE.len())}" {
+            let on = value ?? "true"
+            if on != "true" && on != "false" { fail fault(USAGE) }
+            agreed = (on == "true") == (name == ACKNOWLEDGE)
+            continue
+        }
+        if name != "--port" && name != "--logs-root" { fail fault(USAGE) }
+        if value is .None {
+            if n >= args.len() || (args[n].starts_with("-") && !(name == "--port" && args[n].len() > 1)) { fail fault(USAGE) }
+            value = .Some(args[n].clone())
+            n += 1
+        }
+        if name == "--port" { port = value } else { logs = value }
+    }
+    if rest.len() > 1 { fail fault(USAGE) }
+    let number: Option<i64> = .None
+    if port is .Some(p) { number = .Some(p.parse_i64() catch { _ => fail fault(USAGE) }) }
+    if !agreed { fail fault(banner()) }
+    if logs is .Some(l) { if l.trim().is_empty() { fail fault(USAGE) } }
+    if number is .Some(p) { if p < 0 { fail fault(USAGE) } }
+    Options { port: number, logs: (logs ?? ".").trim(), workflow: if rest.is_empty() { "WORKFLOW.md" } else { rest[0].clone() } }
+}
+
+priv fn banner() -> str {
+    let lines: Vec<str> = [
+        "This Symphony implementation is a low key engineering preview.",
+        "Codex will run without any guardrails.",
+        "Symphony is not a supported product and is presented as-is.",
+        "To proceed, insert this flag after upstream in your original command:",
+        "$ACKNOWLEDGE",
+    ]
+    let width: u64 = 0
+    for l in lines { if l.len() > width { width = l.len() } }
+    let bar = "─".repeat(width + 2)
+    let gap = "│ ${" ".repeat(width)} │"
+    let out = "\u{1b}[31m\u{1b}[1m╭$bar╮\n$gap\n"
+    for l in lines { out.push("│ $l${" ".repeat(width - l.len())} │\n") }
+    "$out$gap\n╰$bar╯\u{1b}[0m"
+}
+
+/// `sympp upstream …`: runs Symphony until it is told to stop.
+pub fn main(args: Vec<str>) -> u8 needs { sympp.Runtime, std.os.Libc, sympp.FileMode, std.sys.Tty } {
+    try {
+        let o = read_options(args)?
+        let path = expand_path(o.workflow)
+        let there = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.kind == .File } catch { std.sys.IoError { .. } => false }
+        if !there { fail fault("Workflow file not found: $path") }
+        let failed = "Failed to start Symphony with workflow $path"
+        let workflow = load_workflow(path) catch { Fault { text } => fail fault("$failed: $text") }
+        let s = read_settings(workflow.config) catch { Fault { text } => fail fault("$failed: $text") }
+        provide { Daemon.Live(path, "${expand_path(o.logs)}/log/symphony.log", workflow, std.sys.Env.snapshot()) } {
+            run(s, if o.port is .Some(_) { o.port } else { s.port }) catch { Fault { text } => fail fault("$failed: $text") }
+        }
+    } catch { Fault { text } => {
+        std.sys.Stdio.eprintln(text)
+        return 1
+    } }
+    0
+}
+
+/// Opens the signals before any task starts, so that every thread leaves them to one owner: the HTTP
+/// server if there is one, otherwise this thread.
+priv fn run(s: Settings, port: Option<i64>) needs { sympp.Runtime, std.os.Libc, sympp.FileMode, std.sys.Tty, Daemon } fails { Fault } {
+    let failure = ""
+    if port is .Some(p) {
+        if p > 65535 { fail fault(":einval") }
+        let core = sympp.transport.core() catch { sympp.Error { code, .. } => fail fault(":$code") }
+        let server: Option<std.sync.Shared<sympp.transport.Core>> = .Some(core.share())
+        let signals: Option<std.sys.SignalWatcher> = .None
+        failure = watch(s, p.to_u64(), server, signals)
+        match move signals { .Some(w) => std.sys.Signals.close(move w) ?? (), .None => () }
+        match move server { .Some(c) => sympp.transport.release(move c), .None => () }
+        sympp.transport.release(move core)
+    } else {
+        let watcher = std.sys.Signals.open([.Term, .Int]) catch { std.sys.IoError { kind, .. } => fail fault(":${posix(kind)}") }
+        let signals: Option<std.sys.SignalWatcher> = .Some(move watcher)
+        let server: Option<std.sync.Shared<sympp.transport.Core>> = .None
+        failure = watch(s, 0, server, signals)
+        match move server { .Some(c) => sympp.transport.release(move c), .None => () }
+        match move signals { .Some(w) => std.sys.Signals.close(move w) ?? (), .None => () }
+    }
+    fail fault(failure)
+}
+
+/// Whether the program was told to stop. With a server, the signals are the server's.
+priv fn stopped(server: Option<std.sync.Shared<sympp.transport.Core>>, signals: Option<std.sys.SignalWatcher>) -> bool needs { std.sys.Signals } {
+    if server is .Some(core) { return sympp.transport.stopped(core) }
+    match signals { .Some(w) => (std.sys.Signals.try_recv(w) ?? .None) is .Some(_), .None => false }
+}
+
+/// Owns the terminal and waits for nothing else, so that a stop is never held up. Returns why serving
+/// failed; a stop ends the program here.
+priv fn watch(s: Settings, port: u64, server: Option<std.sync.Shared<sympp.transport.Core>>, signals: Option<std.sys.SignalWatcher>) -> str needs { sympp.Runtime, std.os.Libc, sympp.FileMode, std.sys.Tty, Daemon } {
+    let board = new_board()
+    let inbox = std.sync.Channel.unbounded<Msg>()
+    let desk = new_desk()
+    let jobs = std.sync.Channel.unbounded<Job>()
+    let news = std.sync.Channel.unbounded<News>()
+    let frames = std.sync.Channel.new<str>(1)
+    let out = inbox.sink()
+    let tell = news.sink()
+    let failure = ""
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        let starter = fork { provide { std.sys.Env.Snapshot, std.tasks.PoolTasks } { launcher(jobs, out, tell) } }
+        tasks.push_linear(move starter)
+        let conductor = fork { provide { std.sys.Env.Snapshot, std.tasks.PoolTasks } { conduct(s, inbox, desk, jobs, tell) } }
+        tasks.push_linear(move conductor)
+        let painter = fork { paint_frames(frames, tell) }
+        tasks.push_linear(move painter)
+        let view: Option<Snap> = .None
+        let serving = false
+        loop {
+            if stopped(server, signals) {
+                let deadline = std.sys.Clock.now() + DRAIN_NS
+                stop_all(jobs)
+                close_desk(desk)
+                // The server may end the program two seconds after a stop, so the terminal comes first.
+                let _ = std.sync.Channel.try_send(frames, offline_frame())
+                std.sync.Channel.close(frames)
+                wind_down(news, deadline, serving)
+                std.sys.Process.exit(0)
+            }
+            if view is .Some(snap) { draw(mut board, snap, frames) }
+            match std.sync.Channel.recv_timeout(news, frame_ms(board, SIGNAL_MS) * 1000000) {
+                .Err(_) => {}
+                .Ok(n) => match n {
+                    .Ready => if server is .Some(_) {
+                        let web = fork { provide { std.sys.Env.Snapshot, std.tasks.PoolTasks } { web(server, s.host, port, desk, out, tell) } }
+                        tasks.push_linear(move web)
+                        serving = true
+                    }
+                    .View { snap } => view = .Some(snap)
+                    .Listening { port: bound } => board.port = .Some(bound)
+                    .Served { reason } => {
+                        serving = false
+                        if !reason.is_empty() || !stopped(server, signals) {
+                            failure = if reason.is_empty() { ":closed" } else { reason }
+                            break
+                        }
+                    }
+                    .Drained | .Painted => ()
+                }
+            }
+        }
+        stop_all(jobs)
+        close_desk(desk)
+        std.sync.Channel.close(frames)
+        Vec.drain_with(move tasks, { move t => std.tasks.Task.join_ok(move t) })
+    }
+    std.sync.Sink.release(move out)
+    std.sync.Sink.release(move tell)
+    std.sync.Channel.release(move inbox)
+    release_desk(move desk)
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move news)
+    std.sync.Channel.release(move frames)
+    failure
+}
+
+/// The orchestrator loop: runs what is due, then books what workers and the HTTP side tell it.
+priv fn conduct(s: Settings, inbox: std.sync.Channel<Msg>, desk: std.sync.Shared<Desk>, jobs: std.sync.Channel<Job>, tell: std.sync.Sink<News>) needs { sympp.Runtime, Daemon } {
+    let core = new_core(s)
+    startup_cleanup()
+    let _ = tell.send(.Ready)
+    while !Daemon.stopped(EVERY) {
+        step(mut core, jobs)
+        let _ = tell.send(.View { snap: snapshot(core) })
+        let wait = idle_ms(core)
+        if wait > SIGNAL_MS { wait = SIGNAL_MS }
+        match std.sync.Channel.recv_timeout(inbox, wait * 1000000) {
+            .Err(_) => {}
+            .Ok(m) => match m {
+                .Runtime { run, host, workspace, .. } => on_runtime(mut core, run, host, workspace)
+                .Update { run, event, at, data, .. } => on_update(mut core, run, event, at, data)
+                .Exit { run, issue, failure } => on_exit(mut core, run, issue, failure)
+                .Snapshot { ticket } => give(desk, ticket, .Snap { ticket, snap: snapshot(core) })
+                .Refresh { ticket } => give(desk, ticket, .Refresh { ticket, coalesced: request_poll(mut core), at: wall_us() })
+            }
+        }
+    }
+    let _ = tell.send(.Drained)
+}
+
+/// Serves the board, MCP and the orchestrator's routes until the program stops.
+priv fn web(server: Option<std.sync.Shared<sympp.transport.Core>>, host: str, port: u64, desk: std.sync.Shared<Desk>, out: std.sync.Sink<Msg>, tell: std.sync.Sink<News>) needs { sympp.Runtime, std.os.Libc, sympp.FileMode, Daemon } {
+    let reason = ""
+    if server is .Some(core) {
+        provide { Observed(desk, out) } {
+            let served = try sympp.host((host.clone(), port), SEATS, core) { ports =>
+                let _ = tell.send(.Listening { port: ports[0].to_i64() })
+                info("Running Symphony at ${if host.contains(":") { "[$host]" } else { host.clone() }}:${ports[0]} (http)")
+            }
+            if served is .Err(e) { reason = match e.internal { "Address already in use" => ":eaddrinuse", "Permission denied" => ":eacces", _ => ":${e.code}" } }
+        }
+    }
+    let _ = tell.send(.Served { reason })
+}
+
+/// Starts a worker for each job as it comes, and answers `Drained` once `jobs` is closed and all have ended.
+priv fn launcher(jobs: std.sync.Channel<Job>, out: std.sync.Sink<Msg>, tell: std.sync.Sink<News>) needs { sympp.Runtime, Daemon } {
+    let taken = std.sync.Channel.unbounded<Job>()
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        loop {
+            let job = std.sync.Channel.recv(jobs) catch { std.sync.ChannelClosed {} => break }
+            let live: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            while !Vec.is_empty_linear(tasks) {
+                let old = Vec.pop_linear(mut tasks) catch { std.NotFound { .. } => break }
+                if std.tasks.Task.is_finished(old) { std.tasks.Task.join_ok(move old) } else { live.push_linear(move old) }
+            }
+            Vec.drain_with(move tasks, { move t => std.tasks.Task.join_ok(move t) })
+            tasks = move live
+            let _ = std.sync.Channel.send(taken, move job)
+            let t = fork { provide { std.sys.Env.Snapshot, std.tasks.PoolTasks } { worker(taken, out) } }
+            tasks.push_linear(move t)
+        }
+        Vec.drain_with(move tasks, { move t => std.tasks.Task.join_ok(move t) })
+    }
+    std.sync.Channel.release(move taken)
+    let _ = tell.send(.Drained)
+}
+
+priv fn worker(taken: std.sync.Channel<Job>, out: std.sync.Sink<Msg>) needs { sympp.Runtime, Daemon } {
+    let job = std.sync.Channel.recv(taken) catch { std.sync.ChannelClosed {} => return }
+    work(job, out)
+}
+
+priv fn stop_all(jobs: std.sync.Channel<Job>) needs { Daemon } {
+    Daemon.stop(EVERY)
+    std.sync.Channel.close(jobs)
+}
+
+/// Gives stopped workers, the loop and the server a moment to end what they run, and the last frame a
+/// shorter one to be written.
+priv fn wind_down(news: std.sync.Channel<News>, deadline: u64, serving: bool) needs { std.sys.Clock } {
+    let left: u64 = if serving { 3 } else { 2 }
+    let painted = false
+    let paint_by = std.num.min(deadline, std.sys.Clock.now() + PAINT_NS)
+    loop {
+        let until = if left > 0 { deadline } else if painted { 0 } else { paint_by }
+        let now = std.sys.Clock.now()
+        if now >= until { return }
+        if std.sync.Channel.recv_timeout(news, until - now) is .Ok(n) {
+            match n { .Drained | .Served { .. } => left = left.saturating_sub(1), .Painted => painted = true, _ => () }
+        }
+    }
+}
+
+/// Runs the workflow's before_remove hook for a workspace about to go, as workspace removal does. The
+/// packaged runtime names its workflow in SYMPP_WORKFLOW_FILE.
+pub fn before_remove(path: str) needs { sympp.Runtime } {
+    let chosen = (std.sys.Env.var("SYMPP_WORKFLOW_FILE") ?? "").trim()
+    let file = expand_path(if chosen.is_empty() { "WORKFLOW.md" } else { chosen })
+    let workflow = load_workflow(file) catch { Fault { .. } => {
+        std.sys.Stdio.eprintln("Skipping before_remove hook: workflow configuration is unavailable")
+        return
+    } }
+    provide { Daemon.Live(file, "", workflow, std.sys.Env.snapshot()) } { run_before_remove(path, "") }
+}

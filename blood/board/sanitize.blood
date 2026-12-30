@@ -1,0 +1,167 @@
+namespace sympp.board
+
+const REDACTED: str = "[REDACTED]"
+
+priv fn is_space(c: u8) -> bool { c == ' ' || (c >= 9 && c <= 13) }
+
+priv fn is_alnum(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+}
+
+/// Whether the lowercase ASCII text lit starts at i, ignoring case.
+priv fn has_at(s: [u8], i: u64, lit: str) -> bool {
+    if i + lit.len() > s.len() { return false }
+    for k in 0..lit.len() {
+        let c: u8 = s[i + k]
+        let low: u8 = if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+        if low != lit.byte(k) { return false }
+    }
+    true
+}
+
+/// Whether at least min characters of a key body start at i.
+priv fn has_run(s: [u8], i: u64, min: u64, underscore: bool, dash: bool) -> bool {
+    if i + min > s.len() { return false }
+    for k in i..(i + min) {
+        let c: u8 = s[k]
+        if !(is_alnum(c) || (underscore && c == '_') || (dash && c == '-')) { return false }
+    }
+    true
+}
+
+priv fn bearer_at(s: [u8], i: u64) -> bool {
+    if !has_at(s, i, "bearer") { return false }
+    let j: u64 = i + 6
+    if j >= s.len() || !is_space(s[j]) { return false }
+    while j < s.len() && is_space(s[j]) { j += 1 }
+    j < s.len()
+}
+
+priv fn raw_secret_at(s: [u8], i: u64) -> bool {
+    if !has_at(s, i, "raw") { return false }
+    let j: u64 = i + 3
+    if j < s.len() && (s[j] == '_' || s[j] == '-') { j += 1 }
+    if !has_at(s, j, "secret") { return false }
+    j += 6
+    j < s.len() && (s[j] == '_' || s[j] == '-') && has_run(s, j + 1, 1, true, true)
+}
+
+/// A one-letter variant prefix such as ghp_ or xoxb-, then a key body.
+priv fn prefixed_at(s: [u8], i: u64, head: str, variants: str, separator: u8, underscore: bool, dash: bool) -> bool {
+    let at: u64 = i + head.len()
+    if !has_at(s, i, head) || at + 1 >= s.len() || s[at + 1] != separator { return false }
+    for k in 0..variants.len() {
+        if has_at(s, at, variants[k..k + 1]) { return has_run(s, at + 2, 8, underscore, dash) }
+    }
+    false
+}
+
+priv fn sensitive_text(s: [u8]) -> bool {
+    for i in 0..s.len() {
+        let hit = match s[i] {
+            'b' | 'B' => bearer_at(s, i),
+            'w' | 'W' => has_at(s, i, "wk_") && has_run(s, i + 3, 43, true, true),
+            'r' | 'R' => raw_secret_at(s, i),
+            's' | 'S' => {
+                // A short match inside a word can be a name such as task-scheduler.
+                // Keep the full 20-character key shape hidden in any position.
+                let min: u64 = if i > 0 && std.text.is_ascii_alpha(s[i - 1]) { 20 } else { 8 }
+                has_at(s, i, "sk-") && has_run(s, i + 3, min, true, true)
+            },
+            'g' | 'G' => prefixed_at(s, i, "gh", "pousr", '_', true, false),
+            'x' | 'X' => prefixed_at(s, i, "xox", "baprs", '-', false, true),
+            _ => false
+        }
+        if hit { return true }
+    }
+    false
+}
+
+/// A URL with a query anywhere in the text.
+priv fn signed_url_text(s: [u8]) -> bool {
+    for i in 0..s.len() {
+        if !(s[i] == 'h' || s[i] == 'H') || !has_at(s, i, "http") { continue }
+        let j: u64 = i + 4
+        if has_at(s, j, "s") { j += 1 }
+        if !has_at(s, j, "://") { continue }
+        let start: u64 = j + 3
+        j = start
+        while j < s.len() {
+            let c: u8 = s[j]
+            if is_space(c) || c == '<' || c == '>' || c == '"' || c == '\'' { break }
+            if c == '?' && j > start { return true }
+            j += 1
+        }
+    }
+    false
+}
+
+pub fn redacted_str(value: str) -> str {
+    if signed_url_text(value) || sensitive_text(value) { REDACTED.clone() } else { value.clone() }
+}
+
+/// Redacts a URL with a non-empty query, or one that carries a credential.
+pub fn redacted_uri_str(value: str) -> str {
+    let query: bool = false
+    for i in 0..value.len() {
+        let c: u8 = value.byte(i)
+        if c == '#' { break }
+        if c == '?' {
+            query = i + 1 < value.len() && value.byte(i + 1) != '#'
+            break
+        }
+    }
+    if query || sensitive_text(value) { REDACTED.clone() } else { value.clone() }
+}
+
+pub fn redacted_text(v: std.json.Value) -> std.json.Value {
+    if v is .Str(text) { .Str(redacted_str(text)) } else { v.clone() }
+}
+
+pub fn redacted_uri(v: std.json.Value) -> std.json.Value {
+    if v is .Str(text) { .Str(redacted_uri_str(text)) } else { v.clone() }
+}
+
+priv fn board_sensitive_key(key: str) -> bool {
+    let low = std.text.lower(key)
+    low.contains("secret") || low.contains("token") || low.contains("hash")
+}
+
+priv fn url_key(key: str) -> bool {
+    match std.text.lower(key) {
+        "href" | "link" | "links" | "uri" | "url" | "urls" => true,
+        _ => false
+    }
+}
+
+priv fn redacted_tree(v: std.json.Value, in_url: bool) -> std.json.Value {
+    match v {
+        .Str(text) => .Str(if in_url { redacted_uri_str(text) } else { redacted_str(text) }),
+        .List(items) => {
+            let out: Vec<std.json.Value> = []
+            for i in 0..items.len() { out.push(redacted_tree(items.get(i), in_url)) }
+            sympp.arr(move out)
+        },
+        .Object { keys, values } => {
+            let out = std.json.object()
+            for i in 0..keys.len() {
+                let key: str = keys.get(i).clone()
+                if sympp.domain.sensitive_key(key) || (!in_url && board_sensitive_key(key)) {
+                    out.push(key, .Str(REDACTED.clone()))
+                } else {
+                    out.push(key, redacted_tree(values.get(i), in_url || url_key(key)))
+                }
+            }
+            out.finish()
+        },
+        _ => v.clone()
+    }
+}
+
+/// A JSON value that is safe to publish on the board.
+pub fn redacted_json(v: std.json.Value) -> std.json.Value { redacted_tree(v, false) }
+
+/// Adds a chief attribution when one was recorded.
+pub fn put_attribution(mut payload: std.json.Value, key: str, attribution: std.json.Value) {
+    if !attribution.is_null() { sympp.put(mut payload, key, redacted_json(attribution)) }
+}

@@ -1,0 +1,26 @@
+namespace sympp.reads;
+
+test "plan uses the first cited reason by ID when an expanded group dependency overlaps a direct edge" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sympp.db.Sqlite, sympp.domain.Pcre } {
+        let ctx = sympp.Context { db: sympp.db.open(":memory:")?, offline: true }
+        defer ctx.db.close()
+        sympp.schema.migrate(ctx.db)?
+        ctx.db.script("""
+            INSERT INTO sympp_work_requests
+            (id,title,repo,base_branch,work_type,human_description,desired_dispatch_shape,inserted_at,updated_at)
+            VALUES ('wr','Release','repo','main','task','description','shape','now','now');
+            INSERT INTO sympp_work_packages
+            (id,work_request_id,sequence,kind,title,repo,base_branch,status,inserted_at,updated_at)
+            VALUES ('api','wr',1,'task','Provider','repo','main','planned','now','now'),
+                   ('app','wr',2,'task','Consumer','repo','main','planned','now','now');
+            INSERT INTO sympp_product_tree_dependency_edges
+            (id,work_request_id,source_kind,source_id,target_kind,target_id,kind,reason,created_at,inserted_at,updated_at)
+            VALUES ('z','wr','work_package','app','work_package','api','depends_on','Contract','2026-01-01','now','now'),
+                   ('a','wr','work_package','app','work_package','api','depends_on','Schema','2026-01-02','now','now');
+            """)?
+        let result = call(ctx, "read_work_request", sympp.obj([("view", sympp.s("plan")), ("work_request_id", sympp.s("wr"))]))?
+        let links = sympp.get(sympp.get(result, "plan"), "dependencies")
+        assert links.len() == 1
+        assert sympp.text(links.at(0)?, "reason") == "Schema"
+    }
+}

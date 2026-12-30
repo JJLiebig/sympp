@@ -1,0 +1,498 @@
+/// One Codex app-server process: JSON-RPC over stdio, turns, approvals and dynamic tools.
+namespace sympp.upstream
+
+/// What workers and the HTTP side tell the orchestrator.
+pub enum Msg {
+    Runtime { run: u64, issue: str, host: str, workspace: str }
+    Update { run: u64, issue: str, event: str, at: i64, data: std.json.Value }
+    Exit { run: u64, issue: str, failure: Option<str> }
+    Snapshot { ticket: u64 }
+    Refresh { ticket: u64 }
+}
+
+/// What the main thread hears. `Ready` follows the startup cleanup, `Drained` comes once when all workers have ended and once when the loop has.
+pub enum News {
+    Ready
+    View { snap: Snap }
+    Listening { port: i64 }
+    Served { reason: str }
+    Drained
+    Painted
+}
+
+priv const NO_OPERATOR: str = "This is a non-interactive session. Operator input is unavailable."
+priv const CHUNK: u64 = 1048576
+
+pub linear struct Session {
+    child: std.sys.IoChild
+    /// The cancellation guard may signal the group only until the leader is reaped.
+    group: std.sync.Shared<std.sync.Mutex<str>>
+    buf: std.bytes.Bytes
+    scanned: u64
+    pid: str
+    run: u64
+    patience_ms: i64
+    thread: str
+    /// Completion belongs to the latest turn. A later tracker failure cannot undo it.
+    completed: bool = false
+    workspace: str
+    approval: std.json.Value
+    sandbox: std.json.Value
+}
+
+/// Pretty JSON as Jason prints it.
+pub fn pretty(v: std.json.Value, indent: str) -> str {
+    let inner = "$indent  "
+    if v.is_array() && v.len() > 0 { return "[\n${std.text.join(items_of(v).map({ x => "$inner${pretty(x, inner)}" }), ",\n")}\n$indent]" }
+    if v.is_object() && v.len() > 0 { return "{\n${std.text.join(pairs_of(v).map({ p => "$inner${js(p.0).encode()}: ${pretty(p.1, inner)}" }), ",\n")}\n$indent${"}"}" }
+    v.encode()
+}
+
+priv fn session_cwd(workspace: str, host: str, root: str) -> str needs { std.sys.Env, std.sys.Fs } fails { Fault } {
+    if !host.is_empty() {
+        if workspace.trim().is_empty() { fail fault("{:invalid_workspace_cwd, :empty_remote_workspace, ${inspect_str(host)}}") }
+        if workspace.contains("\n") || workspace.contains("\r") || workspace.contains("\0") { fail fault("{:invalid_workspace_cwd, :invalid_remote_workspace, ${inspect_str(host)}, ${inspect_str(workspace)}}") }
+        return workspace.clone()
+    }
+    check_workspace(workspace, root) catch { Fault { text } => {
+        if text.starts_with("{:workspace_equals_root") { fail fault("{:invalid_workspace_cwd, :workspace_root, ${inspect_str(canonical_path(workspace)?)}}") }
+        let named = text.replace("{:workspace_symlink_escape", "{:invalid_workspace_cwd, :symlink_escape").replace("{:workspace_outside_root", "{:invalid_workspace_cwd, :outside_workspace_root").replace("{:workspace_path_unreadable", "{:invalid_workspace_cwd, :path_unreadable")
+        fail fault(named)
+    } }
+    canonical_path(workspace)?
+}
+
+/// Hooks have run since the workspace was prepared, so where it leads is checked again in the shell that starts Codex.
+priv fn remote_launch(cwd: str, s: Settings) -> str {
+    "${remote_enter(s.root, cwd)}\nexec ${s.command}"
+}
+
+/// Starts Codex in `workspace` and opens a thread.
+pub fn start_session(workspace: str, host: str, run: u64) -> Session needs { sympp.Runtime, Daemon } fails { Fault } {
+    let s = settings()?
+    let cwd = session_cwd(workspace, host, s.root)?
+    let argv: Vec<str> = []
+    if host.is_empty() {
+        let shell = match find_program("bash") { .Some(p) => p, .None => match find_program("sh") { .Some(p) => p, .None => fail fault(":bash_not_found") } }
+        argv = [shell, "-lc", s.command.clone()]
+    } else {
+        let ssh = match find_program("ssh") { .Some(p) => p, .None => fail fault(":ssh_not_found") }
+        argv = [ssh]
+        for a in ssh_args(host, remote_launch(cwd, s)) { argv.push(a.clone()) }
+    }
+    let cmd = std.sys.argv_command(argv)
+    if host.is_empty() { cmd.cwd = cwd.clone() }
+    let opts = std.sys.SpawnOptions.piped()
+    opts.stderr = .MergeStdout
+    let child = std.sys.spawn_io(cmd, opts) catch { std.sys.IoError { kind, .. } => fail fault(":${posix(kind)}") }
+    let pid = "${child.pid()}"
+    let sandbox = if s.turn_sandbox_policy.is_object() { s.turn_sandbox_policy.clone() } else { default_sandbox(cwd) }
+    let group = std.sync.Shared.new_mutex(pid.clone())
+    let session = Session { child, group, buf: std.bytes.Bytes.new(), scanned: 0, pid, run, patience_ms: s.read_timeout_ms, thread: "", workspace: cwd, approval: s.approval_policy.clone(), sandbox }
+    let opened = try { open_thread(mut session, s)? } catch { Fault { text } => {
+        end_session(move session)
+        fail fault(text)
+    } }
+    session.thread = opened
+    session
+}
+
+priv fn open_thread(mut session: Session, s: Settings) -> str needs { sympp.Runtime, Daemon } fails { Fault } {
+    send(mut session, jobj([
+        ("method", js("initialize")), ("id", ji(1)),
+        ("params", jobj([
+            ("capabilities", jobj([("experimentalApi", std.json.Value.Bool(true))])),
+            ("clientInfo", jobj([("name", js("symphony-orchestrator")), ("title", js("Symphony Orchestrator")), ("version", js("0.1.0"))])),
+        ])),
+    ]))
+    let _ = response(mut session, 1, s.read_timeout_ms)?
+    send(mut session, jobj([("method", js("initialized")), ("params", jobj([]))]))
+    send(mut session, jobj([
+        ("method", js("thread/start")), ("id", ji(2)),
+        ("params", jobj([
+            ("approvalPolicy", s.approval_policy.clone()), ("sandbox", js(s.thread_sandbox ?? "workspace-write")),
+            ("cwd", js(session.workspace)), ("dynamicTools", jlist([linear_tool()])),
+        ])),
+    ]))
+    let reply = response(mut session, 2, s.read_timeout_ms)?
+    let thread = field(reply, "thread")
+    if field(thread, "id").as_str() is .Some(id) { return id }
+    fail fault("{:invalid_thread_payload, ${inspect(thread)}}")
+}
+
+/// Only a completed turn can leave services running in the workspace.
+pub fn end_session(move session: Session) needs { std.sys.Process, std.sys.Clock, Daemon } {
+    let Session { child, group, run, completed, .. } = session
+    std.sync.Shared.release_mutex(move group)
+    if !completed { child.abort(); return }
+    child.close_stdin()
+    let deadline = std.sys.Clock.now() + 2000000000
+    while !Daemon.stopped(run) {
+        let now = std.sys.Clock.now()
+        if now >= deadline { break }
+        let ended = child.wait_within(std.num.min(WINDOW_NS, deadline - now)) catch { std.sys.IoError { .. } => break }
+        if ended.is_some() {
+            // Reconciliation can request a stop while Codex is closing.
+            if !Daemon.stopped(run) { leave(move child); return }
+            break
+        }
+    }
+    child.abort()
+}
+
+/// A process that has gone is reported when its output is read, so a failed write is ignored here.
+priv fn send(mut session: Session, message: std.json.Value) needs { sympp.Runtime, Daemon } {
+    let line = "${message.encode()}\n"
+    let (pid, limit) = (session.pid.clone(), session.patience_ms)
+    let done = std.sync.Channel.unbounded<bool>()
+    scope {
+        // Codex may have stopped reading, which would block the write for good.
+        let guard = fork { provide { std.sys.Env.Snapshot, std.tasks.PoolTasks } { end_when_late(pid, limit, done) } }
+        session.child.write_all(std.bytes.of_str(line).view_of()) ?? ()
+        let _ = std.sync.Channel.send(done, true)
+        std.tasks.Task.join_ok(move guard)
+    }
+    std.sync.Channel.release(move done)
+}
+
+priv fn kill_group(pid: str) needs { sympp.Runtime, Daemon } {
+    let _ = exec(["/bin/sh", "-c", "kill -9 -$pid"], "/", 5000, NEVER) catch { Halt.Timeout | Halt.Stopped | Halt.Failed { .. } => return }
+}
+
+priv fn end_when_late(pid: str, limit_ms: i64, done: std.sync.Channel<bool>) needs { sympp.Runtime, Daemon } {
+    if std.sync.Channel.recv_timeout(done, limit_ms.to_u64() * 1000000) is .Err(_) { kill_group(pid) }
+}
+
+/// Also stops a worker blocked on a tracker call. The leader may exit while we wait.
+pub fn end_when_stopped(group: std.sync.Shared<std.sync.Mutex<str>>, run: u64, done: std.sync.Channel<bool>) needs { sympp.Runtime, Daemon } {
+    while std.sync.Channel.recv_timeout(done, WINDOW_NS) is .Err(_) {
+        if Daemon.stopped(run) {
+            std.sync.Shared.with_mutex(group) { mut pid => if !pid.is_empty() { kill_group(pid) } }
+            return
+        }
+    }
+}
+
+/// The next complete line. `late` is the failure for `timeout_ms` without one.
+priv fn next_line(mut session: Session, timeout_ms: i64, late: str) -> str needs { std.sys.Clock, Daemon } fails { Fault } {
+    let deadline = std.sys.Clock.now() + timeout_ms.to_u64() * 1000000
+    let chunks: u64 = session.buf.len() / CHUNK
+    loop {
+        // Checked first, so that nothing already read is acted on after a stop.
+        if Daemon.stopped(session.run) { fail fault(":stopped") }
+        let n = session.buf.len()
+        while session.scanned < n && session.buf.byte(session.scanned) != 10 { session.scanned += 1 }
+        if session.scanned < n {
+            let line = std.text.from_utf8_lossy(session.buf.view_range(0, session.scanned))
+            session.buf.consume(session.scanned + 1)
+            session.scanned = 0
+            return line
+        }
+        // A long line in progress counts as activity each time another MiB of it has arrived.
+        if n / CHUNK > chunks {
+            chunks = n / CHUNK
+            deadline = std.sys.Clock.now() + timeout_ms.to_u64() * 1000000
+        }
+        if std.sys.Clock.now() >= deadline { fail fault(late) }
+        let quiet = false
+        let got = try { session.child.read_stdout_within(mut session.buf, WINDOW_NS)? } catch {
+            std.sys.IoError { kind, .. } => {
+                quiet = kind is .TimedOut
+                0
+            }
+        }
+        if got > 0 { continue }
+        let ended = std.sync.Shared.with_mutex(session.group) { mut pid =>
+            let status = session.child.try_wait() ?? .None
+            if status.is_some() { pid = "" }
+            status
+        }
+        if ended is .Some(e) { fail fault("{:port_exit, ${exit_status(e)}}") }
+        if !quiet { std.sys.Clock.sleep(std.time.Duration { ns: 5000000 }) }
+    }
+}
+
+priv fn response(mut session: Session, id: i64, timeout_ms: i64) -> std.json.Value needs { std.sys.Clock, Daemon } fails { Fault } {
+    loop {
+        let line = next_line(mut session, timeout_ms, ":response_timeout")?
+        let v = std.json.Value.parse(line) catch { std.json.Bad { .. } => {
+            log_stream(line, "response stream")
+            continue
+        } }
+        if field(v, "id").as_i64() != .Some(id) {
+            Daemon.log("debug", "Ignoring message while waiting for response: ${inspect(v)}")
+            continue
+        }
+        if has_key(v, "error") { fail fault("{:response_error, ${inspect(field(v, "error"))}}") }
+        if has_key(v, "result") { return field(v, "result") }
+        fail fault("{:response_error, ${inspect(v)}}")
+    }
+}
+
+priv fn log_stream(line: str, label: str) needs { Daemon } {
+    let text = ""
+    let n: u64 = 0
+    for c in scrub(line).trim().chars() {
+        if n == 1000 { break }
+        text.push_char(c)
+        n += 1
+    }
+    if text.is_empty() { return () }
+    let level = if alarming(text) { "warning" } else { "debug" }
+    Daemon.log(level, "Codex $label output: $text")
+}
+
+priv fn alarming(text: str) -> bool {
+    let low = text.ascii_lower_str()
+    for word in ["error", "warn", "warning", "failed", "fatal", "panic", "exception"] {
+        let from: u64 = 0
+        loop {
+            let at = low.find_from(word, from) catch { std.NotFound {} => break }
+            let end = at + word.len()
+            let open = at == 0 || !word_byte(low.byte(at - 1))
+            let shut = end == low.len() || !word_byte(low.byte(end))
+            if open && shut { return true }
+            from = at + 1
+        }
+    }
+    false
+}
+
+priv fn word_byte(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == 95 }
+
+priv fn emit(session: Session, issue: Issue, event: str, details: Vec<(str, std.json.Value)>, out: std.sync.Sink<Msg>) needs { std.sys.Clock } {
+    let data = jobj([("codex_app_server_pid", js(session.pid))])
+    let payload = std.json.Value.Null
+    for d in details { if d.0 == "payload" { payload = d.1.clone() } }
+    let usage = field(payload, "usage")
+    if usage.is_object() { data = put_field(data, "usage", usage) }
+    let _ = out.send(.Update { run: session.run, issue: issue.id.clone(), event: event.clone(), at: std.sys.Clock.wall().ns / 1000, data: merged(data, jobj(details)) })
+}
+
+/// Runs one turn to its end. Answers the session id.
+pub fn run_turn(mut session: Session, prompt: str, issue: Issue, out: std.sync.Sink<Msg>) -> str needs { sympp.Runtime, Daemon } fails { Fault } {
+    session.completed = false
+    let who = "issue_id=${issue.id} issue_identifier=${issue.identifier}"
+    let turn = try { start_turn(mut session, prompt, issue)? } catch { Fault { text } => {
+        if text != ":stopped" {
+            oops("Codex session failed for $who: $text")
+            emit(session, issue, "startup_failed", [("reason", js(text))], out)
+        }
+        fail fault(text)
+    } }
+    let id = "${session.thread}-$turn"
+    info("Codex session started for $who session_id=$id")
+    emit(session, issue, "session_started", [("session_id", js(id)), ("thread_id", js(session.thread)), ("turn_id", js(turn))], out)
+    try { finish_turn(mut session, issue, out)? } catch { Fault { text } => {
+        if text != ":stopped" {
+            warn("Codex session ended with error for $who session_id=$id: $text")
+            emit(session, issue, "turn_ended_with_error", [("session_id", js(id)), ("reason", js(text))], out)
+        }
+        fail fault(text)
+    } }
+    session.completed = true
+    info("Codex session completed for $who session_id=$id")
+    id
+}
+
+priv fn start_turn(mut session: Session, prompt: str, issue: Issue) -> str needs { sympp.Runtime, Daemon } fails { Fault } {
+    if Daemon.stopped(session.run) { fail fault(":stopped") }
+    send(mut session, jobj([
+        ("method", js("turn/start")), ("id", ji(3)),
+        ("params", jobj([
+            ("threadId", js(session.thread)), ("input", jlist([jobj([("type", js("text")), ("text", js(prompt))])])),
+            ("cwd", js(session.workspace)), ("title", js("${issue.identifier}: ${issue.title}")),
+            ("approvalPolicy", session.approval.clone()), ("sandboxPolicy", session.sandbox.clone()),
+        ])),
+    ]))
+    let reply = response(mut session, 3, settings()?.read_timeout_ms)?
+    if dig(reply, ["turn", "id"]).as_str() is .Some(id) { return id }
+    fail fault("{:invalid_turn_payload, ${inspect(reply)}}")
+}
+
+priv fn finish_turn(mut session: Session, issue: Issue, out: std.sync.Sink<Msg>) needs { sympp.Runtime, Daemon } fails { Fault } {
+    let limit = settings()?.turn_timeout_ms
+    loop {
+        let line = next_line(mut session, limit, ":turn_timeout")?
+        let v = std.json.Value.parse(line) catch { std.json.Bad { .. } => {
+            log_stream(line, "turn stream")
+            if line.trim_start().starts_with("{") { emit(session, issue, "malformed", [("payload", js(line)), ("raw", js(line))], out) }
+            continue
+        } }
+        let body: Vec<(str, std.json.Value)> = [("payload", v.clone()), ("raw", js(line))]
+        let method = text_of(v, "method")
+        let params = field(v, "params")
+        if method == "turn/completed" {
+            // The app-server can report a terminal error in the completed notification.
+            match dig(params, ["turn", "status"]).as_str() {
+                .Some("failed") => { method = "turn/failed" },
+                .Some("interrupted") => { method = "turn/cancelled" },
+                _ => {
+                    body.push(("details", v.clone()))
+                    emit(session, issue, "turn_completed", body, out)
+                    return ()
+                },
+            }
+        }
+        if (method == "turn/failed" || method == "turn/cancelled") && has_key(v, "params") {
+            let event = if method == "turn/failed" { "turn_failed" } else { "turn_cancelled" }
+            body.push(("details", params.clone()))
+            emit(session, issue, event, body, out)
+            fail fault("{:$event, ${inspect(params)}}")
+        }
+        if method.is_empty() {
+            emit(session, issue, "other_message", body, out)
+            continue
+        }
+        let id = field(v, "id")
+        if has_key(v, "id") {
+            let decision = decision_for(method)
+            if !decision.is_empty() {
+                if session.approval.as_str() != .Some("never") {
+                    emit(session, issue, "approval_required", body, out)
+                    fail fault("{:approval_required, ${inspect(v)}}")
+                }
+                send(mut session, jobj([("id", id), ("result", jobj([("decision", js(decision))]))]))
+                body.push(("decision", js(decision)))
+                emit(session, issue, "approval_auto_approved", body, out)
+                continue
+            }
+            if method == "item/tool/call" && has_key(v, "params") {
+                let name = tool_name(params)
+                let result = run_tool(name, params)
+                send(mut session, jobj([("id", id), ("result", result.clone())]))
+                let ok = field(result, "success").as_bool() == .Some(true)
+                emit(session, issue, if ok { "tool_call_completed" } else if name.is_empty() { "unsupported_tool_call" } else { "tool_call_failed" }, body, out)
+                continue
+            }
+            if method == "item/tool/requestUserInput" && has_key(v, "params") {
+                let approved = if session.approval.as_str() == .Some("never") { approval_answers(params) } else { jobj([]) }
+                let answers = if approved.len() > 0 { approved.clone() } else { unavailable_answers(params) }
+                if answers.len() == 0 {
+                    emit(session, issue, "turn_input_required", body, out)
+                    fail fault("{:turn_input_required, ${inspect(v)}}")
+                }
+                send(mut session, jobj([("id", id), ("result", jobj([("answers", answers)]))]))
+                if approved.len() > 0 { body.push(("decision", js("Approve this Session"))) } else { body.push(("answer", js(NO_OPERATOR))) }
+                emit(session, issue, if approved.len() > 0 { "approval_auto_approved" } else { "tool_input_auto_answered" }, body, out)
+                continue
+            }
+        }
+        if method.starts_with("turn/") && needs_input(method, v) {
+            emit(session, issue, "turn_input_required", body, out)
+            fail fault("{:turn_input_required, ${inspect(v)}}")
+        }
+        emit(session, issue, "notification", body, out)
+        Daemon.log("debug", "Codex notification: ${inspect_str(method)}")
+    }
+}
+
+/// The answer that approves `method` for the whole session; empty when it is no approval request.
+priv fn decision_for(method: str) -> str {
+    if method == "item/commandExecution/requestApproval" || method == "item/fileChange/requestApproval" { return "acceptForSession" }
+    if method == "execCommandApproval" || method == "applyPatchApproval" { return "approved_for_session" }
+    ""
+}
+
+priv fn needs_input(method: str, v: std.json.Value) -> bool {
+    for name in ["input_required", "needs_input", "need_input", "request_input", "request_response", "provide_input", "approval_required"] {
+        if method == "turn/$name" { return true }
+    }
+    for at in [v.clone(), field(v, "params")] {
+        for key in ["requiresInput", "needsInput", "input_required", "inputRequired"] { if field(at, key).as_bool() == .Some(true) { return true } }
+        let kind = text_of(at, "type")
+        if kind == "input_required" || kind == "needs_input" { return true }
+    }
+    false
+}
+
+/// An approving answer for every question, or an empty object when one offers none.
+priv fn approval_answers(params: std.json.Value) -> std.json.Value {
+    let out: Vec<(str, std.json.Value)> = []
+    for q in items_of(field(params, "questions")) {
+        let id = field(q, "id")
+        let labels: Vec<str> = []
+        for o in items_of(field(q, "options")) { if field(o, "label").as_str() is .Some(l) { labels.push(l) } }
+        let pick = ""
+        if labels.contains("Approve this Session") { pick = "Approve this Session" }
+        else if labels.contains("Approve Once") { pick = "Approve Once" }
+        else {
+            for l in labels {
+                let low = l.trim().lower()
+                if pick.is_empty() && (low.starts_with("approve") || low.starts_with("allow")) { pick = l.clone() }
+            }
+        }
+        if !id.is_str() || pick.is_empty() { return jobj([]) }
+        out.push((id.as_str() ?? "", jobj([("answers", jlist([js(pick)]))])))
+    }
+    jobj(out)
+}
+
+priv fn unavailable_answers(params: std.json.Value) -> std.json.Value {
+    let out: Vec<(str, std.json.Value)> = []
+    for q in items_of(field(params, "questions")) {
+        match field(q, "id").as_str() {
+            .Some(id) => out.push((id, jobj([("answers", jlist([js(NO_OPERATOR)]))])))
+            .None => return jobj([])
+        }
+    }
+    jobj(out)
+}
+
+pub fn linear_tool() -> std.json.Value {
+    jobj([
+        ("name", js("linear_graphql")),
+        ("description", js("Execute a raw GraphQL query or mutation against Linear using Symphony's configured auth.\n")),
+        ("inputSchema", jobj([
+            ("type", js("object")), ("additionalProperties", std.json.Value.Bool(false)), ("required", jlist([js("query")])),
+            ("properties", jobj([
+                ("query", jobj([("type", js("string")), ("description", js("GraphQL query or mutation document to execute against Linear."))])),
+                ("variables", jobj([("type", jlist([js("object"), js("null")])), ("description", js("Optional GraphQL variables object.")), ("additionalProperties", std.json.Value.Bool(true))])),
+            ])),
+        ])),
+    ])
+}
+
+priv fn tool_name(params: std.json.Value) -> str {
+    let named = field(params, "tool")
+    if named.is_null() { named = field(params, "name") }
+    (named.as_str() ?? "").trim()
+}
+
+priv fn tool_reply(ok: bool, output: str) -> std.json.Value {
+    jobj([("success", std.json.Value.Bool(ok)), ("output", js(output)), ("contentItems", jlist([jobj([("type", js("inputText")), ("text", js(output))])]))])
+}
+
+priv fn tool_error(details: Vec<(str, std.json.Value)>) -> std.json.Value { tool_reply(false, pretty(jobj([("error", jobj(details))]), "")) }
+
+priv fn run_tool(name: str, params: std.json.Value) -> std.json.Value needs { sympp.Runtime, Daemon } {
+    if name != "linear_graphql" {
+        let shown = if name.is_empty() { "nil" } else { inspect_str(name) }
+        return tool_error([("message", js("Unsupported dynamic tool: $shown.")), ("supportedTools", jlist([js("linear_graphql")]))])
+    }
+    let args = field(params, "arguments")
+    if args.is_null() || args.as_bool() == .Some(false) { args = jobj([]) }
+    if !args.is_str() && !args.is_object() { return tool_error([("message", js("`linear_graphql` expects either a GraphQL query string or an object with `query` and optional `variables`."))]) }
+    let query = (if args.is_str() { args.as_str() ?? "" } else { text_of(args, "query") }).trim()
+    if query.is_empty() { return tool_error([("message", js("`linear_graphql` requires a non-empty `query` string."))]) }
+    let variables = field(args, "variables")
+    if variables.is_null() || variables.as_bool() == .Some(false) { variables = jobj([]) }
+    if !variables.is_object() { return tool_error([("message", js("`linear_graphql.variables` must be a JSON object when provided."))]) }
+    let reply = graphql(query, variables) catch { Fault { text } => return graphql_error(text) }
+    let clean = items_of(field(reply, "errors")).is_empty()
+    tool_reply(clean, if reply.is_object() || reply.is_array() { pretty(reply, "") } else { inspect(reply) })
+}
+
+priv fn graphql_error(text: str) -> std.json.Value {
+    if text == "{:linear_api_request, :missing_linear_api_token}" {
+        return tool_error([("message", js("Linear GraphQL request failed before receiving a successful response.")), ("reason", js(":missing_linear_api_token"))])
+    }
+    if text.starts_with("{:linear_api_status, ") {
+        let status = cut(text, 21, text.len() - 1)
+        return tool_error([("message", js("Linear GraphQL request failed with HTTP $status.")), ("status", ji(status.parse_i64() ?? 0))])
+    }
+    if text.starts_with("{:linear_api_request, ") {
+        return tool_error([("message", js("Linear GraphQL request failed before receiving a successful response.")), ("reason", js(cut(text, 22, text.len() - 1)))])
+    }
+    tool_error([("message", js("Linear GraphQL tool execution failed.")), ("reason", js(text))])
+}

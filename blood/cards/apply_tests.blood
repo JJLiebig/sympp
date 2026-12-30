@@ -1,0 +1,61 @@
+namespace sympp.cards
+
+test "operator dismissal beats an in-flight PR observation for the whole branch" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic, sympp.db.Sqlite, sympp.domain.Pcre } {
+        let ctx = sympp.Context { db: sympp.db.open(":memory:")? }
+        defer ctx.db.close()
+        sympp.schema.migrate(ctx.db)?
+        // A PR against release makes main visible despite origin/HEAD.
+        let info = sympp.parse(r#"{"repository":"Acme/App","base_branch":"main","branch":"main"}"#)
+        let first = entry(.Null, info)
+        let initial = sympp.parse(r#"{"ok":{"repository":"Acme/App","number":4,"state":"open","head_sha":"h1","branch":"main","base_branch":"release"}}"#)
+        for address in ["t1", "t2"] {
+            let item = sympp.obj([("key", .Str("core/$address")), ("address", .Str("test/$address")),
+                ("terminal", .Str("live")), ("git", info.clone()), ("entry", first.clone())])
+            apply(ctx, [item], sympp.obj([(first.encode(), initial.clone())]))?
+        }
+        let pending = watch(ctx, .Null)?
+        assert pending.len() == 2
+        let wanted = sympp.get(pending[0], "entry")
+        assert sympp.get(wanted, "number") == sympp.n(4)
+        let id = board_id(sympp.get(pending[0], "card"))
+        ctx.db.script("BEGIN IMMEDIATE")?
+        let _ = dismiss(ctx, id)?
+        ctx.db.script("COMMIT")?
+        let changed = sympp.parse(r#"{"ok":{"repository":"Acme/App","number":4,"state":"open","head_sha":"h2"}}"#)
+        apply(ctx, pending, sympp.obj([(wanted.encode(), changed)]))?
+        assert ctx.db.rows("SELECT id FROM sympp_worked_on WHERE state='live'", [])?.is_empty()
+        let board = list(ctx, 30)?
+        assert board.len() == 1
+        assert sympp.text(board[0], "id") == id
+        assert sympp.timestamp(sympp.text(board[0], "ended_at")) > 0
+        for card in ctx.db.rows("SELECT state,pr FROM sympp_cards", [])? {
+            assert sympp.text(card, "state") == "dismissed"
+            assert sympp.text(sympp.parse(sympp.text(card, "pr")), "head_sha") == "h1"
+        }
+    }
+}
+
+test "a branch only borrows review evidence for the same PR head" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic, sympp.db.Sqlite, sympp.domain.Pcre } {
+        let ctx = sympp.Context { db: sympp.db.open(":memory:")? }
+        defer ctx.db.close()
+        let helper = sympp.parse(r#"{"state":"review_ci","id":"c1","repository":"acme/app","branch":"topic","title":"Helper","stale":"[]"}"#)
+        let pr = sympp.parse(r#"{"repository":"acme/app","number":7,"head_sha":"a"}"#)
+        sympp.put(mut helper, "pr", stored(pr))
+        let owner = helper.clone()
+        sympp.put(mut owner, "id", .Str("c2"))
+        sympp.put(mut owner, "title", .Str("Owner"))
+        sympp.put(mut owner, "review_id", .Str("cycle"))
+        sympp.put(mut owner, "stale", .Str(r#"["review"]"#))
+        let grouped = public_card(ctx, board_id(helper), [helper.clone(), owner.clone()], Map.new(), .Null)?
+        assert sympp.text(grouped, "title") == "Helper"
+        assert sympp.text(sympp.get(grouped, "review"), "state") == "unknown"
+        assert sympp.get(grouped, "stale") == sympp.arr([.Str("review")])
+        sympp.put(mut pr, "head_sha", .Str("b"))
+        sympp.put(mut helper, "pr", stored(pr))
+        let updated = public_card(ctx, board_id(helper), [helper, owner], Map.new(), .Null)?
+        assert sympp.get(updated, "review").is_null()
+        assert sympp.get(updated, "stale") == sympp.arr([])
+    }
+}

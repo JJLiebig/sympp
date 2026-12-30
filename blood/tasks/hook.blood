@@ -1,0 +1,77 @@
+namespace sympp.tasks
+
+priv const HOOK_HELP: str = """
+Closes open pull requests for the current Git branch.
+
+This task is intended for use from the `before_remove` workspace hook.
+
+Usage:
+
+    blood/bin/sympp workspace.before_remove
+    blood/bin/sympp workspace.before_remove --branch feature/my-branch
+    blood/bin/sympp workspace.before_remove --repo openai/symphony
+
+"""
+
+// Output with stderr merged and an exit code; .None when it could not start.
+pub fn command(program: str, args: Vec<str>) -> Option<(u64, str)> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for arg in args { std.sys.arg(mut cmd, arg) }
+    cmd.stderr = .MergeStdout
+    let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return .None }
+    let status: u64 = match out.status {
+        .Code { code } => code.to_u64(),
+        .Signal { number } => 128 + number.to_u64(),
+        .Unknown => 1,
+    }
+    .Some((status, out.stdout.clone()))
+}
+
+priv fn success(program: str, args: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    let .Some((status, output)) = command(program, args) else { return .None }
+    if status == 0 { .Some(output) } else { .None }
+}
+
+/// Closes the open pull requests of a workspace branch before the workspace
+/// is removed. A missing or signed-out gh, or a refused close, never blocks removal.
+pub fn before_remove(args: Vec<str>) needs { std.sys.Process, std.sys.Stdio } fails { Raise } {
+    let options = parse(args, [("branch", .Text), ("help", .Flag), ("repo", .Text)], true)
+    if options.is_on("help") {
+        info(HOOK_HELP.trim_end())
+        info("")
+        return
+    }
+    if !options.invalid.is_empty() {
+        let shown: Vec<str> = []
+        for (option, value) in options.invalid {
+            let text = if value is .Some(v) { quoted(v) } else { "nil" }
+            shown.push("{${quoted(option)}, $text}")
+        }
+        fail refuse("Invalid option(s): [${std.text.join(shown, ", ")}]")
+    }
+    let repo = options.text("repo") ?? "openai/symphony"
+    let given = options.text("branch")
+    let branch = given ?? (success("git", ["branch", "--show-current"]) ?? "").trim()
+    if given.is_none() && branch.is_empty() { return }
+    if success("gh", ["auth", "status"]).is_none() { return }
+    let .Some(list) = success("gh", [
+        "pr", "list", "--repo", repo.clone(), "--head", branch.clone(), "--state", "open",
+        "--json", "number", "--jq", ".[].number",
+    ]) else { return }
+    let comment = "Closing because the Linear issue for branch $branch entered a terminal state without merge."
+    for line in list.split("\n") {
+        let number = line.trim()
+        if number.is_empty() { continue }
+        let closed = command("gh", ["pr", "close", number.clone(), "--repo", repo.clone(), "--comment", comment.clone()])
+        let .Some((status, output)) = closed else {
+            std.sys.Stdio.eprintln("Failed to close PR #$number for branch $branch: exit enoent")
+            continue
+        }
+        if status == 0 {
+            info("Closed PR #$number for branch $branch")
+        } else {
+            let detail = if output.trim().is_empty() { "" } else { " output=${quoted(output.trim())}" }
+            std.sys.Stdio.eprintln("Failed to close PR #$number for branch $branch: exit $status$detail")
+        }
+    }
+}

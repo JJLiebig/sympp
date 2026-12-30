@@ -24,8 +24,10 @@ dashboard improve workflow but cannot grant authority.
 
 ## Remaining Boundary
 
-1. Non-loopback MCP and operator HTTP require factory-access authentication;
-   loopback is trusted.
+1. Keep the factory on a trusted private network. In addition to loopback,
+   direct tailnet peers using a recognized Host can access the service without
+   credentials. See [board access](operator-board-api.md#access) for origin,
+   forwarding and authentication rules.
 2. Operator actions (Finish, Release, answering questions on the board,
    completion, archive, restore) are HTTP-only and need the same trust.
 3. Terminal identity is asserted by the bridge, which verifies it against its

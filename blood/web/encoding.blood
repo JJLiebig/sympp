@@ -1,0 +1,45 @@
+namespace sympp.web
+
+@derive(Copy, Eq, Show)
+priv enum Representation {
+    Identity
+    Gzip
+    ArchiveSummary
+    Unacceptable
+}
+
+priv fn representation(surface: str, input: std.json.Value, req: sympp.transport.Request) -> Representation {
+    if surface != "herdr" { return browser_coding(req) }
+    if sympp.text(input, "archived") == "summary" { .ArchiveSummary } else { .Identity }
+}
+
+/// A named weight overrides the wildcard. Without an explicit preference
+/// identity is the fallback unless the client refused it (RFC 9110 §12.5.3).
+priv fn browser_coding(req: sympp.transport.Request) -> Representation {
+    let gzip: Option<f64> = .None
+    let identity: Option<f64> = .None
+    let wildcard: Option<f64> = .None
+    for line in sympp.transport.header_values(req, "accept-encoding") {
+        for item in std.text.ascii_lower_str(line).split(",") {
+            let parts = item.split(";")
+            let weight = if parts.len() == 1 { 1.0 } else { quality(parts[1]) }
+            match parts[0].trim() {
+                "gzip" => gzip = .Some(weight),
+                "identity" => identity = .Some(weight),
+                "*" => wildcard = .Some(weight),
+                _ => (),
+            }
+        }
+    }
+    let preferred = gzip ?? (wildcard ?? 0.0)
+    if preferred > 0.0 && preferred >= (identity ?? 0.0) { return .Gzip }
+    if (identity ?? (wildcard ?? 1.0)) == 0.0 { return .Unacceptable }
+    .Identity
+}
+
+priv fn quality(param: str) -> f64 {
+    let .Ok(pair) = try std.text.split_once(param, "=") else { return 0.0 }
+    if pair.before.trim() != "q" { return 0.0 }
+    let q = std.num.parse_f64(pair.after.trim()) ?? 0.0
+    if q >= 0.0 && q <= 1.0 { q } else { 0.0 }
+}

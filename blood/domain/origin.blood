@@ -1,0 +1,42 @@
+namespace sympp.domain;
+
+priv fn bare_git(path: str) -> bool needs { std.sys.Fs } {
+    let config = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str("$path/config")) ?? return false
+    let head = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str("$path/HEAD")) ?? return false
+    let objects = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str("$path/objects")) ?? return false
+    return config.kind == .File && head.kind == .File && objects.kind == .Dir
+}
+
+pub fn local_git_origin_remote(ctx: sympp.Context, path: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    if ctx.offline || !local_absolute(path) { return "" }
+    // Do not let Git discover an unrelated parent checkout.
+    if !(try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str("$path/.git"))).is_ok() && !bare_git(path) { return "" }
+    let output = sympp.process.run_limited("git", ["-C", path.clone(), "remote", "get-url", "origin"], "", 5000, 8193) ?? return ""
+    if output.status != 0 || !output.stdout.ends_with("\n") { return "" }
+    return trim(output.stdout)
+}
+
+priv fn origins(ctx: sympp.Context, repos: Vec<str>) -> std.json.Value needs { std.sys.Fs, std.sys.Process } {
+    let result = std.json.object()
+    let seen = Set.new<str>()
+    for repo in repos {
+        let path = trim(repo)
+        if local_absolute(path) && seen.insert(path.clone()) {
+            result.push(path, .Str(local_git_origin_remote(ctx, path)))
+        }
+    }
+    return std.json.ObjectBuilder.finish(move result)
+}
+
+pub fn local_scope_match(ctx: sympp.Context, expected: str, actual: str, trusted: Vec<str>) -> bool needs { std.sys.Fs, std.sys.Process } {
+    return repo_match(expected, actual, trusted, origins(ctx, [expected.clone(), actual.clone()]))
+}
+
+/// Herdr also resolves local origins separately when checking successor scope.
+/// A catalog alone cannot validate those reads, so omit the renewal key then.
+pub fn board_catalog(ctx: sympp.Context, repos: Vec<str>) -> (std.json.Value, str) needs { std.sys.Fs, std.sys.Process } {
+    let root = local_git_origin_remote(ctx, ctx.root)
+    let local = origins(ctx, repos)
+    let key = if local is .Object { keys, .. } && keys.len() == 0 { sha256(root) } else { "" }
+    (repo_catalog(repos, [root], local), key)
+}

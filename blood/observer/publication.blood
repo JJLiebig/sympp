@@ -1,0 +1,93 @@
+namespace sympp.observer
+
+priv fn changed(item: Watched) -> bool {
+    if !item.fresh { return false }
+    let previous = field(item.previous, "pr")
+    if previous.is_null() { return true }
+    let state = sympp.text(item.pr, "state")
+    if state == "closed" && sympp.text(item.attached, "actor_id") != "observer" { return true }
+    if state == "open" && sympp.get(item.attached, "conflicting") != .Bool(sympp.gh.conflicting(item.pr)) { return true }
+    !same_fields(previous, item.pr, ["number","state","draft","merged","merged_at","merge_commit_sha","head_sha","branch","base_branch","ci","github_review"])
+}
+
+priv fn metadata(pr: std.json.Value) -> std.json.Value needs { std.sys.Clock } fails { sympp.Error } {
+    let url = sympp.get(pr, "url")
+    let reference = sympp.gh.parse(sympp.obj([("url",url.clone())]), "")?
+    let ci = sympp.get(pr, "ci")
+    let checks = sympp.obj([])
+    for key in ["status","completed","total"] {
+        let value = sympp.get(ci, key)
+        if !value.is_null() { sympp.put(mut checks, if key == "completed" { "current" } else { key.clone() }, move value) }
+    }
+    let raw = sympp.obj([
+        ("html_url",url),
+        ("head",sympp.obj([("sha",sympp.get(pr, "head_sha")),("ref",sympp.get(pr, "branch"))])),
+        ("base",sympp.obj([("ref",sympp.get(pr, "base_branch"))])),
+        ("check_summary",checks),("observed_at",.Str(sympp.iso())),
+    ])
+    for key in ["number","repository","state","draft","mergeable","mergeable_state","merged","merged_at","merge_commit_sha"] {
+        sympp.put(mut raw, key, sympp.get(pr, key))
+    }
+    sympp.gh.metadata(raw, reference, "")?
+}
+
+priv fn facts(pkg: std.json.Value, pr: std.json.Value, review: std.json.Value, stacks: std.json.Value) -> std.json.Value {
+    let state = if review == .Str("none") { "none" } else { review_state(review, sympp.text(pr,"head_sha")) }
+    sympp.obj([
+        ("pr_state",sympp.get(pr, "state")),("pr_draft",.Bool(sympp.get(pr, "draft") == .Bool(true))),
+        ("ci_status",sympp.get(sympp.get(pr, "ci"), "status")),("review",.Str(state)),
+        ("head_sha",sympp.get(pr, "head_sha")),("base_matches",.Bool(base_matches(pkg,pr))),("stacked_on",stacks.clone()),
+    ])
+}
+
+// Read the candidate head before recording the new PR. If another actor
+// changed the attachment, abandon this pass without publishing the stale PR.
+priv fn apply(ctx: sympp.Context, item: Watched, review: std.json.Value, stacks: std.json.Value) needs { sympp.Runtime } fails { sympp.Error } {
+    let pid = sympp.text(item.pkg, "id")
+    let payload = metadata(item.pr)?
+    let merged = sympp.get(item.pr, "merged") == .Bool(true) && base_matches(item.pkg, item.pr)
+    let record = changed(item)
+    ctx.db.script("BEGIN IMMEDIATE")?
+    errdefer sympp.rollback(ctx.db)
+    let current = ctx.db.one("SELECT * FROM sympp_work_packages WHERE id=? AND status IN ('dispatched','ready')", [sympp.s(pid)])?
+    if current.is_null() || !same_fields(current, item.pkg, ["repo","base_branch"]) { fail sympp.err("delivery_scope_changed") }
+    let attached = attachment(ctx, pid)?
+    if sympp.get(attached, "sequence") != sympp.get(item.attached, "sequence") || !same_fields(sympp.get(attached,"ref"), sympp.get(item.attached,"ref"), ["repository","number"]) {
+        fail sympp.err("pr_replaced")
+    }
+    let candidate = if merged { "" } else { sympp.delivery.candidate_head(ctx, current)? }
+    if record { sympp.delivery.record_pr(ctx, current, payload, .Str("sweep"))? }
+    if !merged {
+        let decision = sympp.delivery.decide(ctx, current, facts(current, item.pr, review, stacks), candidate)?
+        let _ = sympp.delivery.apply_decision(ctx, current, decision, sympp.text(item.pr, "head_sha"))?
+    }
+    ctx.db.script("COMMIT")?
+    if merged {
+        let _ = sympp.gh.reconcile_work_package(ctx, pid, .Null, payload) ?? .Null
+    }
+}
+
+priv fn publish(ctx: sympp.Context, item: Watched, stacks: std.json.Value) needs { sympp.Runtime } fails { sympp.Error } {
+    let pid = sympp.text(item.pkg, "id")
+    let review = sympp.delivery.verify(ctx, pid, item.review)?
+    let stale: Vec<std.json.Value> = []
+    if !item.failure.is_null() { stale.push(.Str("github")) }
+    let unknown = review == .Str("unknown")
+    if unknown || (review == .Str("deferred") && sympp.items(field(item.previous, "stale")).contains(.Str("review"))) {
+        stale.push(.Str("review"))
+    }
+    let stored_stacks = stacks.clone()
+    if !stacks.is_array() {
+        stale.push(.Str("stacking"))
+        stored_stacks = sympp.arr(sympp.items(field(item.previous, "stacked_on")))
+    }
+    let pr = item.pr.clone()
+    if item.failure.is_null() && !pr.is_null() {
+        let result = try apply(ctx, item, review, stacks)
+        if result.is_err() { pr = field(item.previous, "pr") }
+    }
+    store(ctx, pid, item.previous, Evidence {
+        pr, absent: item.absent, review: review_payload(item.previous, review),
+        stale: sympp.arr(stale), stacks: stored_stacks, failure: item.failure.clone(),
+    }, unknown)?
+}

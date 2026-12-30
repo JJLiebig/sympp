@@ -1,0 +1,98 @@
+namespace sympp.gh;
+
+priv fn headers(token: str) -> Vec<(str, str)> {
+    [("authorization", "Bearer $token"), ("accept", "application/vnd.github+json"),
+        ("user-agent", "symphony-plus-plus"), ("x-github-api-version", "2022-11-28")]
+}
+
+priv fn status_error(status: u64) -> sympp.Error {
+    match status {
+        401 => sympp.err("unauthorized"),
+        403 => sympp.err("forbidden"),
+        404 => sympp.err("not_found"),
+        _ => sympp.detail("github_status", sympp.n(status)),
+    }
+}
+
+priv fn redirect_url(base: str, location: str) -> str fails { sympp.Error } {
+    if location.starts_with("/") && !location.starts_with("//") { return "$base$location" }
+    if location.starts_with("$base/") { return location.clone() }
+    fail sympp.err("request_failed")
+}
+
+// Repository renames redirect the old name to GitHub's canonical resource.
+// The general HTTP layer does not forward credentials through redirects.
+priv fn repository_get(base: str, path: str, token: str, deadline_ns: u64) -> sympp.process.Response needs { Api } fails { sympp.Error } {
+    let url = "$base/$path"
+    for _ in 0..=10 {
+        let timeout = std.num.min(5000, remaining_ms(deadline_ns)?)
+        let response = sympp.process.request("GET", url, headers(token), "", timeout) catch {
+            sympp.Error { .. } => fail sympp.err("request_failed"),
+        }
+        match response.status {
+            301 | 302 | 303 | 307 | 308 => { url = redirect_url(base, header(response.headers, "location"))? },
+            _ => return response,
+        }
+    }
+    fail sympp.err("request_failed")
+}
+
+priv fn default_get(ctx: sympp.Context, path: str, token: str, partial: bool, deadline_ns: u64) -> std.json.Value needs { Api } fails { sympp.Error } {
+    let response = repository_get(api_base(ctx)?, path, token, deadline_ns)?
+    if !partial {
+        let result = sympp.parse(response.body)
+        if response.status != 200 || !result.is_object() { fail sympp.err("request_failed") }
+        return result
+    }
+    if response.status < 200 || response.status >= 300 { fail status_error(response.status) }
+    let result = decode(response.body)?
+    sympp.put(mut result, "provider_snapshot_complete", .Bool(false))
+    result
+}
+
+pub fn get_json(ctx: sympp.Context, path: str) -> std.json.Value needs { Api } fails { sympp.Error } {
+    get_json_until(ctx, path, 0)?
+}
+
+// One deployment observation can require several calls. The deadline follows
+// the entire observation through each CLI invocation and redirect hop.
+pub fn get_json_until(ctx: sympp.Context, path: str, deadline_ns: u64) -> std.json.Value needs { Api } fails { sympp.Error } {
+    if ctx.offline { fail sympp.err("offline_sandbox") }
+    if !path.starts_with("repos/") { fail sympp.err("request_failed") }
+    let token = env_token()
+    let body = if token != "" {
+        default_get(ctx, path, token, false, deadline_ns)?
+    } else {
+        decode(cli_until(["api", "--hostname", "github.com", "--method", "GET", path.clone()], deadline_ns)?)?
+    }
+    let _ = remaining_ms(deadline_ns)?
+    body
+}
+
+pub fn fetch_with_fallback(ctx: sympp.Context, pr_ref: std.json.Value) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    match try fetch_pull_request(ctx, pr_ref) {
+        .Ok(data) => data,
+        .Err(error) => {
+            let token = env_token()
+            if ctx.offline || error.code == "invalid_pr_reference" || token == "" { fail error }
+            let repo = text(pr_ref, "repository")
+            let number = field(pr_ref, "number").encode()
+            default_get(ctx, "repos/$repo/pulls/$number", token, true, 0)?
+        },
+    }
+}
+
+pub fn scope_match(ctx: sympp.Context, repo: str, repository: str) -> bool needs { sympp.Runtime } fails { sympp.Error } {
+    sympp.domain.local_scope_match(ctx, repo, repository, [])
+}
+
+// Only the controlled watcher can supply an alternate API origin. Keep CLI
+// fallbacks on that same peer and reject userinfo, paths and remote hosts.
+priv fn api_base(ctx: sympp.Context) -> str fails { sympp.Error } {
+    if ctx.github_api.is_empty() { return "https://api.github.com" }
+    let prefix = "http://127.0.0.1:"
+    if !ctx.github_api.starts_with(prefix) { fail sympp.err("request_failed") }
+    let port = std.num.parse_u64(ctx.github_api[prefix.len()..ctx.github_api.len()]) ?? 0
+    if port == 0 || port > 65535 || ctx.github_api != "$prefix$port" { fail sympp.err("request_failed") }
+    ctx.github_api.clone()
+}

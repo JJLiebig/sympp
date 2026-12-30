@@ -5,9 +5,24 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const http = require("node:http");
-const { spawn } = require("node:child_process");
+const { spawn, spawnSync } = require("node:child_process");
 const { once } = require("node:events");
 const { serverConnection } = require("../../scripts/sympp-remote.js");
+
+require("./bridge-response-forwarding-tests.js");
+
+test("a missing server requests setup before reading credentials or creating runtime state", t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "sympp-no-server-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const result = spawnSync(process.execPath, [path.resolve(__dirname, "../../scripts/start-sympp-mcp-bridge.js")], {
+    env: { HOME: root, USERPROFILE: root, SYMPP_HOME: root, SYMPP_SERVER_TOKEN_FILE: path.join(root, "missing") },
+    cwd: root, encoding: "utf8",
+  });
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /setup-sympp\.js --server/);
+  assert.equal(result.stdout, "");
+  assert.deepEqual(fs.readdirSync(root), []);
+});
 
 test("a stalled SSH connection is distinguishable from a missing token", () => {
   const connect = (read) => serverConnection("factory", (_command, args) => args[0] === "-G"
@@ -35,18 +50,26 @@ test("remote bridge authenticates, never repeats a mutation the factory may have
     res.writeHead(200, { "content-type": "application/json", "mcp-session-id": "remote-session" });
     res.end(JSON.stringify({ jsonrpc: "2.0", id: JSON.parse(body).id, result: { protocolVersion: "2025-03-26", extra: "preserved" } }));
   });
-  server.listen(0, "0.0.0.0");
+  server.listen(0, "127.0.0.1");
   await once(server, "listening");
   t.after(() => { server.closeAllConnections(); server.close(); });
-  const nic = Object.values(os.networkInterfaces()).flat().find(x => x.family === "IPv4" && !x.internal)?.address;
-  assert.ok(nic, "a non-loopback interface exercises remote URL admission");
+  // Resolve only the fixture hostname locally so the bridge still sees a remote origin.
+  const resolver = path.join(root, "resolver.cjs");
+  fs.writeFileSync(resolver, `
+    const dns = require("node:dns");
+    const lookup = dns.lookup;
+    dns.lookup = (host, options, callback) => {
+      require("node:assert/strict").equal(host, "factory.invalid");
+      return lookup("127.0.0.1", options, callback);
+    };
+  `);
   const tokenFile = path.join(root, "token");
   fs.writeFileSync(tokenFile, "fixture-token");
   async function run(token, tool = "list_work_requests", expectedSuccess = true, args = {}) {
     fs.writeFileSync(tokenFile, token);
-    const child = spawn(process.execPath, [path.resolve(__dirname, "../../scripts/start-sympp-mcp-bridge.js")], {
-      env: { ...process.env, HC_TERMINAL_ID: "", HERDR_ENV: "", SYMPP_REPO_ROOT: "must-not-use", SYMPP_POWERSHELL: "must-not-start",
-        SYMPP_HOME: path.join(root, "runtime-must-not-exist"), SYMPP_SERVER_URL: `http://${nic}:${server.address().port}`, SYMPP_SERVER_TOKEN_FILE: tokenFile },
+    const child = spawn(process.execPath, ["--require", resolver, path.resolve(__dirname, "../../scripts/start-sympp-mcp-bridge.js")], {
+      env: { ...process.env, HC_TERMINAL_ID: "", HERDR_ENV: "", SYMPP_REPO_ROOT: "must-not-use",
+        SYMPP_HOME: path.join(root, "runtime-must-not-exist"), SYMPP_SERVER_URL: `http://factory.invalid:${server.address().port}`, SYMPP_SERVER_TOKEN_FILE: tokenFile },
       stdio: ["pipe", "pipe", "pipe"], windowsHide: true, cwd: root,
     });
     t.after(() => child.kill());
@@ -63,11 +86,13 @@ test("remote bridge authenticates, never repeats a mutation the factory may have
   const { replies } = await run("fixture-token");
   assert.equal(replies[1].result.extra, "preserved");
   const tool = received.find(r => r.body?.method === "tools/call");
+  assert.equal(tool.headers.host, `factory.invalid:${server.address().port}`);
   assert.equal(tool.headers["mcp-session-id"], "remote-session");
   assert.equal(tool.body.params._meta?.herdr, undefined, "outside Herdr no terminal identity accompanies the request");
   assert.deepEqual(received.map(r => r.url), ["/mcp/readiness", "/mcp", "/mcp"]);
   assert.equal(received[0].headers.authorization, "Bearer fixture-token");
   const ambiguous = await run("fixture-token", "ambiguous_mutation");
+  assert.equal(ambiguous.replies[1].error.data.replayed, false);
   assert.equal(ambiguous.replies[1].error.data.reason, "backend_lost_after_request_started");
   assert.equal(received.filter(r => r.body?.params?.name === "ambiguous_mutation").length, 1);
   const postsBeforeDenial = received.filter(r => r.url === "/mcp").length;

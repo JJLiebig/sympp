@@ -1,0 +1,128 @@
+namespace sympp.requests
+
+priv fn required(args: std.json.Value, field: str) -> str fails { sympp.Error } {
+    let value = sympp.text(args,field).trim()
+    if value.is_empty() { fail sympp.err("missing_$field") }
+    value
+}
+
+priv fn optional(args: std.json.Value, field: str) -> std.json.Value fails { sympp.Error } {
+    let value = sympp.get(args,field)
+    if !value.is_str() && !value.is_null() { fail sympp.err("invalid_$field") }
+    let text = sympp.text(args,field).trim()
+    if text.is_empty() { .Null } else { sympp.s(text) }
+}
+
+priv fn without(v: std.json.Value, field: str) -> std.json.Value {
+    let result = std.json.object()
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys.get(i) != field { result.push(keys.get(i),values.get(i)) }
+        }
+    }
+    result.finish()
+}
+
+priv fn valid_mode(mode: str) -> bool {
+    mode == "fast" || mode == "normal" || mode == "deep" || mode == "none"
+}
+
+priv fn shapes() -> Vec<str> {
+    ["single_package","orchestrator_led_feature_branch","direct_main_fix","investigation_first"]
+}
+
+priv fn field_error(field: str, reason: str, message: str) -> std.json.Value {
+    sympp.obj([("field",sympp.s(field)),("reason",sympp.s(reason)),("message",sympp.s(message))])
+}
+
+priv fn validate(attrs: std.json.Value, constraints: std.json.Value) fails { sympp.Error } {
+    let errors = Vec.new<std.json.Value>()
+    if constraints.get_view("approved_scope").is_some() {
+        let scope = sympp.get(constraints,"approved_scope")
+        if !scope.is_null() && !scope.is_str() { errors.push(field_error("approved_scope","cast","is invalid")) }
+        else if sympp.text(constraints,"approved_scope").trim().is_empty() { errors.push(field_error("approved_scope","required","can't be blank")) }
+    }
+    if !constraints.is_object() { errors.push(field_error("constraints","cast","is invalid")) }
+    let mode = sympp.text(attrs,"default_review_mode")
+    if !mode.is_empty() && !valid_mode(mode) { errors.push(field_error("default_review_mode","nil","is invalid")) }
+    let creator = sympp.text(attrs,"creator_kind").trim()
+    if !creator.is_empty() && creator != "agent" && creator != "system" && creator != "human" && creator != "operator" {
+        errors.push(field_error("creator_kind","nil","is invalid"))
+    }
+    for field in ["desired_dispatch_shape","work_type","human_description","base_branch","repo","title"] {
+        let value = sympp.text(attrs,field).trim()
+        if !sympp.get(attrs,field).is_null() && !sympp.get(attrs,field).is_str() {
+            errors.push(field_error(field,"cast","is invalid"))
+        } else if value.is_empty() {
+            errors.push(field_error(field,"required","can't be blank"))
+        } else if field == "work_type" || field == "desired_dispatch_shape" {
+            let allowed: Vec<str> = if field == "work_type" { ["feature","bugfix","hotfix","refactor","investigation","docs","review"] } else { shapes() }
+            if !allowed.contains(sympp.text(attrs,field)) {
+                let error = field_error(field,"invalid_value","is invalid")
+                let values = Vec.new<std.json.Value>()
+                for name in allowed { values.push(sympp.s(name)) }
+                sympp.put(mut error,"allowed_values",sympp.arr(values))
+                errors.push(error)
+            }
+        } else if field == "title" {
+            let problem = sympp.domain.title_error(value,"description")
+            if !problem.is_empty() { errors.push(field_error(field,"nil",problem)) }
+        }
+    }
+    if !errors.is_empty() { fail sympp.detail("invalid_work_request",sympp.obj([("validation_errors",sympp.arr(errors))])) }
+}
+
+// Persist only explicitly supplied sign-off. The remainder of constraints
+// cannot overwrite the approved scope in subsequent plan edits.
+pub fn create(ctx: sympp.Context, attrs: std.json.Value) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    let constraints = sympp.get(attrs,"constraints")
+    if constraints.is_null() { constraints = sympp.obj([]) }
+    validate(attrs,constraints)?
+    let scope = sympp.get(constraints,"approved_scope")
+    if scope is .Str(value) { scope = sympp.s(sympp.domain.redact_text(value)) }
+    let id = sympp.text(attrs,"id")
+    if id.is_empty() { id = sympp.id("wr")? }
+    let dispatched = sympp.get(attrs,"dispatched_by")
+    let count = ctx.db.exec("""
+        INSERT INTO sympp_work_requests
+          (id,title,repo,base_branch,work_type,human_description,approved_scope,constraints,desired_dispatch_shape,
+           default_review_mode,creator_kind,creator_name,creator_terminal,created_via,dispatched_by,inserted_at,updated_at)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?16,?16) ON CONFLICT(id) DO NOTHING
+        """,[sympp.s(id),sympp.s(sympp.text(attrs,"title").trim()),sympp.get(attrs,"repo"),
+            sympp.s(sympp.domain.base_branch(sympp.text(attrs,"base_branch"))),sympp.get(attrs,"work_type"),
+            sympp.get(attrs,"human_description"),scope,sympp.s(without(constraints,"approved_scope").encode()),
+            sympp.get(attrs,"desired_dispatch_shape"),optional(attrs,"default_review_mode")?,
+            optional(attrs,"creator_kind")?,optional(attrs,"creator_name")?,sympp.get(attrs,"creator_terminal"),
+            optional(attrs,"created_via")?,if dispatched.is_null() { .Null } else { sympp.s(dispatched.encode()) },sympp.s(sympp.now())])?
+    if count == 0 { fail sympp.err("id_already_exists") }
+    request(ctx,id)?
+}
+
+priv fn create_call(ctx: sympp.Context, args: std.json.Value) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    let attrs = sympp.obj([])
+    for field in ["repo","base_branch","title","work_type","description"] {
+        let key = if field == "description" { "human_description" } else { field.clone() }
+        sympp.put(mut attrs,key,sympp.s(required(args,field)?))
+    }
+    let shape = optional(args,"desired_dispatch_shape")?.as_str() ?? ""
+    if !shapes().contains(shape) { shape = "orchestrator_led_feature_branch" }
+    sympp.put(mut attrs,"desired_dispatch_shape",sympp.s(shape))
+    let constraints = sympp.get(args,"constraints")
+    if !constraints.is_null() && !constraints.is_object() { fail sympp.err("invalid_constraints") }
+    sympp.put(mut attrs,"constraints",constraints)
+    sympp.put(mut attrs,"default_review_mode",optional(args,"default_review_mode")?)
+    let terminal = sympp.ownership.terminal(ctx.terminal)
+    sympp.put(mut attrs,"creator_kind",sympp.s("agent"))
+    sympp.put(mut attrs,"creator_name",sympp.get(terminal,"display_address"))
+    sympp.put(mut attrs,"creator_terminal",sympp.get(terminal,"key"))
+    sympp.put(mut attrs,"created_via",sympp.s("mcp"))
+    sympp.put(mut attrs,"dispatched_by",sympp.ownership.attribution(ctx.terminal))
+    let row = create(ctx,attrs)?
+    let id = sympp.text(row,"id")
+    let result = sympp.obj([("status",sympp.s("created")),("work_request",sympp.reads.work_request(row)),
+        ("next_action",sympp.s("an orchestrator takes ownership of $id with its first owner-gated write"))])
+    if sympp.text(terminal,"role") == "chief" {
+        sympp.put(mut result,"note",sympp.s("Orchestrators own WorkRequests. This write ran without taking ownership."))
+    }
+    result
+}

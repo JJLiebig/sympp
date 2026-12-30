@@ -4,11 +4,5 @@ name = "symphony-plus-plus"
 
 [setup]
 script = '''
-cd elixir
-mise trust -y
-mise install
-mise exec -- mix deps.get
-mise exec -- mix compile
-cd ..
-npm --prefix elixir/assets ci
+bash .codex/worktree_init.sh
 '''

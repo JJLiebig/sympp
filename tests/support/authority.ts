@@ -4,6 +4,7 @@ import { promisify } from 'node:util';
 import { tmpdir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import { expect, test as base } from 'e2e';
+import { backend, backendEnv } from './backend.js';
 import { Candidate, type CandidateOptions } from './candidate.js';
 import { Client, Factory, contract } from './factory.js';
 
@@ -23,15 +24,15 @@ export async function packages(orchestrator: Client, titles: string[]) {
 export async function snapshot(factory: Factory) {
   const destination = join(factory.root, 'offline', 'ledger.sqlite3');
   const args = [resolve('scripts/sympp_offline_snapshot.py'), 'snapshot', factory.database, destination,
-    '--sandbox-root', join(factory.root, 'offline'), '--migrate', 'mix', 'sympp.offline_migrate'];
+    '--sandbox-root', join(factory.root, 'offline'), '--migrate', backend(), 'sympp.offline_migrate'];
   // Exercise the supported snapshot operation; never patch the SQLite marker or
   // historical authority rows ourselves. This function runs only in hosted CI.
   let receipt: object;
   try {
     receipt = { command: 'python3', args, ...await promisify(execFile)('python3', args, {
-      cwd: resolve('elixir'), timeout: 60_000,
-      env: { PATH: process.env.PATH, HOME: factory.home, USERPROFILE: factory.home, TMPDIR: factory.root,
-        SYMPP_OFFLINE_SANDBOX: '1', MIX_ENV: 'dev', MIX_HOME: process.env.MIX_HOME, MIX_ARCHIVES: process.env.MIX_ARCHIVES, LANG: 'C.UTF-8', ELIXIR_ERL_OPTIONS: '+S 2:2 +fnu' },
+      timeout: 60_000,
+      env: { ...backendEnv(factory.root), HOME: factory.home, USERPROFILE: factory.home, TMPDIR: factory.root,
+        SYMPP_OFFLINE_SANDBOX: '1', LANG: 'C.UTF-8' },
     }), exitCode: 0 };
   } catch (error: any) {
     receipt = { command: 'python3', args, stdout: error.stdout, stderr: error.stderr, exitCode: error.code, error: String(error) };

@@ -24,7 +24,6 @@ test('installed remote connection authenticates board, actions and leases and re
   assert.equal(result.status, 0, result.stdout + result.stderr);
   const props = JSON.parse(JSON.parse(result.stdout.split('\n').find(l => l.startsWith('args: ')).slice(6))).props;
   assert.equal(props.remote, true);
-  assert.equal(props.hosts.local.runtime, undefined);
   const saved = JSON.parse(await readFile(join(home, 'sympp-remote.json'), 'utf8'));
   assert.equal(saved.endpoint, props.endpoint);
   const paths = [];

@@ -1,0 +1,122 @@
+namespace sympp.planning
+
+priv fn invalid(field: str) -> sympp.Error {
+    let next = if field == "depends_on" {
+        "Replace depends_on with a set_dependency op per prerequisite in this edit. Use keys for new packages and include reason and blocked_step."
+    } else { "Give $field a valid value." }
+    sympp.detail("invalid_field", sympp.obj([("field", sympp.s(field)), ("next_action", sympp.s(next))]))
+}
+
+priv fn required(op: std.json.Value, field: str) -> str fails { sympp.Error } {
+    let value = sympp.text(op, field).trim()
+    if value.is_empty() { fail invalid(field) }
+    value
+}
+
+priv fn strings(values: Vec<str>) -> std.json.Value {
+    let result: Vec<std.json.Value> = []
+    for value in values { result.push(sympp.s(value)) }
+    sympp.arr(result)
+}
+
+priv fn valid_list(value: std.json.Value, nonblank: bool) -> bool {
+    if !value.is_array() { return false }
+    for item in sympp.items(value) {
+        let .Some(string) = item.as_str_view() else { return false }
+        if nonblank && string.trim().is_empty() { return false }
+    }
+    true
+}
+
+priv fn complete(contract: std.json.Value) fails { sympp.Error } {
+    let missing: Vec<str> = []
+    for field in ["title", "goal"] {
+        if sympp.text(contract, field).trim().is_empty() { missing.push(field.clone()) }
+    }
+    for field in ["acceptance_criteria", "validation_steps", "stop_conditions"] {
+        if !valid_list(sympp.get(contract, field), true) { missing.push(field.clone()) }
+    }
+    if !missing.is_empty() {
+        fail sympp.detail("incomplete_contract", sympp.obj([
+            ("missing", strings(missing)),
+            ("next_action", sympp.s("Give title and goal, and acceptance_criteria, validation_steps and stop_conditions as lists of strings.")),
+        ]))
+    }
+}
+
+priv fn validation(field: str, reason: str, message: str) -> std.json.Value {
+    sympp.obj([("field", sympp.s(field)), ("reason", sympp.s(reason)), ("message", sympp.s(message))])
+}
+
+priv fn reject_errors(errors: Vec<std.json.Value>, reason: str) fails { sympp.Error } {
+    if !errors.is_empty() {
+        fail sympp.detail(reason, sympp.obj([("validation_errors", sympp.arr(errors.clone())), ("next_action", sympp.s("Fix the listed fields and resend the whole edit."))]))
+    }
+}
+
+priv fn check_text(value: std.json.Value, field: str, mandatory: bool, mut errors: Vec<std.json.Value>) -> std.json.Value {
+    if !value.is_str() && !value.is_null() {
+        errors.push(validation(field, "cast", "is invalid"))
+        return .Null
+    }
+    if (value.as_str() ?? "").trim().is_empty() {
+        if mandatory { errors.push(validation(field, "required", "can't be blank")) }
+        return .Null
+    }
+    value.clone()
+}
+
+priv fn title(value: std.json.Value, target: str, mut errors: Vec<std.json.Value>) -> std.json.Value {
+    let result = check_text(value, "title", true, mut errors)
+    let .Some(string) = result.as_str() else { return .Null }
+    let name = string.trim()
+    let message = sympp.domain.title_error(name, target)
+    if !message.is_empty() { errors.push(validation("title", "nil", message)) }
+    sympp.s(name)
+}
+
+priv fn normalize_group(value: std.json.Value, mut errors: Vec<std.json.Value>) -> std.json.Value {
+    let path = check_text(value, "group", false, mut errors)
+    let .Some(string) = path.as_str() else { return .Null }
+    let parts: Vec<str> = []
+    for segment in string.split("/") {
+        let name = segment.trim()
+        if name.is_empty() {
+            errors.push(validation("group", "group_path", "must be names separated by /, with no empty name"))
+            return .Null
+        }
+        parts.push(move name)
+    }
+    sympp.s(std.text.join(parts, " / "))
+}
+
+priv fn within_depth(value: std.json.Value, remaining: u64) -> bool {
+    if !value.is_array() && !value.is_object() { return true }
+    if remaining == 0 { return false }
+    match value {
+        .Object { values, .. } => {
+            for i in 0..values.len() { if !within_depth(values[i], remaining - 1) { return false } }
+        },
+        .List(values) => {
+            for i in 0..values.len() { if !within_depth(values[i], remaining - 1) { return false } }
+        },
+        _ => {},
+    }
+    true
+}
+
+priv fn review_error(value: std.json.Value) -> str {
+    let kind = sympp.text(value, "type")
+    let args = sympp.get(value, "args")
+    let expected: u64 = if value.get_view("args").is_some() { 2 } else { 1 }
+    if kind.trim().is_empty() || value.len() != expected || (!args.is_null() && !args.is_object()) {
+        return "must contain a non-empty type and optional args object"
+    }
+    if !within_depth(args, 8) { return "args must not exceed 8 nested containers" }
+    if sympp.domain.redact_output(value) != value { return "must not contain secrets" }
+    if value.encode().len() > 16384 { return "must not exceed 16384 encoded bytes" }
+    if kind.trim() != kind || (expected == 2 && args.is_null()) {
+        return "must use string keys and a trimmed non-empty type"
+    }
+    ""
+}

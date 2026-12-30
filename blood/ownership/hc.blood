@@ -1,0 +1,102 @@
+namespace sympp.ownership
+
+pub fn command_path() -> str needs { std.sys.Env, std.sys.Fs } fails { sympp.Error } {
+    std.sys.which("hc",.BinaryOnly) ?? ""
+}
+
+priv fn run(path: str, args: Vec<str>, timeout: u64) -> std.json.Value needs { std.sys.Process, std.sys.Env } {
+    let result = try sympp.process.run(path,args,"",[],"",timeout)
+    let .Ok(output) = result else { return .Null }
+    if output.status == 0 { sympp.parse(output.stdout) } else { .Null }
+}
+
+// hc connect is a streaming peer. Wait for the first complete line only,
+// regardless of whether the process subsequently exits.
+priv fn list_reply(mut child: std.sys.IoChild, budget: u64) -> std.json.Value needs { std.sys.Clock } fails { std.sys.IoError } {
+    let start = std.sys.Clock.now()
+    child.write_all("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"terminal.list\",\"params\":{\"all\":true}}\n")?
+    let data = std.bytes.Bytes.new()
+    loop {
+        let elapsed = std.sys.Clock.now() - start
+        if elapsed >= budget { return .Null }
+        let offset = data.len()
+        if child.read_stdout_within(mut data,budget-elapsed)? == 0 { return .Null }
+        for i in offset..data.len() {
+            if data.view_of()[i] == 10 {
+                let line = std.text.from_utf8_slice(data.view_of()[0..i]) ?? ""
+                let reply = sympp.parse(line)
+                if sympp.get(reply,"id").as_u64() != .Some(1) { return .Null }
+                return sympp.get(sympp.get(reply,"result"),"terminals")
+            }
+        }
+    }
+}
+
+priv fn list_terminals(path: str, timeout: u64) -> std.json.Value needs { std.sys.Process, std.sys.Clock } {
+    let cmd = std.sys.command(path)
+    cmd.args = ["connect"]
+    cmd.timeout_ns = timeout * 1000000
+    let result = try std.sys.spawn_io(cmd,std.sys.SpawnOptions {
+        stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true
+    })
+    let .Ok(child) = result else { return .Null }
+    let records = list_reply(mut child,cmd.timeout_ns) ?? .Null
+    child.abort()
+    records
+}
+
+priv fn roster(core: std.json.Value, records: std.json.Value) -> std.json.Value {
+    if !sympp.get(core,"id").is_str() || !records.is_array() { return .Null }
+    let terminals = std.json.object()
+    for record in sympp.items(records) {
+        let address = sympp.text(record,"address")
+        let cleaned = std.json.object()
+        if record is .Object { keys, values } {
+            for i in 0..keys.len() {
+                if keys[i] != "argv" { cleaned.push(keys[i],values[i]) }
+            }
+        }
+        terminals.push(address,cleaned.finish())
+    }
+    sympp.obj([("core_id",sympp.get(core,"id")),("core_name",sympp.get(core,"name")),("terminals",terminals.finish())])
+}
+
+priv fn load(timeout: u64) -> std.json.Value needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, sympp.db.Sqlite } fails { sympp.Error } {
+    if sympp.tasks.offline() { return .Null }
+    let path = command_path()?
+    if path == "" { return .Null }
+    let core = sympp.get(run(path,["server","status","--json"],2000),"core")
+    if !sympp.get(core,"id").is_str() { return .Null }
+    roster(core,list_terminals(path,timeout))
+}
+
+pub fn closeout_terminals() -> std.json.Value needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, sympp.db.Sqlite } fails { sympp.Error } {
+    sympp.get(load(5000)?,"terminals")
+}
+
+pub fn close_worker(address: str, id: str) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { sympp.Error } {
+    let path = command_path()?
+    if path == "" { return true }
+    let record = run(path,["get",address.clone(),"--json"],5000)
+    // Only a failed kill counts against the checkout grace period.
+    if record.is_null() { fail sympp.err("terminal_unreachable") }
+    if sympp.text(record,"address") != address || live_worker_package_id(record) != id || id == "" { return true }
+    sympp.text(run(path,["kill",address.clone(),"--json"],8000),"state") == "finished"
+}
+
+pub fn deliver_result(target: str, message: str) -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, sympp.db.Sqlite } fails { sympp.Error } {
+    let (_,address) = split_key(target)
+    if address == "" { return "terminal_unreachable" }
+    let state = view(target,true)?
+    if state == "finished" { return "terminal_finished" }
+    if state != "live" { return "terminal_unreachable" }
+    let path = command_path()?
+    if path == "" { return "send_failed" }
+    let result = try sympp.process.run(path,["send","--raw",address,message.clone()],"",[],"",75000)
+    let .Ok(out) = result else { return "send_failed" }
+    if out.status == 0 { "" } else { "send_failed" }
+}
+
+pub fn deliver(target: str, message: str) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, sympp.db.Sqlite } fails { sympp.Error } {
+    deliver_result(target,message)? == ""
+}

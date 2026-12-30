@@ -1,0 +1,148 @@
+namespace sympp.planning
+
+priv fn ledger() -> sympp.Context needs { sympp.Runtime } fails { sympp.Error } {
+    let db = sympp.db.open(":memory:")?
+    errdefer db.close()
+    sympp.schema.migrate(db)?
+    db.script("""
+        INSERT INTO sympp_work_requests
+          (id,title,repo,base_branch,work_type,human_description,desired_dispatch_shape,approved_scope,inserted_at,updated_at)
+        VALUES ('request','Original','repo','main','feature','Initial scope','single_package','Agreed','2026-01-01T00:00:00.000000Z','2026-01-01T00:00:00.000000Z')
+        """)?
+    sympp.Context { db, offline: true }
+}
+
+priv fn package_op(key: str) -> std.json.Value {
+    sympp.obj([("op", sympp.s("add_package")), ("key", sympp.s(key)), ("title", sympp.s(" Scoped change ")),
+         ("goal", sympp.s("Implement")), ("group", sympp.s(" Backend/Billing ")),
+         ("acceptance_criteria", strings(["Works"])), ("validation_steps", sympp.arr([])), ("stop_conditions", sympp.arr([]))])
+}
+
+test "a stale later change rolls back the request and earlier key references" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic, sympp.db.Sqlite, sympp.domain.Pcre } {
+        let ctx = ledger()?
+        defer ctx.db.close()
+        let change = sympp.parse(r#"{"op":"update_request","title":"Changed","constraints":{"approved_scope":"Ignored"}}"#)
+        let patch = sympp.parse(r#"{"op":"update_package","work_package_id":"one","expected_revision":1,"patch":{"goal":"New goal","group":null}}"#)
+        let result = try edit(ctx, "request", [change, package_op("one"), patch.clone(), patch], "author")
+        let .Err(e) = result else { assert false; return }
+        assert e.code == "revision_conflict"
+        assert sympp.get(e.data, "op_index") == sympp.n(3)
+        assert sympp.get(e.data, "current_revision") == sympp.n(2)
+        assert ctx.db.rows("SELECT * FROM sympp_work_packages", [])?.is_empty()
+        assert sympp.text(ctx.db.one("SELECT title FROM sympp_work_requests", [])?, "title") == "Original"
+    }
+}
+
+test "package keys resolve edges and only attributed replay survives archive" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic, sympp.db.Sqlite, sympp.domain.Pcre } {
+        let ctx = ledger()?
+        defer ctx.db.close()
+        let dependency = sympp.parse(r#"{"op":"set_dependency","from":"two","to":"one","reason":"API","blocked_step":"UI"}"#)
+        let receipts = edit(ctx, "request", [package_op("one"), package_op("two"), dependency], "author")?
+        let pid = sympp.text(receipts[1], "work_package_id")
+        let row = ctx.db.one("SELECT * FROM sympp_work_packages WHERE id=?", [sympp.s(pid)])?
+        assert sympp.text(row, "group") == "Backend / Billing"
+        assert sympp.text(row, "title") == "Scoped change"
+        let edge = ctx.db.one("SELECT * FROM sympp_product_tree_dependency_edges", [])?
+        assert sympp.text(edge, "reason") == "UI requires API"
+        assert sympp.get(edge, "target_id") == sympp.get(receipts[0], "work_package_id")
+        let observer = sympp.parse(r#"{"summary":"Observed","idempotency_scope":"system:observer","idempotency_key":"key"}"#)
+        let direct = sympp.parse(r#"{"summary":"Recorded","idempotency_scope":"direct","idempotency_key":"key"}"#)
+        let event = append_event(ctx, pid, observer)?
+        let other = append_event(ctx, pid, direct)?
+        assert sympp.get(event, "id") != sympp.get(other, "id")
+        assert sympp.get(other, "sequence") == sympp.n(2)
+        ctx.db.script("UPDATE sympp_work_requests SET archived_at='2026-01-02T00:00:00.000000Z'")?
+        assert append_event(ctx, pid, observer)? == event
+        assert (try append_event(ctx, pid, direct)).is_err()
+    }
+}
+
+test "request constraints never amend approved scope and package defaults use earlier request changes" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic, sympp.db.Sqlite, sympp.domain.Pcre } {
+        let ctx = ledger()?
+        defer ctx.db.close()
+        let update = sympp.parse(r#"{"op":"update_request","description":"Updated","constraints":{"approved_scope":"Changed","notes":["retain"]}}"#)
+        let change = sympp.parse(r#"{"op":"update_package","work_package_id":"pkg","expected_revision":1,"patch":{"group":null,"goal":"Revised","status":"ready","kind":"docs"}}"#)
+        let _ = edit(ctx, "request", [update, package_op("pkg"), change], "author")?
+        let request = ctx.db.one("SELECT * FROM sympp_work_requests", [])?
+        assert sympp.text(request, "approved_scope") == "Agreed"
+        assert sympp.parse(sympp.text(request, "constraints")) == sympp.parse(r#"{"notes":["retain"]}"#)
+        let package = ctx.db.one("SELECT * FROM sympp_work_packages", [])?
+        assert sympp.text(package, "status") == "planned"
+        assert sympp.text(package, "product_description") == "Updated"
+        assert sympp.text(package, "engineering_scope") == "Revised"
+        assert sympp.text(package, "policy_template") == "docs"
+        assert sympp.get(package, "group").is_null()
+    }
+}
+
+test "a secondary repository requires its own base and nested review credentials stay out of the ledger" {
+    let request = sympp.parse(r#"{"repo":"primary","base_branch":"main"}"#)
+    let op = package_op("other")
+    sympp.put(mut op, "repo", .Str("secondary"))
+    sympp.put(mut op, "review", sympp.parse(r#"{"type":"unit","args":{"nested":{"password":"private"}}}"#))
+    provide { std.sys.Host } {
+        let result = try validated(new_contract(request, op)?, op, .Null)
+        let .Err(e) = result else { assert false; return }
+        let errors = sympp.items(sympp.get(e.data, "validation_errors"))
+        assert errors.len() == 2
+        assert sympp.text(errors[0], "field") == "base_branch"
+        assert sympp.text(errors[1], "field") == "review_requirement"
+        assert !e.data.encode().contains("private")
+    }
+}
+
+test "legacy long titles do not block regrouping and nested progress follows caller rollback" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic, sympp.db.Sqlite, sympp.domain.Pcre } {
+        let ctx = ledger()?
+        defer ctx.db.close()
+        let pid = add_package(ctx, "request", package_op("legacy"))?
+        let previous = "Existing package title from before the limit was added"
+        let _ = ctx.db.exec("UPDATE sympp_work_packages SET title=?", [sympp.s(previous)])?
+        let row = ctx.db.one("SELECT * FROM sympp_work_packages", [])?
+        assert update_package(ctx, row, 1, sympp.parse(r#"{"group":"Moved"}"#))? == 2
+        let moved = ctx.db.one("SELECT * FROM sympp_work_packages", [])?
+        assert sympp.text(moved, "title") == previous
+        assert sympp.text(moved, "group") == "Moved"
+
+        let echoed = sympp.obj([("title", sympp.s(previous)), ("goal", .Str("Updated"))])
+        assert update_package(ctx, moved, 2, echoed)? == 3
+        let _ = ctx.db.exec("UPDATE sympp_work_requests SET title=?", [sympp.s(previous)])?
+        let edit_request = sympp.obj([("title", sympp.s(previous)), ("description", .Str("Revised request"))])
+        update_request(ctx, "request", edit_request)?
+        let request = ctx.db.one("SELECT * FROM sympp_work_requests", [])?
+        assert sympp.text(request, "human_description") == "Revised request"
+        assert sympp.text(request, "title") == previous
+
+        ctx.db.script("BEGIN IMMEDIATE")?
+        let attrs = sympp.obj([("work_package_id", sympp.s(pid)), ("title", .Str("Task")), ("summary", .Str("Started"))])
+        let _ = append_plan_node(ctx, attrs)?
+        let _ = append_event(ctx, pid, attrs)?
+        ctx.db.script("ROLLBACK")?
+        assert ctx.db.one("SELECT * FROM sympp_plan_nodes", [])?.is_null()
+        assert ctx.db.one("SELECT * FROM sympp_progress_events", [])?.is_null()
+    }
+}
+
+test "progress reads archive and replay state only after acquiring the writer" {
+    provide { std.sys.Host, sympp.db.Sqlite, sympp.domain.Pcre } {
+        let temp = std.r#test.TempDir.with_prefix("plan-write")?
+        defer std.r#test.TempDir.close(move temp) ?? ()
+        let path = temp.join("ledger.sqlite")?
+        let first = sympp.db.open(path)?
+        defer first.close()
+        first.script("CREATE TABLE sympp_work_packages(status TEXT)")?
+        let second = sympp.db.open(path)?
+        defer second.close()
+        second.script("PRAGMA busy_timeout=0")?
+        first.script("SAVEPOINT planning_append")?
+        lock_append(first)?
+        let contender = try second.script("BEGIN IMMEDIATE")
+        let .Err(e) = contender else { assert false; return }
+        assert e.code == "database_busy"
+        cancel_append(first)
+        second.script("BEGIN IMMEDIATE; COMMIT")?
+    }
+}

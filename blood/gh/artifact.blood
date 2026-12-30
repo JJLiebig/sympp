@@ -1,0 +1,34 @@
+namespace sympp.gh;
+
+pub fn upsert_artifact(ctx: sympp.Context, package_id: str, payload: std.json.Value) -> bool needs { sympp.Runtime } fails { sympp.Error } {
+    artifact(ctx, package_id, payload, false)?
+}
+
+priv fn artifact(ctx: sympp.Context, pid: str, payload: std.json.Value, operator: bool) -> bool needs { sympp.Runtime } fails { sympp.Error } {
+    let id = "artifact_${sympp.domain.sha256_url("${pid}:github-pr.json")}"
+    let repo = text(payload, "repository")
+    let number = field(payload, "number").as_u64()
+    let title = if repo != "" && number.is_some() { "GitHub PR $repo#${number ?? 0}" } else { "GitHub PR metadata" }
+    let existing = ctx.db.one("SELECT title,kind,uri,metadata FROM sympp_artifacts WHERE id=?", [sympp.s(id)])?
+    let uri = field(payload, "url")
+    let now = sympp.now()
+    let info = if operator { sympp.obj([("source_tool", sympp.s("operator_sync_prs"))]) } else { sympp.obj([]) }
+    if !existing.is_null() {
+        let metadata = if operator { sympp.s(info.encode()) } else { field(existing, "metadata") }
+        if text(existing, "kind") == "github_pr" && text(existing, "title") == title && field(existing, "uri") == uri &&
+            (!operator || sympp.parse(text(existing, "metadata")) == info) { return false }
+        return ctx.db.exec("""
+            UPDATE sympp_artifacts SET title=?,kind='github_pr',uri=?,metadata=?,updated_at=? WHERE id=?
+            """, [sympp.s(title), uri, metadata, sympp.s(now), sympp.s(id)])? > 0
+    }
+    let package = ctx.db.one("""
+        SELECT r.archived_at FROM sympp_work_packages p LEFT JOIN sympp_work_requests r ON p.work_request_id=r.id WHERE p.id=?
+        """, [sympp.s(pid)])?
+    if package.is_null() { fail sympp.err("not_found") }
+    if !field(package, "archived_at").is_null() { fail sympp.err("work_request_archived") }
+    ctx.db.exec("""
+        INSERT INTO sympp_artifacts(id,work_package_id,path,title,kind,uri,sequence,created_at,inserted_at,updated_at,metadata)
+        SELECT ?1,?2,'github-pr.json',?3,'github_pr',?4,coalesce(max(sequence),0)+1,?5,?5,?5,?6
+        FROM sympp_artifacts WHERE work_package_id=?2 ON CONFLICT(id) DO NOTHING
+        """, [sympp.s(id), sympp.s(pid), sympp.s(title), uri, sympp.s(now), sympp.s(info.encode())])? > 0
+}

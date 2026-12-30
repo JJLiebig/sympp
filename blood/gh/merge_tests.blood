@@ -1,0 +1,26 @@
+namespace sympp.gh;
+
+test "Operator snapshot keys replay preexisting merge observations" {
+    let payload = sympp.obj([("merged", .Bool(true)), ("number", sympp.n(1072)), ("head", .Null), ("changed_files", sympp.arr([sympp.obj([("path", sympp.s("abc"))])]))])
+    assert snapshot_key("wp", payload) == "operator_sync_pr:wp:operator:g3QAAAAEbQAAAA1jaGFuZ2VkX2ZpbGVzbAAAAAF0AAAAAW0AAAAEcGF0aG0AAAADYWJjam0AAAAEaGVhZHcDbmlsbQAAAAZtZXJnZWR3BHRydWVtAAAABm51bWJlcmIAAAQw"
+}
+
+test "An ended package cannot be reconciled using a conflicting merge commit" {
+    let payload = sympp.obj([("source_tool", sympp.s("operator_sync_prs")), ("repository", sympp.s("org/service")), ("number", sympp.n(17)),
+        ("head_sha", sympp.s("old")), ("merge_commit_sha", sympp.s("recorded")), ("merged_at", sympp.s("2026-12-01T10:00:00Z"))])
+    let event = sympp.obj([("status", sympp.s("github_pr_merged")), ("payload", sympp.s(payload.encode()))])
+    verify_event(event, payload)?
+    sympp.put(mut payload, "merge_commit_sha", sympp.s("different"))
+    assert (try verify_event(event, payload)).is_err()
+    sympp.put(mut payload, "merged_at", sympp.s("yesterday"))
+    assert (try validate_merge_evidence(payload)).is_err()
+}
+
+test "A supplied repair cannot replace an active attachment" {
+    let prior = metadata(sympp.obj([]), parse_number(sympp.n(1), "org/service")?, "first")?
+    let event = sympp.obj([("payload", prior)])
+    let repair = parse_number(sympp.n(2), "org/service")?
+    sympp.put(mut repair, "attachment_repair", .Bool(true))
+    assert field(context_ref([], repair)?, "number") == sympp.n(2)
+    assert field(context_ref([event], repair)?, "number") == sympp.n(1)
+}

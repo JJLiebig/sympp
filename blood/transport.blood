@@ -1,0 +1,105 @@
+/// The boundary between sockets and request handling: requests, replies, event streams, and the
+/// services the web layer implements and uses.
+namespace sympp.transport
+
+pub struct Request {
+    pub method: str = "GET"
+    pub target: str = "/"
+    pub path: str = "/"
+    pub query: str = ""
+    /// Lower-case names in wire order. Repeated headers stay separate.
+    pub headers: Vec<(str, str)> = []
+    pub body: str = ""
+    /// 0 complete, 1 over App.body_limit, 2 not UTF-8. The body is empty unless complete.
+    pub body_state: u64 = 0
+    /// The TCP peer. Never taken from a header.
+    pub peer: str = ""
+    pub scheme: str = "http"
+    pub host: str = ""
+    pub port: u64 = 80
+}
+
+pub struct Stream {
+    pub first: str = ""
+    pub topics: Vec<str> = []
+    pub refresh: std.json.Value = .Null
+    pub refresh_ms: u64 = 30000
+}
+
+/// A cached response shares immutable bytes until its last write to the socket.
+pub enum Body {
+    Owned(std.bytes.Bytes)
+    Shared(std.sync.Shared<std.bytes.Bytes>)
+}
+
+pub fn Body.len(body: Body) -> u64 {
+    match body {
+        .Owned(bytes) => bytes.len(),
+        .Shared(data) => std.sync.Shared.with(data) { bytes => bytes.len() },
+    }
+}
+
+pub fn Body.release(move body: Body) {
+    match move body { .Owned(_) => (), .Shared(data) => data.release() }
+}
+
+pub struct Reply {
+    pub status: u64 = 200
+    pub headers: Vec<(str, str)> = []
+    pub body: Body = .Owned(std.bytes.Bytes.new())
+    pub stream: Option<Stream> = .None
+    pub after: Vec<std.json.Value> = []
+}
+
+pub struct Config {
+    pub context: sympp.Context
+    pub binds: Vec<(str, u64)>
+    pub workers: u64 = 0
+}
+
+/// Request handling. Each call has a database connection no other thread uses.
+pub service App {
+    /// Runs on the socket thread before the body is read, so it must not block. 0 refuses the body.
+    fn body_limit(req: Request) -> u64;
+    fn handle(ctx: sympp.Context, req: Request) -> Reply;
+    fn after(ctx: sympp.Context, work: std.json.Value);
+    fn refresh(ctx: sympp.Context, key: std.json.Value);
+    fn jobs(ctx: sympp.Context) -> Vec<str>;
+    fn job(ctx: sympp.Context, name: str);
+}
+
+/// Server facilities available to handlers and background jobs on any thread.
+pub shareable service Hub {
+    /// Sends one complete event-stream frame to every subscriber. Returns how many there are.
+    fn publish(topic: str, frame: str) -> u64;
+    fn subscribers(topic: str) -> u64;
+    fn after(work: std.json.Value);
+    /// Waits up to ms. True once the server is stopping.
+    fn wait(ms: u64) -> bool;
+    fn stop();
+}
+
+pub fn header_values(req: Request, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..req.headers.len() {
+        if req.headers[i].0 == name { out.push(req.headers[i].1.clone()) }
+    }
+    out
+}
+
+pub fn header(req: Request, name: str) -> str {
+    for i in 0..req.headers.len() {
+        if req.headers[i].0 == name { return req.headers[i].1.clone() }
+    }
+    ""
+}
+
+pub fn text(status: u64, content_type: str, body: str) -> Reply {
+    let bytes = std.bytes.Bytes.with_capacity(body.len())
+    bytes.push_str(body)
+    Reply { status, headers: [("content-type", content_type.clone())], body: .Owned(bytes) }
+}
+
+pub fn json(status: u64, value: std.json.Value) -> Reply {
+    text(status, "application/json; charset=utf-8", value.encode())
+}

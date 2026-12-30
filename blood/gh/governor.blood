@@ -1,0 +1,82 @@
+namespace sympp.gh;
+
+// This database lives only for the service lifetime. All ledger handlers see
+// the same budgets, even though they use independent ledger connections.
+pub fn start() -> sympp.db.Db needs { sympp.db.Sqlite } fails { sympp.Error } {
+    // memdb shares the in-memory file with ordinary SQLite locking. The
+    // shared-cache table locks would bypass busy_timeout during parallel reads.
+    let db = sympp.db.open("file:/sympp-gh?vfs=memdb")?
+    errdefer db.close()
+    db.script("""
+        CREATE TABLE IF NOT EXISTS auth (id INTEGER PRIMARY KEY, token TEXT, retry INTEGER);
+        CREATE TABLE IF NOT EXISTS pauses (credential TEXT PRIMARY KEY, until_ms INTEGER, backoff INTEGER);
+        CREATE TABLE IF NOT EXISTS budgets (credential TEXT, resource TEXT, remaining INTEGER,
+          maximum INTEGER, reset INTEGER, PRIMARY KEY(credential,resource));
+        CREATE TABLE IF NOT EXISTS responses (credential TEXT, path TEXT, etag TEXT, body TEXT, PRIMARY KEY(credential,path));
+        CREATE TABLE IF NOT EXISTS comparisons (credential TEXT, path TEXT, body TEXT, PRIMARY KEY(credential,path));
+        """)?
+    db
+}
+
+priv fn header(headers: Vec<(str, str)>, name: str) -> str {
+    for (key, value) in headers {
+        if key == name { return value.clone() }
+    }
+    ""
+}
+
+priv fn refused(status: u64, headers: Vec<(str, str)>, body: std.json.Value) -> bool {
+    status == 429 || (status == 403 && (header(headers, "retry-after") != "" ||
+        header(headers, "x-ratelimit-remaining") == "0" || lower(text(body, "message")).contains("rate limit")))
+}
+
+priv fn millis(value: str) -> Option<u64> {
+    let seconds = std.num.parse_u64(value.trim()) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    if seconds > std.i64.MAX.to_u64() / 1000 { return .None }
+    .Some(seconds * 1000)
+}
+
+priv fn allow(db: sympp.db.Db, key: str, resource: str, interactive: bool, now: u64) needs { sympp.db.Sqlite } fails { sympp.Error } {
+    let paused = db.one("SELECT until_ms FROM pauses WHERE credential=? AND until_ms>?", [sympp.s(key), sympp.n(now)])?
+    if !paused.is_null() { fail sympp.detail("rate_limited", field(paused, "until_ms")) }
+    let budget = db.one("""
+        SELECT reset FROM budgets WHERE credential=? AND resource=? AND reset>?
+        AND remaining < CASE WHEN ? THEN 1 ELSE maximum*0.10 END
+        """, [sympp.s(key), sympp.s(resource), sympp.n(now), .Bool(interactive)])?
+    if !budget.is_null() { fail sympp.detail("rate_limited", field(budget, "reset")) }
+}
+
+priv fn record(db: sympp.db.Db, key: str, headers: Vec<(str, str)>, penalty: bool, now: u64) needs { sympp.db.Sqlite } fails { sympp.Error } {
+    let remaining = header(headers, "x-ratelimit-remaining")
+    let maximum = header(headers, "x-ratelimit-limit")
+    let reset = millis(header(headers, "x-ratelimit-reset")) ?? 0
+    let resource = header(headers, "x-ratelimit-resource")
+    if resource == "" { resource = "core" }
+    let left = std.num.parse_i64(remaining) ?? -1
+    let limit = std.num.parse_i64(maximum) ?? -1
+    if left >= 0 && limit >= 0 && reset > 0 {
+        // Late answers may neither renew the current window nor resurrect an old one.
+        let _ = db.exec("""
+            INSERT INTO budgets VALUES(?,?,?,?,?)
+            ON CONFLICT(credential,resource) DO UPDATE SET
+              remaining=CASE WHEN reset=excluded.reset THEN min(remaining,excluded.remaining) ELSE excluded.remaining END,
+              maximum=excluded.maximum, reset=excluded.reset WHERE reset<=excluded.reset
+            """, [sympp.s(key), sympp.s(resource), sympp.n(left.to_u64()), sympp.n(limit.to_u64()), sympp.n(reset)])?
+    }
+    if !penalty {
+        let _ = db.exec("DELETE FROM pauses WHERE credential=? AND until_ms<=?", [sympp.s(key), sympp.n(now)])?
+        return
+    }
+    let retry = millis(header(headers, "retry-after"))
+    let until = if retry.is_some() { std.num.min(now + (retry ?? 0), std.i64.MAX.to_u64()) }
+        else if remaining == "0" && reset > now { reset } else { 0 }
+    // Atomically advance the exponential backoff when GitHub gives no deadline.
+    let row = db.one("""
+        INSERT INTO pauses VALUES(?1,CASE WHEN ?2=0 THEN ?3+30000 ELSE ?2 END, CASE WHEN ?2=0 THEN 30000 ELSE 0 END)
+        ON CONFLICT(credential) DO UPDATE SET
+          until_ms=max(until_ms, CASE WHEN ?2=0 THEN ?3+min(900000,max(30000,backoff*2)) ELSE ?2 END),
+          backoff=CASE WHEN ?2=0 THEN min(900000,max(30000,backoff*2)) ELSE backoff END
+        RETURNING until_ms
+        """, [sympp.s(key), sympp.n(until), sympp.n(now)])?
+    fail sympp.detail("rate_limited", field(row, "until_ms"))
+}

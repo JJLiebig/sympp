@@ -1,0 +1,174 @@
+namespace sympp.operator
+
+priv fn days(value: std.json.Value, key: str) -> u64 fails { sympp.Error } {
+    let count = sympp.get(value, key).as_u64() ?? 0
+    if count < 1 || count > 3650 { fail sympp.err("invalid_archive_after_days") }
+    count
+}
+
+priv fn cutoff(now_us: i64, count: u64) -> i64 {
+    now_us - count.to_i64() * 86400000000
+}
+
+priv fn archive_candidates(ctx: sympp.Context, completed: i64, unstarted: i64) -> Vec<(str,str)> needs { sympp.Runtime } fails { sympp.Error } {
+    let archives: Vec<(str,str)> = []
+    let sql = """
+        SELECT r.id, r.operator_completed_at, r.restored_at, coalesce(r.restored_at, r.inserted_at) AS started_at,
+            r.operator_completed_at IS NULL
+            AND NOT EXISTS (SELECT 1 FROM sympp_work_packages p WHERE p.work_request_id=r.id
+                            AND (p.status != 'planned' OR p.dispatched_at IS NOT NULL))
+            AND r.id NOT IN (SELECT work_request_id FROM sympp_work_package_deliveries)
+            AS never_started
+        FROM sympp_work_requests r WHERE r.archived_at IS NULL ORDER BY r.inserted_at, r.id
+        """
+    let clocks = sympp.obj([])
+    for (row, state) in move sympp.requests.summaries(ctx, ctx.db.rows(sql, [])?)? {
+        let id = sympp.text(row, "id")
+        let phase = sympp.text(state, "phase")
+        if phase == "done" {
+            let end_us = sympp.board.time_us(sympp.get(state, "completed_at"))
+            if end_us < 0 { continue }
+            let clock = std.num.max(end_us, sympp.board.time_us(sympp.get(row, "restored_at")))
+            if clock <= completed {
+                archives.push((id, "age"))
+            } else {
+                sympp.put(mut clocks, id, sympp.n(clock.to_u64()))
+            }
+        } else if (phase == "intake" || phase == "planned") && sympp.get(row, "never_started") == sympp.n(1) {
+            let started = sympp.board.time_us(sympp.get(row, "started_at"))
+            if started >= 0 && started <= unstarted {
+                archives.push((id, "never_started"))
+            }
+        }
+    }
+
+    // Retain the ten most recently completed or restored goals per scope.
+    let overflow = """
+        SELECT id FROM (
+          SELECT r.id, ROW_NUMBER() OVER (
+            PARTITION BY r.repo,r.base_branch ORDER BY c.value DESC,r.inserted_at DESC,r.id DESC
+          ) AS position
+          FROM json_each(?) c JOIN sympp_work_requests r ON r.id=c.key
+        ) WHERE position > 10 ORDER BY position DESC
+        """
+    for row in ctx.db.rows(overflow, [sympp.s(std.json.encode(clocks))])? {
+        archives.push((sympp.text(row, "id"), "limit"))
+    }
+    archives
+}
+
+priv fn legacy_archives(ctx: sympp.Context, archives: Vec<(str,str)>) -> Vec<std.json.Value> needs { sympp.Runtime } fails { sympp.Error } {
+    if ctx.offline { return [] }
+    let ids = Vec.new<std.json.Value>()
+    for (id, reason) in archives {
+        if reason != "never_started" { ids.push(sympp.s(id)) }
+    }
+    if ids.is_empty() { return [] }
+    ctx.db.rows("""
+        SELECT * FROM sympp_work_packages WHERE status='ended'
+          AND work_request_id IN (SELECT value FROM json_each(?))
+          AND coalesce(worktree_path, '') <> '' AND coalesce(worktree_target_repo_root, '') = ''
+        ORDER BY work_request_id, sequence, id
+        """, [sympp.s(sympp.arr(ids).encode())])?
+}
+
+priv fn archive_history(ctx: sympp.Context, now: str, completed: i64, unstarted: i64) needs { sympp.Runtime } fails { sympp.Error } {
+    ctx.db.script("BEGIN IMMEDIATE")?
+    errdefer sympp.rollback(ctx.db)
+    let archives = archive_candidates(ctx, completed, unstarted)?
+    let blocked = Vec.new<str>()
+    if !legacy_archives(ctx, archives)?.is_empty() {
+        // Only selected old checkouts need Git. Release the writer first,
+        // then recheck every decision against the new transaction snapshot.
+        ctx.db.script("ROLLBACK; BEGIN")?
+        archives = archive_candidates(ctx, completed, unstarted)?
+        blocked = sympp.worktree.backfill_archives(ctx, legacy_archives(ctx, archives)?)?
+    }
+    for (id, reason) in archives {
+        if blocked.contains(id) { continue }
+        if reason == "never_started" {
+            let _ = ctx.db.exec("UPDATE sympp_work_requests SET archived_at=?, archive_reason='never_started', updated_at=? WHERE id=?", [sympp.s(now), sympp.s(now), sympp.s(id)])?
+            sympp.asks.withdraw(ctx, "work_request", id)?
+        } else {
+            sympp.requests.archive_selected(ctx, id, reason)?
+        }
+    }
+    ctx.db.script("COMMIT")?
+}
+
+priv fn remove_expired(ctx: sympp.Context, id: str, expiry: i64) needs { sympp.Runtime } fails { sympp.Error } {
+    sympp.worktree.begin_cleanup(ctx, "work_request", id)?
+    errdefer sympp.rollback(ctx.db)
+    let row = ctx.db.one("SELECT archived_at, archive_reason FROM sympp_work_requests WHERE id=?", [sympp.s(id)])?
+    let at = sympp.board.time_us(sympp.get(row, "archived_at"))
+    if at >= 0 && at < expiry && sympp.text(row, "archive_reason") != "never_started" {
+        sympp.requests.delete(ctx, id)?
+    }
+    ctx.db.script("COMMIT")?
+}
+
+// Serialize forced and scheduled passes before reading the settings. A save
+// that extends retention must not return while a previous pass can still
+// delete history using the old cutoff. Hold a row in the process cache,
+// never an open transaction while checking terminal liveness.
+priv fn sweep_lock(cache: sympp.db.Db, database: str, acquire: bool) needs { sympp.Runtime } fails { sympp.Error } {
+    let key = sympp.s("lock:$database")
+    let sql = if acquire {
+        "INSERT OR IGNORE INTO operator_retention(scope, swept_at) VALUES (?, 0)"
+    } else {
+        "DELETE FROM operator_retention WHERE scope=?"
+    }
+    loop {
+        let changed = cache.exec(sql, [key.clone()]) catch {
+            err => {
+                if err.code != "database_busy" { fail err }
+                std.sys.Clock.sleep(std.time.millis(20))
+                continue
+            }
+        }
+        if !acquire || changed == 1 { return }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+}
+
+pub fn retention(ctx: sympp.Context, force: bool) needs { sympp.Runtime } fails { sympp.Error } {
+    let cache = sympp.ownership.start()?
+    defer cache.close()
+    sweep_lock(cache, ctx.database, true)?
+    errdefer { sweep_lock(cache, ctx.database, false) ?? () }
+    sweep(ctx, cache, force)?
+    sweep_lock(cache, ctx.database, false)?
+}
+
+priv fn sweep(ctx: sympp.Context, cache: sympp.db.Db, force: bool) needs { sympp.Runtime } fails { sympp.Error } {
+    let config = settings(ctx)?
+    let now = sympp.now()
+    let now_us = sympp.board.time_us(sympp.s(now))
+    let completed = days(config, "work_request_archive_after_days")?
+    let unstarted = days(config, "work_request_never_started_archive_after_days")?
+    let lifetime = days(config, "card_retention_days")?
+    // The roster anchor holds the cache for this process. A settings save
+    // always runs, even if it overlaps the scheduled sweep's 30-second window.
+    let scope = sympp.s("sweep:${ctx.database}:$completed:$unstarted:$lifetime")
+    let started = std.sys.Clock.now() / 1000000
+    if !force {
+        let row = cache.one("SELECT swept_at FROM operator_retention WHERE scope=?", [scope.clone()])?
+        if sympp.get(row, "swept_at").as_u64() is .Some(last) {
+            if started < last + 30000 { return }
+        }
+    }
+    archive_history(ctx, now, cutoff(now_us, completed), cutoff(now_us, unstarted))?
+    let expiry = cutoff(now_us, lifetime)
+    let sql = "SELECT id, archived_at FROM sympp_work_requests WHERE archived_at IS NOT NULL AND archive_reason IS NOT 'never_started' ORDER BY archived_at,id"
+    for row in ctx.db.rows(sql, [])? {
+        if sympp.board.time_us(sympp.get(row, "archived_at")) < expiry {
+            remove_expired(ctx, sympp.text(row, "id"), expiry) catch {
+                err => {
+                    if err.code != "worktree_cleanup_failed" { fail err }
+                }
+            }
+        }
+    }
+    let _ = sympp.cards.delete_expired(ctx, lifetime, now)?
+    let _ = cache.exec("INSERT INTO operator_retention(scope, swept_at) VALUES (?, ?) ON CONFLICT(scope) DO UPDATE SET swept_at=max(swept_at,excluded.swept_at)", [scope, sympp.n(started)])?
+}

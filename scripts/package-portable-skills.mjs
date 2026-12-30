@@ -35,8 +35,7 @@ await collect(source);
 // Ship the authoritative launcher, not a separately maintained implementation.
 const plugin = resolve(repo, 'packages/sympp');
 const runtimeFiles = (await readdir(resolve(plugin, 'scripts')))
-  .filter(name => /\.(ps1|cmd|js|sh)$/.test(name)).map(name => `scripts/${name}`);
-runtimeFiles.push('assets/sympp-runtime-artifacts.json');
+  .filter(name => /\.(js|sh)$/.test(name)).map(name => `scripts/${name}`);
 async function panelBody(path) {
   const body = await readFile(path);
   return path.endsWith('.png') ? body : body.toString('utf8').replace(/\r\n/g, '\n');
@@ -58,7 +57,7 @@ for (const name of runtimeFiles.sort()) {
 outputs.set(resolve(bundle, 'scripts/sympp_offline_snapshot.py'),
   (await readFile(resolve(repo, 'scripts/sympp_offline_snapshot.py'), 'utf8')).replace(/\r\n/g, '\n'));
 const manifest = JSON.parse(await readFile(resolve(plugin, 'package.json'), 'utf8'));
-const contract = JSON.parse(await readFile(resolve(repo, 'elixir/priv/symphony_plus_plus/mcp_contract.json'), 'utf8'));
+const contract = JSON.parse(await readFile(resolve(repo, 'mcp_contract.json'), 'utf8'));
 outputs.set(resolve(bundle, '.sympp-install.json'), JSON.stringify({
   schema_version: 1, distribution: 'skills', name: manifest.name, version: manifest.version,
   contract_fingerprint: contract.mcp_contract_fingerprint,

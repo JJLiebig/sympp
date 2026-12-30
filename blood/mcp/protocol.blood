@@ -1,0 +1,190 @@
+namespace sympp.mcp
+
+priv fn failure(id: std.json.Value, code: i64, message: str, data: std.json.Value) -> std.json.Value {
+    let error = sympp.obj([("code", std.json.Value.from_i64(code)), ("message", sympp.s(message)), ("data", data.clone())])
+    sympp.obj([("jsonrpc", sympp.s("2.0")), ("id", id.clone()), ("error", move error)])
+}
+
+priv fn reason_data(reason: str) -> std.json.Value {
+    sympp.obj([("reason", sympp.s(reason))])
+}
+
+priv fn invalid(id: std.json.Value, reason: str) -> std.json.Value {
+    failure(id, -32600, "Invalid Request", reason_data(reason))
+}
+
+priv fn bad_params(id: std.json.Value, reason: str) -> std.json.Value {
+    failure(id, -32602, "Invalid params", reason_data(reason))
+}
+
+priv fn respond(id: std.json.Value, move result: std.json.Value) -> std.json.Value {
+    sympp.obj([("jsonrpc", sympp.s("2.0")), ("id", id.clone()), ("result", move result)])
+}
+
+priv fn init_request(v: std.json.Value) -> bool {
+    sympp.text(v, "jsonrpc") == "2.0" && sympp.text(v, "method") == "initialize"
+}
+
+priv fn tool_request(v: std.json.Value) -> bool {
+    sympp.text(v, "jsonrpc") == "2.0" && sympp.text(v, "method") == "tools/call"
+}
+
+/// Scheduling hint only. A dispatch may clone or fetch a repository.
+pub fn calls_dispatch(body: str) -> bool {
+    // Most requests can skip parsing here. A client can also escape letters in a tool name.
+    if !body.contains("dispatch_work_package") && !body.contains("\\u") { return false }
+    let .Ok(v) = try std.json.Value.parse(body) else { return false }
+    let .Some(params) = v.get_view("params") else { return false }
+    tool_request(v) && sympp.text(params, "name") == "dispatch_work_package"
+}
+
+/// Whether `body` is a well-formed call of a known tool that reads the ledger. Only health for a caller
+/// outside Herdr does not.
+pub fn calls_ledger(body: str) -> bool {
+    let v = std.json.Value.parse(body) catch { std.json.Bad { .. } => return false }
+    let params = sympp.get(v, "params")
+    let name = sympp.text(params, "name")
+    tool_request(v) && valid_id(sympp.get(v, "id")) && !spec(name).is_null() && arguments_of(params, name) is .Some(_)
+        && (name != "sympp.health" || sympp.get(params, "_meta").get_view("herdr").is_some())
+}
+
+priv fn valid_id(id: std.json.Value) -> bool {
+    id.is_null() || id.is_str() || id.is_number()
+}
+
+priv fn batch(ctx: sympp.Context, initialized: bool, v: std.json.Value) -> std.json.Value needs { sympp.Runtime } {
+    if v.len() == 0 { return invalid(.Null, "empty_batch") }
+    let requests = sympp.items(v)
+    for item in requests {
+        if init_request(item) { return invalid(.Null, "initialize_must_be_standalone") }
+    }
+    let responses: Vec<std.json.Value> = []
+    for item in requests {
+        let reply = handle(ctx, initialized, item)
+        if !reply.is_null() { responses.push(move reply) }
+    }
+    if responses.is_empty() { return .Null }
+    sympp.arr(move responses)
+}
+
+priv fn handle(ctx: sympp.Context, initialized: bool, v: std.json.Value) -> std.json.Value needs { sympp.Runtime } {
+    let reply = request(ctx, initialized, v)
+    if tool_request(v) {
+        let data = sympp.get(sympp.get(reply, "error"), "data")
+        if !data.is_null() {
+            let reason = sympp.text(data, "code")
+            record(ctx, v, if reason.is_empty() { sympp.text(data, "reason") } else { reason }, "tool")
+        }
+        if v.get_view("id").is_none() { return .Null }
+    }
+    reply
+}
+
+priv fn request(ctx: sympp.Context, initialized: bool, v: std.json.Value) -> std.json.Value needs { sympp.Runtime } {
+    let id = sympp.get(v, "id")
+    if !valid_id(id) { return invalid(.Null, "invalid_request_id") }
+    let identified = v.get_view("id").is_some()
+    let method = sympp.get(v, "method")
+    let version = sympp.text(v, "jsonrpc") == "2.0"
+    if !version && v.get_view("jsonrpc").is_some() { return invalid(id, "invalid_jsonrpc_version") }
+    if !method.is_str() {
+        if !identified { return invalid(.Null, "request_must_be_object") }
+        return invalid(id, if v.get_view("method").is_none() { "missing_method" } else { "invalid_method" })
+    }
+    if !version { return invalid(id, if identified { "invalid_jsonrpc_version" } else { "request_must_be_object" }) }
+    let name = sympp.text(v, "method")
+    if !identified {
+        if name == "initialize" { return invalid(.Null, "initialize_requires_id") }
+        if !initialized || name != "tools/call" { return .Null }
+    }
+    if !initialized && name != "initialize" { return failure(id, -32000, "Server error", reason_data("server_not_initialized")) }
+    if initialized && name == "initialize" { return invalid(id, "already_initialized") }
+    let params = v.get("params") ?? sympp.obj([])
+    if params.is_array() { return bad_params(id, "params_must_be_object") }
+    if !params.is_object() { return bad_params(id, "params_must_be_object_or_array") }
+    dispatch(ctx, id, name, params)
+}
+
+priv fn dispatch(ctx: sympp.Context, id: std.json.Value, method: str, params: std.json.Value) -> std.json.Value needs { sympp.Runtime } {
+    let uri = "sympp://health/version"
+    match method {
+        "initialize" => {
+            let protocol = "2025-03-26"
+            if !sympp.get(params, "protocolVersion").is_str() {
+                return failure(id, -32602, "Invalid params", sympp.obj([
+                    ("reason", sympp.s("missing_protocol_version")), ("supported", sympp.s(protocol))
+                ]))
+            }
+            if !sympp.get(params, "clientInfo").is_object() || !sympp.get(params, "capabilities").is_object() {
+                return bad_params(id, "invalid_initialize_params")
+            }
+            respond(id, sympp.obj([
+                ("protocolVersion", sympp.s(protocol)),
+                ("capabilities", sympp.obj([("tools", sympp.obj([])), ("resources", sympp.obj([]))])),
+                ("serverInfo", sympp.obj([("name", sympp.s("sympp")), ("version", sympp.s(ctx.version))]))
+            ]))
+        }
+        "tools/list" => respond(id, sympp.obj([("tools", tools())]))
+        "tools/call" => tool(ctx, id, params)
+        "resources/list" => {
+            let descriptor = sympp.obj([
+                ("uri", sympp.s(uri)), ("name", sympp.s("sympp version")), ("mimeType", sympp.s("application/json"))
+            ])
+            respond(id, sympp.obj([("resources", sympp.arr([move descriptor]))]))
+        }
+        "resources/read" => {
+            let resource = sympp.get(params, "uri")
+            if !resource.is_str() { return bad_params(id, "missing_resource_uri") }
+            if resource != .Str(uri.clone()) {
+                return failure(id, -32601, "Method not found", sympp.obj([("resource", move resource)]))
+            }
+            let entry = sympp.obj([
+                ("uri", sympp.s(uri)), ("mimeType", sympp.s("application/json")), ("text", sympp.s(version(ctx).encode()))
+            ])
+            respond(id, sympp.obj([("contents", sympp.arr([move entry]))]))
+        }
+        _ => failure(id, -32601, "Method not found", sympp.obj([]))
+    }
+}
+
+/// None for arguments that no tool takes.
+priv fn arguments_of(params: std.json.Value, name: str) -> Option<std.json.Value> {
+    let args = params.get("arguments") ?? sympp.obj([])
+    if !args.is_object() || (name == "sympp.health" && args.len() != 0) { .None } else { .Some(args) }
+}
+
+priv fn tool(ctx: sympp.Context, id: std.json.Value, params: std.json.Value) -> std.json.Value needs { sympp.Runtime } {
+    if !sympp.get(params, "name").is_str() { return bad_params(id, "missing_tool_name") }
+    let name = sympp.text(params, "name")
+    let .Some(args) = arguments_of(params, name) else {
+        let data = sympp.obj([("state", .Null), ("next_action", sympp.s("fix_arguments"))])
+        return tool_error(ctx, id, name, sympp.get(params, "arguments"), sympp.detail("invalid_tool_arguments", move data))
+    }
+    if spec(name).is_null() { return tool_error(ctx, id, name, args, sympp.err("method_not_found")) }
+    let local = ctx.clone()
+    let meta = sympp.get(params, "_meta")
+    local.terminal = sympp.get(meta, "herdr")
+    local.launch = sympp.get(meta, "herdr/launch") == .Bool(true)
+    if name == "sympp.health" { return respond(id, success(local, name, health(local))) }
+    let denied = trust_error(local)
+    if !denied.is_empty() { return tool_error(local, id, name, args, sympp.err(denied)) }
+    let result = try sympp.call(local, name, args)
+    match result {
+        .Ok(payload) => respond(id, success(local, name, payload))
+        .Err(error) => tool_error(local, id, name, args, error)
+    }
+}
+
+pub fn stdio(ctx: sympp.Context, mut initialized: bool, body: str) -> str needs { sympp.Runtime } fails { sympp.Error } {
+    if body.is_empty() || body == "\r" || body == "\n" || body == "\r\n" { return "" }
+    let .Ok(v) = try std.json.Value.parse(body) else {
+        return failure(.Null, -32700, "Parse error", sympp.obj([])).encode()
+    }
+    if ctx.offline {
+        return failure(sympp.get(v, "id"), -32003, "MCP is disabled in the offline beta sandbox", reason_data("offline_sandbox")).encode()
+    }
+    let reply = if v.is_array() { batch(ctx, initialized, v) } else { handle(ctx, initialized, v) }
+    if reply.is_null() { return "" }
+    if init_request(v) && reply.get_view("result").is_some() { initialized = true }
+    reply.encode()
+}

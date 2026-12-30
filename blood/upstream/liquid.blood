@@ -1,0 +1,963 @@
+/// Strict Liquid templates for workflow prompts: undefined variables and filters are errors.
+namespace sympp.upstream
+
+/// A Liquid value: JSON plus the kinds only templates have.
+pub enum Lq {
+    J { v: std.json.Value }
+    Range { first: i64, last: i64 }
+    Empty
+    Blank
+}
+
+priv enum Step { Key { name: str }, At { i: i64 }, Dyn { arg: Vec<LqArg> } }
+
+/// `kind` is "lit", "var" or "range"; a range keeps its two ends in `ends`.
+priv struct LqArg { kind: str, lit: Lq, name: str, steps: Vec<Step>, ends: Vec<LqArg>, source: str, line: u64 }
+
+priv struct LqFilter { name: str, args: Vec<LqArg>, named: Vec<(str, LqArg)>, line: u64 }
+
+priv struct LqExpr { arg: LqArg, filters: Vec<LqFilter> }
+
+/// `op` is empty for a bare truth test; `link` is "and", "or" or empty, joining `rest`.
+priv struct LqCond { left: LqArg, op: str, right: Vec<LqArg>, link: str, rest: Vec<LqCond>, line: u64 }
+
+priv struct LqBranch { cond: LqCond, body: Vec<LqNode> }
+priv struct LqWhen { args: Vec<LqArg>, body: Vec<LqNode>, otherwise: bool }
+
+priv enum LqNode {
+    Text { s: str }
+    Raw { s: str }
+    Out { e: LqExpr }
+    Assign { name: str, e: LqExpr }
+    Capture { name: str, body: Vec<LqNode> }
+    If { negate: bool, branches: Vec<LqBranch>, otherwise: Vec<LqNode> }
+    Case { arg: LqArg, whens: Vec<LqWhen> }
+    For { name: str, over: LqArg, reversed: bool, limit: Vec<LqArg>, offset: Vec<LqArg>, body: Vec<LqNode>, otherwise: Vec<LqNode>, line: u64 }
+    Table { name: str, over: LqArg, params: Vec<(str, LqArg)>, body: Vec<LqNode>, line: u64 }
+    Count { name: str, up: bool }
+    Cycle { group: Vec<LqArg>, values: Vec<LqArg> }
+    Break
+    Continue
+    Comment
+}
+
+priv struct Tok { k: str, s: str, i: i64, f: f64, line: u64 }
+
+priv struct LqParser { src: str, at: u64, line: u64, liquid: bool }
+
+/// Where a block stopped: the tag that ended it and that tag's tokens.
+priv struct LqStop { tag: str, toks: Vec<Tok> }
+
+priv fn is_ws(b: u8) -> bool { b == 32 || (b >= 9 && b <= 13) }
+
+priv fn bad(line: u64, reason: str) -> Fault { Fault { text: "$reason (line $line)" } }
+
+priv fn skip_ws(mut p: LqParser) {
+    while p.at < p.src.len() && is_ws(p.src.byte(p.at)) {
+        if p.src.byte(p.at) == 10 { p.line += 1 }
+        p.at += 1
+    }
+}
+
+priv fn looking(p: LqParser, s: str) -> bool { p.src.matches_at(p.at, s) }
+
+priv fn is_word(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == 95 }
+
+/// The name after `{%`, leaving `p` behind it.
+priv fn tag_name(mut p: LqParser) -> str fails { Fault } {
+    if !p.liquid {
+        p.at += 2
+        if looking(p, "-") { p.at += 1 }
+    }
+    skip_ws(mut p)
+    if looking(p, "#") {
+        p.at += 1
+        return "#"
+    }
+    let from = p.at
+    while p.at < p.src.len() && !is_ws(p.src.byte(p.at)) && !looking(p, "%}") && !looking(p, "-%}") { p.at += 1 }
+    if p.at == from { fail bad(p.line, "Empty tag name") }
+    cut(p.src, from, p.at)
+}
+
+priv fn at_end(p: LqParser) -> bool {
+    looking(p, "%}") || looking(p, "-%}") || looking(p, "}}") || looking(p, "-}}")
+}
+
+/// Tokens up to the closing marker, which is consumed; `closer` is "%}" or "}}".
+priv fn tokens(mut p: LqParser, closer: str) -> Vec<Tok> fails { Fault } {
+    let out: Vec<Tok> = []
+    let started = p.line
+    loop {
+        if p.at >= p.src.len() { fail bad(started, "Tag or Object not properly terminated") }
+        let b = p.src.byte(p.at)
+        if p.liquid && b == 10 {
+            out.push(Tok { k: "end", s: "", i: 0, f: 0.0, line: p.line })
+            p.line += 1
+            p.at += 1
+            return out
+        }
+        if at_end(p) {
+            out.push(Tok { k: "end", s: "", i: 0, f: 0.0, line: p.line })
+            if p.liquid { return out }
+            let trim = looking(p, "-")
+            if trim { p.at += 1 }
+            if !looking(p, closer) { fail bad(p.line, if closer == "%}" { "Tag not properly terminated" } else { "Object not properly terminated" }) }
+            p.at += 2
+            if trim { skip_ws(mut p) }
+            return out
+        }
+        if is_ws(b) {
+            if b == 10 { p.line += 1 }
+            p.at += 1
+            continue
+        }
+        let two = cut(p.src, p.at, p.at + 2)
+        if two == "==" || two == "!=" || two == "<>" || two == "<=" || two == ">=" {
+            out.push(Tok { k: "cmp", s: two, i: 0, f: 0.0, line: p.line })
+            p.at += 2
+            continue
+        }
+        let one = cut(p.src, p.at, p.at + 1)
+        if one == "<" || one == ">" {
+            out.push(Tok { k: "cmp", s: one, i: 0, f: 0.0, line: p.line })
+            p.at += 1
+            continue
+        }
+        if !one.is_empty() && ".|[]():,=".contains(one) {
+            out.push(Tok { k: one, s: "", i: 0, f: 0.0, line: p.line })
+            p.at += 1
+            continue
+        }
+        if b == 34 || b == 39 {
+            let line = p.line
+            let from = p.at + 1
+            let to = from
+            while to < p.src.len() && p.src.byte(to) != b {
+                if p.src.byte(to) == 10 { p.line += 1 }
+                to += 1
+            }
+            if to >= p.src.len() { fail bad(line, "String with $one not terminated") }
+            out.push(Tok { k: "str", s: cut(p.src, from, to), i: 0, f: 0.0, line })
+            p.at = to + 1
+            continue
+        }
+        let digit_next = p.at + 1 < p.src.len() && std.text.is_ascii_digit(p.src.byte(p.at + 1))
+        if std.text.is_ascii_digit(b) || (b == 45 && digit_next) {
+            let from = p.at
+            p.at += 1
+            let real = false
+            while p.at < p.src.len() {
+                let c = p.src.byte(p.at)
+                if std.text.is_ascii_digit(c) { p.at += 1 }
+                else if c == 46 && !real && p.at + 1 < p.src.len() && std.text.is_ascii_digit(p.src.byte(p.at + 1)) {
+                    real = true
+                    p.at += 1
+                } else { break }
+            }
+            let text = cut(p.src, from, p.at)
+            if real { out.push(Tok { k: "float", s: "", i: 0, f: parse_float(text), line: p.line }) }
+            else { out.push(Tok { k: "int", s: "", i: text.parse_i64() ?? 0, f: 0.0, line: p.line }) }
+            continue
+        }
+        if std.text.is_ascii_alpha(b) || b == 95 {
+            let from = p.at
+            p.at += 1
+            while p.at < p.src.len() {
+                let c = p.src.byte(p.at)
+                if is_word(c) || (c == 45 && !at_end(p)) { p.at += 1 }
+                else {
+                    if c == 63 { p.at += 1 }
+                    break
+                }
+            }
+            let word = cut(p.src, from, p.at)
+            out.push(Tok { k: if word == "contains" { "cmp" } else { "id" }, s: word, i: 0, f: 0.0, line: p.line })
+            continue
+        }
+        fail bad(p.line, "Unexpected character '${first_char(p.src, p.at)}'")
+    }
+}
+
+priv fn first_char(s: str, at: u64) -> str {
+    let end = at + 1
+    while end < s.len() && !s.is_char_boundary(end) { end += 1 }
+    cut(s, at, end)
+}
+
+pub fn parse_float(s: str) -> f64 {
+    let v = try { std.json.Value.parse(s)? } catch { std.json.Bad { .. } => return 0.0 }
+    v.as_f64() ?? 0.0
+}
+
+/// Tokens with a read position.
+priv struct Cur { toks: Vec<Tok>, at: u64 }
+
+priv fn peek(c: Cur) -> Tok { c.toks[if c.at < c.toks.len() { c.at } else { c.toks.len() - 1 }].clone() }
+priv fn peek_kind(c: Cur, ahead: u64) -> str {
+    if c.at + ahead < c.toks.len() { c.toks[c.at + ahead].k.clone() } else { "end" }
+}
+priv fn eat(mut c: Cur, kind: str) -> bool {
+    if peek_kind(c, 0) != kind { return false }
+    c.at += 1
+    true
+}
+
+priv fn done(c: Cur, reason: str) fails { Fault } { if peek_kind(c, 0) != "end" { fail bad(peek(c).line, reason) } }
+
+priv fn lit(v: Lq, source: str, line: u64) -> LqArg {
+    LqArg { kind: "lit", lit: v.clone(), name: "", steps: [], ends: [], source: source.clone(), line }
+}
+
+priv fn parse_arg(mut c: Cur) -> LqArg fails { Fault } {
+    let t = peek(c)
+    if t.k == "int" {
+        c.at += 1
+        return lit(.J(ji(t.i)), "${t.i}", t.line)
+    }
+    if t.k == "float" {
+        c.at += 1
+        return lit(.J(std.json.Value.from_f64(t.f)), inspect_float(t.f), t.line)
+    }
+    if t.k == "str" {
+        c.at += 1
+        return lit(.J(js(t.s)), inspect_str(t.s), t.line)
+    }
+    if t.k == "(" {
+        let back = c.at
+        c.at += 1
+        let first = parse_arg(mut c)?
+        if eat(mut c, ".") && eat(mut c, ".") {
+            let last = parse_arg(mut c)?
+            if eat(mut c, ")") {
+                let source = "(${first.source}..${last.source})"
+                return LqArg { kind: "range", lit: .Empty, name: "", steps: [], ends: [first, last], source, line: t.line }
+            }
+        }
+        c.at = back
+        fail bad(t.line, "Argument expected")
+    }
+    parse_var(mut c)?
+}
+
+priv fn parse_var(mut c: Cur) -> LqArg fails { Fault } {
+    let t = peek(c)
+    if t.k != "id" && t.k != "[" { fail bad(t.line, "Argument expected") }
+    if t.k == "id" { c.at += 1 }
+    let steps: Vec<Step> = []
+    let source = t.s.clone()
+    loop {
+        let k0 = peek_kind(c, 0)
+        if k0 == "." && peek_kind(c, 1) == "id" {
+            c.at += 1
+            let name = peek(c).s
+            c.at += 1
+            source.push(".$name")
+            steps.push(.Key(name))
+        } else if k0 == "[" {
+            let line = peek(c).line
+            c.at += 1
+            let inner = peek(c)
+            if inner.k == "int" {
+                source.push("[${inner.i}]")
+                steps.push(.At(inner.i))
+                c.at += 1
+            } else if inner.k == "str" {
+                source.push("[${inspect_str(inner.s)}]")
+                steps.push(.Key(inner.s.clone()))
+                c.at += 1
+            } else if inner.k == "id" {
+                let v = parse_var(mut c)?
+                source.push("[${v.source}]")
+                steps.push(.Dyn([v]))
+            } else { fail bad(line, "Argument access expected") }
+            if !eat(mut c, "]") { fail bad(peek(c).line, "Argument access mal terminated") }
+        } else { break }
+    }
+    if steps.is_empty() {
+        if t.s == "nil" { return lit(.J(std.json.Value.Null), "nil", t.line) }
+        if t.s == "true" { return lit(.J(std.json.Value.Bool(true)), "true", t.line) }
+        if t.s == "false" { return lit(.J(std.json.Value.Bool(false)), "false", t.line) }
+        if t.s == "empty" { return lit(.Empty, "", t.line) }
+        if t.s == "blank" { return lit(.Blank, "", t.line) }
+    }
+    LqArg { kind: "var", lit: .Empty, name: t.s, steps, ends: [], source, line: t.line }
+}
+
+priv fn parse_expr(mut c: Cur) -> LqExpr fails { Fault } {
+    if peek_kind(c, 0) == "end" { return LqExpr { arg: lit(.J(std.json.Value.Null), "nil", peek(c).line), filters: [] } }
+    let arg = parse_arg(mut c)?
+    let filters: Vec<LqFilter> = []
+    while eat(mut c, "|") {
+        let t = peek(c)
+        if !eat(mut c, "id") { fail bad(t.line, "Filter expected") }
+        let args: Vec<LqArg> = []
+        let named: Vec<(str, LqArg)> = []
+        if eat(mut c, ":") {
+            let more = true
+            while more && peek_kind(c, 0) != "end" && peek_kind(c, 0) != "|" {
+                if peek_kind(c, 0) == "id" && peek_kind(c, 1) == ":" {
+                    let name = peek(c).s
+                    c.at += 2
+                    named.push((name, parse_arg(mut c)?))
+                } else { args.push(parse_arg(mut c)?) }
+                more = eat(mut c, ",")
+            }
+            if args.is_empty() && named.is_empty() { fail bad(t.line, "Arguments expected") }
+        }
+        filters.push(LqFilter { name: t.s, args, named, line: t.line })
+    }
+    done(c, "Unexpected token")?
+    LqExpr { arg, filters }
+}
+
+priv fn parse_cond(mut c: Cur) -> LqCond fails { Fault } {
+    let left = parse_arg(mut c)?
+    let line = left.line
+    let op = ""
+    let right: Vec<LqArg> = []
+    if peek_kind(c, 0) == "cmp" {
+        op = peek(c).s
+        c.at += 1
+        right.push(parse_arg(mut c)?)
+    }
+    let t = peek(c)
+    if t.k == "end" { return LqCond { left, op, right, link: "", rest: [], line } }
+    if t.k == "id" && (t.s == "and" || t.s == "or") {
+        c.at += 1
+        let rest = parse_cond(mut c)?
+        return LqCond { left, op, right, link: t.s, rest: [rest], line }
+    }
+    fail bad(t.line, "Expected condition")
+}
+
+priv fn trim_tail(mut s: str) {
+    let n = s.len()
+    while n > 0 && is_ws(s.byte(n - 1)) { n -= 1 }
+    s = cut(s, 0, n)
+}
+
+/// Nodes up to one of `stops` (consumed), or to the end of input when `stops` is empty.
+priv fn parse_block(mut p: LqParser, stops: Vec<str>, missing: str) -> (Vec<LqNode>, LqStop) fails { Fault } {
+    let out: Vec<LqNode> = []
+    let mode = p.liquid
+    loop {
+        if p.liquid {
+            skip_ws(mut p)
+            if looking(p, "-%}") || looking(p, "%}") {
+                let trim = looking(p, "-")
+                p.at += if trim { 3 } else { 2 }
+                p.liquid = false
+                if trim { skip_ws(mut p) }
+                continue
+            }
+            if p.at >= p.src.len() { fail bad(p.line, "Liquid tag not terminated") }
+        } else {
+            if p.at >= p.src.len() {
+                if stops.is_empty() { return (out, LqStop { tag: "", toks: [] }) }
+                fail bad(p.line, missing)
+            }
+            if looking(p, "{{") {
+                p.at += 2
+                if looking(p, "-") { p.at += 1 }
+                let c = Cur { toks: tokens(mut p, "}}")?, at: 0 }
+                out.push(.Out(parse_expr(mut c)?))
+                continue
+            }
+            if !looking(p, "{%") {
+                let from = p.at
+                while p.at < p.src.len() && !looking(p, "{{") && !looking(p, "{%") {
+                    if p.src.byte(p.at) == 10 { p.line += 1 }
+                    p.at += 1
+                }
+                let text = cut(p.src, from, p.at)
+                if looking(p, "{{-") || looking(p, "{%-") { trim_tail(mut text) }
+                if !text.is_empty() { out.push(.Text(text)) }
+                continue
+            }
+        }
+        let line = p.line
+        let name = tag_name(mut p)?
+        if name == "liquid" && !p.liquid {
+            p.liquid = true
+            continue
+        }
+        if stops.contains(name) {
+            if p.liquid != mode { fail bad(line, missing) }
+            return (out, LqStop { tag: name, toks: tokens(mut p, "%}")? })
+        }
+        out.push(parse_tag(mut p, name, line)?)
+    }
+}
+
+/// A body holding only blank text and silent tags renders none of its text.
+priv fn tidy(body: Vec<LqNode>) -> Vec<LqNode> {
+    if !body.all({ n => is_blank(n) }) { return body.clone() }
+    body.filter({ n => match n { .Text(_) => false, _ => true } })
+}
+
+priv fn is_blank(n: LqNode) -> bool {
+    match n {
+        .Text(s) => s.trim().is_empty()
+        .Raw(s) => s.trim().is_empty()
+        .Assign { .. } => true
+        .Capture { .. } => true
+        .Comment => true
+        .Break => true
+        .Continue => true
+        .If { branches, otherwise, .. } => branches.all({ b => b.body.all({ x => is_blank(x) }) }) && otherwise.all({ x => is_blank(x) })
+        .Case { whens, .. } => whens.all({ w => w.body.all({ x => is_blank(x) }) })
+        .For { body, otherwise, .. } => body.all({ x => is_blank(x) }) && otherwise.all({ x => is_blank(x) })
+        _ => false
+    }
+}
+
+priv fn parse_tag(mut p: LqParser, name: str, line: u64) -> LqNode fails { Fault } {
+    if name == "comment" {
+        let depth: u64 = 1
+        loop {
+            if p.at >= p.src.len() { fail bad(p.line, "Comment tag not terminated") }
+            if looking(p, "{%") || p.liquid {
+                let probe = p.clone()
+                let inner = tag_name(mut probe) ?? ""
+                if inner == "comment" { depth += 1 }
+                if inner == "endcomment" {
+                    depth -= 1
+                    if depth == 0 {
+                        p = probe
+                        let _ = tokens(mut p, "%}")?
+                        return .Comment
+                    }
+                }
+                if p.liquid {
+                    while p.at < p.src.len() && p.src.byte(p.at) != 10 { p.at += 1 }
+                }
+            }
+            if p.at < p.src.len() && p.src.byte(p.at) == 10 { p.line += 1 }
+            p.at += 1
+        }
+    }
+    if name == "#" {
+        while p.at < p.src.len() && !looking(p, "%}") && !(p.liquid && p.src.byte(p.at) == 10) {
+            if p.src.byte(p.at) == 10 { p.line += 1 }
+            p.at += 1
+        }
+        if p.at >= p.src.len() { fail bad(line, "Tag or Object not properly terminated") }
+        if !p.liquid {
+            let trim = p.src.byte(p.at - 1) == 45
+            p.at += 2
+            if trim { skip_ws(mut p) }
+        }
+        return .Comment
+    }
+    let c = Cur { toks: tokens(mut p, "%}")?, at: 0 }
+    if name == "raw" {
+        done(c, "Unexpected token")?
+        let from = p.at
+        loop {
+            if p.at >= p.src.len() { fail bad(p.line, "Raw tag not terminated") }
+            if looking(p, "{%") {
+                let probe = p.clone()
+                if (tag_name(mut probe) ?? "") == "endraw" {
+                    let text = cut(p.src, from, p.at)
+                    if looking(p, "{%-") { trim_tail(mut text) }
+                    p = probe
+                    let _ = tokens(mut p, "%}")?
+                    return .Raw(text)
+                }
+            }
+            if p.src.byte(p.at) == 10 { p.line += 1 }
+            p.at += 1
+        }
+    }
+    if name == "echo" { return .Out(parse_expr(mut c)?) }
+    if name == "assign" {
+        let target = parse_var(mut c)?
+        if !eat(mut c, "=") { fail bad(peek(c).line, "Expected '='") }
+        return .Assign { name: target.source, e: parse_expr(mut c)? }
+    }
+    if name == "capture" {
+        let target = parse_arg(mut c)?
+        done(c, "Unexpected token")?
+        let (body, _) = parse_block(mut p, ["endcapture"], "Expected endcapture")?
+        return .Capture { name: capture_name(target), body }
+    }
+    if name == "increment" || name == "decrement" {
+        let target = parse_arg(mut c)?
+        done(c, "Unexpected token after argument")?
+        return .Count { name: capture_name(target), up: name == "increment" }
+    }
+    if name == "break" {
+        done(c, "Unexpected token")?
+        return .Break
+    }
+    if name == "continue" {
+        done(c, "Unexpected token")?
+        return .Continue
+    }
+    if name == "cycle" {
+        let first = parse_arg(mut c)?
+        let group: Vec<LqArg> = []
+        let values: Vec<LqArg> = []
+        if eat(mut c, ":") {
+            group.push(first)
+            values.push(parse_arg(mut c)?)
+        } else { values.push(first) }
+        while eat(mut c, ",") { values.push(parse_arg(mut c)?) }
+        done(c, "Unexpected token")?
+        return .Cycle { group, values }
+    }
+    if name == "if" || name == "unless" { return parse_if(mut p, mut c, name)? }
+    if name == "case" { return parse_case(mut p, mut c)? }
+    if name == "for" { return parse_for(mut p, mut c, line)? }
+    if name == "render" { return .Text("This liquid context does not allow includes.") }
+    if name == "tablerow" { return parse_table(mut p, mut c, line)? }
+    fail bad(line, "Unexpected tag '$name'")
+}
+
+priv fn capture_name(a: LqArg) -> str { a.source.clone() }
+
+priv fn parse_if(mut p: LqParser, mut c: Cur, name: str) -> LqNode fails { Fault } {
+    let end = "end$name"
+    let missing = "Expected '$end'"
+    let stops: Vec<str> = ["elsif", "else", end.clone()]
+    let branches: Vec<LqBranch> = []
+    let otherwise: Vec<LqNode> = []
+    let cond = parse_cond(mut c)?
+    loop {
+        let (body, stop) = parse_block(mut p, stops, missing)?
+        branches.push(LqBranch { cond, body: tidy(body) })
+        if stop.tag == end { break }
+        if stop.tag == "else" {
+            let (last, after) = parse_block(mut p, stops, missing)?
+            otherwise = tidy(last)
+            // Anything after a second else is parsed and ignored.
+            let tag = after.tag.clone()
+            while tag != end {
+                let (_, next) = parse_block(mut p, stops, missing)?
+                tag = next.tag.clone()
+            }
+            break
+        }
+        let next = Cur { toks: stop.toks.clone(), at: 0 }
+        cond = parse_cond(mut next)?
+    }
+    .If { negate: name == "unless", branches, otherwise }
+}
+
+priv fn parse_case(mut p: LqParser, mut c: Cur) -> LqNode fails { Fault } {
+    let arg = parse_arg(mut c)?
+    done(c, "Unexpected token")?
+    let stops: Vec<str> = ["when", "else", "endcase"]
+    let (_, first) = parse_block(mut p, stops, "Expected endcase")?
+    let stop = first
+    let whens: Vec<LqWhen> = []
+    while stop.tag != "endcase" {
+        let args: Vec<LqArg> = []
+        let w = Cur { toks: stop.toks.clone(), at: 0 }
+        let otherwise = stop.tag == "else"
+        if otherwise { done(w, "Unexpected token on else")? }
+        else {
+            args.push(parse_arg(mut w)?)
+            while eat(mut w, ",") || (peek(w).k == "id" && peek(w).s == "or" && eat(mut w, "id")) { args.push(parse_arg(mut w)?) }
+            done(w, "Unexpected token")?
+        }
+        let (body, next) = parse_block(mut p, stops, "Expected endcase")?
+        whens.push(LqWhen { args, body: tidy(body), otherwise })
+        stop = next
+    }
+    .Case { arg, whens }
+}
+
+priv fn parse_for(mut p: LqParser, mut c: Cur, line: u64) -> LqNode fails { Fault } {
+    let target = parse_var(mut c)?
+    if !(peek(c).k == "id" && peek(c).s == "in") { fail bad(peek(c).line, "Expected 'in'") }
+    c.at += 1
+    let over = parse_arg(mut c)?
+    let reversed = peek(c).k == "id" && peek(c).s == "reversed"
+    if reversed { c.at += 1 }
+    let limit: Vec<LqArg> = []
+    let offset: Vec<LqArg> = []
+    loop {
+        let _ = eat(mut c, ",")
+        let t = peek(c)
+        if t.k == "end" { break }
+        if t.k != "id" || peek_kind(c, 1) != ":" || (t.s != "limit" && t.s != "offset") { fail bad(t.line, "Expected parameters are offset and limit") }
+        c.at += 2
+        let a = parse_arg(mut c)?
+        if t.s == "limit" { limit = [a] } else { offset = [a] }
+    }
+    let (body, stop) = parse_block(mut p, ["else", "endfor"], "Expected endfor")?
+    let otherwise: Vec<LqNode> = []
+    if stop.tag == "else" {
+        let (last, _) = parse_block(mut p, ["endfor"], "Expected endfor")?
+        otherwise = tidy(last)
+    }
+    .For { name: target.name, over, reversed, limit, offset, body: tidy(body), otherwise, line }
+}
+
+priv struct LqState {
+    out: str
+    vars: Map<str, Lq>
+    globals: Map<str, Lq>
+    loops: Map<str, Lq>
+    cycles: Map<str, u64>
+    marks: Map<str, u64>
+    errors: Vec<str>
+    strict: bool
+    now_us: i64
+}
+
+@derive(Copy)
+priv enum Flow { Go, Break, Continue }
+
+/// Renders `template` with `vars` (an object). Fails with the parse error, or with every undefined
+/// variable and filter that was reached.
+pub fn render_prompt(template: str, vars: std.json.Value, now_us: i64) -> str fails { Fault } {
+    let p = LqParser { src: template.clone(), at: 0, line: 1, liquid: false }
+    let (nodes, _) = parse_block(mut p, [], "")?
+    let globals: Map<str, Lq> = Map.new()
+    for v in pairs_of(vars) { let _ = globals.put(v.0.clone(), Lq.J(v.1.clone())) }
+    let st = LqState { out: "", vars: Map.new(), globals, loops: Map.new(), cycles: Map.new(), marks: Map.new(), errors: [], strict: false, now_us }
+    let _ = run_nodes(nodes, mut st)
+    if st.strict { fail Fault { text: "${st.errors.len()} error(s) found while rendering\n${std.text.join(st.errors, "\n")}" } }
+    st.out
+}
+
+priv fn run_nodes(nodes: Vec<LqNode>, mut st: LqState) -> Flow {
+    for n in nodes {
+        match run_node(n, mut st) {
+            .Go => ()
+            .Break => return .Break
+            .Continue => return .Continue
+        }
+    }
+    .Go
+}
+
+priv fn run_node(n: LqNode, mut st: LqState) -> Flow {
+    match n {
+        .Text(s) => st.out.push(s)
+        .Raw(s) => st.out.push(s)
+        .Out(e) => {
+            let v = eval_expr(e, mut st)
+            st.out.push(lq_text(v))
+        }
+        .Assign { name, e } => {
+            let v = eval_expr(e, mut st)
+            let _ = st.vars.put(name.clone(), v)
+        }
+        .Capture { name, body } => {
+            let outer = st.out.clone()
+            st.out = ""
+            let flow = run_nodes(body, mut st)
+            let _ = st.vars.put(name.clone(), Lq.J(js(st.out)))
+            st.out = outer
+            return flow
+        }
+        .If { negate, branches, otherwise } => {
+            for i in 0..branches.len() {
+                let seen = st.errors.len()
+                let strict = st.strict
+                match eval_cond(branches[i].cond, mut st) {
+                    .Ok(yes) => {
+                        let take = if negate && i == 0 { !yes } else { yes }
+                        if take { return run_nodes(branches[i].body, mut st) }
+                        // A branch not taken leaves no trace, undefined variables included.
+                        st.errors.truncate(seen)
+                        st.strict = strict
+                    }
+                    .Err(message) => {
+                        st.errors.push(message.clone())
+                        st.out.push(message)
+                        return .Go
+                    }
+                }
+            }
+            return run_nodes(otherwise, mut st)
+        }
+        .Case { arg, whens } => {
+            let v = eval_arg(arg, mut st)
+            let matched = false
+            for w in whens {
+                if w.otherwise {
+                    if !matched { match run_nodes(w.body, mut st) { .Go => (), .Break => return .Break, .Continue => return .Continue } }
+                    continue
+                }
+                for a in w.args {
+                    let candidate = eval_arg(a, mut st)
+                    if lq_same(candidate, v) {
+                        matched = true
+                        match run_nodes(w.body, mut st) { .Go => (), .Break => return .Break, .Continue => return .Continue }
+                    }
+                }
+            }
+        }
+        .For { .. } => return run_for(n, mut st)
+        .Count { name, up } => {
+            let now = match st.globals.get_view(name) { .Some(v) => lq_int(v.to_owned()) ?? 0, .None => 0 }
+            let next = if up { now + 1 } else { now - 1 }
+            st.out.push("${if up { now } else { next }}")
+            let _ = st.globals.put(name.clone(), Lq.J(ji(next)))
+        }
+        .Cycle { group, values } => {
+            let key = ""
+            if group.is_empty() { for v in values { key.push("${v.source},") } }
+            else { key = "g:${lq_text(eval_arg(group[0], mut st))}" }
+            let at = match st.cycles.get_cloned(key) {
+                .Some(i) => if i + 1 < values.len() { i + 1 } else { 0 }
+                .None => 0
+            }
+            let _ = st.cycles.put(key, at)
+            let v = eval_arg(values[at], mut st)
+            st.out.push(lq_text(v))
+        }
+        .Table { .. } => return run_table(n, mut st)
+        .Break => return .Break
+        .Continue => return .Continue
+        .Comment => ()
+    }
+    .Go
+}
+
+priv fn run_for(n: LqNode, mut st: LqState) -> Flow {
+    match n {
+        .For { name, over, reversed, limit, offset, body, otherwise, line } => {
+            let label = "$name-${over.source}"
+            let items = lq_each(eval_arg(over, mut st))
+            let start: i64 = 0
+            if !offset.is_empty() {
+                if offset[0].kind == "var" && offset[0].name == "continue" && offset[0].steps.is_empty() {
+                    start = (st.marks.get_cloned(label) ?? 0).to_i64()
+                } else {
+                    match lq_int(eval_arg(offset[0], mut st)) {
+                        .Some(i) => start = i
+                        .None => return for_error(line, mut st)
+                    }
+                }
+            }
+            let count: i64 = items.len().to_i64() + 1
+            if !limit.is_empty() {
+                match lq_int(eval_arg(limit[0], mut st)) {
+                    .Some(i) => count = i
+                    .None => return for_error(line, mut st)
+                }
+            }
+            if start < 0 { start = 0 }
+            let end = start + count
+            let _ = st.marks.put(label.clone(), if end < 0 { 0 } else { end.to_u64() })
+            let chosen: Vec<Lq> = []
+            for i in 0..items.len() {
+                let at = i.to_i64()
+                if at >= start && at < end { chosen.push(items[i].clone()) }
+            }
+            if reversed { chosen.reverse() }
+            if chosen.is_empty() { return run_nodes(otherwise, mut st) }
+            let parent = st.loops.get_cloned("forloop")
+            let total = chosen.len()
+            for i in 0..total {
+                let _ = st.loops.put(name.clone(), chosen[i].clone())
+                if name != "forloop" {
+                    let above = match parent { .Some(v) => lq_json(v), .None => std.json.Value.Null }
+                    let _ = st.loops.put("forloop", Lq.J(jobj([
+                        ("index", ju(i + 1)), ("index0", ju(i)), ("rindex", ju(total - i)), ("rindex0", ju(total - i - 1)),
+                        ("first", std.json.Value.Bool(i == 0)), ("last", std.json.Value.Bool(i + 1 == total)), ("length", ju(total)),
+                        ("parentloop", above), ("name", js(label)),
+                    ])))
+                }
+                if run_nodes(body, mut st) is .Break { break }
+            }
+            let _ = st.loops.remove(name)
+            match parent {
+                .Some(v) => { if name != "forloop" { let _ = st.loops.put("forloop", v.clone()) } }
+                .None => { let _ = st.loops.remove("forloop") }
+            }
+        }
+        _ => ()
+    }
+    .Go
+}
+
+priv fn parse_table(mut p: LqParser, mut c: Cur, line: u64) -> LqNode fails { Fault } {
+    let target = parse_var(mut c)?
+    if !(peek(c).k == "id" && peek(c).s == "in") { fail bad(peek(c).line, "Expected 'in'") }
+    c.at += 1
+    let over = parse_arg(mut c)?
+    let params: Vec<(str, LqArg)> = []
+    loop {
+        let _ = eat(mut c, ",")
+        let t = peek(c)
+        if t.k == "end" { break }
+        if t.k != "id" || peek_kind(c, 1) != ":" || (t.s != "limit" && t.s != "offset" && t.s != "cols") { fail bad(t.line, "Expected parameters are offset, limit and cols") }
+        c.at += 2
+        let value = parse_arg(mut c)?
+        params.push((t.s.clone(), value))
+    }
+    let (body, _) = parse_block(mut p, ["endtablerow"], "Expected endtablerow")?
+    .Table { name: target.name, over, params, body: tidy(body), line }
+}
+
+priv fn run_table(n: LqNode, mut st: LqState) -> Flow {
+    match n {
+        .Table { name, over, params, body, line } => {
+            let items = lq_each(eval_arg(over, mut st))
+            let total = items.len()
+            let start: i64 = 0
+            let count: i64 = total.to_i64() + 1
+            let cols: i64 = total.to_i64()
+            for x in params {
+                let value = lq_int(eval_arg(x.1, mut st))
+                if value is .Some(i) {
+                    if x.0 == "limit" { count = i } else if x.0 == "offset" { start = i } else { cols = i }
+                } else if x.0 == "limit" { return for_error(line, mut st) }
+            }
+            let chosen: Vec<Lq> = []
+            for i in 0..total { if i.to_i64() >= start && (i.to_i64() < start + count) { chosen.push(items[i].clone()) } }
+            if chosen.is_empty() { return .Go }
+            if cols < 1 { cols = 1 }
+            let width = cols.to_u64()
+            for i in 0..chosen.len() {
+                let (row, col) = (i / width + 1, i % width + 1)
+                if col == 1 { st.out.push(if row == 1 { "<tr class=\"row1\">\n" } else { "<tr class=\"row$row\">" }) }
+                let _ = st.loops.put(name.clone(), chosen[i].clone())
+                let _ = st.loops.put("tablerowloop", Lq.J(jobj([
+                    ("col", ju(col)), ("col0", ju(col - 1)), ("col_first", std.json.Value.Bool(col == 1)), ("col_last", std.json.Value.Bool(col == width)),
+                    ("first", std.json.Value.Bool(i == 0)), ("row", ju(row)), ("index", ju(i + 1)), ("index0", ju(i)), ("last", std.json.Value.Bool(i + 1 == total)),
+                    ("length", ju(total)), ("rindex", ju(total - i)), ("rindex0", ju(total - i - 1)),
+                ])))
+                st.out.push("<td class=\"col$col\">")
+                let flow = run_nodes(body, mut st)
+                st.out.push("</td>")
+                if col == width || i + 1 == chosen.len() || (flow is .Break) { st.out.push("</tr>\n") }
+                if flow is .Break { break }
+            }
+            let _ = st.loops.remove(name)
+            let _ = st.loops.remove("tablerowloop")
+        }
+        _ => ()
+    }
+    .Go
+}
+
+priv fn for_error(line: u64, mut st: LqState) -> Flow {
+    let message = "Liquid error (line $line): invalid integer"
+    st.errors.push(message.clone())
+    st.out.push(message)
+    .Go
+}
+
+priv fn eval_expr(e: LqExpr, mut st: LqState) -> Lq {
+    let v = eval_arg(e.arg, mut st)
+    for f in e.filters {
+        let args: Vec<Lq> = []
+        for a in f.args { args.push(eval_arg(a, mut st)) }
+        let named: Vec<(str, Lq)> = []
+        for a in f.named { named.push((a.0.clone(), eval_arg(a.1, mut st))) }
+        match lq_filter(f.name, v, args, named, st.now_us) {
+            .Done(next) => v = next
+            .Failed(reason) => {
+                let message = "Liquid error (line ${f.line}): $reason"
+                st.errors.push(message.clone())
+                return .J(js(message))
+            }
+            .Unknown => {
+                st.errors.push("${f.line}: Undefined filter ${f.name}")
+                st.strict = true
+                return v
+            }
+        }
+    }
+    v
+}
+
+priv fn eval_arg(a: LqArg, mut st: LqState) -> Lq {
+    if a.kind == "lit" { return a.lit.clone() }
+    if a.kind == "range" {
+        let first = lq_int(eval_arg(a.ends[0], mut st)) ?? 0
+        let last = lq_int(eval_arg(a.ends[1], mut st)) ?? 0
+        return .Range { first, last }
+    }
+    let keys: Vec<Lq> = []
+    if !a.name.is_empty() { keys.push(.J(js(a.name))) }
+    for s in a.steps {
+        match s {
+            .Key(name) => keys.push(.J(js(name)))
+            .At(i) => keys.push(.J(ji(i)))
+            .Dyn(arg) => keys.push(eval_arg(arg[0], mut st))
+        }
+    }
+    let nil_seen = false
+    let scopes: Vec<Option<Lq>> = [lookup(st.loops, keys), lookup(st.vars, keys), lookup(st.globals, keys)]
+    for found in scopes {
+        match found {
+            .Some(v) => { if lq_nil(v) { nil_seen = true } else { return v.clone() } }
+            .None => ()
+        }
+    }
+    if !nil_seen {
+        st.errors.push("${a.line}: Undefined variable ${a.source}")
+        st.strict = true
+    }
+    .J(std.json.Value.Null)
+}
+
+priv fn lookup(scope: Map<str, Lq>, keys: Vec<Lq>) -> Option<Lq> {
+    if keys.is_empty() { return .None }
+    let name = match keys[0] { .J(v) => v.as_str() ?? "", _ => "" }
+    let at = match scope.get_cloned(name) { .Some(v) => v, .None => return .None }
+    for i in 1..keys.len() {
+        at = match step_into(at, keys[i], i + 1 == keys.len()) { .Some(v) => v, .None => return .None }
+    }
+    .Some(at)
+}
+
+priv fn step_into(v: Lq, key: Lq, last: bool) -> Option<Lq> {
+    let data = match v { .J(d) => d.clone(), _ => return .None }
+    let k = match key { .J(x) => x.clone(), _ => return .None }
+    let name = k.as_str() ?? ""
+    if data.is_object() {
+        if k.is_str() && has_key(data, name) { return .Some(Lq.J(field(data, name))) }
+        if name == "size" { return .Some(Lq.J(ju(data.len()))) }
+        if name == "first" {
+            let pairs = pairs_of(data)
+            if pairs.is_empty() { return .Some(Lq.J(std.json.Value.Null)) }
+            return .Some(Lq.J(jlist([js(pairs[0].0), pairs[0].1.clone()])))
+        }
+        return .None
+    }
+    if data.is_array() {
+        let n = data.len()
+        if last && name == "size" { return .Some(Lq.J(ju(n))) }
+        if last && name == "first" { return .Some(Lq.J(json_at(data, 0))) }
+        if last && name == "last" { return .Some(Lq.J(if n == 0 { std.json.Value.Null } else { json_at(data, n - 1) })) }
+        return match k.as_i64() {
+            .Some(i) => {
+                let at = if i < 0 { i + n.to_i64() } else { i }
+                if at < 0 || at >= n.to_i64() { .None } else { .Some(Lq.J(json_at(data, at.to_u64()))) }
+            }
+            .None => .None
+        }
+    }
+    if data.is_str() && last && name == "size" { return .Some(Lq.J(ju((data.as_str() ?? "").char_count()))) }
+    .None
+}
+
+pub fn json_at(v: std.json.Value, i: u64) -> std.json.Value { v.at(i) ?? std.json.Value.Null }
+
+priv fn eval_cond(c: LqCond, mut st: LqState) -> Result<bool, str> {
+    let left = eval_arg(c.left, mut st)
+    let yes = false
+    if c.op.is_empty() { yes = lq_truthy(left) }
+    else {
+        let right = eval_arg(c.right[0], mut st)
+        match lq_compare(left, c.op, right) {
+            .Ok(b) => yes = b
+            .Err(reason) => return .Err("Liquid error (line ${c.line}): $reason")
+        }
+    }
+    if c.link.is_empty() { return .Ok(yes) }
+    match eval_cond(c.rest[0], mut st) {
+        .Ok(rest) => .Ok(if c.link == "and" { yes && rest } else { yes || rest })
+        .Err(e) => .Err(e)
+    }
+}

@@ -1,0 +1,64 @@
+namespace sympp.board
+
+pub struct Archive { key: str = "", history: History = History {}, panel: Panel = Panel {} }
+
+priv struct History {
+    events: Map<str, Vec<std.json.Value>> = Map.new()
+}
+
+// Budget the original text plus allowances for the selected columns and package
+// keys. This estimates stored data size. Heap use also includes container overhead
+// and the copies in concurrent snapshots.
+const HISTORY_BUDGET: u64 = 16 * 1024 * 1024
+
+priv fn event_bytes(row: std.json.Value) -> u64 {
+    let bytes: u64 = 224
+    if row is .Object { values, .. } {
+        for i in 0..values.len() { if values.get(i) is .Str(text) { bytes += text.len() } }
+    }
+    bytes
+}
+
+/// Only store archived ledger history. Recompute time and visibility on every build.
+priv fn archive_rows(ctx: sympp.Context, loaded: Loaded, archive: Option<view std.sync.Mutex<Archive>>) -> History needs { sympp.Runtime } fails { sympp.Error } {
+    let .Some(cache) = archive else { return History {} }
+    let ids: Vec<str> = []
+    for request in loaded.requests {
+        if sympp.get(request, "archived_at").is_null() { continue }
+        let .Some(packages) = loaded.packages.get_view(sympp.text(request, "id")) else { continue }
+        for package in packages { ids.push(sympp.text(package, "id")) }
+    }
+    if ids.is_empty() { return History {} }
+    let rev = sympp.text(ctx.db.one("SELECT revision FROM sympp_dashboard_archive_revision", [])?, "revision")
+    if rev.is_empty() { return History {} }
+    let key = "${ctx.file} ${ctx.database} $rev"
+    let saved: Option<History> = std.sync.Mutex.with(cache) { mut slot =>
+        if slot.key != key { return Option.None }
+        if ids.len() >= slot.history.events.len() { return Option.Some(slot.history.clone()) }
+        let subset = History {}
+        for id in ids {
+            if slot.history.events.get_view(id) is .Some(events) { subset.events.insert(id.clone(), events.to_owned()) }
+        }
+        Option.Some(subset)
+    }
+    if move saved is .Some(history) { return history }
+    let result = History { events: package_events(ctx, ids, true)? }
+    // Keep complete histories only. A miss always reads the entire package.
+    let retained = History {}
+    let available = HISTORY_BUDGET
+    for id in ids {
+        if !result.events.contains(id) { result.events.insert(id.clone(), []) }
+        let .Some(events) = result.events.get_view(id) else { continue }
+        let bytes = id.len() + 64
+        for row in events {
+            bytes += event_bytes(row)
+            if bytes > available { break }
+        }
+        if bytes > available { continue }
+        available -= bytes
+        retained.events.insert(id.clone(), events.to_owned())
+    }
+    let entry = Archive { key, history: retained }
+    std.sync.Mutex.with(cache) { mut slot => slot = entry }
+    result
+}

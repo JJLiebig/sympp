@@ -1,0 +1,136 @@
+namespace sympp.board
+
+/// A single snapshot's settled Herdr rows, before owners and deployments.
+/// Charge encoded bytes plus an allowance per map entry. Heap overhead and
+/// in-flight copies of these JSON values are additional.
+priv struct Panel {
+    key: str = ""
+    at: i64 = 0
+    details: Map<str, std.json.Value> = Map.new()
+}
+
+const PANEL_BUDGET: u64 = 8 * 1024 * 1024
+
+/// The archive token covers the stored graph and history. The counter also
+/// covers observed signals, worker assignments and open ask membership.
+/// Links can be recorded by a different request. Include the actual resolved
+/// endpoints and their owning requests, even for links from live packages.
+priv fn panel_key(ctx: sympp.Context, links: Lineage, names: std.json.Value, config: std.json.Value, repos: std.json.Value) -> str needs { sympp.Runtime } fails { sympp.Error } {
+    let revision = ctx.db.one("SELECT revision, archived FROM sympp_dashboard_archive_revision CROSS JOIN sympp_dashboard_revisions", [])?
+    if sympp.text(revision, "revision").is_empty() { return "" }
+    let rows: Vec<std.json.Value> = []
+    let sources = links.by_source.keys()
+    sources.sort()
+    for id in sources {
+        if links.by_source.get_view(id) is .Some(entries) {
+            for entry in entries { rows.push(entry.clone()) }
+        }
+    }
+    // Links to a common target may interleave even when every source's
+    // own order is unchanged.
+    let targets = links.by_target.keys()
+    targets.sort()
+    for id in targets {
+        if links.by_target.get_view(id) is .Some(entries) {
+            for entry in entries { rows.push(sympp.get(entry, "event_id")) }
+        }
+    }
+    let ids = links.requests.keys()
+    ids.sort()
+    for id in ids { rows.push(sympp.arr([sympp.s(id), sympp.s(links.requests.lookup(id) ?? "")])) }
+    sympp.domain.sha256(sympp.arr([sympp.s(ctx.file), sympp.s(ctx.database), revision, names.clone(), config.clone(), repos.clone(), sympp.arr(move rows)]).encode())
+}
+
+/// A successor in another request must still participate in the same scope
+/// check and worker reads as its predecessor. Keep both in the projection.
+priv fn linked_requests(loaded: Loaded) -> Set<str> {
+    let out: Set<str> = Set.new()
+    let owners: Map<str, str> = Map.new()
+    loaded.packages.for_each { id, rows =>
+        for row in rows { owners.insert(sympp.text(row, "id"), id.clone()) }
+    }
+    loaded.deliveries.for_each { id, row =>
+        let next = sympp.text(row, "successor_work_package_id")
+        if !next.is_empty() {
+            let from = owners.lookup(id)
+            let to = owners.lookup(next)
+            if from != to {
+                if from is .Some(request) { let _ = out.insert(request.clone()) }
+                if to is .Some(request) { let _ = out.insert(request.clone()) }
+            }
+        }
+    }
+    out
+}
+
+/// Neither terminal liveness nor the time a run first turns stale is a ledger
+/// revision. Only retain workers whose state cannot change on its own.
+priv fn settled(detail: std.json.Value, all: Projected, at: i64) -> bool {
+    for package in sympp.items(sympp.get(detail, "work_packages")) {
+        if str_is(sympp.get(package, "worker_terminal"), "state", "live") { return false }
+        let id = sympp.text(package, "id")
+        let .Some(context) = all.contexts.get_view(id) else { return false }
+        for run in context.live_runs { if !stale_run(run, at) { return false } }
+    }
+    true
+}
+
+priv fn save_panel(key: str, at: i64, linked: Set<str>, all: Projected, details: Vec<std.json.Value>) -> Panel {
+    let panel = Panel { key: key.clone(), at }
+    let remaining = PANEL_BUDGET
+    for detail in details {
+        let request = sympp.get(detail, "work_request")
+        let id = sympp.text(request, "id")
+        if sympp.get(request, "archived_at").is_null() || linked.contains(id) || !settled(detail, all, at) { continue }
+        let row = native_detail(detail, true)
+        let request = without(sympp.get(row, "work_request"), "worked_on")
+        sympp.put(mut row, "work_request", request)
+        sympp.put(mut row, "asks", .Null)
+        let bytes = row.encode().len() + id.len() + 128
+        if bytes > remaining { continue }
+        remaining -= bytes
+        panel.details.insert(id, row)
+    }
+    panel
+}
+
+priv fn panel_details(ctx: sympp.Context, move loaded: Loaded, names: std.json.Value, config: std.json.Value, working: Map<str, std.json.Value>, archive: Option<view std.sync.Mutex<Archive>>, repos: std.json.Value) -> Vec<std.json.Value> needs { sympp.Runtime } fails { sympp.Error } {
+    let archived: bool = false
+    for request in loaded.requests {
+        if !sympp.get(request, "archived_at").is_null() {
+            archived = true
+            break
+        }
+    }
+    let candidate: Option<view std.sync.Mutex<Archive>> = if archived { archive } else { .None }
+    let .Some(cache) = candidate else {
+        let all = project(ctx, loaded, true, History {}, repos)?
+        return board_details(ctx, all, names, config, working)?
+    }
+    let at = wall_us()
+    let key = panel_key(ctx, loaded.lineage, names, config, repos)?
+    let linked = linked_requests(loaded)
+    let saved: Panel = std.sync.Mutex.with(cache) { mut slot =>
+        if !key.is_empty() && slot.panel.key == key && at >= slot.panel.at { slot.panel.clone() } else { Panel {} }
+    }
+    let order: Vec<std.json.Value> = []
+    // Keep the full package visibility set for lineage, even when only the
+    // remaining requests need to run through the delivery board.
+    if !saved.details.is_empty() {
+        order = std.mem.replace(mut loaded.requests, [])
+        for request in order {
+            let id = sympp.text(request, "id")
+            if linked.contains(id) { let _ = saved.details.remove(id) }
+            if !saved.details.contains(id) { loaded.requests.push(request.clone()) }
+        }
+    }
+    let history = archive_rows(ctx, loaded, archive)?
+    let all = project(ctx, loaded, true, history, repos)?
+    if !order.is_empty() { all.loaded.requests = order }
+    let fresh = board_details(ctx, all, names, config, working, saved.details)?
+    if saved.key.is_empty() && !key.is_empty() {
+        let panel = save_panel(key, at, linked, all, fresh)
+        std.sync.Mutex.with(cache) { mut slot => slot.panel = panel }
+    }
+    fresh
+}

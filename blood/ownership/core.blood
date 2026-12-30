@@ -1,0 +1,117 @@
+namespace sympp.ownership
+
+// The server keeps an anchor connection open for its lifetime. The roster
+// and leases are process state, never part of the persisted ledger.
+pub fn start() -> sympp.db.Db needs { sympp.db.Sqlite } fails { sympp.Error } {
+    let db = sympp.db.open("file:sympp-roster?mode=memory&cache=shared")?
+    errdefer db.close()
+    if db.one("SELECT 1 FROM sqlite_master WHERE name='activity'",[])?.is_null() {
+        db.script("""
+            BEGIN IMMEDIATE;
+            CREATE TABLE IF NOT EXISTS roster(id INTEGER PRIMARY KEY, sampled INTEGER, good INTEGER, snapshot TEXT);
+            CREATE TABLE IF NOT EXISTS operator_retention(scope TEXT PRIMARY KEY, swept_at INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS leases(client_id TEXT PRIMARY KEY, terminal TEXT, expires INTEGER);
+            CREATE TABLE IF NOT EXISTS pending_detach(id INTEGER PRIMARY KEY AUTOINCREMENT, terminal TEXT UNIQUE, hold_until INTEGER);
+            CREATE TABLE IF NOT EXISTS activity(id INTEGER PRIMARY KEY, seen INTEGER, idle INTEGER, rev INTEGER);
+            INSERT OR IGNORE INTO activity VALUES(1,0,NULL,0);
+            CREATE TRIGGER IF NOT EXISTS connected AFTER INSERT ON leases WHEN NEW.terminal IS NOT NULL
+                BEGIN UPDATE activity SET rev=rev+1; END;
+            CREATE TRIGGER IF NOT EXISTS replaced AFTER UPDATE ON leases WHEN NEW.terminal IS NOT OLD.terminal
+                BEGIN UPDATE activity SET rev=rev+1; END;
+            CREATE TRIGGER IF NOT EXISTS removed AFTER DELETE ON leases WHEN OLD.terminal IS NOT NULL
+                BEGIN UPDATE activity SET rev=rev+1; END;
+            CREATE TRIGGER IF NOT EXISTS available AFTER INSERT ON roster WHEN NEW.snapshot IS NOT NULL
+                BEGIN UPDATE activity SET rev=rev+1; END;
+            CREATE TRIGGER IF NOT EXISTS changed AFTER UPDATE ON roster WHEN NEW.snapshot IS NOT OLD.snapshot OR
+                (NEW.good IS NOT OLD.good AND NEW.good>=OLD.good+120000)
+                BEGIN UPDATE activity SET rev=rev+1; END;
+            COMMIT;
+        """)?
+    }
+    db
+}
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1000000 }
+
+priv fn stamp(row: std.json.Value, name: str) -> u64 { sympp.get(row,name).as_u64() ?? 0 }
+
+priv fn snapshot(fresh: bool) -> std.json.Value needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, sympp.db.Sqlite } fails { sympp.Error } {
+    let db = start()?
+    defer db.close()
+    let now = now_ms()
+    let row = cache_attempt() { try db.one("SELECT * FROM roster WHERE id=1",[]) }?
+    let fallback = !fresh && !row.is_null() && now < stamp(row,"good") + 120000
+    if !fresh && !row.is_null() && now < stamp(row,"sampled") + 15000 {
+        return if fallback { sympp.parse(sympp.text(row,"snapshot")) } else { .Null }
+    }
+    let result = load(2000)?
+    // A slow lookup must not replace a more recent observation.
+    let _ = cache_attempt() { try db.exec("INSERT INTO roster(id,sampled,good,snapshot) VALUES(1,?,?,?) ON CONFLICT(id) DO UPDATE SET sampled=excluded.sampled,good=coalesce(excluded.good,good),snapshot=coalesce(excluded.snapshot,snapshot) WHERE sampled<=excluded.sampled",
+        [sympp.n(now),if result.is_null() { .Null } else { sympp.n(now) },if result.is_null() { .Null } else { .Str(result.encode()) }]) }?
+    if result.is_null() && fallback { return sympp.parse(sympp.text(row,"snapshot")) }
+    result
+}
+
+pub fn current() -> std.json.Value needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, sympp.db.Sqlite } fails { sympp.Error } { snapshot(false)? }
+pub fn refresh() -> std.json.Value needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, sympp.db.Sqlite } fails { sympp.Error } { snapshot(true)? }
+
+priv fn state_in(core: std.json.Value, target: str) -> str {
+    let (id,address) = split_key(target)
+    if id == "" || core.is_null() { return "unknown" }
+    if sympp.text(core,"core_id") != id { return "unseen" }
+    let .Some(terminals) = core.get_view("terminals") else { return "finished" }
+    let .Some(record) = terminals.get_view(address) else { return "finished" }
+    if sympp.text(record,"state") == "live" { "live" } else { "finished" }
+}
+
+pub fn view(target: str, confirm: bool) -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, sympp.db.Sqlite } fails { sympp.Error } {
+    let state = state_in(current()?,target)
+    if confirm && state == "finished" { return state_in(refresh()?,target) }
+    state
+}
+
+pub fn machine_name() -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, sympp.db.Sqlite } fails { sympp.Error } {
+    let name = sympp.text(current()?,"core_name")
+    if name != "" { return name }
+    std.sys.Env.hostname() ?? ""
+}
+
+priv fn preview(record: std.json.Value) -> std.json.Value needs { sympp.domain.Pcre } {
+    let url = sympp.text(sympp.get(record,"labels"),"sympp.preview_url").trim()
+    if std.text.char_count(url) <= 2048 && sympp.domain.regex_match(r"(?i)^https?://[^\s/?#]+(?:[/?#]\S*)?$",url) {
+        return .Str(url)
+    }
+    .Null
+}
+
+pub fn board_worker(target: str) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    worker_in(current()?,target)
+}
+
+priv fn worker_in(core: std.json.Value, target: str) -> std.json.Value needs { sympp.domain.Pcre } {
+    let state = state_in(core,target)
+    let (_,address) = split_key(target)
+    let record = sympp.get(sympp.get(core,"terminals"),address)
+    let status = sympp.get(record,"status")
+    let value = if status.is_str() { status } else { sympp.get(status,"state") }
+    let shown = if state == "live" && value.is_str() { value }
+        else if state == "unseen" { sympp.s("unknown") }
+        else { sympp.s(state) }
+    sympp.obj([("status_state",shown),("preview_url",if state=="live" { preview(record) } else { .Null })])
+}
+
+// SQLite shared-cache locks return SQLITE_LOCKED without consulting the
+// driver's busy timeout. Give short cache operations the same retry budget.
+priv fn cache_attempt<T>(operation: () -> Result<T,sympp.Error>) -> T needs { std.sys.Clock } fails { sympp.Error } {
+    let deadline = now_ms() + 2000
+    loop {
+        let result = operation()
+        match result {
+            .Ok(v) => return v,
+            .Err(e) => {
+                if e.code != "database_busy" || now_ms() >= deadline { fail e }
+                std.sys.Clock.sleep(std.time.millis(1))
+            }
+        }
+    }
+}

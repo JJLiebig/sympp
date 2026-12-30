@@ -3,6 +3,7 @@ import { appendFile } from 'node:fs/promises';
 import { promisify } from 'node:util';
 import { basename, join } from 'node:path';
 import { expect } from 'e2e';
+import { childPath } from './backend.js';
 import { type Client, type Factory } from './factory.js';
 
 type Age = { table: 'sympp_work_requests'; id: string;
@@ -23,7 +24,8 @@ db.close()
 `;
   let result: object;
   try {
-    result = { ...await promisify(execFile)('python3', ['-c', script, factory.database, JSON.stringify(ages)]), exitCode: 0 };
+    result = { ...await promisify(execFile)('python3', ['-c', script, factory.database, JSON.stringify(ages)],
+      { env: { PATH: childPath(factory.root), HOME: factory.home, LANG: 'C.UTF-8' } }), exitCode: 0 };
   } catch (error: any) {
     result = { exitCode: error.code, stdout: error.stdout, stderr: error.stderr };
     throw error;

@@ -1,0 +1,27 @@
+namespace sympp.process;
+
+test "config isolates the body and refuses injected headers" {
+    let data = "@file\nurl = \"file:///etc/hosts\"\r\n\\"
+    let input = config("POST", "http://127.0.0.1", [], data)?
+    assert(input.ends_with("data-raw = \"@file\\nurl = \\\"file:///etc/hosts\\\"\\r\\n\\\\\"\n"))
+    let bad = try config("GET", "http://127.0.0.1", [("a", "b\r\nx: y")], "")
+    assert(bad.is_err())
+    let injected = try config("GET", "http://127.0.0.1", [("@file", "a")], "")
+    assert(injected.is_err())
+}
+
+test "HTTP errors preserve the response body and repeated headers" {
+    let output = Output { status: 0, stdout: "denied\n", stderr: "403\n{\"X-Reason\":[\"one\",\"two\"]}" }
+    let result = response(move output)?
+    assert(result.status == 403)
+    assert(result.body == "denied\n")
+    assert(result.headers.len() == 2)
+    assert(result.headers[0] == ("x-reason", "one"))
+    assert(result.headers[1] == ("x-reason", "two"))
+}
+
+test "loopback exclusions preserve proxy bypass settings" {
+    assert(exclusions("", "internal.example") == "localhost,127.0.0.1,::1,internal.example")
+    assert(exclusions("*", "internal.example") == "*")
+    assert(exclusions("service.example", "*") == "localhost,127.0.0.1,::1,service.example")
+}

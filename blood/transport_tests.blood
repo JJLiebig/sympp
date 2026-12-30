@@ -1,0 +1,180 @@
+namespace sympp.transport
+
+/// Tests consume a whole reply immediately, including a response held by the cache.
+pub struct Captured {
+    pub status: u64
+    pub headers: Vec<(str, str)>
+    pub stream: Option<Stream>
+    pub body: std.bytes.Bytes
+}
+
+pub fn capture(move reply: Reply) -> Captured {
+    let Reply { status, headers, stream, body, .. } = move reply
+    let bytes = match move body {
+        .Owned(bytes) => bytes,
+        .Shared(data) => {
+            let copy = std.sync.Shared.with(data) { bytes => bytes.clone() }
+            data.release()
+            copy
+        },
+    }
+    Captured { status, headers, stream, body: bytes }
+}
+
+pub fn request(ctx: sympp.Context, req: Request) -> Captured needs { App } {
+    capture(App.handle(ctx, req))
+}
+
+pub fn head_of(wire: str, peer: str) -> Option<Request> {
+    let rx = std.bytes.Bytes.new()
+    rx.push_str(wire)
+    let scan: u64 = 0
+    match http.next_head(rx, mut scan) {
+        .Whole { head, .. } => read_head(rx, head, peer),
+        _ => .None,
+    }
+}
+
+priv fn local(host: str, headers: Vec<(str, str)>) -> Request {
+    let (name, port) = split_authority(host)
+    Request { peer: "127.0.0.1", host: name, port, headers: headers.clone() }
+}
+
+priv fn page_error(origin: str) -> str {
+    local_error(local("localhost:4000", [("origin", origin.clone())]), false)
+}
+
+test "a request head keeps its order, duplicates and raw target" {
+    let .Some(req) = head_of("POST /a%20b?x=1&y HTTP/1.1\r\nHost: [::1]:19998\r\nX-One:  a \r\nx-one: b\r\n\r\n", "127.0.0.1") else { assert false; return }
+    assert req.method == "POST" && req.path == "/a%20b" && req.query == "x=1&y"
+    assert req.host == "::1" && req.port == 19998
+    assert header_values(req, "x-one") == ["a", "b"]
+}
+
+test "a request without exactly one host is refused" {
+    assert head_of("GET / HTTP/1.0\r\n\r\n", "127.0.0.1") is .None
+    assert head_of("GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n", "127.0.0.1") is .None
+}
+
+test "a reply header cannot inject another header or a body" {
+    let tx = std.bytes.Bytes.new()
+    write_head(mut tx, 200, [("x-a", "1\r\nset-cookie: stolen"), ("content-length", "9"), ("x-b", "2")], 5, false, 1, false, "")
+    let out = tx.to_str()?
+    assert !out.contains("stolen") && !out.contains("length: 9")
+    assert out.contains("content-length: 5\r\n") && out.contains("x-b: 2\r\n")
+}
+
+test "MCP accepts only this machine unless the access gate authenticated the caller" {
+    assert local_error(local("localhost:80", []), false) == ""
+    assert local_error(local("[::1]:80", []), false) == ""
+    assert local_error(local("example.com", []), false) == "local_only"
+    assert local_error(local("127.0.0.1.example.com", []), false) == "local_only"
+    for name in ["forwarded", "x-real-ip", "x-forwarded-for"] {
+        assert local_error(local("localhost", [(name.clone(), "127.0.0.1")]), false) == "local_only"
+    }
+    let remote = local("localhost", [])
+    for peer in ["192.168.1.4", "::ffff:10.0.0.1", "100.64.0.1", ""] {
+        remote.peer = peer.clone()
+        assert local_error(remote, false) == "local_only"
+        assert local_error(remote, true) == ""
+    }
+    remote.peer = "::ffff:127.0.0.1"
+    assert local_error(remote, false) == ""
+}
+
+test "MCP refuses a web page from any other origin" {
+    assert page_error("http://localhost:4000") == ""
+    assert page_error("HTTP://LOCALHOST:4000/") == ""
+    for origin in ["http://localhost", "http://localhost:4001", "https://localhost:4000", "http://127.0.0.1:4000", "http://evil.test:4000", "http://localhost:4000@evil.test", "null", ""] {
+        assert page_error(origin) == "origin_not_allowed"
+    }
+    let twice = local("localhost:4000", [("origin", "http://localhost:4000"), ("origin", "http://localhost:4000")])
+    assert local_error(twice, false) == "origin_not_allowed"
+}
+
+test "every server connection sees one in-memory ledger and files keep their address" {
+    for path in ["/tmp/a.db", "relative.db", "file:/tmp/a.db?mode=rwc&cache=private", ""] { assert connection(path) == path }
+    assert connection("file::memory:") == "file::memory:?cache=shared"
+    assert connection("file:x?cache=private&mode=Memory") == "file:x?mode=Memory&cache=shared"
+    provide { sympp.db.Sqlite } {
+        let first = sympp.db.open(connection(":memory:"))?
+        first.script("CREATE TABLE seen(a)")?
+        let second = sympp.db.open(connection(":memory:"))?
+        assert sympp.get(second.one("SELECT count(*) AS n FROM seen", [])?, "n") == sympp.n(0)
+        second.close()
+        first.close()
+    }
+}
+
+priv struct Calls {
+    entered: std.sync.Channel<str>
+    resume: std.sync.Channel<()>
+}
+
+priv layer Held(calls: std.sync.Shared<Calls>): App {
+    fn handle(ctx: sympp.Context, req: Request) -> Reply {
+        std.sync.Shared.with(calls) { c =>
+            let _ = c.entered.send(req.query.clone())
+            let _ = try c.resume.recv()
+        }
+        Reply {}
+    }
+    fn body_limit(req: Request) -> u64 { MCP_BODY }
+    fn jobs(ctx: sympp.Context) -> Vec<str> { [] }
+    fn job(ctx: sympp.Context, name: str) {}
+    fn after(ctx: sympp.Context, work: std.json.Value) {}
+    fn refresh(ctx: sympp.Context, key: std.json.Value) {}
+}
+
+test "a list reaches a handler while a checkout is blocked and another waits its turn" {
+    provide { std.sys.Host, sympp.db.Sqlite, std.tasks.PoolTasks } {
+        let calls = std.sync.Shared.new(Calls {
+            entered: std.sync.Channel.unbounded<str>(), resume: std.sync.Channel.unbounded<()>(),
+        })
+        defer std.sync.Shared.release_with(move calls) { move c =>
+            let Calls { entered, resume } = move c
+            entered.release()
+            resume.release()
+        }
+        let service = core()?
+        defer release(move service)
+        let ctx = sympp.Context { database: ":memory:", db: sympp.db.open(":memory:")? }
+        defer ctx.db.close()
+        let cfg = Config { context: ctx.clone(), binds: [] }
+        let bodies: Vec<str> = [
+            r#"{"jsonrpc":"2.0","method":"tools/call","id":1,"params":{"name":"dispatch_work_package"}}"#,
+            r#"{"jsonrpc":"2.0","method":"tools/call","id":2,"params":{"name":"dispatch_work_p\u0061ckage"}}"#,
+            r#"{"jsonrpc":"2.0","method":"tools/call","id":3,"params":{"name":"list_work_requests","_meta":{"label":"dispatch_work_package"}}}"#,
+        ]
+        provide { Held(calls) } {
+            let (reached, completed) = std.sync.Shared.with(service) { c =>
+                for i in 0..bodies.len() {
+                    let query = if i == 2 { "read" } else { "dispatch" }
+                    let req = Request { method: "POST", path: "/mcp", query, body: bodies[i].clone() }
+                    let _ = c.work.send(Work { id: i, req })
+                }
+                c.work.close()
+                let _ = c.running.fetch_add(2, .AcqRel)
+                scope {
+                    let jobs = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+                    for _ in 0..2 {
+                        jobs.push_linear(fork {
+                            worker(c, cfg, 2)
+                            // A worker that found no runnable request must also unblock the test.
+                            std.sync.Shared.with(calls) { held => held.entered.close() }
+                        })
+                    }
+                    let first = std.sync.Shared.with(calls) { held =>
+                        let seen: Vec<str> = [held.entered.recv() ?? "", held.entered.recv() ?? ""]
+                        held.resume.close()
+                        seen
+                    }
+                    jobs.drain_with { move t => std.tasks.Task.join_ok(move t) }
+                    (first, std.sync.Mutex.with(c.state) { mut st => st.done.len_linear() })
+                }
+            }
+            assert reached.contains("read") && reached.contains("dispatch")
+            assert completed == 3
+        }
+    }
+}

@@ -1,0 +1,426 @@
+namespace sympp.signals
+
+/// The packages, endings and lineage that dependencies resolve against.
+priv struct Endings {
+    packages: Map<str, std.json.Value>
+    deliveries: Map<str, std.json.Value>
+    successors: std.json.Value
+}
+
+priv fn endings(packages: Vec<std.json.Value>, deliveries: Vec<std.json.Value>, successors: std.json.Value) -> Endings {
+    let by_id: Map<str, std.json.Value> = Map.new()
+    for package in packages { by_id.insert(sympp.text(package, "id"), package.clone()) }
+    let ended: Map<str, std.json.Value> = Map.new()
+    for delivery in deliveries { ended.insert(sympp.text(delivery, "work_package_id"), delivery.clone()) }
+    Endings { packages: by_id, deliveries: ended, successors: successors.clone() }
+}
+
+priv fn row_text(rows: Map<str, std.json.Value>, id: str, key: str) -> str {
+    if rows.get_view(id) is .Some(row) { sympp.text(row, key) } else { "" }
+}
+
+priv fn status_of(package: std.json.Value) -> str {
+    let status = sympp.text(package, "status")
+    if status.is_empty() { sympp.text(package, "raw_status") } else { status }
+}
+
+priv fn delivered_at(delivery: std.json.Value) -> i64 {
+    let merged = sympp.get(delivery, "pr_merged_at")
+    sympp.board.time_us(if merged.is_null() { sympp.get(delivery, "recorded_at") } else { merged })
+}
+
+/// How a package ended, or empty. A limit hides endings recorded after it.
+priv fn outcome_of(all: Endings, id: str, limit: Option<i64>) -> str {
+    let .Some(delivery) = all.deliveries.get_view(id) else { return "" }
+    if limit is .Some(until) {
+        let at = delivered_at(delivery)
+        if at < 0 || at > until { return "" }
+    }
+    sympp.text(delivery, "outcome")
+}
+
+priv fn successor_ids(all: Endings, id: str, outcome: str) -> Vec<str> {
+    let ids: Vec<str> = []
+    if outcome == "superseded" {
+        let pointer = row_text(all.deliveries, id, "successor_work_package_id")
+        if !pointer.is_empty() { ids.push(pointer) }
+    }
+    for next in sympp.items(sympp.get(all.successors, id)) {
+        if next is .Str(text) { if !ids.contains(text) { ids.push(text.clone()) } }
+    }
+    ids
+}
+
+priv fn same_request(all: Endings, left: str, right: str) -> bool {
+    all.packages.contains(right) &&
+        row_text(all.packages, left, "work_request_id") == row_text(all.packages, right, "work_request_id")
+}
+
+/// Whether a package's ending lets its dependents proceed. Successor chains
+/// stay inside one WorkRequest and stop at a cycle.
+priv fn delivers(all: Endings, id: str, limit: Option<i64>, seen: Vec<str>) -> bool {
+    if !all.packages.contains(id) { return false }
+    let outcome = outcome_of(all, id, limit)
+    match outcome {
+        "pr_merged" | "completed_no_pr" => true,
+        "legacy" => {
+            let status = row_text(all.deliveries, id, "legacy_status")
+            status == "merged" || status == "closed"
+        },
+        "superseded" | "skipped" => {
+            if outcome == "superseded" && row_text(all.deliveries, id, "successor_work_package_id").is_empty() { return false }
+            if seen.contains(id) { return false }
+            let ids = successor_ids(all, id, outcome)
+            if ids.is_empty() { return false }
+            let path = seen.clone()
+            path.push(id.clone())
+            for next in ids {
+                if !same_request(all, id, next) || !delivers(all, next, limit, path) { return false }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+priv fn wait(id: str, via: std.json.Value, ended_as: str) -> std.json.Value {
+    sympp.obj([
+        ("work_package_id", sympp.s(id)),
+        ("successor_of", via.clone()),
+        ("ended_as", optional(ended_as)),
+    ])
+}
+
+priv fn optional(value: str) -> std.json.Value {
+    if value.is_empty() { .Null } else { .Str(value.clone()) }
+}
+
+priv fn waits(all: Endings, id: str, via: std.json.Value, seen: Vec<str>) -> Vec<std.json.Value> {
+    if delivers(all, id, .None, []) { return [] }
+    let outcome = outcome_of(all, id, .None)
+    if outcome.is_empty() || !all.packages.contains(id) {
+        let ended = if all.packages.get_view(id) is .Some(package) { status_of(package) == "ended" } else { false }
+        return [wait(id, via, if ended { "ended" } else { "" })]
+    }
+    if (outcome == "superseded" || outcome == "skipped") && !seen.contains(id) {
+        let path = seen.clone()
+        path.push(id.clone())
+        let out: Vec<std.json.Value> = []
+        let found: bool = false
+        for next in successor_ids(all, id, outcome) {
+            if !same_request(all, id, next) { continue }
+            found = true
+            out.append_move(waits(all, next, sympp.s(id), path))
+        }
+        if found { return out }
+    }
+    [wait(id, via, outcome)]
+}
+
+/// The packages whose delivery would satisfy a dependent of this one:
+/// {work_package_id, successor_of, ended_as}. Empty when it already delivers.
+pub fn waiting_for(id: str, packages: Vec<std.json.Value>, deliveries: Vec<std.json.Value>, successors: std.json.Value) -> Vec<std.json.Value> {
+    waits(endings(packages, deliveries, successors), id, .Null, [])
+}
+
+priv struct Edge {
+    prerequisite: str
+    dependent: str
+    reason: std.json.Value
+    ids: Vec<str>
+}
+
+/// Declared rows collapsed to one edge per prerequisite and dependent.
+priv fn collapse(rows: Vec<std.json.Value>) -> Vec<Edge> {
+    let edges: Vec<Edge> = []
+    let index: Map<str, u64> = Map.new()
+    for row in rows {
+        let kind = sympp.text(row, "kind")
+        if kind != "depends_on" && kind != "blocks" { continue }
+        let source = sympp.text(row, "source_id")
+        let target = sympp.text(row, "target_id")
+        let prerequisite = if kind == "blocks" { source.clone() } else { target.clone() }
+        let dependent = if kind == "blocks" { target } else { source }
+        let key = "$prerequisite\n$dependent"
+        let at = if index.lookup(key) is .Some(found) { found } else {
+            index.insert(key, edges.len())
+            edges.push(Edge { prerequisite, dependent, reason: .Null, ids: [] })
+            edges.len() - 1
+        }
+        if edges[at].reason.is_null() { edges[at].reason = sympp.get(row, "reason") }
+        let id = sympp.text(row, "id")
+        if !edges[at].ids.contains(id) { edges[at].ids.push(id) }
+    }
+    edges.sort_by { a, b =>
+        let first = a.prerequisite.cmp(b.prerequisite)
+        if first is .Equal { a.dependent.cmp(b.dependent) } else { first }
+    }
+    edges
+}
+
+/// Whether a merged dependent landed only after its prerequisite delivered.
+priv fn delivered_before(all: Endings, prerequisite: str, dependent: str) -> bool {
+    let .Some(delivery) = all.deliveries.get_view(dependent) else { return true }
+    if sympp.text(delivery, "outcome") != "pr_merged" { return true }
+    delivers(all, prerequisite, .Some(sympp.board.time_us(sympp.get(delivery, "pr_merged_at"))), [])
+}
+
+priv fn strings(values: Vec<str>) -> std.json.Value {
+    sympp.arr([sympp.s(value) for value in values])
+}
+
+priv fn edge_value(all: Endings, edge: Edge) -> std.json.Value {
+    let ids = edge.ids.clone()
+    ids.sort()
+    let waiting = waits(all, edge.prerequisite, .Null, [])
+    sympp.obj([
+        ("prerequisite_work_package_id", sympp.s(edge.prerequisite)),
+        ("dependent_work_package_id", sympp.s(edge.dependent)),
+        ("reason", edge.reason.clone()),
+        ("dependency_ids", strings(ids)),
+        ("delivered", .Bool(delivers(all, edge.prerequisite, .None, []))),
+        ("waiting_for", sympp.arr(waiting)),
+        ("delivered_before", .Bool(delivered_before(all, edge.prerequisite, edge.dependent))),
+    ])
+}
+
+priv fn resolved_edges(all: Endings, edges: Vec<std.json.Value>) -> Vec<std.json.Value> {
+    let effective: Vec<std.json.Value> = []
+    for edge in collapse(edges) {
+        if all.packages.contains(edge.prerequisite) && all.packages.contains(edge.dependent) {
+            effective.push(edge_value(all, edge))
+        }
+    }
+    effective
+}
+
+/// The hard dependencies of one WorkRequest's packages, evaluated against how
+/// each prerequisite ended. All inputs are raw rows.
+pub fn evaluate(edges: Vec<std.json.Value>, packages: Vec<std.json.Value>, deliveries: Vec<std.json.Value>, successors: std.json.Value) -> std.json.Value {
+    full_graph(endings(packages, deliveries, successors), edges)
+}
+
+priv fn full_graph(all: Endings, edges: Vec<std.json.Value>) -> std.json.Value {
+    let ids = all.packages.keys()
+    ids.sort()
+    let effective = resolved_edges(all, edges)
+    let resolutions: Vec<std.json.Value> = []
+    for id in ids {
+        let status = if all.packages.get_view(id) is .Some(package) { status_of(package) } else { "" }
+        resolutions.push(sympp.obj([
+            ("work_package_id", sympp.s(id)),
+            ("status", optional(status)),
+            ("delivery_outcome", optional(outcome_of(all, id, .None))),
+            ("resolved", .Bool(delivers(all, id, .None, []))),
+        ]))
+    }
+    build(ids, effective, resolutions)
+}
+
+/// The graph as seen by a caller limited to these packages. Eligibility keeps
+/// the reasons that hidden prerequisites cause.
+pub fn scoped(move graph: std.json.Value, shown: Set<str>) -> std.json.Value {
+    let all = texts(graph, "work_package_ids")
+    let ids: Vec<str> = []
+    for id in all { if shown.contains(id) { ids.push(id.clone()) } }
+    if ids.len() == all.len() { return graph }
+    let edges: Vec<std.json.Value> = []
+    for edge in sympp.items(sympp.get(graph, "effective_edges")) {
+        if shown.contains(sympp.text(edge, "prerequisite_work_package_id")) && shown.contains(sympp.text(edge, "dependent_work_package_id")) {
+            edges.push(edge.clone())
+        }
+    }
+    let out = build(ids, edges, only(graph, "resolutions", shown))
+    sympp.put(mut out, "merge_eligibility", sympp.arr(only(graph, "merge_eligibility", shown)))
+    out
+}
+
+priv fn only(graph: std.json.Value, key: str, shown: Set<str>) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for row in sympp.items(sympp.get(graph, key)) {
+        if shown.contains(sympp.text(row, "work_package_id")) { out.push(row.clone()) }
+    }
+    out
+}
+
+priv fn texts(v: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in sympp.items(sympp.get(v, key)) { if item is .Str(text) { out.push(text.clone()) } }
+    out
+}
+
+/// Whether a declared edge joins a cycle in the dispatch graph.
+pub fn blocker_cycle(graph: std.json.Value, edge: std.json.Value) -> bool {
+    for cycle in sympp.items(sympp.get(graph, "cycles")) {
+        let ids: Vec<str> = []
+        for id in sympp.items(cycle) { ids.push(id.as_str() ?? "") }
+        if ids.contains(sympp.text(edge, "dependent_work_package_id")) && ids.contains(sympp.text(edge, "prerequisite_work_package_id")) { return true }
+    }
+    false
+}
+
+priv fn build(ids: Vec<str>, edges: Vec<std.json.Value>, resolutions: Vec<std.json.Value>) -> std.json.Value {
+    let next: Map<str, Vec<str>> = Map.new()
+    let incoming: Map<str, Vec<std.json.Value>> = Map.new()
+    for edge in edges {
+        let dependent = sympp.text(edge, "dependent_work_package_id")
+        next.push_entry(sympp.text(edge, "prerequisite_work_package_id"), dependent.clone())
+        incoming.push_entry(dependent, edge.clone())
+    }
+    let order = topological(ids, next)
+    let cycles = if order.len() == ids.len() { [] } else { components(ids, next) }
+    let unmet: Vec<std.json.Value> = []
+    let ready: Vec<str> = []
+    let eligibility: Vec<std.json.Value> = []
+    for i in 0..ids.len() {
+        let before: Vec<std.json.Value> = incoming.lookup(ids[i]) ?? []
+        let missing = unmet_by(ids[i], before)
+        if missing.is_null() { if cycles.is_empty() { ready.push(ids[i].clone()) } } else { unmet.push(missing) }
+        eligibility.push(eligible(resolutions[i], before, !cycles.is_empty()))
+    }
+    sympp.obj([
+        ("available", .Bool(true)),
+        ("work_package_ids", strings(ids)),
+        ("effective_edges", sympp.arr(edges.clone())),
+        ("topological_order", strings(order)),
+        ("cycles", sympp.arr([strings(cycle) for cycle in cycles])),
+        ("unmet_dependencies", sympp.arr(unmet)),
+        ("dependency_ready_work_package_ids", strings(ready)),
+        ("resolutions", sympp.arr(resolutions.clone())),
+        ("merge_eligibility", sympp.arr(eligibility)),
+    ])
+}
+
+/// Prerequisites first, smallest id first among those ready. Empty on a cycle.
+priv fn topological(ids: Vec<str>, next: Map<str, Vec<str>>) -> Vec<str> {
+    let degree: Map<str, u64> = Map.new()
+    for id in ids { degree.insert(id.clone(), 0) }
+    next.for_each { _, after => for id in after { degree.insert(id.clone(), (degree.lookup(id) ?? 0) + 1) } }
+    let ready: Vec<str> = []
+    for id in ids { if (degree.lookup(id) ?? 0) == 0 { ready.push(id.clone()) } }
+    let order: Vec<str> = []
+    while !ready.is_empty() {
+        let least: u64 = 0
+        for i in 1..ready.len() { if ready[i] < ready[least] { least = i } }
+        let id = ready.swap_remove(least) catch { std.NotFound { .. } => break }
+        for after in next.lookup(id) ?? [] {
+            let left = (degree.lookup(after) ?? 1) - 1
+            degree.insert(after.clone(), left)
+            if left == 0 { ready.push(after.clone()) }
+        }
+        order.push(id)
+    }
+    if order.len() == ids.len() { order } else { [] }
+}
+
+priv fn reachable(from: str, next: Map<str, Vec<str>>) -> Set<str> {
+    let seen: Set<str> = Set.new()
+    let stack: Vec<str> = [from.clone()]
+    while stack.try_pop() is .Some(id) {
+        for after in next.lookup(id) ?? [] { if seen.insert(after.clone()) { stack.push(after.clone()) } }
+    }
+    seen
+}
+
+/// Every set of packages that can reach each other, including a self edge.
+priv fn components(ids: Vec<str>, next: Map<str, Vec<str>>) -> Vec<Vec<str>> {
+    let reach: Map<str, Set<str>> = Map.new()
+    for id in ids {
+        let seen = reachable(id, next)
+        if seen.contains(id) { reach.insert(id.clone(), seen) }
+    }
+    let out: Vec<Vec<str>> = []
+    let placed: Set<str> = Set.new()
+    for id in ids {
+        if placed.contains(id) { continue }
+        let .Some(seen) = reach.get_view(id) else { continue }
+        let group: Vec<str> = []
+        for other in ids {
+            let mutual = if reach.get_view(other) is .Some(back) { seen.contains(other) && back.contains(id) } else { false }
+            if mutual { group.push(other.clone()); let _ = placed.insert(other.clone()) }
+        }
+        out.push(group)
+    }
+    out
+}
+
+priv fn unmet_by(id: str, incoming: Vec<std.json.Value>) -> std.json.Value {
+    let prerequisites: Vec<str> = []
+    let waiting: Vec<std.json.Value> = []
+    let seen: Set<str> = Set.new()
+    for edge in incoming {
+        if flag(edge, "delivered") { continue }
+        prerequisites.push(sympp.text(edge, "prerequisite_work_package_id"))
+        for item in sympp.items(sympp.get(edge, "waiting_for")) { if seen.insert(item.encode()) { waiting.push(item.clone()) } }
+    }
+    if prerequisites.is_empty() { return .Null }
+    sympp.obj([
+        ("work_package_id", sympp.s(id)),
+        ("prerequisite_work_package_ids", strings(prerequisites)),
+        ("waiting_for", sympp.arr(waiting)),
+    ])
+}
+
+priv fn flag(v: std.json.Value, key: str) -> bool {
+    if v.get_view(key) is .Some(found) { found.as_bool() ?? false } else { false }
+}
+
+/// Merge eligibility adds dependency reasons on top of `ready`. Every other
+/// next action comes from the lifecycle.
+priv fn eligible(resolution: std.json.Value, incoming: Vec<std.json.Value>, cyclic: bool) -> std.json.Value {
+    let status = sympp.text(resolution, "status")
+    let ready = status == "ready"
+    let terminal = status == "ended" || !sympp.get(resolution, "delivery_outcome").is_null()
+    let undelivered: bool = false
+    let disordered: bool = false
+    for edge in incoming {
+        if !flag(edge, "delivered") { undelivered = true }
+        if !flag(edge, "delivered_before") { disordered = true }
+    }
+    let reasons: Vec<str> = []
+    if !ready && !terminal { reasons.push("not_ready") }
+    let clean = !cyclic && !undelivered && !disordered
+    if cyclic { reasons.push("dependency_cycle") }
+    if undelivered { reasons.push("dependency_not_delivered") }
+    if disordered { reasons.push("delivery_order_violation") }
+    let action = if terminal { "" } else if clean || !ready {
+        lifecycle_action(status, Facts { dependencies_met: !undelivered }).action
+    } else if disordered { "resolve_delivery_order_violation" } else { "deliver_prerequisites" }
+    sympp.obj([
+        ("work_package_id", sympp.get(resolution, "work_package_id")),
+        ("eligible", .Bool(ready && !terminal && clean)),
+        ("reason_codes", strings(reasons)),
+        ("next_action", optional(action)),
+    ])
+}
+
+/// What the next action of an open package depends on. Progress inside
+/// `dispatched` is launching, implementing, worker_exited or review_ci.
+priv struct Facts {
+    dependencies_met: bool = true
+    stacked_on: Vec<str> = []
+    progress: str = ""
+    attention: bool = false
+    worker_idle: bool = false
+}
+
+priv struct Step { action: str, actor: str }
+
+priv fn step(action: str, actor: str) -> Step { Step { action: action.clone(), actor: actor.clone() } }
+
+priv fn lifecycle_action(status: str, facts: Facts) -> Step {
+    match status {
+        "planned" => step(if facts.dependencies_met { "dispatch_work_package" } else { "deliver_prerequisites" }, "orchestrator"),
+        "dispatched" => {
+            if !facts.stacked_on.is_empty() { return step(sympp.observer.next_action(strings(facts.stacked_on)), "orchestrator") }
+            match facts.progress {
+                "launching" => step("run_launch_line", "orchestrator"),
+                "worker_exited" => step("inspect_worker", "orchestrator"),
+                "review_ci" if facts.attention && facts.worker_idle => step("inspect_worker", "orchestrator"),
+                _ => step("wait", "worker"),
+            }
+        },
+        "ready" => step(if facts.attention { "sync_pr" } else { "merge_pr" }, "orchestrator"),
+        _ => step("", ""),
+    }
+}

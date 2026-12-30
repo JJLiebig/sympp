@@ -1,0 +1,37 @@
+namespace sympp
+
+priv fn interrupted_edit(db: sympp.db.Db) needs { sympp.db.Sqlite } fails { Error } {
+    db.script("BEGIN IMMEDIATE")?
+    errdefer rollback(db)
+    let _ = db.exec("INSERT INTO edit VALUES (?)", [.Str("queued")])?
+    let _ = db.exec("INSERT INTO edit VALUES (?)", [.Str("queued")])?
+    db.script("COMMIT")?
+}
+
+test "a failed compound edit rolls back earlier writes and releases its transaction" {
+    provide { sympp.db.Sqlite } {
+        let db = sympp.db.open(":memory:")?
+        defer db.close()
+        db.script("CREATE TABLE edit (title TEXT UNIQUE)")?
+        assert (try interrupted_edit(db)).is_err()
+        assert db.one("SELECT * FROM edit", [])?.is_null()
+        db.script("BEGIN IMMEDIATE; COMMIT;")?
+    }
+}
+
+test "ledger timestamps keep microseconds for revision and pagination comparisons" {
+    let first = timestamp("2026-12-28T20:40:10.000009")
+    let next = timestamp("2026-12-28T20:40:10.000010Z")
+    assert next == first + 1
+    assert timestamp("2026-12-28 20:40:10") == first - 9
+    assert datetime(first) == "2026-12-28T20:40:10.000009Z"
+    assert datetime(next) == "2026-12-28T20:40:10.000010Z"
+}
+
+test "patching a field retains the other fields and an explicit null" {
+    let payload = obj([("id", .Str("wr_x")), ("packages", arr([obj([("title", .Str("first"))])]))])
+    put(mut payload, "brief", .Str("draft"))
+    put(mut payload, "brief", .Null)
+    assert payload.encode() == r#"{"id":"wr_x","packages":[{"title":"first"}],"brief":null}"#
+    assert text(items(get(payload, "packages"))[0], "title") == "first"
+}

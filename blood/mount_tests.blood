@@ -1,0 +1,275 @@
+namespace sympp
+
+priv const INIT: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{},\"clientInfo\":{\"name\":\"t\",\"version\":\"1\"}}}"
+priv const CALL: str = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"list_work_requests\",\"arguments\":{}}}"
+priv const DETACH: str = "{\"client_id\":\"bridge\",\"action\":\"detach\",\"terminal\":{\"core_id\":\"c\",\"terminal_id\":\"t\"}}"
+priv const DETAIL: str = "/api/v1/sympp/herdr/work-requests/wr_none"
+
+priv const HERDR_EVENTS: str = "/api/v1/sympp/herdr/events"
+priv const OPERATOR_EVENTS: str = "/api/v1/sympp/operator/events"
+
+priv fn sent(ctx: Context, method: str, path: str, session: str, body: str) -> sympp.transport.Captured needs { sympp.transport.App } {
+    let headers: Vec<(str, str)> = [("content-type", "application/json")]
+    if path.contains("/operator/") { headers.push(("origin", "http://127.0.0.1:4000")) }
+    if !session.is_empty() { headers.push(("mcp-session-id", session.clone())) }
+    sympp.transport.request(ctx, sympp.transport.Request {
+        method: method.clone(), path: path.clone(), headers, body: body.clone(), peer: "127.0.0.1", host: "127.0.0.1", port: 4000,
+    })
+}
+
+priv fn session_of(reply: sympp.transport.Captured) -> str {
+    for h in reply.headers { if h.0 == "mcp-session-id" { return h.1.clone() } }
+    ""
+}
+
+priv fn versions(path: str) -> i64 needs { sympp.db.Sqlite } fails { Error } {
+    let db = sympp.db.open_readonly(path)?
+    defer db.close()
+    get(db.one("SELECT count(*) AS n FROM schema_migrations", [])?, "n").as_i64() ?? 0
+}
+
+test "only a request with the authority to do so creates or migrates the ledger, and Herdr reads leave its file alone" {
+    provide { std.sys.Host, std.os.Libc, FileMode, std.tasks.PoolTasks, sympp.db.Sqlite, sympp.domain.Pcre } {
+        let tmp = std.test.TempDir.new()?
+        defer tmp.close_quiet()
+        let env = std.sys.EnvMap.from([("HOME", tmp.path())])?
+        provide { std.sys.Env.Fixed(move env) } {
+            let core = sympp.transport.core()?
+            defer sympp.transport.release(move core)
+            let web = sympp.web.state(sympp.web.Options {})
+            defer sympp.web.release(move web)
+            let sessions = sympp.mcp.start()?
+            defer sessions.close()
+            let base = Context { db: sympp.db.open(":memory:")?, database: ":memory:", home: tmp.path(), http: true, mode: "http" }
+            defer base.db.close()
+            let ledger = new_ledger()
+            defer release_ledger(move ledger)
+            let dir = tmp.join(".agents/splusplus")?
+            let path = std.path.join(dir, "symphony_plus_plus.sqlite3")
+            provide { sympp.transport.Live(core), sympp.web.NoOrchestrator } { provide { Mounted(web, ledger, [path.clone()], base) } {
+                let session = session_of(sent(base, "POST", "/mcp", "", INIT))
+                assert !session.is_empty()
+                for path in [DETAIL, HERDR_EVENTS, OPERATOR_EVENTS, "/%61pi/v1/sympp/herdr/events", "/$HERDR_EVENTS"] {
+                    assert sent(base, "GET", path, "", "").status == 503
+                }
+                let shelf = sympp.transport.Request {
+                    method: "GET", path: "/api/v1/sympp/herdr/dashboard", query: "archived=summary",
+                    peer: "127.0.0.1", host: "127.0.0.1", port: 4000,
+                }
+                assert sympp.transport.request(base, shelf).status == 503
+                assert sent(base, "POST", "/mcp", "unknown", CALL).status == 404
+                assert sent(base, "POST", "/mcp", session, CALL.replace("\"jsonrpc\":\"2.0\",", "")).status == 200
+                assert sent(base, "POST", "/mcp", session, CALL.replace("\"arguments\":{}", "\"arguments\":[]")).body.to_str()?.contains("invalid_tool_arguments")
+                assert sent(base, "POST", "/api/v1/sympp/herdr/work-requests", "", "{").status == 400
+                assert sent(base, "POST", "/mcp/client-lease", "", DETACH).status == 200
+                assert !std.sys.Fs.exists(tmp.join(".agents")?)?
+                std.sys.Fs.write(tmp.join(".agents")?, [0])?
+                assert sent(base, "POST", "/mcp", "unknown", CALL).status == 404
+                assert sent(base, "POST", "/mcp", session, CALL).status == 503
+                std.sys.Fs.remove(tmp.join(".agents")?)?
+
+                // What an interrupted first open leaves behind stays empty.
+                std.sys.Fs.make_dir_all(dir)?
+                std.sys.Fs.write(path, [])?
+                assert sent(base, "POST", "/mcp/client-lease", "", DETACH).status == 200
+                assert std.sys.Fs.read(path)?.is_empty()
+                std.sys.Fs.remove(path)?
+
+                // An older ledger, in the journal mode that opening it for writing would change.
+                let old = sympp.db.open(path)?
+                sympp.schema.migrate(old)?
+                let all = versions(path)?
+                old.script("""
+                    INSERT INTO sympp_work_requests
+                        (id,title,repo,base_branch,work_type,human_description,desired_dispatch_shape,inserted_at,updated_at)
+                    VALUES ('wr_read','Release','acme/app','main','task','Ship the build','one package',
+                            '2026-12-01T12:00:00.000000Z','2026-12-01T12:00:00.000000Z');
+                    """)?
+                old.script("""
+                    ALTER TABLE sympp_worktree_cleanup_queue DROP COLUMN first_stop_failed_at;
+                    ALTER TABLE sympp_asks DROP COLUMN scope_base;
+                    ALTER TABLE sympp_asks DROP COLUMN assignment_refresh_failed;
+                    DELETE FROM schema_migrations WHERE version IN (20261215210000,20261229190000);
+                    PRAGMA journal_mode=DELETE;
+                    """)?
+                old.close()
+                let before = std.sys.Fs.read(path)?
+                assert sent(base, "GET", DETAIL, "", "").status == 404
+                let existing = "/api/v1/sympp/herdr/work-requests/wr_read"
+                let unavailable = sent(base, "GET", existing, "", "")
+                assert unavailable.status == 503 && unavailable.body.to_str()?.contains("storage_failed")
+                for path in [HERDR_EVENTS, OPERATOR_EVENTS] {
+                    let reply = sent(base, "GET", path, "", "")
+                    assert reply.status == 200 && reply.stream is .Some(_)
+                }
+                assert sent(base, "POST", "/mcp", "unknown", CALL).status == 404
+                assert sent(base, "POST", "/mcp/client-lease", "", "{\"client_id\":\"bridge\",\"action\":\"detach\"}").status == 200
+                assert sent(base, "POST", "/mcp/client-lease", "", DETACH.replace("bridge", "")).status == 400
+                assert std.sys.Fs.read(path)? == before && std.sys.Fs.list(dir)?.len() == 1
+
+                assert sent(base, "POST", "/mcp", session, CALL).status == 200
+                assert versions(path)? == all
+                assert sent(base, "GET", existing, "", "").status == 200
+            } }
+            // After a restart, a terminal's last bridge still ends its ownership.
+            let db = sympp.db.open(path)?
+            defer db.close()
+            db.script("INSERT INTO sympp_worked_on(id,subject_kind,subject_id,terminal_key,display_address,role,state,started_at,inserted_at,updated_at) VALUES('w','card','x','c/t','chief','chief','live','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')")?
+            let leases = sympp.ownership.start()?
+            defer leases.close()
+            let restarted = new_ledger()
+            defer release_ledger(move restarted)
+            provide { sympp.transport.Live(core), sympp.web.NoOrchestrator } { provide { Mounted(web, restarted, [path.clone()], base) } {
+                assert sent(base, "POST", "/mcp/client-lease", "", DETACH.replace("bridge", "other").replace("detach", "attach")).status == 200
+                assert sent(base, "POST", "/mcp/client-lease", "", DETACH).status == 200
+                assert text(db.one("SELECT state FROM sympp_worked_on", [])?, "state") == "live"
+                assert sent(base, "POST", "/mcp/client-lease", "", DETACH.replace("bridge", "other")).status == 200
+            } }
+            assert text(db.one("SELECT state FROM sympp_worked_on", [])?, "state") == "finished"
+        }
+    }
+}
+
+test "an offline snapshot refuses a bridge's exit and stays unchanged" {
+    provide { std.sys.Host, std.os.Libc, FileMode, std.tasks.PoolTasks, sympp.db.Sqlite, sympp.domain.Pcre } {
+        let tmp = std.test.TempDir.new()?
+        defer tmp.close_quiet()
+        let env = std.sys.EnvMap.from([("HOME", tmp.path()), ("SYMPP_OFFLINE_SANDBOX", "1")])?
+        provide { std.sys.Env.Fixed(move env) } {
+            let core = sympp.transport.core()?
+            defer sympp.transport.release(move core)
+            let web = sympp.web.state(sympp.web.Options {})
+            defer sympp.web.release(move web)
+            let leases = sympp.ownership.start()?
+            defer leases.close()
+            let base = Context { db: sympp.db.open(":memory:")?, database: ":memory:", home: tmp.path(), http: true, mode: "http", offline: true }
+            defer base.db.close()
+            let ledger = new_ledger()
+            defer release_ledger(move ledger)
+            let path = tmp.join("snapshot.sqlite3")?
+            let db = sympp.db.open(path)?
+            db.script("CREATE TABLE sympp_offline_sandbox (id INTEGER); PRAGMA journal_mode=DELETE")?
+            db.close()
+            let before = std.sys.Fs.read(path)?
+            provide { sympp.transport.Live(core), sympp.web.NoOrchestrator } { provide { Mounted(web, ledger, [path.clone()], base) } {
+                assert sent(base, "POST", "/mcp/client-lease", "", DETACH).status == 403
+                assert std.sys.Fs.read(path)? == before
+            } }
+        }
+    }
+}
+
+priv fn delivering(path: str) -> bool needs { sympp.db.Sqlite } fails { Error } {
+    let db = sympp.db.open_readonly(path)?
+    defer db.close()
+    text(db.one("SELECT undelivered_reason FROM sympp_asks", [])?, "undelivered_reason") == "delivering"
+}
+
+priv fn titled(title: str) -> str {
+    "{\"title\":\"$title\",\"repo\":\"example/repo\",\"base_branch\":\"main\",\"human_description\":\"Show it\"}"
+}
+
+priv fn dashboard(ctx: Context) -> str needs { sympp.transport.App, sympp.transport.Hub } {
+    for _ in 0..500 {
+        let reply = sent(ctx, "GET", "/api/v1/sympp/herdr/dashboard", "", "")
+        if reply.status != 202 { return "${reply.status} ${reply.body.to_str() ?? ""}" }
+        let _ = sympp.transport.Hub.wait(10)
+    }
+    "still building"
+}
+
+test "a Herdr board never shows one ledger's requests as another's when the default place changes" {
+    provide { std.sys.Host, std.os.Libc, FileMode, std.tasks.PoolTasks, sympp.db.Sqlite, sympp.domain.Pcre } {
+        let tmp = std.test.TempDir.new()?
+        defer tmp.close_quiet()
+        let env = std.sys.EnvMap.from([("HOME", tmp.path())])?
+        provide { std.sys.Env.Fixed(move env) } {
+            let core = sympp.transport.core()?
+            defer sympp.transport.release(move core)
+            let web = sympp.web.state(sympp.web.Options {})
+            defer sympp.web.release(move web)
+            let base = Context { db: sympp.db.open(":memory:")?, database: ":memory:", home: tmp.path(), http: true, mode: "http" }
+            defer base.db.close()
+            let places: Vec<str> = [tmp.join("first/ledger.sqlite3")?, tmp.join("second/ledger.sqlite3")?]
+            let api = "/api/v1/sympp/operator/work-requests"
+            for i in 0..places.len() {
+                let ledger = new_ledger()
+                defer release_ledger(move ledger)
+                provide { sympp.transport.Live(core), sympp.web.NoOrchestrator } { provide { Mounted(web, ledger, [places[i].clone()], base) } {
+                    assert sent(base, "POST", api, "", titled("Board $i")).status == 201
+                } }
+            }
+            let ledger = new_ledger()
+            defer release_ledger(move ledger)
+            let away = tmp.join("away")?
+            let first = tmp.join("first")?
+            std.sys.Fs.rename(first, away)?
+            std.sys.Fs.write(first, [0])?
+            provide { sympp.transport.Live(core), sympp.web.NoOrchestrator } { provide { Mounted(web, ledger, places, base) } {
+                let (before, after, anew) = scope {
+                    let job = fork { sympp.transport.App.job(base, "web:build") }
+                    let before = dashboard(base)
+                    std.sys.Fs.remove(first) ?? ()
+                    std.sys.Fs.rename(away, first) ?? ()
+                    let after = dashboard(base)
+                    std.sys.Fs.rename(first, away) ?? ()
+                    let _ = sent(base, "POST", api, "", titled("Board 2"))
+                    let anew = dashboard(base)
+                    sympp.transport.Hub.stop()
+                    std.tasks.Task.join_ok(move job)
+                    (before, after, anew)
+                }
+                assert before.starts_with("200") && before.contains("Board 1") && !before.contains("Board 0")
+                // A ledger made anew at the same path is not the one that was moved away.
+                assert anew.starts_with("200") && anew.contains("Board 2") && !anew.contains("Board 0")
+                // An answer still on its way when the place changed is settled where it was given.
+                for place in places {
+                    let db = sympp.db.open(place)?
+                    let _ = db.exec("INSERT INTO sympp_asks(id,work_request_id,question,state,undelivered_reason,inserted_at,updated_at) SELECT 'ask_1',id,'Which?','answered','delivering',inserted_at,updated_at FROM sympp_work_requests", [])?
+                    db.close()
+                }
+                sympp.transport.App.after(base, obj([("ledger", s(places[1])), ("work", obj([("kind", s("ask")), ("id", s("ask_1"))]))]))
+                // Nor does an answer reach another file that has come to its path.
+                sympp.transport.App.after(base, obj([("ledger", s(places[0])), ("file", s("moved away")), ("work", obj([("kind", s("ask")), ("id", s("ask_1"))]))]))
+                assert !delivering(places[1])? && delivering(places[0])?
+                assert after.starts_with("200") && after.contains("Board 0") && !after.contains("Board 1")
+            } }
+        }
+    }
+}
+
+test "a place whose directory cannot be made after all gives way to the next one" {
+    provide { std.sys.Host, std.os.Libc, FileMode, std.tasks.PoolTasks, sympp.db.Sqlite, sympp.domain.Pcre } {
+        let tmp = std.test.TempDir.new()?
+        defer tmp.close_quiet()
+        let env = std.sys.EnvMap.from([("HOME", tmp.path())])?
+        provide { std.sys.Env.Fixed(move env) } {
+            let core = sympp.transport.core()?
+            defer sympp.transport.release(move core)
+            let web = sympp.web.state(sympp.web.Options {})
+            defer sympp.web.release(move web)
+            let sessions = sympp.mcp.start()?
+            defer sessions.close()
+            let base = Context { db: sympp.db.open(":memory:")?, database: ":memory:", home: tmp.path(), http: true, mode: "http" }
+            defer base.db.close()
+            let ledger = new_ledger()
+            defer release_ledger(move ledger)
+            // A removed directory that is still open looks writable and refuses new entries, as one over quota does.
+            let gone = tmp.join("gone")?
+            std.sys.Fs.make_dir_all(gone)?
+            let handle = std.os.DirFd.open_dir(gone)?
+            defer std.os.DirFd.close_quiet(move handle)
+            std.sys.Fs.remove_tree(gone)?
+            let places: Vec<str> = ["/proc/self/fd/${handle.borrow_dir().raw_fd()}/new/ledger.sqlite3", tmp.join("next/ledger.sqlite3")?]
+            assert sympp.tasks.can_prepare(places[0])
+            provide { sympp.transport.Live(core), sympp.web.NoOrchestrator } { provide { Mounted(web, ledger, places, base) } {
+                let first = session_of(sent(base, "POST", "/mcp", "", INIT))
+                assert sent(base, "POST", "/mcp", first, CALL).status == 404
+                assert !std.sys.Fs.exists(tmp.join("next")?)?
+                let second = session_of(sent(base, "POST", "/mcp", "", INIT))
+                assert sent(base, "POST", "/mcp", second, CALL).status == 200
+                assert std.sys.Fs.exists(places[1])?
+            } }
+        }
+    }
+}

@@ -1,0 +1,195 @@
+namespace sympp.operator
+
+priv fn scalar(value: std.json.Value) -> str {
+    match value {
+        .Str(txt) => txt.trim()
+        .Number(_) | .Bool(_) => std.json.encode(value)
+        _ => ""
+    }
+}
+
+priv fn param(params: std.json.Value, field: str, fallback: str) -> str {
+    let value = scalar(sympp.get(params, field))
+    if value.is_empty() { fallback.clone() } else { value }
+}
+
+priv fn constraints(params: std.json.Value) -> std.json.Value {
+    let explicit = sympp.get(params, "constraints")
+    if explicit is .Object { .. } { return explicit }
+    let result = sympp.obj([])
+    for key in ["allowed_paths", "forbidden_paths", "stop_conditions", "compatibility_stance", "validation_expectations", "dependencies_notes"] {
+        let value = sympp.get(params, key)
+        let entries: Vec<std.json.Value> = []
+        match value {
+            .Str(txt) => {
+                for line in txt.lines() {
+                    if !line.trim().is_empty() { entries.push(sympp.s(line.trim())) }
+                }
+            }
+            .List { .. } => {
+                for item in sympp.items(value) {
+                    let line = scalar(item)
+                    if !line.is_empty() { entries.push(sympp.s(line)) }
+                }
+            }
+            .Null => {}
+            _ => sympp.put(mut result, key, value.clone())
+        }
+        if !entries.is_empty() { sympp.put(mut result, key, sympp.arr(move entries)) }
+    }
+    result
+}
+
+priv fn create_attrs(params: std.json.Value) -> std.json.Value {
+    let shape = match param(params, "desired_dispatch_shape", "") {
+        "single_package" => "single_package"
+        "direct_main_fix" => "direct_main_fix"
+        "investigation_first" => "investigation_first"
+        _ => "orchestrator_led_feature_branch"
+    }
+    let attrs = sympp.obj([
+        ("desired_dispatch_shape", sympp.s(shape)),
+        ("constraints", constraints(params)),
+        ("work_type", sympp.s(param(params, "work_type", "feature"))),
+        ("creator_kind", sympp.s(param(params, "creator_kind", "human"))),
+        ("creator_name", sympp.s(param(params, "creator_name", "local-operator"))),
+        ("created_via", sympp.s(param(params, "created_via", "cockpit")))
+    ])
+    for key in ["title", "repo", "base_branch", "human_description"] {
+        let txt = param(params, key, "")
+        sympp.put(mut attrs, key, if txt.is_empty() { .Null } else { sympp.s(txt) })
+    }
+    attrs
+}
+
+priv fn success(payload: std.json.Value, key: str, id: str, dashboard: bool) -> std.json.Value {
+    let refresh = sympp.obj([("dashboard", .Bool(dashboard))])
+    if !key.is_empty() { sympp.put(mut refresh, key, sympp.s(id)) }
+    let result = payload.clone()
+    sympp.put(mut result, "ok", .Bool(true))
+    sympp.put(mut result, "refresh", move refresh)
+    result
+}
+
+priv fn request_action(ctx: sympp.Context, id: str, action: str) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    let row = sympp.obj([("id", sympp.s(id))])
+    match action {
+        "archive" => sympp.requests.archive(ctx, id)?
+        "complete" => sympp.requests.complete(ctx, id)?
+        "restore" => sympp.requests.restore(ctx, id)?
+        "delete" => sympp.requests.delete(ctx, id) catch { err => {
+            if err.code == "worktree_cleanup_failed" { fail sympp.err("request_delete_cleanup_failed") }
+            fail err
+        } }
+        "release" => {
+            let released = sympp.ownership.release_in_transaction(ctx, id)?
+            return sympp.obj([("work_request_id", sympp.s(id)), ("released", sympp.ownership.public_owner(ctx, released)?)])
+        }
+        _ => fail sympp.err("route_not_found")
+    }
+    if action != "delete" {
+        row = ctx.db.one("SELECT id, operator_completed_at, archived_at, archive_reason FROM sympp_work_requests WHERE id=?", [sympp.s(id)])?
+        let summary = sympp.requests.summary(ctx, id)?
+        sympp.put(mut row, "phase", sympp.get(summary, "phase"))
+        sympp.put(mut row, "completed_at", sympp.board.timestamp(sympp.get(summary, "completed_at")))
+        for key in ["operator_completed_at", "archived_at"] {
+            let stamp = sympp.board.timestamp(sympp.get(row, key))
+            sympp.put(mut row, key, move stamp)
+        }
+    }
+    sympp.obj([("work_request", move row)])
+}
+
+priv fn package_action(ctx: sympp.Context, pid: str, action: str, blocker: str, params: std.json.Value) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    if action == "clear" {
+        if pid.trim().is_empty() || pid.contains("\n") || pid.contains("\r") || pid.contains("\t") || pid.contains("\x00") {
+            fail sympp.err("not_found")
+        }
+        let note = param(params, "resolution", "")
+        let summary = if note.is_empty() { "Cleared by the operator" } else { "Cleared by the operator: $note" }
+        let event = sympp.asks.clear_blocker(ctx, pid, blocker, summary)?
+        let progress = sympp.obj([("id", sympp.get(event, "event_id")), ("blocker_id", sympp.get(event, "id"))])
+        return sympp.obj([("progress_event", move progress)])
+    }
+    let row = ctx.db.one("SELECT status, work_request_id FROM sympp_work_packages WHERE id=?", [sympp.s(pid)])?
+    if row is .Null { fail sympp.err("not_found") }
+    let id = sympp.text(row, "work_request_id")
+    let result = sympp.obj([("work_package_id", sympp.s(pid))])
+    if action == "finish" {
+        if id.is_empty() { fail sympp.err("work_request_package_required") }
+        let attrs = sympp.obj([
+            ("outcome", sympp.s("finished")),
+            ("idempotency_key", sympp.s("local-operator-finish:$pid")),
+            ("recorded_by", sympp.s("local-operator"))
+        ])
+        let _ = sympp.delivery.record(ctx, id, pid, attrs)?
+        let updated = ctx.db.one("SELECT status FROM sympp_work_packages WHERE id=?", [sympp.s(pid)])?
+        sympp.put(mut result, "status", sympp.get(updated, "status"))
+    } else if action == "archive" {
+        if sympp.text(row, "status") != "ended" { fail sympp.err("not_delivered") }
+        if !id.is_empty() { fail sympp.err("work_request_package") }
+        hide_packages(ctx, [pid.clone()])?
+    } else { fail sympp.err("route_not_found") }
+    result
+}
+
+priv fn audit(ctx: sympp.Context, kind: str, id: str, action: str, metadata: std.json.Value) needs { sympp.Runtime } fails { sympp.Error } {
+    let tool = match action {
+        "settings" => "operator_update_settings"
+        "clear" => "operator_clear_work_package_blocker"
+        _ => "operator_${action}_$kind"
+    }
+    let operation = if action == "archive" || action == "delete" { "dangerous_delete" } else { "dangerous_override" }
+    let target: std.json.Value = if kind == "ledger" { .Null } else { sympp.s(sympp.domain.redact_text(id)) }
+    let meta = sympp.obj([])
+    for field in ["method", "path", "host", "remote_ip"] {
+        sympp.put(mut meta, field, sympp.get(metadata, field))
+    }
+    let now = sympp.now()
+    let sql = """
+        INSERT INTO sympp_operator_audit_events (
+          id, actor_id, actor_role, actor_source, action, target_type, target_id,
+          target_work_request_id, target_work_package_id, decision, reason,
+          request_metadata, tool_metadata, created_at, inserted_at, updated_at
+        ) VALUES (?, 'local-operator', 'human_operator', 'local_operator', ?, ?, ?, ?, ?,
+          'not_applicable', 'trusted_local_human', ?, ?, ?, ?, ?)
+        """
+    let _ = ctx.db.exec(sql, [
+        sympp.s(sympp.id("opa")?), sympp.s(operation), sympp.s(kind), target.clone(),
+        if kind == "work_request" { target.clone() } else { .Null },
+        if kind == "work_package" { target.clone() } else { .Null },
+        sympp.s(std.json.encode(sympp.domain.redact_output(meta))),
+        sympp.s(std.json.encode(sympp.obj([("name", sympp.s(tool))]))),
+        sympp.s(now), sympp.s(now), sympp.s(now)
+    ])?
+}
+
+priv struct Target {
+    kind: str
+    id: str = ""
+    action: str
+    blocker: str = ""
+}
+
+priv fn audited(ctx: sympp.Context, target: Target, params: std.json.Value, metadata: std.json.Value) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    let cleanup: Vec<str> = ["delete", "complete", "archive"]
+    if target.action == "finish" || (target.kind == "work_request" && cleanup.contains(target.action)) {
+        sympp.worktree.begin_cleanup(ctx, target.kind, target.id)?
+    } else { ctx.db.script("BEGIN IMMEDIATE")? }
+    errdefer sympp.rollback(ctx.db)
+    let result = match target.kind {
+        "ledger" => sympp.obj([("settings", update_settings(ctx, params)?)])
+        "work_request" => request_action(ctx, target.id, target.action)?
+        "work_package" => package_action(ctx, target.id, target.action, target.blocker, params)?
+        _ => fail sympp.err("route_not_found")
+    }
+    audit(ctx, target.kind, target.id, target.action, metadata)?
+    ctx.db.script("COMMIT")?
+    if target.action == "settings" {
+        retention(ctx, true) catch {
+            err => std.sys.Stdio.eprintln("sympp retention skipped after settings update: ${err.code}")
+        }
+    }
+    let key = if target.kind == "ledger" { "" } else { "${target.kind}_id" }
+    success(result, key, target.id, target.action != "complete")
+}

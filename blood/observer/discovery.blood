@@ -1,0 +1,178 @@
+namespace sympp.observer
+
+priv struct Watched {
+    pkg: std.json.Value,
+    attached: std.json.Value,
+    previous: std.json.Value,
+    entry: std.json.Value,
+    failure: std.json.Value = .Null,
+    pr: std.json.Value = .Null,
+    absent: bool = false,
+    fresh: bool = false,
+    review: std.json.Value = .Str("none"),
+}
+
+priv fn same_fields(a: std.json.Value, b: std.json.Value, keys: Vec<str>) -> bool {
+    for k in keys {
+        if sympp.get(a, k) != sympp.get(b, k) { return false }
+    }
+    true
+}
+
+priv fn numbered(repo: str, number: std.json.Value) -> std.json.Value {
+    let parts = repo.split("/")
+    if parts.len() != 2 { return .Null }
+    sympp.obj([("owner",sympp.s(parts[0])),("repo",sympp.s(parts[1])),("number",number.clone())])
+}
+
+priv fn discovery_repo(ctx: sympp.Context, pkg: std.json.Value) -> str needs { sympp.Runtime } {
+    let repo = sympp.text(pkg, "repo")
+    let direct = sympp.domain.github_repository(repo)
+    if !direct.is_empty() { return direct }
+    for path in [repo, sympp.text(pkg, "worktree_path")] {
+        if !path.is_empty() {
+            let remote = sympp.domain.github_repository(sympp.domain.local_git_origin_remote(ctx, path))
+            if !remote.is_empty() { return remote }
+        }
+    }
+    ""
+}
+
+priv fn github_entry(ctx: sympp.Context, pkg: std.json.Value, attached: std.json.Value, previous: std.json.Value) -> std.json.Value needs { sympp.Runtime } {
+    let reference = sympp.get(attached, "ref")
+    if reference.is_object() {
+        let last = field(previous, "pr")
+        let repo = sympp.text(reference, "repository")
+        let number = sympp.get(reference, "number")
+        if sympp.text(last, "state") == "closed" && sympp.text(attached, "actor_id") == "observer" && sympp.get(last, "number") == number && same_repo(sympp.text(last, "repository"), repo) { return .Null }
+        return numbered(repo, number)
+    }
+    let parts = discovery_repo(ctx, pkg).split("/")
+    if parts.len() != 2 { return .Null }
+    let branch = sympp.worktree.live_branch(sympp.text(pkg, "worktree_path")) ?? ""
+    if branch.is_empty() { branch = sympp.worktree.prepare_branch(pkg) ?? "" }
+    let base = sympp.domain.base_branch(sympp.text(pkg, "base_branch"))
+    if base.is_empty() || branch.is_empty() { return .Null }
+    sympp.obj([("owner",sympp.s(parts[0])),("repo",sympp.s(parts[1])),("branch",.Str(branch)),("base",.Str(base))])
+}
+
+priv fn blocker_entry(id: str) -> std.json.Value {
+    let parts = id.split("#")
+    if parts.len() != 2 { return .Null }
+    numbered(parts[0], sympp.parse(parts[1]))
+}
+
+priv fn add_entry(mut entries: Vec<std.json.Value>, entry: std.json.Value) {
+    if !entry.is_null() && !entries.contains(entry) { entries.push(entry.clone()) }
+}
+
+priv fn fetch(ctx: sympp.Context, entries: Vec<std.json.Value>, commits: bool) -> std.json.Value needs { sympp.Runtime } {
+    let result = sympp.obj([])
+    if entries.is_empty() { return result }
+    let rows = if commits { sympp.gh.commits(ctx, entries) } else { sympp.gh.fetch(ctx, entries) }
+    for i in 0..entries.len() {
+        let value = rows.get_cloned(i) ?? sympp.obj([("error", .Str("request_failed"))])
+        sympp.put(mut result, entries[i].encode(), move value)
+    }
+    result
+}
+
+priv fn failure(result: std.json.Value, at: str) -> std.json.Value {
+    let reason = sympp.text(result, "error")
+    let category = match reason {
+        "github_status" => {
+            let code = sympp.get(result, "status").as_u64() ?? 0
+            if code >= 500 && code <= 599 { "github_unavailable" } else { "github_status" }
+        },
+        "rate_limited" | "offline" | "github_token_required" | "unauthorized" | "forbidden" | "not_found" => reason.clone(),
+        _ => "request_failed",
+    }
+    let out = sympp.obj([("category",sympp.s(category)),("failed_at",sympp.s(at))])
+    if category == "rate_limited" {
+        if sympp.get(result, "until_ms").as_i64() is .Some(ms) {
+            let retry = sympp.datetime(ms * 1000)
+            if retry.len() >= 23 { sympp.put(mut out, "retry_after", .Str("${retry[0..23]}Z")) }
+        }
+    }
+    out
+}
+
+priv fn base_matches(pkg: std.json.Value, pr: std.json.Value) -> bool {
+    sympp.get(pr, "base_branch").is_null() || sympp.domain.base_branch(sympp.text(pkg, "base_branch")) == sympp.domain.base_branch(sympp.text(pr, "base_branch"))
+}
+
+priv fn old_merge(pkg: std.json.Value, pr: std.json.Value) -> bool {
+    if sympp.get(pr, "merged") != .Bool(true) { return false }
+    let merged = sympp.timestamp(sympp.text(pr, "merged_at"))
+    let dispatched = sympp.timestamp(sympp.text(pkg, "dispatched_at"))
+    merged != 0 && dispatched != 0 && merged < dispatched
+}
+
+priv fn with_failures(ctx: sympp.Context, mut pr: std.json.Value, last: std.json.Value) needs { sympp.Runtime } {
+    let ci = sympp.get(pr, "ci")
+    if sympp.text(ci, "status") != "failing" { return }
+    let old = sympp.get(last, "ci")
+    let head = sympp.text(pr, "head_sha")
+    let names = if sympp.text(old, "status") == "failing" && sympp.text(last, "head_sha") == head {
+        sympp.get(old, "failing")
+    } else {
+        sympp.gh.failing_checks(ctx, sympp.text(pr, "repository"), head) ?? return
+    }
+    sympp.put(mut ci, "failing", move names)
+    sympp.put(mut pr, "ci", move ci)
+}
+
+priv fn discover(ctx: sympp.Context, mut item: Watched, results: std.json.Value, at: str) needs { sympp.Runtime } {
+    let previous = field(item.previous, "pr")
+    item.pr = previous.clone()
+    if item.entry.is_null() { return }
+    let result = sympp.get(results, item.entry.encode())
+    if !has(result, "ok") {
+        item.failure = failure(result, at)
+        return
+    }
+    let pr = sympp.get(result, "ok")
+    let branch = has(item.entry, "branch")
+    if pr.is_null() || (branch && old_merge(item.pkg, pr)) {
+        item.absent = branch && previous.is_null() && reviewed(item.pkg)
+        return
+    }
+    if branch && (!sympp.domain.local_scope_match(ctx, sympp.text(item.pkg, "repo"), sympp.text(pr, "repository"), []) || !base_matches(item.pkg, pr) || sympp.get(pr, "base_branch").is_null()) { return }
+    if sympp.get(previous, "commits").is_array() && same_fields(previous, pr, ["repository","number","head_sha","base_sha","base_tip_sha"]) {
+        sympp.put(mut pr, "commits", sympp.get(previous, "commits"))
+    }
+    with_failures(ctx, mut pr, previous)
+    item.fresh = true
+    item.pr = pr
+}
+
+priv fn commit_entry(pr: std.json.Value) -> std.json.Value {
+    numbered(sympp.text(pr, "repository"), sympp.get(pr, "number"))
+}
+
+// Complete lists are useful only where open PRs share a repository. Recheck
+// both ends after the detail read because either branch can move meanwhile.
+priv fn add_commits(ctx: sympp.Context, mut watched: Vec<Watched>) needs { sympp.Runtime } {
+    let counts = Map.new<str,u64>()
+    for item in watched {
+        if item.fresh && sympp.text(item.pr, "state") == "open" {
+            let repo = std.text.ascii_lower_str(sympp.text(item.pr, "repository"))
+            let n = counts.lookup(repo) ?? 0
+            counts.insert(repo.clone(), n + 1)
+        }
+    }
+    let wanted: Vec<std.json.Value> = []
+    for item in watched {
+        if !item.fresh || sympp.text(item.pr, "state") != "open" || sympp.get(item.pr, "commits").is_array() { continue }
+        let repo = std.text.ascii_lower_str(sympp.text(item.pr, "repository"))
+        if (counts.lookup(repo) ?? 0) > 1 && sympp.gh.commit_list_available(item.pr) { add_entry(mut wanted, commit_entry(item.pr)) }
+    }
+    let lists = fetch(ctx, wanted, true)
+    for item in mut watched {
+        if !item.fresh { continue }
+        let result = sympp.get(sympp.get(lists, commit_entry(item.pr).encode()), "ok")
+        if result.is_object() && same_fields(result, item.pr, ["head_sha","base_sha","base_tip_sha"]) {
+            sympp.put(mut item.pr, "commits", sympp.get(result, "commits"))
+        }
+    }
+}

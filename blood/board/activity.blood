@@ -1,0 +1,197 @@
+namespace sympp.board
+
+const STALE_AFTER_US: i64 = 300000000
+
+priv fn is_live_status(run: std.json.Value) -> bool {
+    match sympp.text(run, "status") { "starting" | "running" | "retrying" => true, _ => false }
+}
+
+/// Whether a run that should be alive has missed its heartbeat.
+pub fn stale_run(run: std.json.Value, now: i64) -> bool {
+    let seen = field_us(run, "last_seen_at")
+    // Elixir compares whole seconds, truncated.
+    is_live_status(run) && seen >= 0 && (now - seen) / 1000000 >= STALE_AFTER_US / 1000000
+}
+
+priv fn active_run(run: std.json.Value, now: i64) -> bool { is_live_status(run) && !stale_run(run, now) }
+
+/// The newest of these fields across rows, or -1.
+priv fn latest_us(rows: Vec<std.json.Value>, fields: [str]) -> i64 {
+    let best: i64 = -1
+    for row in rows { best = std.num.max(best, row_latest_us(row, fields)) }
+    best
+}
+
+priv fn row_latest_us(row: std.json.Value, fields: [str]) -> i64 {
+    let best: i64 = -1
+    for field in fields { best = std.num.max(best, field_us(row, field)) }
+    best
+}
+
+priv fn us_value(us: i64) -> std.json.Value { if us < 0 { .Null } else { .Str(us_iso(us)) } }
+
+priv fn strs(values: Vec<str>) -> std.json.Value { sympp.arr([.Str(v.clone()) for v in values]) }
+
+priv fn ids_of(rows: Vec<std.json.Value>) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for row in rows {
+        let id = sympp.get(row, "id")
+        if filled(id) { out.push(id) }
+    }
+    sympp.arr(move out)
+}
+
+priv fn blocker_state(events: Vec<std.json.Value>) -> std.json.Value {
+    let recorded: Vec<Order> = []
+    let gate: i64 = -1
+    for o in orders(events) {
+        if !is_blocker_event(events[o.index]) { continue }
+        gate = std.num.max(gate, o.at)
+        // Ledger order, not event time, decides which update is current here.
+        recorded.push(Order { at: o.seq, seq: o.at, id: o.id.clone(), index: o.index })
+    }
+    recorded.sort()
+    let latest: Map<str, bool> = Map.new()
+    for o in recorded { latest.insert(blocker_id(events[o.index]), is_true(payload_of(events[o.index]), "active")) }
+    let active: Vec<str> = []
+    latest.for_each { id, on => if on { active.push(id.clone()) } }
+    active.sort()
+    let reasons: Vec<str> = if active.len() > 0 { ["active_blocker"] } else if recorded.len() > 0 { ["blocker_resolved"] } else { [] }
+    sympp.obj([
+        ("active?", .Bool(active.len() > 0)),
+        ("active_ids", strs(active)),
+        ("latest_gate_at", us_value(gate)),
+        ("reason_codes", strs(reasons)),
+    ])
+}
+
+/// The active run seen last. Ties go to the first run, or to the greatest id.
+priv fn newest_active(runs: Vec<std.json.Value>, now: i64, by_id: bool) -> std.json.Value {
+    let best: Option<u64> = .None
+    for i in 0..runs.len() {
+        if !active_run(runs[i], now) { continue }
+        if best is .Some(b) {
+            let a_at = field_us(runs[i], "last_seen_at")
+            let b_at = field_us(runs[b], "last_seen_at")
+            if a_at > b_at || (by_id && a_at == b_at && sympp.text(runs[i], "id") > sympp.text(runs[b], "id")) { best = .Some(i) }
+        } else { best = .Some(i) }
+    }
+    if best is .Some(b) { runs[b].clone() } else { .Null }
+}
+
+priv fn current_actor(run: std.json.Value) -> std.json.Value {
+    let id = sympp.get(run, "actor_id")
+    let name = sympp.get(run, "worker_task_handle")
+    let session = sympp.get(run, "session_id")
+    if !filled(id) && !filled(name) && !filled(session) { return .Null }
+    sympp.obj([("id", id), ("name", name), ("role", .Str("worker")), ("session_id", session), ("source", .Str("run"))])
+}
+
+/// When a run stopped holding the package.
+priv fn run_gate(run: std.json.Value) -> i64 {
+    let finished = field_us(run, "finished_at")
+    if finished >= 0 { return finished }
+    let seen = field_us(run, "last_seen_at")
+    if is_live_status(run) && seen >= 0 { seen + STALE_AFTER_US } else { field_us(run, "updated_at") }
+}
+
+priv fn runtime_state(runs: Vec<std.json.Value>, package: std.json.Value, now: i64) -> std.json.Value {
+    let active: Vec<std.json.Value> = []
+    let stale: Vec<std.json.Value> = []
+    let terminal = sympp.text(package, "status") == "ended"
+    let gate: i64 = if terminal { field_us(package, "updated_at") } else { -1 }
+    for run in runs {
+        if active_run(run, now) {
+            active.push(run.clone())
+            continue
+        }
+        if stale_run(run, now) { stale.push(run.clone()) }
+        gate = std.num.max(gate, run_gate(run))
+    }
+    let reasons: Vec<str> = []
+    if stale.len() > 0 { reasons.push("agent_run_stale") }
+    if active.len() > 0 { reasons.push("agent_run_active") }
+    if terminal { reasons.push("package_terminal") }
+    let phase: str = if stale.len() > 0 { "stale" } else if active.len() > 0 { "active" } else if terminal { "terminal" } else { "idle" }
+    sympp.obj([
+        ("active?", .Bool(active.len() > 0)),
+        ("stale?", .Bool(stale.len() > 0)),
+        ("terminal?", .Bool(terminal)),
+        ("active_agent_run_ids", ids_of(active)),
+        ("stale_agent_run_ids", ids_of(stale)),
+        ("lifecycle_state", .Str(phase)),
+        ("current_actor", current_actor(newest_active(runs, now, false))),
+        ("latest_gate_at", us_value(gate)),
+        ("reason_codes", strs(reasons)),
+    ])
+}
+
+priv fn run_label(runs: Vec<std.json.Value>) -> str {
+    let best: i64 = -1
+    let label: str = ""
+    for run in runs {
+        let name = sympp.get(run, "worker_task_handle")
+        if name.is_null() { name = sympp.get(run, "actor_id") }
+        let at = row_latest_us(run, RUN_TIMES)
+        if filled(name) && at > best {
+            best = at
+            label = name.as_str() ?? ""
+        }
+    }
+    if best < 0 { "" } else { first_chars(sympp.domain.redact_text(label), 80) }
+}
+
+priv fn first_chars(value: str, limit: u64) -> str {
+    let end: u64 = 0
+    let n: u64 = 0
+    while n < limit && end < value.len() {
+        end = std.text.next_grapheme(value, end)
+        n += 1
+    }
+    value[..end].clone()
+}
+
+const RUN_TIMES: [str; 5] = ["finished_at", "last_seen_at", "updated_at", "started_at", "inserted_at"]
+
+priv fn worker_signal(runs: Vec<std.json.Value>, now: i64) -> std.json.Value {
+    if runs.len() == 0 { return .Null }
+    let stale: bool = false
+    let active: bool = false
+    let since: i64 = -1
+    let since_live: i64 = -1
+    for run in runs {
+        let started = field_us(run, "started_at")
+        if started < 0 { started = field_us(run, "inserted_at") }
+        if started >= 0 && (since < 0 || started < since) { since = started }
+        if is_live_status(run) {
+            if stale_run(run, now) { stale = true } else { active = true }
+            if started >= 0 && (since_live < 0 || started < since_live) { since_live = started }
+        }
+    }
+    if stale || active { since = since_live }
+    let out = std.json.object()
+    out.push("status", .Str(if stale { "stale" } else if active { "active" } else { "idle" }))
+    if since >= 0 { out.push("active_since", us_value(since)) }
+    let last = latest_us(runs, RUN_TIMES)
+    if last >= 0 { out.push("last_activity", us_value(last)) }
+    let label = run_label(runs)
+    if label.len() > 0 { out.push("run_label", .Str(label)) }
+    out.finish()
+}
+
+/// What a package's runs and blocker events say about it now.
+pub fn activity(runs: Vec<std.json.Value>, events: Vec<std.json.Value>, package: std.json.Value, now: i64) -> std.json.Value {
+    let session: std.json.Value = .Null
+    if sympp.text(package, "status") != "ended" {
+        let run = newest_active(runs, now, true)
+        if !run.is_null() {
+            session = sympp.obj([("worker_host", sympp.get(run, "worker_host")), ("session_id", sympp.get(run, "session_id"))])
+        }
+    }
+    sympp.obj([
+        ("blocker_state", blocker_state(events)),
+        ("runtime_state", runtime_state(runs, package, now)),
+        ("worker_signal", worker_signal(runs, now)),
+        ("current_worker_session", session),
+    ])
+}

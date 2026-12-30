@@ -1,0 +1,104 @@
+namespace sympp.requests
+
+priv fn target_ref(kind: str, id: str) -> std.json.Value {
+    sympp.obj([("kind",sympp.s(kind)),("id",sympp.s(id))])
+}
+
+pub fn normalize_target(input: std.json.Value) -> std.json.Value fails { sympp.Error } {
+    let kind = sympp.text(input,"kind")
+    let raw = sympp.text(input,"id")
+    if raw.len() > 240 { fail sympp.err("invalid_blocker_target") }
+    let id = raw.trim()
+    if id.is_empty() { fail sympp.err("invalid_blocker_target") }
+    if kind == "pr" {
+        let parts = id.split("#")
+        if parts.len() != 2 { fail sympp.err("invalid_blocker_target") }
+        let repo = std.text.lower(sympp.domain.github_repository(parts[0]))
+        let number = std.num.parse_i64(parts[1]) ?? 0
+        if repo.is_empty() || number <= 0 || number > 2147483647 { fail sympp.err("invalid_blocker_target") }
+        return target_ref(kind,"$repo#$number")
+    }
+    if kind != "ask" && kind != "work_request" && kind != "work_package" { fail sympp.err("invalid_blocker_target") }
+    for c in id.chars() {
+        if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '-' || c == '.') {
+            fail sympp.err("invalid_blocker_target")
+        }
+    }
+    target_ref(kind,id)
+}
+
+pub fn target_id(target: std.json.Value) -> str {
+    let kind = sympp.text(target,"kind")
+    let id = sympp.text(target,"id")
+    "$kind:$id"
+}
+
+pub fn dependency_state(waits: Vec<std.json.Value>) -> str {
+    if waits.is_empty() { return "cleared" }
+    for wait in waits {
+        if !sympp.get(wait,"ended_as").is_null() { return "impossible" }
+    }
+    "waiting"
+}
+
+pub fn present(target: std.json.Value, state: str, summary: std.json.Value) -> std.json.Value {
+    let action = if state == "cleared" { "dispatch" } else if state == "impossible" { "replan" } else { "wait" }
+    sympp.obj([("target",target.clone()),("summary",summary.clone()),("state",sympp.s(if state == "unknown" { "waiting" } else { state.clone() })),
+        ("unknown",.Bool(state == "unknown")),("next_action",sympp.s(action))])
+}
+
+pub fn initial_snapshot(ctx: sympp.Context, targets: Vec<std.json.Value>) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    let ids = Vec.new<str>()
+    let entries = Vec.new<std.json.Value>()
+    for t in targets {
+        if sympp.text(t,"kind") != "pr" { continue }
+        let id = sympp.text(t,"id")
+        let parts = id.split("#")
+        if parts.len() != 2 || ids.contains(id) { continue }
+        let repo = parts[0].split("/")
+        if repo.len() != 2 { continue }
+        ids.push(id)
+        entries.push(sympp.obj([("owner",sympp.s(repo[0])),("repo",sympp.s(repo[1])),("number",sympp.n(std.num.parse_u64(parts[1]) ?? 0))]))
+    }
+    let result = std.json.object()
+    if !entries.is_empty() && !ctx.offline {
+        let snapshots = sympp.gh.fetch(ctx,entries)
+        for i in 0..std.num.min(ids.len(),snapshots.len()) { result.push(ids[i],snapshots[i]) }
+    }
+    result.finish()
+}
+
+pub fn state(ctx: sympp.Context, target: std.json.Value, snapshots: std.json.Value) -> str needs { sympp.Runtime } fails { sympp.Error } {
+    observe_state(ctx,target,snapshots) ?? "unknown"
+}
+
+priv fn observe_state(ctx: sympp.Context, target: std.json.Value, snapshots: std.json.Value) -> str needs { sympp.Runtime } fails { sympp.Error } {
+    let id = sympp.text(target,"id")
+    match sympp.text(target,"kind") {
+        "pr" => {
+            let pr = sympp.get(sympp.get(snapshots,id),"ok")
+            let merged = sympp.get(pr,"merged")
+            if merged == .Bool(true) { return "cleared" }
+            if merged == .Bool(false) && sympp.text(pr,"state") == "closed" { return "impossible" }
+            if sympp.text(pr,"state") == "open" { return "waiting" }
+            "unknown"
+        },
+        "ask" => {
+            let ask = ctx.db.one("SELECT state FROM sympp_asks WHERE id=?",[sympp.s(id)])?
+            match sympp.text(ask,"state") {
+                "answered" => "cleared",
+                "withdrawn" => "impossible",
+                "open" => "waiting",
+                _ => "unknown",
+            }
+        },
+        "work_request" => {
+            let info = summary(ctx,id)?
+            if !sympp.get(info,"completed_at").is_null() { return "cleared" }
+            let p = sympp.text(info,"phase")
+            if p == "archived" || p == "unresolved" { "impossible" } else { "waiting" }
+        },
+        "work_package" => dependency_state(waiting_for(ctx,id)?),
+        _ => "unknown",
+    }
+}

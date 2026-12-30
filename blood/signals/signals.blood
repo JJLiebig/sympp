@@ -1,0 +1,512 @@
+namespace sympp.signals
+
+priv fn truthy(v: std.json.Value) -> bool { !v.is_null() && !(v is .Bool(false)) }
+
+priv fn either(a: std.json.Value, b: std.json.Value) -> std.json.Value { if truthy(a) { a.clone() } else { b.clone() } }
+
+/// The first of these fields that is set and not false.
+priv fn first(v: std.json.Value, keys: Vec<str>) -> std.json.Value {
+    for key in keys { if v.get_view(key) is .Some(found) { if truthy(found) { return found.to_owned() } } }
+    .Null
+}
+
+/// Trimmed text of at most 240 characters. Blank or other values are null.
+priv fn bounded(v: std.json.Value) -> std.json.Value {
+    let .Str(text) = v else { return .Null }
+    let trimmed = sympp.domain.trim(text)
+    if trimmed.is_empty() { return .Null }
+    let end: u64 = 0
+    let count: u64 = 0
+    while count < 240 && end < trimmed.len() {
+        end = std.text.next_grapheme(trimmed, end)
+        count += 1
+    }
+    .Str(trimmed[..end].clone())
+}
+
+priv fn short(v: std.json.Value, key: str) -> std.json.Value { bounded(sympp.get(v, key)) }
+
+priv fn bool_or_short(v: std.json.Value, key: str) -> std.json.Value {
+    let value = sympp.get(v, key)
+    if value.is_bool() { value } else { bounded(value) }
+}
+
+priv fn integer(v: std.json.Value) -> std.json.Value {
+    if v is .Number(n) { if !n.text.contains(".") && !n.text.contains("e") && !n.text.contains("E") { return v.clone() } }
+    .Null
+}
+
+priv fn filled(v: std.json.Value) -> bool { if v is .Str(text) { !sympp.domain.trim(text).is_empty() } else { false } }
+
+/// An object without its null fields.
+priv fn compact(move pairs: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let out = std.json.object()
+    for pair in move pairs {
+        let (key, value) = pair
+        if !value.is_null() { out.push(key, value) }
+    }
+    out.finish()
+}
+
+priv fn compact_or_null(move pairs: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let out = compact(move pairs)
+    if out.len() == 0 { .Null } else { out }
+}
+
+/// Nanoseconds of a provider timestamp, which must carry an offset.
+priv fn provider_ns(v: std.json.Value) -> Option<i64> {
+    let .Str(text) = v else { return .None }
+    match try std.time.parse_rfc3339(text) { .Ok(at) => .Some(at.ns), .Err(_) => .None }
+}
+
+/// A provider timestamp in UTC with the precision it was given.
+priv fn provider_time(v: std.json.Value) -> std.json.Value {
+    let .Some(ns) = provider_ns(v) else { return .Null }
+    let text = v.as_str() ?? ""
+    let digits: u64 = 0
+    if text.len() > 20 && text.byte(19) == '.' {
+        while digits < 6 && 20 + digits < text.len() && text.byte(20 + digits) >= '0' && text.byte(20 + digits) <= '9' { digits += 1 }
+    }
+    let full = sympp.datetime(ns / 1000)
+    let end: u64 = if digits == 0 { 19 } else { 20 + digits }
+    .Str("${full[..end]}Z")
+}
+
+priv fn branch_summary(payload: std.json.Value) -> std.json.Value {
+    if !payload.is_object() { return .Null }
+    compact_or_null([
+        ("type", short(payload, "type")),
+        ("source_tool", short(payload, "source_tool")),
+        ("branch", short(payload, "branch")),
+        ("head_sha", short(payload, "head_sha")),
+    ])
+}
+
+priv fn merge_state_summary(state: std.json.Value, delivery: std.json.Value) -> std.json.Value {
+    if sympp.text(delivery, "outcome") == "pr_merged" { return sympp.obj([("merged", .Bool(true)), ("status", .Str("merged"))]) }
+    if !state.is_object() { return .Null }
+    compact_or_null([
+        ("merged", bool_or_short(state, "merged")),
+        ("state", short(state, "state")),
+        ("status", short(state, "status")),
+        ("mergeable_state", short(state, "mergeable_state")),
+    ])
+}
+
+priv fn pr_summary(payload: std.json.Value, delivery: std.json.Value) -> std.json.Value {
+    if !payload.is_object() { return .Null }
+    compact_or_null([
+        ("type", short(payload, "type")),
+        ("source_tool", short(payload, "source_tool")),
+        ("url", short(payload, "url")),
+        ("pr_number", integer(first(payload, ["pr_number", "number"]))),
+        ("pr_repository", bounded(first(payload, ["pr_repository", "repository"]))),
+        ("head_sha", short(payload, "head_sha")),
+        ("current_head_sha", short(payload, "current_head_sha")),
+        ("base_ref", short(payload, "base_ref")),
+        ("head_ref", short(payload, "head_ref")),
+        ("merged", bool_or_short(payload, "merged")),
+        ("state", short(payload, "state")),
+        ("status", short(payload, "status")),
+        ("conclusion", short(payload, "conclusion")),
+        ("stale", bool_or_short(payload, "stale")),
+        ("merge_state", merge_state_summary(sympp.get(payload, "merge_state"), delivery)),
+    ])
+}
+
+priv fn pr_closed(pr: std.json.Value) -> bool {
+    if flag(pr, "stale") { return false }
+    let state = sympp.get(pr, "merge_state")
+    for value in [sympp.get(pr, "state"), sympp.get(state, "state"), sympp.get(state, "status")] {
+        if sympp.board.normalized_status(value) == "closed" { return true }
+    }
+    false
+}
+
+priv fn pr_status(pr: std.json.Value) -> str {
+    if sympp.gh.merged(pr) { return "merged" }
+    if pr_closed(pr) { return "closed" }
+    if filled(sympp.get(pr, "url")) || !integer(first(pr, ["number", "pr_number"])).is_null() { "open" } else { "unavailable" }
+}
+
+/// Failing check names the Observer read for this head.
+priv fn failing_checks(observed: std.json.Value, head: std.json.Value) -> std.json.Value {
+    if !observed.is_object() || observed.get_view("head_sha").is_none() || sympp.get(observed, "head_sha") != head { return .Null }
+    let names = sympp.items(sympp.get(sympp.get(observed, "ci"), "failing"))
+    if names.is_empty() { .Null } else { sympp.arr([bounded(name) for name in names]) }
+}
+
+/// The Codex review of the current head. It never stands in for the local review.
+priv fn github_review(observed: std.json.Value, head: std.json.Value) -> std.json.Value {
+    let review = sympp.get(observed, "github_review")
+    if head.is_str() && sympp.get(review, "commit") == head { short(review, "state") } else { .Null }
+}
+
+priv fn checks(value: std.json.Value, changed_at: std.json.Value, failing: std.json.Value) -> std.json.Value {
+    if value.is_null() { return .Null }
+    if !value.is_object() { return sympp.obj([("status", .Str("unavailable"))]) }
+    compact([
+        ("status", .Str(sympp.gh.check_status(first(value, ["conclusion", "state", "status"]).as_str() ?? ""))),
+        ("current", integer(first(value, ["current", "completed", "completed_count"]))),
+        ("total", integer(first(value, ["total", "total_count", "check_count"]))),
+        ("failing", failing.clone()),
+        ("changed_at", changed_at.clone()),
+    ])
+}
+
+/// The package's PR as last recorded, with what the Observer read for its head.
+priv fn pr_signal(metadata: std.json.Value, delivery: std.json.Value, observed: std.json.Value) -> std.json.Value {
+    let pr = sympp.get(metadata, "pr")
+    let out = if pr.is_null() { sympp.obj([("status", .Str("none"))]) } else if !pr.is_object() { sympp.obj([("status", .Str("unavailable"))]) } else {
+        let head = sympp.get(pr, "head_sha")
+        let current = either(sympp.get(pr, "current_head_sha"), sympp.get(sympp.get(metadata, "branch"), "head_sha"))
+        let matches: std.json.Value = if filled(head) && filled(current) {
+            .Bool(sympp.gh.head_sha_matches(head.as_str() ?? "", current.as_str() ?? ""))
+        } else { .Null }
+        compact([
+            ("status", .Str(pr_status(pr))),
+            ("conflicting", if sympp.gh.conflicting(sympp.get(pr, "merge_state")) { .Bool(true) } else { .Null }),
+            ("url", short(pr, "url")),
+            ("number", integer(first(pr, ["number", "pr_number"]))),
+            ("repository", bounded(first(pr, ["repository", "pr_repository"]))),
+            ("head_sha", bounded(head)),
+            ("current_head_sha", bounded(current)),
+            ("created_at", sympp.get(pr, "created_at")),
+            ("updated_at", sympp.get(pr, "updated_at")),
+            ("observed_at", sympp.get(pr, "observed_at")),
+            ("source", .Str(if truthy(sympp.get(pr, "provider_reference")) { "provider" } else { "recorded_pr" })),
+            ("merged_at", sympp.get(pr, "merged_at")),
+            ("head_changed_at", sympp.get(pr, "head_changed_at")),
+            ("head_matches", matches),
+            ("checks", checks(sympp.get(pr, "check_summary"), sympp.get(pr, "checks_changed_at"), failing_checks(observed, head))),
+            ("github_review", github_review(observed, head)),
+        ])
+    }
+    if sympp.text(delivery, "outcome") == "pr_merged" { sympp.put(mut out, "status", .Str("merged")) }
+    out
+}
+
+priv fn review_observation_state(observation: std.json.Value) -> std.json.Value {
+    if observation.is_null() { return .Str("unknown") }
+    if sympp.text(observation, "status") == "not_started" { return .Str("current") }
+    match sympp.text(observation, "provider_status") {
+        "stale" | "invalidated" | "head_changed_after_review" => .Str("stale"),
+        _ => .Str("current"),
+    }
+}
+
+priv fn review_decision(observation: std.json.Value) -> std.json.Value {
+    let status = sympp.text(observation, "status")
+    if status == "unauthorized_review_decision" && sympp.text(observation, "next_action") == "approve_review" { return .Str("CONTINUE") }
+    if status != "convergence_pause" { return .Null }
+    let choices = sympp.items(sympp.get(sympp.get(observation, "convergence"), "recommendations"))
+    if choices.len() == 1 && (choices[0] == .Str("CONTINUE") || choices[0] == .Str("EXCEPTION")) { choices[0].clone() } else { .Null }
+}
+
+/// The first value any of these objects has under one of the keys.
+priv fn evidence(maps: Vec<std.json.Value>, keys: Vec<str>) -> std.json.Value {
+    for map in maps {
+        let found = first(map, keys)
+        if truthy(found) { return found }
+    }
+    .Null
+}
+
+/// The Review Suite cycle the Observer read, or else the declared requirement.
+priv fn review_signal(package: std.json.Value, seen: std.json.Value) -> std.json.Value {
+    let next: std.json.Value = if sympp.text(package, "status") == "ended" { .Null } else { short(seen, "next_action") }
+    let mode = sympp.text(package, "review_mode")
+    if mode == "fast" || mode == "normal" || mode == "deep" {
+        let reviewed = short(seen, "reviewed_head")
+        return compact([
+            ("type", .Str("review-suite")),
+            ("mode", either(sympp.get(seen, "mode"), .Str(mode))),
+            ("status", either(sympp.get(seen, "status"), .Str("pending"))),
+            ("evidence_id", either(sympp.get(seen, "evidence_id"), sympp.get(package, "review_id"))),
+            ("current", integer(sympp.get(seen, "current"))),
+            ("total", integer(sympp.get(seen, "total"))),
+            ("step", short(seen, "step")),
+            ("accepted_head", short(seen, "accepted_head")),
+            // Shown only when the review was carried over from another head.
+            ("reviewed_head", if reviewed == short(seen, "accepted_head") { .Null } else { reviewed }),
+            ("validation", sympp.board.redacted_json(sympp.get(seen, "validation"))),
+            ("provider_status", short(seen, "provider_status")),
+            ("decision", review_decision(seen)),
+            ("next_action", next),
+            ("round", integer(sympp.get(seen, "round"))),
+            ("steps", sympp.get(seen, "steps")),
+            ("round_history", sympp.get(seen, "round_history")),
+            ("comments", sympp.get(seen, "comments")),
+            ("conformance", sympp.get(seen, "conformance")),
+            ("deslop_comments", sympp.get(seen, "deslop_comments")),
+            ("started_at", sympp.get(seen, "started_at")),
+            ("round_started_at", sympp.get(seen, "round_started_at")),
+            ("observed_at", sympp.get(seen, "observed_at")),
+            ("observation_state", review_observation_state(seen)),
+        ])
+    }
+    let requirement = decoded(package, "review_requirement")
+    if requirement.is_null() { return .Null }
+    if !requirement.is_object() { return sympp.obj([("status", .Str("unavailable"))]) }
+    let args = sympp.get(requirement, "args")
+    let from: Vec<std.json.Value> = [seen.clone(), args.clone()]
+    compact([
+        ("type", short(requirement, "type")),
+        ("mode", bounded(evidence(from, ["mode"]))),
+        ("args", if args.is_object() { sympp.board.redacted_json(args) } else { .Null }),
+        ("status", either(sympp.get(seen, "status"), .Str(if filled(sympp.get(requirement, "type")) { "pending" } else { "unavailable" }))),
+        ("current", integer(evidence(from, ["current", "completed", "completed_count"]))),
+        ("total", integer(evidence(from, ["total", "total_count"]))),
+        ("step", bounded(evidence(from, ["step", "stage"]))),
+        ("evidence_id", bounded(evidence(from, ["evidence_id", "reference", "id"]))),
+        ("reviewed_head", bounded(evidence(from, ["head_sha", "reviewed_head"]))),
+        ("current_head", short(seen, "current_head")),
+        ("validation", sympp.board.redacted_json(sympp.get(seen, "validation"))),
+        ("provider_status", short(seen, "provider_status")),
+        ("next_action", next),
+        ("round", integer(sympp.get(seen, "round"))),
+        ("steps", sympp.get(seen, "steps")),
+        ("round_history", sympp.get(seen, "round_history")),
+        ("started_at", sympp.get(seen, "started_at")),
+        ("round_started_at", sympp.get(seen, "round_started_at")),
+        ("observed_at", sympp.get(seen, "observed_at")),
+        ("observation_state", review_observation_state(seen)),
+    ])
+}
+
+/// A JSON column of a raw row.
+priv fn decoded(row: std.json.Value, key: str) -> std.json.Value {
+    let value = sympp.get(row, key)
+    if value is .Str(text) { return sympp.parse(text) }
+    value
+}
+
+/// An orchestrator's CI override for the package's current head.
+priv fn ci_override(package: std.json.Value) -> std.json.Value {
+    let value = decoded(package, "ci_override")
+    if !value.is_object() { return .Null }
+    sympp.obj([("reason", short(value, "reason")), ("by", short(value, "by")), ("head", short(value, "head"))])
+}
+
+priv fn active_review(status: str) -> bool {
+    match status { "in_progress" | "awaiting_reply" | "deadlock" | "convergence_pause" | "fast_cap" => true, _ => false }
+}
+
+priv struct Stage { name: str = "", at: std.json.Value = .Null, source: str }
+
+priv fn board_stage(package: std.json.Value, pr: std.json.Value, review: std.json.Value, delivery: std.json.Value) -> Stage {
+    if !delivery.is_null() {
+        let legacy = sympp.text(delivery, "legacy_status")
+        return match sympp.text(delivery, "outcome") {
+            "pr_merged" => Stage { name: "done", at: sympp.board.timestamp(sympp.get(delivery, "pr_merged_at")), source: "recorded_delivery" },
+            "completed_no_pr" | "finished" => Stage { name: "done", at: sympp.board.timestamp(sympp.get(delivery, "recorded_at")), source: "recorded_delivery" },
+            "legacy" if legacy == "merged" || legacy == "closed" => Stage { name: "done", at: sympp.board.timestamp(sympp.get(delivery, "recorded_at")), source: "recorded_delivery" },
+            _ => Stage { source: "recorded_delivery" },
+        }
+    }
+    let status = sympp.text(package, "status")
+    if status == "ended" { return Stage { source: "recorded_status" } }
+    let recorded = sympp.text(pr, "source")
+    let source = if recorded.is_empty() { "recorded_pr" } else { recorded }
+    if sympp.text(pr, "status") == "merged" { return Stage { name: "done", at: provider_time(sympp.get(pr, "merged_at")), source } }
+    if active_review(sympp.text(review, "status")) {
+        return Stage { name: "review", at: provider_time(first(review, ["round_started_at", "started_at"])), source: "provider" }
+    }
+    if status == "ready" { return Stage { name: "merge", source: "recorded_status" } }
+    if sympp.text(pr, "status") == "open" && sympp.get(pr, "head_matches") != .Bool(false) { return Stage { name: "checks", source } }
+    let dispatched = sympp.get(package, "dispatched_at")
+    if !dispatched.is_null() { return Stage { name: "build", at: sympp.board.timestamp(dispatched), source: "dispatched" } }
+    if status == "dispatched" { return Stage { name: "build", source: "recorded_status" } }
+    Stage { name: "queued", at: sympp.board.timestamp(sympp.get(package, "inserted_at")), source: "created" }
+}
+
+priv fn board_track(summary: std.json.Value, outcome: str) -> str {
+    if outcome == "completed_no_pr" { return "no_pr" }
+    let pr = sympp.get(summary, "pr_signal")
+    let shown = outcome == "pr_merged" || flag(summary, "merge_required") || !integer(sympp.get(pr, "number")).is_null() || sympp.get(pr, "url").is_str()
+    if shown { "pr" } else { "no_pr" }
+}
+
+/// Where the package sits on the delivery board.
+priv fn board_state(package: std.json.Value, summary: std.json.Value, delivery: std.json.Value) -> std.json.Value {
+    let pr = sympp.get(summary, "pr_signal")
+    let outcome = sympp.text(delivery, "outcome")
+    let stage = board_stage(package, pr, sympp.get(summary, "review_signal"), delivery)
+    let delivered = if outcome.is_empty() { sympp.text(pr, "status") == "merged" } else { outcome == "pr_merged" || outcome == "completed_no_pr" }
+    sympp.obj([
+        ("stage", optional(stage.name)),
+        ("entered_at", stage.at.clone()),
+        ("source", sympp.s(stage.source)),
+        ("track", .Str(board_track(summary, outcome))),
+        ("outcome", optional(outcome)),
+        ("delivered", .Bool(delivered)),
+    ])
+}
+
+/// What an open package waits for, who acts next, and how.
+priv struct Next {
+    reason: std.json.Value = .Null
+    actor: std.json.Value = .Null
+    action: std.json.Value = .Null
+}
+
+priv fn next(reason: str, actor: str, action: str) -> Next {
+    Next { reason: optional(reason), actor: optional(actor), action: optional(action) }
+}
+
+/// The strongest action any blocker asks for: replan, reclassify or wait.
+/// Empty when none does.
+pub fn blocker_action(blockers: Vec<std.json.Value>) -> str {
+    for action in ["replan", "reclassify", "wait"] {
+        for blocker in blockers { if sympp.text(blocker, "next_action") == action { return action.clone() } }
+    }
+    ""
+}
+
+/// Progress inside `dispatched`, from what the Observer saw. Workers on
+/// machines the factory can't see stay `launching` until their PR appears.
+pub fn progress(summary: std.json.Value) -> str {
+    if sympp.text(sympp.get(summary, "pr_signal"), "status") == "open" { return "review_ci" }
+    match sympp.text(sympp.get(summary, "worker_terminal"), "state") {
+        "live" => "implementing",
+        "finished" => "worker_exited",
+        _ => "launching",
+    }
+}
+
+/// An idle or exited worker can't act on failing CI or findings.
+priv fn worker_idle(terminal: std.json.Value) -> bool {
+    let status = sympp.text(terminal, "status")
+    status == "idle" || status == "finished" || sympp.text(terminal, "state") == "finished"
+}
+
+priv fn review_activity(summary: std.json.Value, review: std.json.Value) -> Option<Next> {
+    let pr = sympp.text(sympp.get(summary, "pr_signal"), "status")
+    if pr != "none" && pr != "open" { return .None }
+    if sympp.items(sympp.get(summary, "observation_stale")).contains(.Str("review")) { return .None }
+    let status = sympp.text(review, "status")
+    match status {
+        "awaiting_reply" => .Some(if worker_idle(sympp.get(summary, "worker_terminal")) {
+            next(status, "orchestrator", "inspect_worker")
+        } else { next(status, "worker", "reply_to_review") }),
+        "deadlock" => .Some(next(status, "orchestrator", "resolve_review_deadlock")),
+        "fast_cap" => .Some(next(status, "orchestrator", "restart_mode")),
+        "convergence_pause" | "unauthorized_review_decision" => {
+            let action = sympp.text(review, "next_action")
+            if status == "unauthorized_review_decision" && action == "approve_review" { return .Some(next(status, "orchestrator", action)) }
+            if action == "split_or_redesign" { return .Some(next(status, "orchestrator", action)) }
+            if sympp.text(review, "decision") == "EXCEPTION" { return .Some(next("convergence_pause", "chief", "decide_review")) }
+            .Some(next("convergence_pause", "orchestrator", "resolve_review_convergence"))
+        },
+        _ => .None,
+    }
+}
+
+priv fn waiting_reason(status: str, summary: std.json.Value, review: std.json.Value, unmet: bool, failing: bool) -> str {
+    for code in texts(sympp.get(summary, "merge_eligibility"), "reason_codes") { if code != "not_ready" { return code.clone() } }
+    if unmet { return "unmet_dependencies" }
+    if !sympp.items(sympp.get(summary, "stacked_on")).is_empty() { return "stacked_on_unmerged_work" }
+    if flag(sympp.get(summary, "blocker_state"), "active?") { return "active_blocker" }
+    if failing { return "validation_failed" }
+    if status == "dispatched" && progress(summary) == "worker_exited" { return "worker_exited" }
+    if sympp.text(sympp.get(summary, "worker_signal"), "status") == "stale" { return "runtime_stale" }
+    let reviewed = sympp.text(review, "status")
+    if reviewed == "failed" { return "review_findings" }
+    if reviewed == "inspection_needed" { return "review_head_changed" }
+    if sympp.text(review, "next_action") == "wait" { return "review_in_progress" }
+    if status == "ready" { "awaiting_integration" } else { "" }
+}
+
+priv fn package_activity(status: str, summary: std.json.Value, review: std.json.Value) -> Next {
+    let unmet = !sympp.items(sympp.get(sympp.get(summary, "dependency_signal"), "unmet_work_package_ids")).is_empty()
+    let failing = sympp.text(sympp.get(sympp.get(summary, "pr_signal"), "checks"), "status") == "failing"
+    let reviewed = sympp.text(review, "status")
+    let attention = failing || reviewed == "inspection_needed" || reviewed == "failed"
+    let step = lifecycle_action(status, Facts {
+        dependencies_met: !unmet
+        stacked_on: texts(summary, "stacked_on")
+        progress: progress(summary)
+        attention
+        worker_idle: worker_idle(sympp.get(summary, "worker_terminal"))
+    })
+    let out = next(waiting_reason(status, summary, review, unmet, failing), step.actor, step.action)
+    let gated = sympp.get(sympp.get(summary, "merge_eligibility"), "next_action")
+    if status == "ready" && !attention && gated.is_str() { out.action = gated }
+    out
+}
+
+priv fn next_activity(status: str, summary: std.json.Value, review: std.json.Value) -> Next {
+    if status == "ended" { return Next {} }
+    if sympp.text(sympp.get(summary, "merge_eligibility"), "next_action") == "close_work_package" {
+        return next("pr_closed", "orchestrator", "close_work_package")
+    }
+    let out = review_activity(summary, review) ?? package_activity(status, summary, review)
+    let holds: Vec<std.json.Value> = []
+    for blocker in sympp.items(sympp.get(summary, "blockers")) {
+        // Waiting on another package is already the dependency's own reason.
+        if sympp.text(blocker, "next_action") == "wait" && sympp.text(sympp.get(blocker, "target"), "kind") == "work_package" { continue }
+        holds.push(blocker.clone())
+    }
+    let action = blocker_action(holds)
+    if action.is_empty() { return out }
+    match out.action.as_str() ?? "" {
+        "" | "wait" | "dispatch_work_package" | "deliver_prerequisites" | "merge_pr" => next("active_blocker", "orchestrator", action),
+        _ => out,
+    }
+}
+
+priv fn activity_stage(status: str, key: str, review: std.json.Value) -> str {
+    if key == "pr_closed" { return "pr_closed" }
+    if status != "ended" && active_review(sympp.text(review, "status")) { return "reviewing" }
+    if status == "ready" { "ready" } else { key.clone() }
+}
+
+priv fn observation_state(runtime: std.json.Value, status: str) -> str {
+    if flag(runtime, "stale?") { return "stale" }
+    if !sympp.items(sympp.get(runtime, "active_agent_run_ids")).is_empty() || sympp.get(runtime, "current_actor").is_object() { return "current" }
+    if status == "planned" { "queued" } else { "unknown" }
+}
+
+/// The latest of these ledger timestamps.
+priv fn latest_time(values: Vec<std.json.Value>) -> std.json.Value {
+    let best: std.json.Value = .Null
+    let at: i64 = -2
+    for value in values {
+        if value.is_null() { continue }
+        let us = sympp.board.time_us(value)
+        if us > at {
+            at = us
+            best = sympp.board.timestamp(value)
+        }
+    }
+    best
+}
+
+/// One package's activity line: stage, wait, next actor and last update.
+priv fn activity_signal(package: std.json.Value, summary: std.json.Value, key: str, last: std.json.Value, now_ns: i64) -> std.json.Value {
+    let status = sympp.text(package, "status")
+    let review = sympp.get(summary, "review_signal")
+    let runtime = sympp.get(summary, "runtime_state")
+    let stage = activity_stage(status, key, review)
+    let started: std.json.Value = if stage == "reviewing" { first(review, ["round_started_at", "started_at"]) } else { .Null }
+    let elapsed: std.json.Value = if provider_ns(started) is .Some(at) {
+        sympp.n(std.num.max(now_ns - at, 0).cast_unsigned() / 1000000000)
+    } else { .Null }
+    let owner = sympp.get(package, "owner_id")
+    let step = next_activity(status, summary, review)
+    sympp.board.redacted_json(compact([
+        ("work_package_id", sympp.get(package, "id")),
+        ("accountable_owner", if owner.is_null() { .Null } else { sympp.obj([("id", owner), ("source", .Str("work_package"))]) }),
+        ("current_actor", sympp.get(runtime, "current_actor")),
+        ("stage", .Str(stage)),
+        ("started_at", started),
+        ("elapsed_seconds", elapsed),
+        ("waiting_reason", step.reason.clone()),
+        ("next_actor", step.actor.clone()),
+        ("next_action", step.action.clone()),
+        ("last_update_at", latest_time([sympp.get(package, "updated_at"), sympp.get(last, "created_at"), sympp.get(sympp.get(summary, "worker_signal"), "last_activity")])),
+        ("last_update", short(last, "summary")),
+        ("observation_state", .Str(observation_state(runtime, status))),
+        ("observed_at", sympp.get(review, "observed_at")),
+    ]))
+}

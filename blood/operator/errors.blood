@@ -1,0 +1,74 @@
+namespace sympp.operator
+
+priv fn failure(status: u64, code: str, message: str) -> (u64, std.json.Value) {
+    let reason = sympp.obj([("code", sympp.s(code)), ("message", sympp.s(message))])
+    (status, sympp.obj([("error", move reason)]))
+}
+
+priv fn validation_message(data: std.json.Value) -> str {
+    let messages: Vec<str> = []
+    for item in sympp.items(sympp.get(data, "validation_errors")) {
+        let key = sympp.text(item, "field")
+        let message = sympp.text(item, "message")
+        messages.push("$key: $message")
+    }
+    if messages.is_empty() { return param(data, "message", "Request did not pass validation") }
+    std.text.join(messages, "; ")
+}
+
+priv fn error_response(err: sympp.Error) -> (u64, std.json.Value) {
+    let code = err.code.clone()
+    let state = sympp.text(err.data, "state")
+    match code {
+        "route_not_found" => failure(404, "not_found", "Route not found")
+        "method_not_allowed" => failure(405, code, "Method not allowed")
+        "not_found" | "work_package_scope_mismatch" | "invalid_blocker_id" | "blocker_not_found" => failure(404, "not_found", "Work package not found")
+        "card_not_found" => failure(404, "not_found", "Card not found")
+        "ask_not_found" => failure(404, "not_found", "Ask not found")
+        "unauthorized" => failure(401, code, "Unauthorized")
+        "forbidden" => failure(403, code, "Forbidden")
+        "database_busy" => failure(503, code, "The board is busy. Try again.")
+        "ask_not_open" => failure(409, code, "This ask is already $state")
+        "stale_scope" => failure(409, code, "The agreed plan has changed. Ask the chief for an updated proposal.")
+        "invalid_answer_choice" => failure(422, code, "Answer choice is invalid")
+        "invalid_archive_after_days" => failure(422, code, "Archive cutoff is invalid")
+        "missing_answer" => failure(422, code, "Answer is required")
+        "missing_feedback" => failure(422, code, "Feedback text is required")
+        "decision_transition_refused" => {
+            let reason = sympp.obj([
+                ("code", sympp.s(code)), ("message", sympp.s("This decision is $state")),
+                ("state", sympp.s(state)), ("next_action", sympp.get(err.data, "next_action"))
+            ])
+            (409, sympp.obj([("error", move reason)]))
+        }
+        "not_owned" => failure(409, code, "No terminal works on this WorkRequest")
+        "not_completed" => failure(422, code, "Only a done or unresolved WorkRequest can be archived")
+        "work_request_archived" => {
+            let reason = sympp.obj([
+                ("code", sympp.s(code)), ("message", sympp.s("WorkRequest is archived; restore it first")),
+                ("phase", sympp.s("archived")), ("next_action", sympp.s("restore"))
+            ])
+            (409, sympp.obj([("error", move reason)]))
+        }
+        "not_delivered" => failure(422, code, "WorkPackage is not delivered")
+        "work_request_package" => failure(422, code, "WorkRequest WorkPackages cannot be archived independently")
+        "work_request_package_required" => failure(422, code, "A WorkRequest WorkPackage is required")
+        "active_runtime" => failure(412, code, "Closeout is blocked by active worker state")
+        "work_package_ended" => failure(409, code, "WorkPackage has ended; its blockers were cleared")
+        "stale_status" => failure(409, code, "WorkPackage status changed; refresh and retry")
+        "work_package_mismatch" => failure(409, code, "WorkPackage no longer matches its WorkPackage")
+        "ending_not_allowed" => failure(422, code, "WorkPackage can only be finished while dispatched or ready")
+        "delivery_outcome_conflict" => {
+            let outcome = sympp.text(err.data, "outcome")
+            failure(409, "already_ended", "WorkPackage already ended as $outcome")
+        }
+        "missing_custom_redirect_note" => failure(422, code, "A note is required for the custom answer")
+        "invalid_status" => failure(422, code, "Action is not valid for the current status")
+        "invalid_request" | "invalid_work_request" => failure(422, "invalid_request", validation_message(err.data))
+        "invalid_work_package_status" => failure(422, code, "WorkPackage is not ready for this action")
+        "database_error" | "storage_failed" => failure(503, "storage_failed", "Dashboard ledger storage failed")
+        "request_delete_cleanup_failed" => failure(409, code, "Request could not be deleted safely")
+        "worktree_cleanup_failed" => failure(409, code, "Check the worktree and its repository before retrying cleanup.")
+        _ => failure(500, "dashboard_unavailable", "Dashboard API unavailable")
+    }
+}

@@ -1,0 +1,501 @@
+namespace sympp.tasks
+
+priv const DEMO_NOW: str = "2026-01-02T03:04:05.000000Z"
+priv const DEMO_REPO: str = "nextide/demo-operator"
+
+priv const DEMO_USAGE: str = "Usage: blood/bin/sympp sympp.demo_ledger --database <sqlite-path> [--scenario <name>] [--force]\n\nCreates a deterministic, synthetic local operator ledger for cockpit visual QA.\nScenarios: simple, multi-repo, superseded, large. Defaults to simple.\nFails when the database already exists unless --force is provided."
+
+pub struct Demo {
+    pub database: str
+    pub scenario: str
+}
+
+priv fn remove_ledger(database: str) needs { std.sys.Fs } fails { Raise } {
+    for suffix in ["", "-shm", "-wal", "-journal"] {
+        let path = "$database$suffix"
+        let found = try std.sys.Fs.lstat(path)
+        // The filesystem would also remove an empty directory. A link to one goes alone.
+        if found is .Ok(st) && st.kind == .Dir { fail refuse("Failed to seed sympp demo ledger: :eperm") }
+        let removed = try std.sys.Fs.remove(path)
+        if removed is .Err(e) {
+            // SQLite removes a sidecar itself when its last connection closes.
+            if e.kind == .NotFound { continue }
+            let name = match e.kind { .NotPermitted => ":eperm", .Denied => ":eacces", _ => "${e.kind}" }
+            fail refuse("Failed to seed sympp demo ledger: $name")
+        }
+    }
+}
+
+/// Decides where the demo ledger goes and clears the way for it. Runs before
+/// the database opens, so a refusal leaves an existing file untouched.
+/// .None after printing the usage for --help.
+pub fn demo_ledger(args: Vec<str>) -> Option<Demo> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { Raise } {
+    let options = parse(args, [("database", .Text), ("force", .Flag), ("help", .Flag), ("scenario", .Text)], false)
+    if !options.is_clean() { fail refuse(DEMO_USAGE) }
+    if options.is_on("help") {
+        info(DEMO_USAGE)
+        return .None
+    }
+    let scenario = options.text("scenario") ?? "simple"
+    let known: Vec<str> = ["simple", "multi-repo", "superseded", "large"]
+    if !options.has("database") || options.is_blank("database") || !known.contains(scenario) { fail refuse(DEMO_USAGE) }
+    let database = prepared(options.text("database") ?? "")?
+    if !is_plain_path(database) {
+        fail refuse("blood/bin/sympp sympp.demo_ledger requires --database to be a durable local SQLite filesystem path.")
+    }
+    if kind_at(database).is_some() {
+        if !options.is_on("force") {
+            fail refuse("Demo ledger already exists at $database. Pass --force to overwrite it.")
+        }
+        remove_ledger(database)?
+    }
+    .Some(Demo { database, scenario })
+}
+
+/// A demo WorkPackage. `ending` is a status, or the outcome it is closed with.
+priv struct Seed {
+    id: str
+    request: str
+    sequence: u64
+    title: str
+    ending: str
+    kind: str = "standard_pr"
+    repo: str = "nextide/demo-operator"
+    description: str = ""
+    scope: str = "Exercise board/detail rendering with deterministic non-secret data."
+    globs: Vec<str> = ["blood/**", "docs/**"]
+    review: str = "normal"
+}
+
+priv struct Evidence {
+    id: str
+    plan: Vec<(str, str)>
+    progress: Vec<(str, str, std.json.Value)>
+    artifact: (str, str)
+}
+
+priv fn described(title: str) -> str { "$title. Synthetic local demo data only." }
+
+priv fn texts(values: Vec<str>) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for value in values { out.push(sympp.s(value)) }
+    sympp.arr(move out)
+}
+
+// Inserts a row, storing objects and lists as JSON text.
+priv fn insert(ctx: sympp.Context, table: str, row: Vec<(str, std.json.Value)>) needs { sympp.db.Sqlite } fails { sympp.Error } {
+    let columns: Vec<str> = []
+    let marks: Vec<str> = []
+    let params: Vec<std.json.Value> = []
+    for (column, value) in row {
+        columns.push(column.clone())
+        marks.push("?")
+        params.push(if value.is_object() || value.is_array() { .Str(value.encode()) } else { value.clone() })
+    }
+    let _ = ctx.db.exec("INSERT INTO $table (${std.text.join(columns, ", ")}) VALUES (${std.text.join(marks, ", ")})", params)?
+}
+
+priv fn seed_request(ctx: sympp.Context, id: str, title: str, repo: str, work_type: str, shape: str) needs { sympp.Runtime } fails { sympp.Error } {
+    let constraints = sympp.obj([
+        ("allowed_paths", texts(["blood/**", "docs/**"])),
+        ("compatibility_stance", sympp.s("Clarify before assuming backward compatibility.")),
+        ("forbidden_paths", texts([".env", "secrets/**"])),
+        ("synthetic_demo", .Bool(true)),
+    ])
+    let _ = sympp.requests.create(ctx, sympp.obj([
+        ("id", sympp.s(id)), ("title", sympp.s(title)), ("repo", sympp.s(repo)), ("base_branch", sympp.s("main")),
+        ("work_type", sympp.s(work_type)), ("human_description", .Str(described(title))),
+        ("constraints", constraints), ("desired_dispatch_shape", sympp.s(shape)),
+    ]))?
+}
+
+// Ended packages are seeded where their ending starts, then ended for real.
+priv fn status_of(seed: Seed) -> str {
+    match seed.ending {
+        "pr_merged" | "completed_no_pr" => "dispatched",
+        "skipped" => "planned",
+        _ => seed.ending.clone(),
+    }
+}
+
+priv fn seed_package(ctx: sympp.Context, seed: Seed) needs { sympp.Runtime } fails { sympp.Error } {
+    let status = status_of(seed)
+    let now = sympp.now()
+    let review: std.json.Value = .Null
+    if !seed.review.is_empty() {
+        review = sympp.obj([
+            ("args", sympp.obj([("mode", sympp.s(seed.review))])), ("type", sympp.s("review-suite")),
+        ])
+    }
+    insert(ctx, "sympp_work_packages", [
+        ("id", sympp.s(seed.id)), ("work_request_id", sympp.s(seed.request)), ("sequence", sympp.n(seed.sequence)),
+        ("kind", sympp.s(seed.kind)), ("title", sympp.s(seed.title)),
+        ("goal", .Str("${seed.title}. Synthetic WorkPackage for demo ledger visual QA.")),
+        ("repo", sympp.s(seed.repo)), ("base_branch", sympp.s("main")),
+        ("branch_pattern", .Str("feat/${std.text.lower(seed.id)}/demo")),
+        ("product_description", sympp.s(seed.description)), ("engineering_scope", sympp.s(seed.scope)),
+        ("allowed_file_globs", texts(seed.globs)), ("review_requirement", review),
+        ("acceptance_criteria", texts(["Cockpit displays ${seed.title}.", "Evidence remains synthetic and redacted."])),
+        ("status", sympp.s(status)), ("dispatched_at", if status == "planned" { .Null } else { sympp.s(DEMO_NOW) }),
+        ("owner_id", sympp.s("local-demo-worker")), ("inserted_at", sympp.s(now)), ("updated_at", sympp.s(now)),
+    ])?
+}
+
+priv fn base_packages() -> Vec<Seed> {
+    let rows: Vec<(str, str, u64, str, str, str)> = [
+        ("PLANNED", "SLICING", 1, "Planned cockpit filter package", "planned", "mcp"),
+        ("SKIPPED", "SLICING", 2, "Skipped broad redesign package", "skipped", "mcp"),
+        ("ACTIVE", "SLICED", 1, "Implement cockpit status filters", "dispatched", "mcp"),
+        ("QUEUED", "LIFECYCLE", 1, "Prepare worker handoff slice", "dispatched", "mcp"),
+        ("PLANNING", "LIFECYCLE", 2, "Plan API bridge smoke coverage", "dispatched", "mcp"),
+        ("REVIEW", "LIFECYCLE", 3, "Review local operator handoff copy", "dispatched", "docs"),
+        ("CI", "LIFECYCLE", 4, "Wait for cockpit CI package", "dispatched", "mcp"),
+        ("READY", "LIFECYCLE", 5, "Ready merge evidence package", "ready", "mcp"),
+        ("BLOCKED", "HUMAN", 1, "Blocked product decision package", "dispatched", "investigation"),
+        ("MERGED", "LIFECYCLE", 6, "Merged demo cleanup package", "pr_merged", "mcp"),
+        ("MERGED-DOCS", "LIFECYCLE", 7, "Merged operator docs package", "pr_merged", "docs"),
+        ("CLOSED-SPIKE", "LIFECYCLE", 8, "Closed duplicate telemetry spike", "completed_no_pr", "investigation"),
+    ]
+    let out: Vec<Seed> = []
+    for (name, request, sequence, title, ending, kind) in rows {
+        let description = match request {
+            "SLICED" => described("Ship operator cockpit polish"),
+            "HUMAN" => described("Resolve package ownership question"),
+            "LIFECYCLE" => described("Coordinate package-to-merge lifecycle"),
+            _ => "Synthetic package for local cockpit visual QA.",
+        }
+        out.push(Seed {
+            id: "SYMPP-DEMO-WP-$name", request: "SYMPP-DEMO-WR-$request", sequence, title: title.clone(),
+            ending: ending.clone(), kind: kind.clone(), description,
+            review: if kind == "investigation" { "" } else { "normal" },
+        })
+    }
+    out
+}
+
+priv fn scenario_packages(scenario: str) -> Vec<Seed> {
+    let rows: Vec<(str, str, str, str)> = []
+    let request = "LARGE"
+    if scenario == "multi-repo" {
+        request = "MULTI"
+        rows = [
+            ("MULTI-CONTRACT", "Publish shared contract", "pr_merged", "nextide/demo-contracts"),
+            ("MULTI-API", "Adopt contract in API", "dispatched", "nextide/demo-api"),
+            ("MULTI-WEB", "Adopt contract in web", "dispatched", "nextide/demo-web"),
+            ("MULTI-WORKER", "Adopt contract in worker", "planned", "nextide/demo-worker"),
+        ]
+    } else if scenario == "superseded" {
+        request = "SUPERSEDED"
+        rows = [
+            ("OLD", "Original broad package", "dispatched", DEMO_REPO),
+            ("REPLACEMENT", "Narrow replacement package", "dispatched", DEMO_REPO),
+            ("DEFERRED-SKIP", "Skipped speculative follow-up", "skipped", DEMO_REPO),
+        ]
+    } else if scenario == "large" {
+        let endings: Vec<str> = ["pr_merged", "dispatched", "dispatched", "planned"]
+        for i in 1..31 {
+            rows.push(("LARGE-${two_digits(i)}", "Execution graph package $i", endings[(i - 1) % 4].clone(), DEMO_REPO))
+        }
+    }
+    let out: Vec<Seed> = []
+    for (name, title, ending, repo) in rows {
+        out.push(Seed {
+            id: "SYMPP-DEMO-WP-$name", request: "SYMPP-DEMO-WR-$request", sequence: out.len() + 1, title: title.clone(),
+            ending: ending.clone(), repo: repo.clone(), description: described(title),
+            scope: "Exercise scenario rendering with deterministic non-secret data.", globs: ["demo/**"], review: "fast",
+        })
+    }
+    out
+}
+
+priv fn two_digits(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+priv fn seed_edge(ctx: sympp.Context, request: str, dependent: str, prerequisite: str, kind: str) needs { sympp.Runtime } fails { sympp.Error } {
+    let now = sympp.now()
+    let source = "SYMPP-DEMO-WP-$dependent"
+    let target = "SYMPP-DEMO-WP-$prerequisite"
+    insert(ctx, "sympp_product_tree_dependency_edges", [
+        ("id", .Str("SYMPP-DEMO-EDGE-$source-$target")), ("work_request_id", .Str("SYMPP-DEMO-WR-$request")),
+        ("source_kind", sympp.s("work_package")), ("source_id", sympp.s(source)),
+        ("target_kind", sympp.s("work_package")), ("target_id", sympp.s(target)), ("kind", sympp.s(kind)),
+        ("reason", .Str("Synthetic $kind relationship for repeatable visual QA.")),
+        ("created_by", sympp.s("demo-operator")), ("created_at", sympp.s(DEMO_NOW)),
+        ("inserted_at", sympp.s(now)), ("updated_at", sympp.s(now)),
+    ])?
+}
+
+priv fn seed_edges(ctx: sympp.Context, scenario: str) needs { sympp.Runtime } fails { sympp.Error } {
+    if scenario == "multi-repo" {
+        for name in ["API", "WEB", "WORKER"] { seed_edge(ctx, "MULTI", "MULTI-$name", "MULTI-CONTRACT", "depends_on")? }
+    } else if scenario == "superseded" {
+        seed_edge(ctx, "SUPERSEDED", "REPLACEMENT", "OLD", "recut_from")?
+    } else if scenario == "large" {
+        for i in 2..31 { seed_edge(ctx, "LARGE", "LARGE-${two_digits(i)}", "LARGE-${two_digits(i - 1)}", "depends_on")? }
+        for i in 6..31 {
+            if i % 3 == 0 { seed_edge(ctx, "LARGE", "LARGE-${two_digits(i)}", "LARGE-${two_digits(i - 4)}", "depends_on")? }
+        }
+    }
+}
+
+// Bob Jenkins' 1996 hash as erlang:phash2/1 applies it to a binary. Demo pull
+// request numbers have always come from it, so links stay the same.
+@overflow(wrap)
+priv fn phash2(text: str) -> u32 {
+    let a: u32 = 2654435769
+    let b: u32 = 2654435769
+    let c: u32 = 147926629
+    let at: u64 = 0
+    loop {
+        let last = text.len() - at < 12
+        a += word(text, at)
+        b += word(text, at + 4)
+        // The final round keeps the low byte of c for the length.
+        c += if last { (word(text, at + 8) << 8) + text.len().to_u32() } else { word(text, at + 8) }
+        a = (a - b - c) ^ (c >> 13)
+        b = (b - c - a) ^ (a << 8)
+        c = (c - a - b) ^ (b >> 13)
+        a = (a - b - c) ^ (c >> 12)
+        b = (b - c - a) ^ (a << 16)
+        c = (c - a - b) ^ (b >> 5)
+        a = (a - b - c) ^ (c >> 3)
+        b = (b - c - a) ^ (a << 10)
+        c = (c - a - b) ^ (b >> 15)
+        if last { return c }
+        at += 12
+    }
+}
+
+priv fn word(text: str, at: u64) -> u32 {
+    let out: u32 = 0
+    for i in 0..4 {
+        if at + i < text.len() { out |= text.byte(at + i).to_u32() << (8 * i).to_u32() }
+    }
+    out
+}
+
+priv fn end_packages(ctx: sympp.Context, seeds: Vec<Seed>) needs { sympp.Runtime } fails { sympp.Error } {
+    for seed in seeds {
+        let attrs: Vec<(str, std.json.Value)> = [("outcome", sympp.s(seed.ending))]
+        if seed.ending == "skipped" {
+            attrs.push(("idempotency_key", .Str("skip_work_package:${seed.id}")))
+        } else if seed.ending == "pr_merged" || seed.ending == "completed_no_pr" {
+            attrs.push(("idempotency_key", .Str("demo-ending:${seed.id}")))
+            attrs.push(("recorded_by", sympp.s("demo-operator")))
+        } else {
+            continue
+        }
+        if seed.ending == "pr_merged" {
+            let number = phash2(seed.id) % 900 + 100
+            attrs.push(("pr_url", .Str("https://example.invalid/symphony-plus-plus/pull/$number")))
+            attrs.push(("pr_merged_at", sympp.s(DEMO_NOW)))
+            attrs.push(("merge_commit_sha", sympp.s("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")))
+        } else if seed.ending == "completed_no_pr" {
+            attrs.push(("no_pr_evidence", sympp.s("Synthetic demo package closed without a pull request.")))
+        }
+        let _ = sympp.delivery.record(ctx, seed.request, seed.id, sympp.obj(move attrs))?
+    }
+}
+
+priv fn seed_ask(ctx: sympp.Context) needs { sympp.Runtime } fails { sympp.Error } {
+    let now = sympp.now()
+    let options = sympp.arr([
+        sympp.obj([
+            ("answer", sympp.s("Proceed with the dashboard-first structured prompt rendering slice.")),
+            ("cons", texts(["Contract wording may need a follow-up"])),
+            ("description", sympp.s("Ship the visible structured prompt rendering before broader contract cleanup.")),
+            ("id", sympp.s("dashboard_first")), ("label", sympp.s("Dashboard first")),
+            ("pros", texts(["Fast operator feedback", "Keeps scope narrow"])),
+        ]),
+        sympp.obj([
+            ("answer", sympp.s("Update the durable prompt contract before dashboard rendering work continues.")),
+            ("cons", texts(["Delays visible validation"])),
+            ("description", sympp.s("Update the durable contract before changing cockpit rendering.")),
+            ("id", sympp.s("contract_first")), ("label", sympp.s("Contract first")),
+            ("pros", texts(["Clearer implementation target"])),
+        ]),
+    ])
+    insert(ctx, "sympp_asks", [
+        ("id", sympp.s("SYMPP-DEMO-ASK-STRUCTURED")), ("work_request_id", sympp.s("SYMPP-DEMO-WR-HUMAN")),
+        ("question", sympp.s("Which package should own the cockpit guidance rendering?")),
+        ("decision_prompt", sympp.obj([
+            ("custom_redirect_label", sympp.s("No, and tell the agent what to do differently")),
+            ("details", sympp.s("The WorkRequest is blocked on whether the next package should make a narrow dashboard rendering change or pause for a broader contract pass.")),
+            ("options", options), ("tl_dr", sympp.s("Choose who owns the first cockpit guidance slice.")),
+        ])),
+        ("state", sympp.s("open")), ("inserted_at", sympp.s(now)), ("updated_at", sympp.s(now)),
+    ])?
+}
+
+priv fn blocker(id: str, summary: str) -> std.json.Value {
+    sympp.obj([
+        ("active", .Bool(true)), ("blocker_id", sympp.s(id)), ("source_tool", sympp.s("set_blocker")),
+        ("summary", sympp.s(summary)), ("type", sympp.s("blocker")),
+    ])
+}
+
+priv fn evidence() -> Vec<Evidence> {
+    let merged = sympp.obj([("merged", .Bool(true))])
+    [
+        Evidence {
+            id: "ACTIVE", plan: [("Verify board filters", "done"), ("Capture detail screenshot", "pending")],
+            progress: [("Implementation started", "running", sympp.obj([("synthetic_demo", .Bool(true))]))],
+            artifact: ("Visual QA target", "/sympp/work-packages/SYMPP-DEMO-WP-ACTIVE"),
+        },
+        Evidence {
+            id: "QUEUED", plan: [("Dispatch contract approved", "done"), ("Worker launch pending", "pending")],
+            progress: [("Queued for worker", "ready_for_worker", sympp.obj([("handoff", sympp.s("synthetic"))]))],
+            artifact: ("Dispatch packet", "sympp://demo/worker-handoff"),
+        },
+        Evidence {
+            id: "PLANNING", plan: [("Orchestrator scoped smoke path", "done"), ("Worker plan pending", "pending")],
+            progress: [
+                ("Architecture planning started", "planning", sympp.obj([("slice", sympp.s("api-bridge-smoke"))])),
+                ("Slice sequencing waits on handoff", "blocked", blocker("demo-slice-sequencing-dependency", "Plan API bridge smoke coverage after the worker handoff package is ready.")),
+            ],
+            artifact: ("Planning note", "docs/operations.md"),
+        },
+        Evidence {
+            id: "REVIEW", plan: [("Review prompt copy", "done"), ("Run local signoff", "pending")],
+            progress: [("Review branch attached", "branch_attached", sympp.obj([
+                ("branch", sympp.s("agent/sympp-demo-wp-review/demo")),
+                ("head_sha", sympp.s("2222222222222222222222222222222222222222")),
+                ("source_tool", sympp.s("attach_branch")), ("type", sympp.s("branch")),
+            ]))],
+            artifact: ("Review notes", "docs/operations.md"),
+        },
+        Evidence {
+            id: "CI", plan: [("Open PR", "done"), ("Wait for CI", "pending")],
+            progress: [
+                ("CI waiting on required checks", "ci_waiting", sympp.obj([("checks", texts(["unit", "ui-build"]))])),
+                ("Dependency waiting on smoke coverage", "blocked", blocker("demo-ci-smoke-dependency", "Wait for API bridge smoke coverage before this package can clear CI.")),
+            ],
+            artifact: ("CI preview", "https://example.invalid/symphony-plus-plus/actions/runs/303"),
+        },
+        Evidence {
+            id: "READY", plan: [("Acceptance complete", "done"), ("Attach final PR evidence", "done")],
+            progress: [("Ready for human merge", "ready", sympp.obj([("head_sha", sympp.s("0000000000000000000000000000000000000000"))]))],
+            artifact: ("PR preview", "https://example.invalid/symphony-plus-plus/pull/101"),
+        },
+        Evidence {
+            id: "BLOCKED", plan: [("Wait for product answer", "pending")],
+            progress: [("Product decision required", "blocked", blocker("demo-product-guidance", "Choose the cockpit default grouping before implementation continues."))],
+            artifact: ("Guidance placeholder", "sympp://demo/product-guidance"),
+        },
+        Evidence {
+            id: "MERGED", plan: [("Cleanup merged", "done")], progress: [("Merged into main", "completed", merged.clone())],
+            artifact: ("Merge evidence", "https://example.invalid/symphony-plus-plus/pull/102"),
+        },
+        Evidence {
+            id: "MERGED-DOCS", plan: [("Docs merged", "done")], progress: [("Merged docs update", "completed", merged.clone())],
+            artifact: ("Docs PR", "https://example.invalid/symphony-plus-plus/pull/103"),
+        },
+        Evidence {
+            id: "CLOSED-SPIKE", plan: [("Duplicate spike closed", "done")],
+            progress: [("Closed after duplicate detection", "completed", sympp.obj([("closed", .Bool(true))]))],
+            artifact: ("Closure note", "sympp://demo/closed-spike"),
+        },
+    ]
+}
+
+priv fn seed_evidence(ctx: sympp.Context) needs { sympp.Runtime } fails { sympp.Error } {
+    for item in evidence() {
+        let package = "SYMPP-DEMO-WP-${item.id}"
+        for i in 0..item.plan.len() {
+            let (title, status) = item.plan[i]
+            let _ = sympp.planning.append_plan_node(ctx, sympp.obj([
+                ("id", .Str("SYMPP-DEMO-PLAN-${item.id}-${i + 1}")), ("work_package_id", sympp.s(package)),
+                ("title", sympp.s(title)), ("body", sympp.s("Synthetic demo plan node.")), ("status", sympp.s(status)),
+            ]))?
+        }
+        for i in 0..item.progress.len() {
+            let (summary, status, payload) = item.progress[i]
+            let event = sympp.planning.append_event(ctx, package, sympp.obj([
+                ("summary", sympp.s(summary)), ("body", sympp.s("Synthetic demo progress event.")), ("status", sympp.s(status)),
+                ("idempotency_key", .Str("$package:$summary")), ("payload", payload.clone()),
+            ]))?
+            // Events normally get a random id. Demo links need a stable one.
+            let id = "SYMPP-DEMO-PROGRESS-${item.id}-${i + 1}"
+            let _ = ctx.db.exec("UPDATE sympp_progress_events SET id = ? WHERE id = ?", [.Str(id), sympp.get(event, "id")])?
+        }
+        let (title, path) = item.artifact
+        let now = sympp.now()
+        insert(ctx, "sympp_artifacts", [
+            ("id", .Str("SYMPP-DEMO-ARTIFACT-${item.id}-1")), ("work_package_id", sympp.s(package)),
+            ("path", sympp.s(path)), ("title", sympp.s(title)), ("kind", sympp.s("reference")),
+            ("metadata", sympp.obj([("synthetic_demo", .Bool(true))])), ("sequence", sympp.n(1)),
+            ("created_at", sympp.s(now)), ("inserted_at", sympp.s(now)), ("updated_at", sympp.s(now)),
+        ])?
+    }
+}
+
+// Every ledger of a scenario carries the same times. Ordered rows are one
+// microsecond apart in id order.
+priv fn fix_timestamps(ctx: sympp.Context) needs { sympp.db.Sqlite } fails { sympp.Error } {
+    for table in ["sympp_work_requests", "sympp_work_packages", "sympp_asks"] {
+        ctx.db.script("UPDATE $table SET inserted_at = '$DEMO_NOW', updated_at = '$DEMO_NOW'")?
+    }
+    for table in ["sympp_plan_nodes", "sympp_progress_events", "sympp_artifacts", "sympp_product_tree_dependency_edges"] {
+        let stamp = "(SELECT printf('2026-01-02T03:04:05.%06dZ', COUNT(*)) FROM $table AS earlier WHERE earlier.id < $table.id)"
+        ctx.db.script("UPDATE $table SET created_at = $stamp, inserted_at = $stamp, updated_at = $stamp")?
+    }
+    ctx.db.script("UPDATE sympp_work_package_deliveries SET recorded_at = '$DEMO_NOW', inserted_at = '$DEMO_NOW', updated_at = '$DEMO_NOW'")?
+    ctx.db.script("UPDATE sympp_work_packages SET dispatched_at = '$DEMO_NOW' WHERE dispatched_at IS NOT NULL")?
+}
+
+/// Fills a new, migrated ledger inside the caller's transaction and returns
+/// the report for stdout.
+pub fn seed_demo(ctx: sympp.Context, demo: Demo) -> str needs { sympp.Runtime } fails { sympp.Error } {
+    let requests: Vec<(str, str, str, str, str)> = [
+        ("CLARIFY", "Clarify cockpit onboarding copy", DEMO_REPO, "docs", "single_package"),
+        ("HUMAN", "Resolve package ownership question", DEMO_REPO, "feature", "orchestrator_led_feature_branch"),
+        ("SLICING", "Plan dashboard visual QA sweep", DEMO_REPO, "investigation", "investigation_first"),
+        ("SLICED", "Ship operator cockpit polish", DEMO_REPO, "feature", "orchestrator_led_feature_branch"),
+        ("LIFECYCLE", "Coordinate package-to-merge lifecycle", DEMO_REPO, "feature", "orchestrator_led_feature_branch"),
+    ]
+    let led = "orchestrator_led_feature_branch"
+    match demo.scenario {
+        "multi-repo" => requests.push(("MULTI", "Fan out one release across repositories", "nextide/demo-contracts", "feature", led)),
+        "superseded" => requests.push(("SUPERSEDED", "Recut superseded and skipped work", DEMO_REPO, "feature", led)),
+        "large" => requests.push(("LARGE", "Render a large execution graph", DEMO_REPO, "feature", led)),
+        _ => (),
+    }
+    let request_ids: Vec<str> = []
+    for (name, title, repo, work_type, shape) in requests {
+        let id = "SYMPP-DEMO-WR-$name"
+        seed_request(ctx, id, title, repo, work_type, shape)?
+        request_ids.push(id)
+    }
+    let base = base_packages()
+    let extra = scenario_packages(demo.scenario)
+    let package_ids: Vec<str> = []
+    for seed in base {
+        seed_package(ctx, seed)?
+        package_ids.push(seed.id.clone())
+    }
+    seed_ask(ctx)?
+    seed_evidence(ctx)?
+    end_packages(ctx, base)?
+    for seed in extra {
+        seed_package(ctx, seed)?
+        package_ids.push(seed.id.clone())
+    }
+    seed_edges(ctx, demo.scenario)?
+    end_packages(ctx, extra)?
+    if demo.scenario == "superseded" {
+        let _ = sympp.delivery.record(ctx, "SYMPP-DEMO-WR-SUPERSEDED", "SYMPP-DEMO-WP-OLD", sympp.obj([
+            ("outcome", sympp.s("superseded")), ("idempotency_key", sympp.s("demo-superseded-delivery")),
+            ("recorded_by", sympp.s("demo-operator")),
+            ("successor_work_package_id", sympp.s("SYMPP-DEMO-WP-REPLACEMENT")),
+            ("superseded_reason", sympp.s("Synthetic broad package was recut into a narrower successor.")),
+        ]))?
+    }
+    fix_timestamps(ctx)?
+    let binary = std.sys.Process.self_path() ?? "blood/bin/sympp"
+    let report = sympp.obj([
+        ("cockpit_hint", .Str("${sympp.upstream.shell_quote(binary)} sympp.cockpit --database ${sympp.upstream.shell_quote(demo.database)}")),
+        ("cockpit_path", sympp.s("/sympp/board")), ("database", sympp.s(demo.database)),
+        ("scenario", sympp.s(demo.scenario)),
+        ("seed", sympp.obj([("work_packages", texts(package_ids)), ("work_requests", texts(request_ids))])),
+    ])
+    std.json.format_pretty(report.encode()) ?? report.encode()
+}

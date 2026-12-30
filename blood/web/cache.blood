@@ -1,0 +1,464 @@
+namespace sympp.web
+
+/// Cached board views, in the order of their columns in sympp_dashboard_revisions.
+const SURFACES: [str; 5] = ["priority", "archived", "hydrated", "herdr", "deferred"]
+const DETAIL: u64 = 5
+
+const READ_BUDGET_NS: u64 = 2_000_000_000
+const POLL_NS: u64 = 250_000_000
+const MAX_RETRY_NS: u64 = 30_000_000_000
+
+priv fn surface_index(name: str) -> u64 {
+    for i in 0..SURFACES.len() { if SURFACES[i] == name { return i } }
+    0
+}
+
+priv struct Alternate {
+    kind: Representation
+    body: std.sync.Shared<std.bytes.Bytes>
+    etag: str
+}
+
+pub struct Entry {
+    generation: str
+    body: std.sync.Shared<std.bytes.Bytes>
+    alternate: Option<Alternate> = .None
+    etag: str
+    /// Unix microseconds after which time alone changes the view. 0 is never.
+    expires_us: i64 = 0
+    recheck_us: i64 = 0
+    checkout: sympp.board.Checkout = sympp.board.Checkout {}
+    /// Values read outside the ledger, checked by board.inputs_current.
+    inputs: std.json.Value = .Null
+}
+
+pub struct Build { generation: str, started: u64 }
+
+/// One view. At most one build runs at a time, and a failed build is retried later and later.
+pub struct Slot {
+    entry: Option<Entry> = .None
+    build: Option<Build> = .None
+    /// Completed builds, successful or not. Waiting readers watch it.
+    serial: u64 = 0
+    /// Installed entries.
+    installs: u64 = 0
+    /// Last ownership revision verified against this entry by a reader or watcher.
+    verified: Option<u64> = .None
+    error: str = ""
+    retry_at: u64 = 0
+    delay: u64 = 0
+}
+
+pub enum Answer {
+    Ready { body: std.sync.Shared<std.bytes.Bytes>, etag: str, stale: bool, gzip: bool }
+    Building
+    Failed { code: str }
+}
+
+pub fn Slot.fresh(slot: Slot, generation: str, now_us: i64) -> bool {
+    let .Some(entry) = slot.entry else { return false }
+    entry.valid(generation, now_us) && (entry.recheck_us == 0 || entry.recheck_us > now_us)
+}
+
+priv fn Entry.valid(entry: Entry, generation: str, now: i64) -> bool {
+    entry.generation == generation && (entry.expires_us == 0 || entry.expires_us > now)
+}
+
+priv fn release_entry(move entry: Option<Entry>) {
+    match move entry {
+        .Some(e) => {
+            let Entry { body, alternate, .. } = move e
+            body.release()
+            match move alternate { .Some(Alternate { body: buffer, .. }) => buffer.release(), .None => () }
+        },
+        .None => (),
+    }
+}
+
+pub fn Slot.release(move slot: Slot) {
+    let Slot { entry, .. } = move slot
+    release_entry(move entry)
+}
+
+/// Pin the encoded version until this reader finishes, even if a build replaces it.
+priv fn offer(slot: Slot, stale: bool, requested: Representation = .Identity) -> Answer {
+    if slot.entry is .Some(entry) {
+        if entry.alternate is .Some(alt) && alt.kind == requested {
+            return .Ready { body: alt.body.share(), etag: alt.etag.clone(), stale, gzip: requested == .Gzip }
+        }
+        return .Ready { body: entry.body.share(), etag: entry.etag.clone(), stale, gzip: false }
+    }
+    if slot.error.is_empty() { .Building } else { .Failed { code: slot.error.clone() } }
+}
+
+/// Claims the next build. False while one is running or a failure is still backing off.
+pub fn Slot.start(mut slot: Slot, generation: str, now: u64) -> bool {
+    if slot.build is .Some(_) || now < slot.retry_at { return false }
+    slot.build = .Some(Build { generation: generation.clone(), started: now })
+    true
+}
+
+/// Whether a reader of `generation` can still wait for the running build.
+pub fn Slot.joinable(slot: Slot, generation: str, now: u64) -> bool {
+    let .Some(build) = slot.build else { return false }
+    build.generation == generation && now < build.started + READ_BUDGET_NS
+}
+
+/// Installs a finished build. True when open boards should read again.
+pub fn Slot.succeed(mut slot: Slot, move entry: Entry) -> bool {
+    let changed = match slot.entry { .Some(old) => old.etag != entry.etag, .None => true }
+    slot.build = .None
+    slot.serial += 1
+    slot.installs += 1
+    slot.verified = .None
+    slot.error = ""
+    slot.retry_at = 0
+    slot.delay = 0
+    release_entry(std.mem.replace(mut slot.entry, .Some(move entry)))
+    changed
+}
+
+/// Records a failed build and keeps the last view. True when readers have nothing else and the error is new.
+pub fn Slot.fail_build(mut slot: Slot, code: str, now: u64) -> bool {
+    let news = slot.entry is .None && slot.error != code
+    slot.build = .None
+    slot.serial += 1
+    slot.error = code.clone()
+    slot.delay = if slot.delay == 0 { READ_BUDGET_NS } else { std.num.min(2 * slot.delay, MAX_RETRY_NS) }
+    slot.retry_at = now + slot.delay
+    news
+}
+
+/// The six ledger revisions.
+priv fn revisions(ctx: sympp.Context) -> Vec<str> needs { sympp.Runtime } fails { sympp.Error } {
+    let row = ctx.db.one("SELECT priority, archived, live, native, deferred, detail FROM sympp_dashboard_revisions", [])?
+    let out: Vec<str> = []
+    for name in ["priority", "archived", "live", "native", "deferred", "detail"] {
+        let .Some(value) = row.get_view(name) else { fail sympp.err("storage_failed") }
+        out.push(value.encode())
+    }
+    out
+}
+
+/// Builds one view inside a single read snapshot.
+priv fn build_view(state: State, ctx: sympp.Context, surface: str) -> sympp.board.Snapshot needs { sympp.Runtime } fails { sympp.Error } {
+    ctx.db.script("BEGIN")?
+    // Nothing was written, so ending the snapshot either way is the same.
+    defer sympp.rollback(ctx.db)
+    sympp.board.snapshot(ctx, surface, state.archive)?
+}
+
+priv fn entry_of(surface: str, generation: str, move built: sympp.board.Snapshot) -> Entry {
+    let digest = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(identity(built.payload).encode())))
+    let etag = "\"$digest\""
+    let payload = built.payload
+    if surface == "herdr" { sympp.put(mut payload, "etag", sympp.s(etag)) }
+    // Encode each representation once outside the cache lock. Herdr adds a pending field to stale JSON.
+    let bytes = std.text.into_bytes(payload.encode())
+    let alternate = if surface == "herdr" {
+        // An open archive needs refetching even when only fields omitted from the shelf have changed.
+        let tag = "\"summary-$digest\""
+        let rows = summary_rows(payload)
+        sympp.put(mut payload, "work_request_details", move rows)
+        sympp.put(mut payload, "etag", sympp.s(tag))
+        Alternate { kind: .ArchiveSummary, body: std.sync.Shared.new(std.text.into_bytes(payload.encode())), etag: tag }
+    } else {
+        let gzip = std.bytes.Bytes.from_vec(std.compress.gzip.compress_level(bytes.view_of(), 7))
+        Alternate { kind: .Gzip, body: std.sync.Shared.new(move gzip), etag: etag.clone() }
+    }
+    let body = std.sync.Shared.new(move bytes)
+    Entry { generation: generation.clone(), body, alternate: .Some(move alternate), etag, expires_us: built.expires_us, recheck_us: built.recheck_us, checkout: built.checkout, inputs: built.inputs }
+}
+
+/// The payload without values that change on every read, so an unchanged board keeps its ETag.
+priv fn identity(payload: std.json.Value) -> std.json.Value {
+    let out: Vec<(str, std.json.Value)> = []
+    let .Object { keys, values } = payload else { return payload.clone() }
+    for i in 0..keys.len() {
+        let key = keys.get(i)
+        let value = values.get(i)
+        if key == "generated_at" || key == "etag" { continue }
+        if key == "work_request_details" {
+            let details = sympp.items(value)
+            for j in 0..details.len() {
+                let request = without_observation_times(sympp.get(details[j], "work_request"))
+                sympp.put(mut details[j], "work_request", request)
+            }
+            out.push((key.clone(), sympp.arr(details)))
+        } else if key == "work_requests" {
+            let section = value.clone()
+            let requests: Vec<std.json.Value> = []
+            for request in sympp.items(sympp.get(value, "work_requests")) { requests.push(without_observation_times(request)) }
+            sympp.put(mut section, "work_requests", sympp.arr(requests))
+            out.push((key.clone(), section))
+        } else {
+            out.push((key.clone(), value.clone()))
+        }
+    }
+    sympp.obj(out)
+}
+
+/// Only the first deployment observation is news. Later fetch times are not.
+priv fn without_observation_times(request: std.json.Value) -> std.json.Value {
+    let .Object { keys: repos, values: environments } = sympp.get(request, "deployments") else { return request.clone() }
+    let deployments: Vec<(str, std.json.Value)> = []
+    for i in 0..repos.len() {
+        let badges: Vec<(str, std.json.Value)> = []
+        if environments.get(i) is .Object { keys, values } {
+            for j in 0..keys.len() { badges.push((keys.get(j).clone(), badge_signal(values.get(j)))) }
+        }
+        deployments.push((repos.get(i).clone(), sympp.obj(badges)))
+    }
+    let out = request.clone()
+    sympp.put(mut out, "deployments", sympp.obj(deployments))
+    out
+}
+
+priv fn badge_signal(badge: std.json.Value) -> std.json.Value {
+    let .Object { keys, values } = badge else { return badge.clone() }
+    let out: Vec<(str, std.json.Value)> = []
+    let known = false
+    let seen = false
+    for i in 0..keys.len() {
+        if keys.get(i) == "observed_at" {
+            known = true
+            seen = !values.get(i).is_null()
+        } else {
+            out.push((keys.get(i).clone(), values.get(i).clone()))
+        }
+    }
+    if known { out.push(("observed", .Bool(seen))) }
+    sympp.obj(out)
+}
+
+priv fn now_us() -> i64 needs { std.sys.Clock } { std.time.wall_ns() / 1000 }
+
+priv fn ledger_of(ctx: sympp.Context) -> str { "${ctx.file} ${ctx.database}" }
+
+/// The views of one ledger only. A reader of another ledger starts them afresh.
+priv fn turn_to(mut cells: Cells, ledger: str) {
+    if cells.ledger == ledger { return }
+    cells.ledger = ledger.clone()
+    for i in 0..cells.slots.len_linear() { std.mem.replace(mut cells.slots[i], Slot {}).release() }
+}
+
+/// Reads a view, waiting up to two seconds for a build before offering the last one.
+priv fn read_view(state: State, ctx: sympp.Context, index: u64, requested: Representation) -> Answer needs { sympp.Runtime, sympp.transport.Hub } {
+    std.sync.Mutex.with(state.cells) { mut c => turn_to(mut c, ledger_of(ctx)) }
+    let known = revisions(ctx) catch { e => {
+        // Without revisions no build starts, so only a busy ledger is worth asking again.
+        let last = std.sync.Mutex.with(state.cells) { mut c => if c.ledger == ledger_of(ctx) { offer(c.slots[index], true, requested) } else { Answer.Building } }
+        return match move last {
+            .Building => if e.code == "database_busy" { .Building } else { .Failed { code: "storage_failed" } },
+            other => other,
+        }
+    } }
+    let generation = known[index].clone()
+    if view_current(state, ctx, index, generation) {
+        return std.sync.Mutex.with(state.cells) { mut c =>
+            if c.ledger != ledger_of(ctx) { return Answer.Building }
+            offer(c.slots[index], false, requested)
+        }
+    }
+    let now = std.sys.Clock.now()
+    // Claiming the build and reading the serial together means a quick build cannot be missed.
+    let (started, before, refused): (bool, u64, Option<Answer>) = std.sync.Mutex.with(state.cells) { mut c =>
+        if c.ledger != ledger_of(ctx) { return (false, 0, Option.Some(Answer.Building)) }
+        let claimed = c.slots[index].start(generation, now)
+        let failed = c.slots[index].entry is .None && !c.slots[index].error.is_empty()
+        let wait = !failed && c.slots[index].joinable(generation, now)
+        (claimed, c.slots[index].serial, if wait { Option.None } else { Option.Some(offer(c.slots[index], true, requested)) })
+    }
+    if started { let _ = state.builds.send(index) }
+    match move refused { .Some(view) => return view, .None => () }
+    loop {
+        let done: Option<Answer> = std.sync.Mutex.with(state.cells) { mut c =>
+            if c.ledger != ledger_of(ctx) { return Option.Some(Answer.Building) }
+            let slot = c.slots[index]
+            if slot.serial == before && slot.joinable(generation, std.sys.Clock.now()) { return Option.None }
+            Option.Some(offer(slot, slot.serial == before || !slot.error.is_empty(), requested))
+        }
+        match move done { .Some(view) => return view, .None => () }
+        if sympp.transport.Hub.wait(10) { return .Building }
+    }
+}
+
+/// Whether the stored view still matches the ledger, the clock and everything else it read.
+priv fn view_current(state: State, ctx: sympp.Context, index: u64, generation: str) -> bool needs { sympp.Runtime } {
+    let now = now_us()
+    let inputs: Option<(std.json.Value, u64, Option<u64>)> = std.sync.Mutex.with(state.cells) { mut c =>
+        if c.ledger != ledger_of(ctx) || !c.slots[index].fresh(generation, now) { return Option.None }
+        match c.slots[index].entry { .Some(entry) => Option.Some((entry.inputs.clone(), c.slots[index].installs, c.slots[index].verified)), .None => Option.None }
+    }
+    let .Some((values, installs, verified)) = inputs else { return false }
+    let .Ok(revision) = try sympp.ownership.revision() else { return false }
+    if !(sympp.board.inputs_current(ctx, values, SURFACES[index], revision, verified) ?? false) { return false }
+    // Compare a large roster once per change, even when SSE checks every
+    // 250 ms. Never transfer that result to a replacement snapshot.
+    if verified != .Some(revision) {
+        std.sync.Mutex.with(state.cells) { mut c =>
+            if c.ledger == ledger_of(ctx) && c.slots[index].installs == installs { c.slots[index].verified = .Some(revision) }
+        }
+    }
+    true
+}
+
+priv fn request_build(state: State, ledger: str, index: u64, generation: str) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let started = std.sync.Mutex.with(state.cells) { mut c => c.ledger == ledger && c.slots[index].start(generation, now) }
+    if started { let _ = state.builds.send(index) }
+}
+
+/// Runs builds for any view until shutdown. One of these runs per view.
+priv fn builder(state: State, ctx: sympp.Context) needs { sympp.Runtime, sympp.transport.Hub } {
+    while !sympp.transport.Hub.wait(0) {
+        if state.builds.recv_timeout(500_000_000) is .Ok(index) {
+            // A builder of the ledger that the readers have moved to takes over.
+            let elsewhere = std.sync.Mutex.with(state.cells) { mut c => c.ledger != ledger_of(ctx) }
+            if elsewhere {
+                let _ = state.builds.send(index)
+                let _ = sympp.transport.Hub.wait(10)
+                continue
+            }
+            build(state, ctx, index)
+            // A build frees far more than it keeps, and the allocator would hold on to it.
+            let _ = std.mem.trim_heap()
+            // The ledger may have moved on during the build.
+            wake(state)
+        }
+    }
+}
+
+/// Reinstall the same encoded bodies only for a periodic repository check.
+/// A real deadline may have passed while Git was running.
+priv fn renew(mut slot: Slot, generation: str, started: i64, now: i64) -> bool {
+    if !(slot.entry is .Some(e) && e.valid(generation, now)) { return false }
+    let .Some(entry) = std.mem.replace(mut slot.entry, .None) else { return false }
+    entry.recheck_us = sympp.board.next_check(started)
+    let _ = slot.succeed(move entry)
+    true
+}
+
+priv fn renew_view(state: State, ctx: sympp.Context, index: u64, generation: str) -> bool needs { sympp.Runtime } fails { sympp.Error } {
+    let started = now_us()
+    let check: Option<(sympp.board.Checkout, std.json.Value, u64)> = std.sync.Mutex.with(state.cells) { mut c =>
+        if c.ledger != ledger_of(ctx) { return Option.None }
+        let .Some(entry) = c.slots[index].entry else { return Option.None }
+        if entry.recheck_us == 0 || entry.recheck_us > started || entry.checkout.key.is_empty() || !entry.valid(generation, started) { return Option.None }
+        Option.Some((entry.checkout.clone(), entry.inputs.clone(), c.slots[index].installs))
+    }
+    let .Some((checkout, inputs, installs)) = check else { return false }
+    if !sympp.board.unchanged(ctx, SURFACES[index], checkout, inputs)? { return false }
+    // Check the ledger again after potentially slow external reads.
+    if revisions(ctx)?[index] != generation { return false }
+    let now = now_us()
+    std.sync.Mutex.with(state.cells) { mut c =>
+        c.ledger == ledger_of(ctx) && c.slots[index].installs == installs && renew(mut c.slots[index], generation, started, now)
+    }
+}
+
+priv fn build(state: State, ctx: sympp.Context, index: u64) needs { sympp.Runtime, sympp.transport.Hub } {
+    let surface = SURFACES[index]
+    let claimed: Option<str> = std.sync.Mutex.with(state.cells) { mut c =>
+        if c.ledger != ledger_of(ctx) { return Option.None }
+        match c.slots[index].build { .Some(b) => Option.Some(b.generation.clone()), .None => Option.None }
+    }
+    let .Some(generation) = claimed else { return }
+    if renew_view(state, ctx, index, generation) ?? false { return }
+    let news = match try build_view(state, ctx, surface) {
+        .Ok(built) => {
+            let entry = entry_of(surface, generation, built)
+            let changed = std.sync.Mutex.with(state.cells) { mut c =>
+                if c.ledger != ledger_of(ctx) {
+                    release_entry(.Some(move entry))
+                    return false
+                }
+                c.slots[index].succeed(move entry)
+            }
+            if changed { publish_invalidated() }
+            changed
+        },
+        .Err(e) => {
+            std.sys.Stdio.eprintln("board_refresh_failed surface=$surface")
+            let code = if e.code == "database_busy" { "database_busy" } else { "storage_failed" }
+            let now = std.sys.Clock.now()
+            std.sync.Mutex.with(state.cells) { mut c => c.ledger == ledger_of(ctx) && c.slots[index].fail_build(code, now) }
+        },
+    }
+    if news && (surface == "archived" || surface == "hydrated") { publish_board(state) }
+}
+
+priv fn publish_board(state: State) needs { sympp.transport.Hub } {
+    let version = std.sync.Mutex.with(state.cells) { mut c =>
+        c.version += 1
+        c.version
+    }
+    let _ = sympp.transport.Hub.publish("board", "event: dashboard_changed\ndata: {\"schema_version\":1,\"version\":$version}\n\n")
+}
+
+const INVALIDATED: str = "event: invalidated\ndata: {}\n\n"
+
+priv fn publish_invalidated() needs { sympp.transport.Hub } {
+    for topic in ["operator", "herdr", "detail"] { let _ = sympp.transport.Hub.publish(topic, INVALIDATED) }
+}
+
+/// What one notification topic was last told about.
+priv struct Watch { topic: str, surfaces: Vec<u64>, revision: str = "", stale: Vec<str> = [] }
+
+/// Rows this connection has changed. A rolled back change counts too and costs one extra look.
+priv fn changes(ctx: sympp.Context) -> u64 needs { sympp.Runtime } {
+    sympp.get(ctx.db.one("SELECT total_changes() AS n", []) ?? .Null, "n").as_u64() ?? 0
+}
+
+/// Has the watcher look now. Other processes' writes wait for its next poll.
+priv fn wake(state: State) { let _ = state.wakes.try_send(true) }
+
+/// Checks ledger revisions while a stream is open, after a wake or every 250 ms. Idle servers only count subscribers.
+priv fn watch(state: State, ctx: sympp.Context) needs { sympp.Runtime, sympp.transport.Hub } {
+    let watches = [
+        Watch { topic: "operator", surfaces: [0, 4, 2, 1] },
+        Watch { topic: "herdr", surfaces: [3] },
+        Watch { topic: "detail", surfaces: [] },
+    ]
+    while !sympp.transport.Hub.wait(0) {
+        let _ = state.wakes.recv_timeout(POLL_NS)
+        let board = sympp.transport.Hub.subscribers("board") > 0
+        let open = board
+        for i in 0..watches.len() {
+            if sympp.transport.Hub.subscribers(watches[i].topic) > 0 { open = true } else { watches[i].revision = "" }
+        }
+        if !open { continue }
+        // Open boards read again when the ledger is another one, and may wait for news without having read.
+        std.sync.Mutex.with(state.cells) { mut c => turn_to(mut c, ledger_of(ctx)) }
+        let known = revisions(ctx) ?? []
+        if known.is_empty() { continue }
+        if board {
+            for index in [1u64, 2] {
+                if !view_current(state, ctx, index, known[index]) { request_build(state, ledger_of(ctx), index, known[index]) }
+            }
+        }
+        let config = sympp.board.config_revision(ctx)
+        for i in 0..watches.len() {
+            if sympp.transport.Hub.subscribers(watches[i].topic) > 0 { notify(state, ctx, mut watches[i], "${known[DETAIL]} $config") }
+        }
+    }
+}
+
+/// Wakes a topic when the ledger or config moved, or a view its readers hold went stale by itself.
+priv fn notify(state: State, ctx: sympp.Context, mut watch: Watch, revision: str) needs { sympp.Runtime, sympp.transport.Hub } {
+    let stale: Vec<str> = []
+    let news = watch.revision != revision
+    for index in watch.surfaces {
+        let held: Option<(str, u64)> = std.sync.Mutex.with(state.cells) { mut c =>
+            match c.slots[index].entry { .Some(entry) => Option.Some((entry.generation.clone(), c.slots[index].installs)), .None => Option.None }
+        }
+        let .Some(seen) = held else { continue }
+        if view_current(state, ctx, index, seen.0) { continue }
+        let key = "$index:${seen.1}"
+        if !watch.stale.contains(key) { news = true }
+        stale.push(key)
+    }
+    if news { let _ = sympp.transport.Hub.publish(watch.topic, INVALIDATED) }
+    watch.revision = revision.clone()
+    watch.stale = stale
+}

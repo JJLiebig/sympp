@@ -1,0 +1,41 @@
+namespace sympp.worktree;
+
+pub fn live_branch(path: str) -> str needs { sympp.Runtime } fails { sympp.Error } {
+    if path.is_empty() || !exists("${path}/.git") { return "" }
+    let status = read_git(path, ["status","--porcelain=v2","--branch","--untracked-files=no"])
+    let branch = ""
+    let sha = ""
+    for line in status.lines() {
+        if line.starts_with("# branch.head ") { branch = line[14..].clone() }
+        if line.starts_with("# branch.oid ") { sha = line[13..].clone() }
+    }
+    if branch == "(detached)" || !sympp.domain.regex_match(r"\A[0-9a-fA-F]{40,64}\z", sha) { return "" }
+    branch
+}
+
+priv fn template(pattern: str) -> Vec<Vec<str>> needs { sympp.domain.Pcre } {
+    sympp.domain.regex_scan(r"\{\{\s*([a-zA-Z0-9_]+)\s*\}\}", pattern)
+}
+
+priv fn replacement(pkg: std.json.Value, field: str) -> str {
+    let id = sympp.text(pkg,"id")
+    let known = field == "phase_id" || field == "parent_id" || field == "owner_id"
+    let literal = if known { sympp.text(pkg, field).trim() } else if field == "work_package_id" || field == "id" { id.clone() } else { "" }
+    let value = if literal.is_empty() { id.clone() } else { literal.clone() }
+    let input = if known { std.text.join([value, id.clone()],"\0") } else { id.clone() }
+    compact(input)
+}
+
+pub fn prepare_branch(pkg: std.json.Value) -> str needs { sympp.Runtime } fails { sympp.Error } {
+    let pattern = sympp.text(pkg,"branch_pattern").trim()
+    if pattern.is_empty() {
+        let id = sympp.text(pkg,"id")
+        if slug(id).is_empty() { fail sympp.err("invalid_work_package_id") }
+        return compact(id)
+    }
+    for part in template(pattern) {
+        let segment = replacement(pkg, part[1])
+        pattern = pattern.replace(part[0], segment)
+    }
+    pattern
+}

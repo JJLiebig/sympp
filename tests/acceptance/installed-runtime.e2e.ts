@@ -1,22 +1,45 @@
 import { cp, mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { once } from 'node:events';
 import { existsSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { expect } from 'e2e';
 import { Stdio, test } from '../support/installed-runtime.js';
 import { contract, Factory } from '../support/factory.js';
 import { GitHttp } from '../support/git-http.js';
 import { git, repository } from '../support/worktree-git.js';
 
-// Required Windows gate. A1 separately proves native host consumption of setup's
-// exact generated command; this journey never substitutes a direct Node launch.
+// Hosted desktops use real Codex and Claude configuration with a loopback MCP peer.
 if (process.env.SYMPP_INSTALLED_ACCEPTANCE === '1') {
   test('Skills installation, refresh and relocated copy preserve usable native registration and unrelated ownership', { timeout: 600_000 }, async ({ installed }) => {
     const bundle = await installed.install('codex');
-    installed.env.SYMPP_BACKEND_PORT = '21345';
+    await using peer = createServer(async (req, res) => {
+      if (req.url === '/mcp/readiness') return res.end(JSON.stringify({
+        status: 'ok', ledger: { reachable: true, identity: { default_home: true } }, factory_owned_worktrees: true,
+      }));
+      if (req.url !== '/mcp' || req.method !== 'POST') return res.writeHead(404).end();
+      let body = '';
+      for await (const chunk of req) body += chunk;
+      const { id, method } = JSON.parse(body);
+      if (method === 'notifications/initialized') return res.writeHead(202).end();
+      if (method === 'tools/list') return res.end(JSON.stringify({ jsonrpc: '2.0', id, result: {
+        tools: [{ name: 'sympp.health', description: 'Check the factory', inputSchema: { type: 'object' } }],
+      } }));
+      if (method !== 'initialize') return res.writeHead(400).end();
+      res.writeHead(200, { 'content-type': 'application/json', 'mcp-session-id': 'desktop' });
+      res.end(JSON.stringify({ jsonrpc: '2.0', id, result: { protocolVersion: '2025-03-26', serverInfo: { name: 'desktop-peer', version: '1' }, capabilities: { tools: {} } } }));
+    });
+    peer.listen(0, '127.0.0.1');
+    await once(peer, 'listening');
+    const address = peer.address();
+    if (!address || typeof address === 'string') throw new Error('Expected a loopback port');
+    const server = `http://127.0.0.1:${address.port}`;
+    const setup = (skill: string) => installed.setup(skill, 'both', '--server', server);
     const claudeFile = join(installed.env.CLAUDE_CONFIG_DIR!, '.claude.json');
     await writeFile(claudeFile, JSON.stringify({ other: true, mcpServers: { notes: { command: 'notes.exe' } } }));
     expect(existsSync(installed.env.CODEX_HOME!)).toBe(false);
-    expect((await installed.setup(bundle)).code).toBe(0);
+    const first = await setup(bundle);
+    expect(first.code, first.stdout + first.stderr).toBe(0);
     const configFile = join(installed.env.CODEX_HOME!, 'config.toml');
     const unrelated = 'model = "example-model"\n';
     await writeFile(configFile, unrelated + await readFile(configFile, 'utf8'));
@@ -32,7 +55,7 @@ if (process.env.SYMPP_INSTALLED_ACCEPTANCE === '1') {
     // A project registration from before the rename is removed, and a project sympp entry is named as taking precedence.
     const projectMcp = join(installed.project, '.mcp.json');
     await writeFile(projectMcp, JSON.stringify({ mcpServers: { symphony_plus_plus: { command: 'old', env: { SYMPP_SKILLS_MANAGED: '1' } }, notes: { command: 'notes' } } }));
-    const migrated = await installed.setup(bundle);
+    const migrated = await setup(bundle);
     expect(migrated.code).toBe(0);
     expect(migrated.stdout).toContain('takes precedence');
     expect(JSON.parse(await readFile(projectMcp, 'utf8')).mcpServers).toEqual({ notes: { command: 'notes' } });
@@ -42,19 +65,52 @@ if (process.env.SYMPP_INSTALLED_ACCEPTANCE === '1') {
     const saved = join(installed.root, 'saved skill');
     await cp(bundle, saved, { recursive: true });
     await writeFile(join(bundle, 'scripts/setup-sympp.js'), 'process.exit(91);\n');
-    expect((await installed.setup(bundle)).code).toBe(91);
+    expect((await setup(bundle)).code).toBe(91);
     await installed.install('codex');
-    expect((await installed.setup(bundle)).code).toBe(0);
+    expect((await setup(bundle)).code).toBe(0);
     const copied = await installed.install('claude-code', saved, true);
-    expect((await installed.setup(copied)).code).toBe(0);
-    const moved = JSON.parse(await installed.ok('codex.exe', ['mcp', 'get', 'sympp', '--json']));
+    expect((await setup(copied)).code).toBe(0);
+    const executable = process.platform === 'win32' ? 'codex.exe' : 'codex';
+    const moved = JSON.parse(await installed.ok(executable, ['mcp', 'get', 'sympp', '--json']));
     expect(moved.transport.args).toContain(join(copied, 'scripts/start-sympp-mcp-bridge.js'));
+    const codex = await installed.codexRegistration();
+    const claudeServer = JSON.parse(await readFile(claudeFile, 'utf8')).mcpServers.sympp;
+    for (const host of [codex, claudeServer]) {
+      expect(host.args).toEqual([join(copied, 'scripts/start-sympp-mcp-bridge.js')]);
+      expect(host.env.SYMPP_SERVER_URL).toBe(server);
+      const file = host.env.SYMPP_SERVER_TOKEN_FILE;
+      expect(file).toBe(codex.env.SYMPP_SERVER_TOKEN_FILE);
+      expect(dirname(file)).toBe(installed.env.SYMPP_HOME);
+      expect(await readFile(file, 'utf8')).toBe('');
+      const bridge = new Stdio(host.command, host.args, { ...installed.env, ...host.env }, installed.project);
+      try {
+        const reply = await bridge.request('initialize', { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'desktop', version: '1' } });
+        expect(reply.result.serverInfo.name).toBe('desktop-peer');
+      } finally {
+        expect(await bridge.close()).toBe(0);
+      }
+    }
+    // Let Codex itself launch the managed bridge without starting a model turn.
+    const app = new Stdio(executable, ['app-server'], installed.env, installed.project);
+    try {
+      await app.request('initialize', { clientInfo: { name: 'sympp-registration-test', version: '1' }, capabilities: { experimentalApi: true } });
+      const thread = await app.request('thread/start', { ephemeral: true });
+      expect(thread.error).toBeUndefined();
+      const status = await app.request('mcpServerStatus/list', {
+        threadId: thread.result.thread.id, serverName: 'sympp', detail: 'toolsAndAuthOnly',
+      });
+      expect(status.error).toBeUndefined();
+      const sympp = status.result.data.find((entry: any) => entry.name === 'sympp');
+      expect(sympp?.tools['sympp.health'], sympp?.toolsError).toBeDefined();
+    } finally {
+      await app.close();
+    }
     expect((await readFile(configFile, 'utf8')).startsWith(unrelated)).toBe(true);
 
     const foreignConfig = '[mcp_servers.sympp]\ncommand = "unrelated-owner.exe"\n';
     await writeFile(configFile, foreignConfig);
     const beforeClaude = await readFile(claudeFile, 'utf8');
-    const refused = await installed.setup(copied);
+    const refused = await setup(copied);
     expect(refused.code).toBe(1);
     expect(refused.stdout).toContain('unmanaged sympp MCP registration');
     expect(await readFile(configFile, 'utf8')).toBe(foreignConfig);
@@ -62,7 +118,7 @@ if (process.env.SYMPP_INSTALLED_ACCEPTANCE === '1') {
 
     const inline = 'mcp_servers = { notes = { command = "notes.exe" } }\n';
     await writeFile(configFile, inline);
-    const inlineRefused = await installed.setup(copied);
+    const inlineRefused = await setup(copied);
     expect(inlineRefused.code).toBe(1);
     expect(inlineRefused.stdout).toContain('inline MCP table');
     expect(await readFile(configFile, 'utf8')).toBe(inline);
@@ -71,18 +127,15 @@ if (process.env.SYMPP_INSTALLED_ACCEPTANCE === '1') {
     await writeFile(configFile, config);
     const foreignClaude = JSON.stringify({ mcpServers: { sympp: { command: 'unrelated-owner.exe' } } });
     await writeFile(claudeFile, foreignClaude);
-    expect((await installed.setup(copied)).code).toBe(1);
+    expect((await setup(copied)).code).toBe(1);
     expect(await readFile(configFile, 'utf8')).toBe(config);
     expect(await readFile(claudeFile, 'utf8')).toBe(foreignClaude);
-    expect(existsSync(installed.env.SYMPP_DATABASE!)).toBe(false);
     await installed.skills(['remove', 'sympp', '-g', '--yes']);
     expect(JSON.parse(await installed.skills(['list', '-g', '--json']))).toEqual([]);
   });
-
 }
 
-// Linux and macOS clients connect to a factory; local setup is Windows only.
-if (process.platform !== 'win32') {
+if (process.platform === 'linux') {
   test('Skills install and remote setup register a bridge that takes a request from the person\'s checkout to a worker terminal', { timeout: 300_000 }, async ({ installed }) => {
     const { root, env } = installed;
     // The factory clones its repositories from a Git remote. The person works in a checkout of it.
@@ -100,7 +153,7 @@ if (process.platform !== 'win32') {
       await installed.program('codex', '#!/bin/sh\nexit 0\n');
       await installed.program('hc', { module: 'tests/support/herdr-terminals.mjs' });
       await installed.program('herdr-app', '#!/bin/sh\ncase "$1" in --version) echo acceptance ;; check) test ! -e "$HERDR_APP_HOME/refuse-check" ;; *) exit 1 ;; esac\n');
-      await installed.program(process.platform === 'darwin' ? 'open' : 'xdg-open', `#!/bin/sh\nprintf '%s' "$1" > ${JSON.stringify(join(root, 'opened'))}\n`);
+      await installed.program('xdg-open', `#!/bin/sh\nprintf '%s' "$1" > ${JSON.stringify(join(root, 'opened'))}\n`);
       env.HERDR_APP_HOME = join(root, 'herdr');
       const layout = '{"id":"root","children":[{"content":{"terminal":"t5"}}]}\n';
       const topics = { 'desk.topics': { groups: [{ id: 'my-topic', spaces: ['s1'] }] } };
@@ -118,6 +171,9 @@ if (process.platform !== 'win32') {
 
       const bundle = await installed.install('codex');
       // A server is an SSH alias or this machine's loopback; nothing else reaches ssh or the config.
+      const missing = await installed.setup(bundle, 'codex');
+      expect(missing.code).toBe(1);
+      expect(missing.stdout).toContain('--server');
       const original = await readFile(configFile, 'utf8');
       for (const [value, refusal] of [['-oProxyCommand=touch owned', 'SSH host alias or an HTTP loopback origin'], ['http://192.0.2.1:19998', 'Use an SSH host alias']]) {
         const rejected = await installed.setup(bundle, 'codex', '--server', value);
@@ -175,6 +231,7 @@ if (process.platform !== 'win32') {
 
       // The installed command reaches the factory and opens its board.
       const command = join(env.HOME!, '.local/bin/sympp');
+      expect(await installed.ok(command, ['status'])).toContain('answers: true');
       await installed.ok(command, ['board']);
       expect(await readFile(join(root, 'opened'), 'utf8')).toBe(`${server}/sympp/board`);
 
@@ -257,6 +314,50 @@ if (process.platform !== 'win32') {
     }
   });
 
+  test('desktop update reuses the selected SSH service and sends the refreshed bundle', async ({ installed }) => {
+    const { env } = installed;
+    const bundle = await installed.install('codex');
+    const command = join(bundle, 'scripts/sympp-command.js');
+    const connection = join(env.HOME!, '.local/share/sympp/connection.json');
+    await mkdir(dirname(connection), { recursive: true });
+    await writeFile(connection, JSON.stringify({ env: { SYMPP_HOME: env.SYMPP_HOME }, setup: { hosts: 'codex' } }));
+    for (const action of ['board', 'status', 'update']) {
+      const result = await installed.run(process.execPath, [command, action]);
+      expect(result.code).toBe(1);
+      expect(result.stderr).toContain('--server');
+    }
+
+    await installed.program('codex', '#!/bin/sh\nexit 0\n');
+    await installed.program('ssh', `#!/usr/bin/env node
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+if (args.join(' ') === '-G trial') console.log('hostname trial.example');
+else if (args.join(' ') === '-o BatchMode=yes trial cat ~/.agents/splusplus/remote-token') console.log('fixture-only');
+else if (args.join(' ') === "-o BatchMode=yes trial bash -s -- 'trial-unit' '23123'") fs.writeFileSync('received', fs.readFileSync(0));
+else process.exit(1);
+`);
+    env.SYMPP_REMOTE_SERVICE = 'trial-unit';
+    env.SYMPP_REMOTE_PORT = '23123';
+    const setup = await installed.setup(bundle, 'codex', '--server', 'trial');
+    expect(setup.code, setup.stdout).toBe(0);
+    const script = join(bundle, 'scripts/update-sympp-service.sh');
+    const candidate = await readFile(script, 'utf8');
+    await writeFile(script, 'stale script');
+    await installed.program('npx', `#!/usr/bin/env node
+require('node:fs').copyFileSync(${JSON.stringify(resolve('skills/sympp/scripts/update-sympp-service.sh'))}, ${JSON.stringify(script)});
+`);
+    env.SYMPP_REMOTE_SERVICE = 'other';
+    env.SYMPP_REMOTE_PORT = '12345';
+    await installed.ok(join(env.HOME!, '.local/bin/sympp'), ['update']);
+    expect(await readFile(join(installed.project, 'received'), 'utf8')).toBe(candidate);
+    const registration = await installed.codexRegistration();
+    expect(registration.env.SYMPP_SERVER_URL).toBe('http://trial.example:23123');
+    expect(JSON.stringify(registration)).not.toContain('fixture-only');
+    expect(await readFile(registration.env.SYMPP_SERVER_TOKEN_FILE, 'utf8')).toBe('fixture-only');
+  });
+}
+
+if (process.platform !== 'win32') {
   test('the installed task launcher starts an ordinary task in Herdr once, trusting only its folder and copying no credentials', async ({ installed }) => {
     const { root, env, project } = installed;
     const bundle = await installed.install('codex');

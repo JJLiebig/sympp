@@ -1,0 +1,10 @@
+namespace sympp.reads;
+
+// Captured from WorkRequestReadPage.cursor with OTP's term_to_binary.
+test "continue existing ledger read cursors" {
+    assert flagged_key("wr") == "C3GWUMnIlTGZwjE_"
+    assert document_key("wr", "request", "", "{}") == "FwxashL8ukuz2LeS"
+    let packages = Section { path: ["plan", "work_packages"], rows: [std.json.Value.parse("{\"id\":\"a\"}")?] }
+    let edges = Section { path: ["plan", "dependencies"], rows: [std.json.Value.parse("{\"from\":\"a\",\"to\":\"b\"}")?] }
+    assert rows_key("wr", "plan", [move packages, move edges], 2) == "Ztf1zbZ1k-LVDnp1"
+}

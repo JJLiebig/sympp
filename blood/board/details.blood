@@ -1,0 +1,484 @@
+namespace sympp.board
+
+/// Requests projected through the delivery board.
+priv struct Projected {
+    loaded: Loaded
+    plans: Plans
+    contexts: Map<str, PackageContext>
+    boards: Map<str, std.json.Value>
+}
+
+/// Successors outside these requests, so a superseded row can show where its
+/// work went. They must share a request's repository and base branch.
+priv fn outside_successors(ctx: sympp.Context, loaded: Loaded, requests: Vec<std.json.Value>, visible: Vec<str>) -> Vec<std.json.Value> needs { sympp.Runtime } fails { sympp.Error } {
+    let known: Set<str> = Set.new()
+    for id in visible { let _ = known.insert(id.clone()) }
+    let missing: Vec<str> = []
+    for id in visible {
+        if loaded.deliveries.get_view(id) is .Some(row) {
+            let next = sympp.text(row, "successor_work_package_id")
+            if next.trim().len() > 0 && known.insert(next.clone()) { missing.push(next) }
+        }
+    }
+    if missing.is_empty() { return [] }
+    let out: Vec<std.json.Value> = []
+    for package in ctx.db.rows("SELECT * FROM sympp_work_packages WHERE id IN (SELECT value FROM json_each(?))", [id_param(missing)])? {
+        for request in requests {
+            if in_scope(ctx, package, request) {
+                out.push(package.clone())
+                break
+            }
+        }
+    }
+    out
+}
+
+priv fn in_scope(ctx: sympp.Context, package: std.json.Value, request: std.json.Value) -> bool needs { sympp.Runtime } {
+    sympp.domain.base_branch(sympp.text(package, "base_branch")) == sympp.domain.base_branch(sympp.text(request, "base_branch")) &&
+        sympp.domain.local_scope_match(ctx, sympp.text(package, "repo"), sympp.text(request, "repo"), [])
+}
+
+/// The repositories of all packages, each once.
+priv fn repos_of(loaded: Loaded) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for request in loaded.requests {
+        let .Some(packages) = loaded.packages.get_view(sympp.text(request, "id")) else { continue }
+        for package in packages {
+            let repo = sympp.text(package, "repo")
+            if seen.insert(repo.clone()) { out.push(repo) }
+        }
+    }
+    out
+}
+
+/// Projects requests that share a repository and base branch together.
+priv fn project(ctx: sympp.Context, move loaded: Loaded, live: bool, move history: History = History {}, signals: std.json.Value = .Null) -> Projected needs { sympp.Runtime } fails { sympp.Error } {
+    let contexts = package_contexts(ctx, all_packages(loaded), loaded.lineage, history, loaded.package_ids)?
+    let plans = load_plans(ctx, ids_in(loaded.requests))?
+    let scopes: Map<str, Vec<std.json.Value>> = Map.new()
+    for request in loaded.requests {
+        let scope = "${sympp.text(request, "repo")}\n${sympp.text(request, "base_branch")}"
+        scopes.push_entry(scope, request.clone())
+    }
+    // Read once for the whole board: scopes often share a repository.
+    let repos: std.json.Value = if signals.is_object() { signals.clone() } else if live { sympp.worktree.repo_signals(repos_of(loaded))? } else { .Null }
+    let boards: Map<str, std.json.Value> = Map.new()
+    for requests in scopes.values() {
+        let visible: Vec<str> = []
+        let shown: Map<str, sympp.signals.Evidence> = Map.new()
+        let deliveries: Vec<std.json.Value> = []
+        let successors = std.json.object()
+        for request in requests {
+            let rid = sympp.text(request, "id")
+            let .Some(packages) = loaded.packages.get_view(rid) else { continue }
+            for package in packages {
+                let id = sympp.text(package, "id")
+                if contexts.get_view(id) is .Some(context) { shown.insert(id.clone(), board_context(context)) }
+                visible.push(id.clone())
+                // Match the request ownership check in the delivery board's SQL join.
+                if loaded.deliveries.get_view(id) is .Some(row) {
+                    if sympp.text(row, "work_request_id") == rid { deliveries.push(row.to_owned()) }
+                }
+                if str_is(package, "status", "ended") {
+                    let next = successors_of(loaded.lineage, package)
+                    if !next.is_empty() { successors.push(id, strs(next)) }
+                }
+            }
+        }
+        let outside = outside_successors(ctx, loaded, requests, visible)?
+        if !outside.is_empty() {
+            let links = read_lineage(ctx, ids_in(outside))?
+            let more = package_contexts(ctx, outside, links)?
+            more.for_each { id, context =>
+                visible.push(id.clone())
+                shown.insert(id.clone(), board_context(context))
+            }
+        }
+        let projected = sympp.signals.project_many(ctx, requests, loaded.packages, shown, sympp.signals.Options {
+            include_graph: true, live_signals: live, visible: .Some(visible), repos: repos.clone(),
+            edges: rows_by_request(requests, plans.edges), deliveries: sympp.arr(move deliveries), lineage: successors.finish()
+        })?
+        for request in requests {
+            let id = sympp.text(request, "id")
+            let board = projected.remove(id) ?? .Null
+            boards.insert(id, board)
+        }
+    }
+    Projected { loaded, contexts, boards, plans }
+}
+
+pub fn ask(row: std.json.Value) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    sympp.obj([
+        ("id", sympp.get(row, "id")),
+        ("work_request_id", sympp.get(row, "work_request_id")),
+        ("work_package_id", sympp.get(row, "work_package_id")),
+        ("question", redacted_text(sympp.get(row, "question"))),
+        ("decision_prompt", redacted_json(column(row, "decision_prompt"))),
+        ("state", sympp.get(row, "state")),
+        ("asked_by", sympp.get(row, "asked_by_address")),
+        ("asked_at", timestamp(sympp.get(row, "inserted_at"))),
+        ("answer", redacted_text(sympp.get(row, "answer"))),
+        ("answered_by", redacted_text(sympp.get(row, "answered_by"))),
+        ("resolved_at", timestamp(sympp.get(row, "resolved_at"))),
+        ("delivered_at", timestamp(sympp.get(row, "delivered_at"))),
+        ("delivery", sympp.get(sympp.asks.public_ask(row)?, "delivery")),
+    ])
+}
+
+pub fn decision(row: std.json.Value) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    let out = std.json.object()
+    for key in ["id", "work_request_id", "sequence", "source_type"] { out.push(key, sympp.get(row, key)) }
+    for key in ["source_id", "decision", "rationale", "scope_impact", "created_by"] { out.push(key, redacted_text(sympp.get(row, key))) }
+    out.push("created_at", timestamp(sympp.get(row, "created_at")))
+    out.push("flagged", .Bool((sympp.get(row, "flagged").as_i64() ?? 0) != 0))
+    out.push("review_state", sympp.get(row, "review_state"))
+    out.push("feedback", redacted_text(sympp.get(row, "feedback")))
+    out.push("reviewed_at", timestamp(sympp.get(row, "reviewed_at")))
+    out.push("undelivered_reason", sympp.get(sympp.asks.review(row)?, "undelivered_reason"))
+    out.push("inserted_at", timestamp(sympp.get(row, "inserted_at")))
+    out.push("updated_at", timestamp(sympp.get(row, "updated_at")))
+    out.finish()
+}
+
+priv fn asks_by_request(ctx: sympp.Context, ids: Vec<str>) -> Map<str, Vec<std.json.Value>> needs { sympp.Runtime } fails { sympp.Error } {
+    // A read-only Herdr view needs the complete ask schema, even when there are no asks.
+    grouped(ctx, """
+        SELECT id, work_request_id, work_package_id, card_id, question, decision_prompt,
+               scope_base, assignment_refresh_failed, state, asked_by_terminal, asked_by_address,
+               answer, answered_by, resolved_at, delivered_at, undelivered_reason, inserted_at, updated_at
+        FROM sympp_asks WHERE work_request_id IN (SELECT value FROM json_each(?))
+        ORDER BY work_request_id, state != 'open', inserted_at DESC, id DESC
+        """, ids, "work_request_id")?
+}
+
+/// Flagged decisions waiting on the operator, oldest first.
+priv fn decisions_to_review(ctx: sympp.Context, ids: Vec<str>) -> Map<str, Vec<std.json.Value>> needs { sympp.Runtime } fails { sympp.Error } {
+    grouped(ctx, """
+        SELECT d.* FROM sympp_work_request_decision_logs d JOIN sympp_work_requests r ON r.id = d.work_request_id
+        WHERE d.work_request_id IN (SELECT value FROM json_each(?)) AND d.flagged AND r.archived_at IS NULL
+          AND (d.review_state = 'recorded' OR d.undelivered_reason IS NOT NULL)
+        ORDER BY d.work_request_id, d.sequence, d.id
+        """, ids, "work_request_id")?
+}
+
+/// A package's plan and ledger fields. Compact payloads leave out its contract.
+priv fn package_payload(package: std.json.Value, compact: bool) -> std.json.Value {
+    let out = std.json.object()
+    for key in ["id", "work_request_id", "sequence", "kind", "base_branch", "status"] { out.push(key, sympp.get(package, key)) }
+    for key in ["group", "title", "goal", "repo", "branch_pattern"] { out.push(key, redacted_text(sympp.get(package, key))) }
+    out.push("review", redacted_json(column(package, "review_requirement")))
+    out.push("inserted_at", timestamp(sympp.get(package, "inserted_at")))
+    out.push("updated_at", timestamp(sympp.get(package, "updated_at")))
+    if !compact {
+        for key in ["allowed_file_globs", "forbidden_file_globs", "acceptance_criteria", "validation_steps", "stop_conditions"] {
+            out.push(key, sympp.arr([redacted_text(v) for v in sympp.items(column(package, key))]))
+        }
+    }
+    let payload = out.finish()
+    put_attribution(mut payload, "dispatched_by", column(package, "dispatched_by"))
+    payload
+}
+
+/// Delivery evidence without the written rationale.
+priv fn compact_evidence(v: std.json.Value) -> std.json.Value {
+    match v {
+        .Object { keys, values } => {
+            let out = std.json.object()
+            for i in 0..keys.len() {
+                match keys.get(i) {
+                    "abandoned_rationale" | "no_pr_evidence" | "superseded_reason" => {},
+                    _ => { out.push(keys.get(i).clone(), compact_evidence(values.get(i))) }
+                }
+            }
+            out.finish()
+        },
+        .List { items } => {
+            let out: Vec<std.json.Value> = []
+            for i in 0..items.len() { out.push(compact_evidence(items.get(i))) }
+            sympp.arr(move out)
+        },
+        _ => v.clone()
+    }
+}
+
+const SIGNALS: [str; 9] = ["blockers", "dependency_signal", "repo_signal", "pr_signal", "review_signal", "ci_override", "worker_signal", "activity_signal", "board_state"]
+
+/// A package as the delivery board sees it, with its signals.
+priv fn board_package(package: std.json.Value, move status: std.json.Value, state: std.json.Value, row: std.json.Value, compact: bool) -> std.json.Value {
+    let out = package_payload(package, compact)
+    sympp.put(mut out, "attention_reason_codes", or_empty(sympp.get(row, "attention_reason_codes")))
+    let delivery = redacted_json(sympp.get(row, "delivery"))
+    sympp.put(mut out, "delivery", if compact { compact_evidence(delivery) } else { delivery })
+    sympp.put(mut out, "successor", redacted_json(sympp.get(row, "successor")))
+    sympp.put(mut out, "work_package_id", sympp.get(package, "id"))
+    sympp.put(mut out, "dispatched_at", timestamp(sympp.get(package, "dispatched_at")))
+    sympp.put(mut out, "work_package_status", status)
+    sympp.put(mut out, "operational_state", without(state, "activity_signal"))
+    if row.get_view("work_package") is .Some(summary) {
+        put_signals(mut out, package, row, summary)
+    } else {
+        put_signals(mut out, package, row, .Null)
+    }
+    out
+}
+
+priv fn put_signals(mut out: std.json.Value, package: std.json.Value, row: std.json.Value, summary: std.json.Value) {
+    for key in SIGNALS {
+        let .Some(v) = summary.get_view(key) else { continue }
+        if !v.is_null() { sympp.put(mut out, key, redacted_json(v)) }
+    }
+    if row.get_view("merge_eligibility") is .Some(eligibility) {
+        if !eligibility.is_null() { sympp.put(mut out, "merge_eligibility", redacted_json(eligibility)) }
+    }
+    sympp.put(mut out, "worker_terminal", redacted_json(sympp.get(summary, "worker_terminal")))
+    sympp.put(mut out, "observation_stale", if summary.get_view("observation_stale").is_some() { sympp.get(summary, "observation_stale") } else { sympp.arr([]) })
+    sympp.put(mut out, "github_hold", sympp.get(summary, "github_hold"))
+    sympp.put(mut out, "progress", if str_is(package, "status", "dispatched") { .Str(sympp.signals.progress(summary)) } else { .Null })
+}
+
+priv fn without(v: std.json.Value, key: str) -> std.json.Value {
+    let out = std.json.object()
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() { if keys.get(i) != key { out.push(keys.get(i).clone(), values.get(i).clone()) } }
+    }
+    out.finish()
+}
+
+priv fn only(v: std.json.Value, keys: Vec<str>) -> std.json.Value {
+    let out = std.json.object()
+    for key in keys { if v.get_view(key) is .Some(value) { out.push(key, value.clone()) } }
+    out.finish()
+}
+
+/// Whether an attention item asks the operator something.
+priv fn asks_question(item: std.json.Value) -> bool {
+    normalized_status(sympp.get(item, "key")).contains("question") || normalized_status(sympp.get(item, "label")).contains("question")
+}
+
+priv fn plan_counts(packages: Vec<std.json.Value>) -> std.json.Value {
+    let attention: u64 = 0
+    let guidance: u64 = 0
+    let blocked: u64 = 0
+    for package in packages {
+        let shown = sympp.get(package, "operational_state")
+        let codes = sympp.get(package, "attention_reason_codes")
+        let items = sympp.items(sympp.get(shown, "attention_items"))
+        if str_is(shown, "key", "blocked") || str_is(shown, "key", "needs_attention") || !items.is_empty() || codes.len() > 0 { attention += 1 }
+        let question: bool = false
+        let holding = list_has(codes, "active_blocker")
+        for item in items {
+            question = question || asks_question(item)
+            holding = holding || str_is(item, "key", "active_blocker")
+        }
+        if question { guidance += 1 }
+        if holding { blocked += 1 }
+    }
+    sympp.obj([
+        ("work_package_count", sympp.n(packages.len())), ("attention_count", sympp.n(attention)),
+        ("guidance_count", sympp.n(guidance)), ("blocker_count", sympp.n(blocked)),
+    ])
+}
+
+priv fn endpoint(edge: std.json.Value, end: str) -> std.json.Value {
+    sympp.obj([("kind", sympp.get(edge, "${end}_kind")), ("id", sympp.get(edge, "${end}_id"))])
+}
+
+/// What a dependency or plan revision records about its author.
+priv fn put_authorship(mut out: std.json.Value, row: std.json.Value) {
+    sympp.put(mut out, "reason", redacted_text(sympp.get(row, "reason")))
+    sympp.put(mut out, "decision_ref", redacted_json(column(row, "decision_ref")))
+    sympp.put(mut out, "created_by", redacted_text(sympp.get(row, "created_by")))
+    sympp.put(mut out, "created_at", timestamp(sympp.get(row, "created_at")))
+}
+
+/// Dependencies and the latest plan revision of each request.
+priv struct Plans {
+    edges: Map<str, Vec<std.json.Value>>
+    revisions: Map<str, Vec<std.json.Value>>
+}
+
+priv fn load_plans(ctx: sympp.Context, ids: Vec<str>) -> Plans needs { sympp.Runtime } fails { sympp.Error } {
+    Plans {
+        edges: grouped(ctx, "SELECT * FROM sympp_product_tree_dependency_edges WHERE work_request_id IN (SELECT value FROM json_each(?)) ORDER BY work_request_id, kind, created_at, id", ids, "work_request_id")?
+        revisions: grouped(ctx, """
+            SELECT r.id, r.work_request_id, r.revision_number, r.reason, r.decision_ref, r.created_by, r.created_at
+            FROM sympp_product_tree_revisions r
+            JOIN (SELECT work_request_id, max(revision_number) AS latest FROM sympp_product_tree_revisions
+                  WHERE work_request_id IN (SELECT value FROM json_each(?)) GROUP BY work_request_id) n
+              ON n.work_request_id = r.work_request_id AND n.latest = r.revision_number
+            ORDER BY r.work_request_id
+            """, ids, "work_request_id")?
+    }
+}
+
+/// The request's plan: dependencies, what they allow now, groups and counts.
+priv fn product_tree(plans: Plans, id: str, graph: std.json.Value, packages: Vec<std.json.Value>) -> std.json.Value {
+    let edges: Vec<std.json.Value> = []
+    for row in rows_of(plans.edges, id) {
+        let edge = sympp.obj([
+            ("id", sympp.get(row, "id")), ("source", endpoint(row, "source")), ("target", endpoint(row, "target")), ("kind", sympp.get(row, "kind")),
+        ])
+        put_authorship(mut edge, row)
+        edges.push(edge)
+    }
+    let revision: std.json.Value = .Null
+    for row in rows_of(plans.revisions, id) {
+        revision = only(row, ["id", "revision_number"])
+        put_authorship(mut revision, row)
+    }
+    let shown = without(graph, "merge_eligibility")
+    let effective: Vec<std.json.Value> = []
+    for edge in sympp.items(sympp.get(graph, "effective_edges")) {
+        effective.push(only(edge, ["prerequisite_work_package_id", "dependent_work_package_id", "dependency_ids", "delivered", "waiting_for"]))
+    }
+    sympp.put(mut shown, "effective_edges", sympp.arr(move effective))
+    sympp.obj([
+        ("available", .Bool(true)),
+        ("dependency_edges", sympp.arr(move edges)),
+        ("execution_graph", shown),
+        ("memberships", sympp.arr([sympp.obj([("work_package_id", sympp.get(p, "id")), ("group", sympp.get(p, "group"))]) for p in packages])),
+        ("summary", plan_counts(packages)),
+        ("latest_revision", revision),
+    ])
+}
+
+/// The packages each request shows, as payloads and as ledger rows.
+priv struct Shown {
+    rows: Vec<std.json.Value>
+    payloads: Vec<std.json.Value>
+    states: Vec<std.json.Value>
+}
+
+priv fn shown_of(all: Projected, id: str, compact: bool) -> Shown {
+    let board = if all.boards.get_view(id) is .Some(value) { board_rows(value) } else { Map.new() }
+    let rows = shown_packages(all.loaded, id, board)
+    let payloads: Vec<std.json.Value> = []
+    let states: Vec<std.json.Value> = []
+    for package in rows {
+        let pid = sympp.text(package, "id")
+        let row = board.remove(pid) ?? .Null
+        let status: std.json.Value = .Null
+        let state = if all.contexts.get_view(pid) is .Some(known) {
+            status = sympp.get(known.package, "status")
+            shown_state(package, known.state, row)
+        } else {
+            shown_state(package, .Null, row)
+        }
+        payloads.push(board_package(package, status, state, row, compact))
+        states.push(state)
+    }
+    Shown { states, rows, payloads }
+}
+
+priv fn board_field(all: Projected, id: str, key: str) -> std.json.Value {
+    if all.boards.get_view(id) is .Some(board) { sympp.get(board, key) } else { .Null }
+}
+
+priv fn request_payload(request: std.json.Value, all: Projected, shown: Shown, catalog: std.json.Value) -> std.json.Value {
+    let id = sympp.text(request, "id")
+    let summary = phase_of(all.loaded, request)
+    let out = request_fields(request)
+    put_repo(mut out, catalog, sympp.text(request, "repo"))
+    merge(mut out, phase_fields(request, summary))
+    sympp.put(mut out, "operator_report", sympp.requests.public_report(column(request, "report")))
+    sympp.put(mut out, "blockers", or_empty(board_field(all, id, "blockers")))
+    sympp.put(mut out, "operational_state", without(request_state(request, shown.states, sympp.text(summary, "phase")), "activity_signal"))
+    out
+}
+
+priv fn open_count(asks: Vec<std.json.Value>) -> std.json.Value {
+    let open: u64 = 0
+    for row in asks { if str_is(row, "state", "open") { open += 1 } }
+    sympp.n(open)
+}
+
+/// Requests as the boards show them, in the order given.
+priv fn board_details(ctx: sympp.Context, all: Projected, catalog: std.json.Value, config: std.json.Value, owners: Map<str, std.json.Value>, move cached: Map<str, std.json.Value> = Map.new()) -> Vec<std.json.Value> needs { sympp.Runtime } fails { sympp.Error } {
+    let ids = ids_in(all.loaded.requests)
+    let asks = asks_by_request(ctx, ids)?
+    let reviews = decisions_to_review(ctx, ids)?
+    let out: Vec<std.json.Value> = []
+    for request in all.loaded.requests {
+        let id = sympp.text(request, "id")
+        let own_asks = rows_of(asks, id)
+        let ask_payloads: Vec<std.json.Value> = []
+        for row in own_asks { ask_payloads.push(ask(row)?) }
+        // An open question's text and an owner's lease can both change
+        // without changing the archive revision.
+        if cached.remove(id) is .Some(detail) {
+            // Only save_panel constructs these rows. Their packages are
+            // already projected except for the private deployment evidence.
+            sympp.put(mut detail, "native_packages", .Bool(true))
+            let payload = sympp.get(detail, "work_request")
+            put_labels(mut payload, config, owners)
+            sympp.put(mut detail, "work_request", payload)
+            sympp.put(mut detail, "asks", sympp.arr(move ask_payloads))
+            out.push(detail)
+            continue
+        }
+        let shown = shown_of(all, id, true)
+        let review_payloads: Vec<std.json.Value> = []
+        for row in rows_of(reviews, id) { review_payloads.push(sympp.asks.review(row)?) }
+        let summary = package_counts(shown.rows)
+        sympp.put(mut summary, "open_ask_count", open_count(own_asks))
+        let graph = board_field(all, id, "execution_graph")
+        let payload = without(request_payload(request, all, shown, catalog), "creator")
+        put_labels(mut payload, config, owners)
+        put_locations(mut shown.payloads, all.contexts, config)
+        out.push(sympp.obj([
+            ("work_request", payload),
+            ("asks", sympp.arr(move ask_payloads)),
+            ("decisions_to_review", sympp.arr(move review_payloads)),
+            ("product_tree", product_tree(all.plans, id, graph, shown.payloads)),
+            ("work_packages", sympp.arr(std.mem.replace(mut shown.payloads, []))),
+            ("summary", summary),
+        ]))
+    }
+    out
+}
+
+priv fn request_row(ctx: sympp.Context, id: str) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    let row = ctx.db.one("SELECT * FROM sympp_work_requests WHERE id = ?", [sympp.s(id)])?
+    if row.is_null() { fail sympp.err("not_found") }
+    row
+}
+
+priv fn request_decisions(ctx: sympp.Context, id: str) -> Vec<std.json.Value> needs { sympp.Runtime } fails { sympp.Error } {
+    ctx.db.rows("SELECT * FROM sympp_work_request_decision_logs WHERE work_request_id = ? ORDER BY sequence, id", [sympp.s(id)])?
+}
+
+/// Everything the ledger holds about one request. live adds signals read from
+/// outside the ledger. A Null catalog names the request's own repository only.
+pub fn work_request(ctx: sympp.Context, id: str, live: bool, catalog: std.json.Value) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    let request = request_row(ctx, id)?
+    let names = if catalog.is_null() { sympp.domain.repo_catalog([sympp.text(request, "repo")], [], .Null) } else { catalog.clone() }
+    let all = project(ctx, load(ctx, [request.clone()], false)?, live)?
+    let shown = shown_of(all, id, false)
+    let asks = rows_of(asks_by_request(ctx, [id.clone()])?, id)
+    let ask_payloads: Vec<std.json.Value> = []
+    for row in asks { ask_payloads.push(ask(row)?) }
+    let decisions = request_decisions(ctx, id)?
+    let decision_payloads: Vec<std.json.Value> = []
+    for row in decisions { decision_payloads.push(decision(row)?) }
+    let payload = request_payload(request, all, shown, names)
+    put_description(mut payload, request)
+    let summary = package_counts(shown.rows)
+    sympp.put(mut summary, "open_ask_count", open_count(asks))
+    sympp.put(mut summary, "decision_count", sympp.n(decisions.len()))
+    let board = all.boards.get(id) ?? .Null
+    sympp.obj([
+        ("work_request", payload),
+        ("asks", sympp.arr(move ask_payloads)),
+        ("decision_logs", sympp.arr(move decision_payloads)),
+        ("product_tree", product_tree(all.plans, id, sympp.get(board, "execution_graph"), shown.payloads)),
+        ("work_packages", sympp.arr(std.mem.replace(mut shown.payloads, []))),
+        ("delivery_board", redacted_json(without(board, "execution_graph"))),
+        ("summary", summary),
+    ])
+}
+
+priv fn put_description(mut out: std.json.Value, request: std.json.Value) {
+    sympp.put(mut out, "human_description", redacted_text(sympp.get(request, "human_description")))
+    sympp.put(mut out, "constraints", redacted_json(or_object(column(request, "constraints"))))
+}

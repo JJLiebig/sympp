@@ -1,0 +1,130 @@
+namespace sympp.board
+
+/// Everything the board derives for one package from its ledger records.
+priv struct PackageContext {
+    package: std.json.Value
+    last_event: std.json.Value
+    latest_progress_us: i64
+    live_runs: Vec<std.json.Value>
+    activity: std.json.Value
+    blockers: Vec<std.json.Value>
+    runtime: std.json.Value
+    metadata: std.json.Value
+    state: std.json.Value
+}
+
+priv fn wall_us() -> i64 needs { std.sys.Clock } { std.time.wall_ns() / 1000 }
+
+/// Rows of a query over json_each(?), grouped by this column in query order.
+priv fn grouped(ctx: sympp.Context, sql: str, ids: Vec<str>, key: str) -> Map<str, Vec<std.json.Value>> needs { sympp.Runtime } fails { sympp.Error } {
+    let out: Map<str, Vec<std.json.Value>> = Map.new()
+    if ids.is_empty() { return out }
+    let id: str = ""
+    let list: Vec<std.json.Value> = []
+    // The queries sort by this column, so each group is one run of rows.
+    for row in move ctx.db.rows(sql, [id_param(ids)])? {
+        let next = sympp.text(row, key)
+        if next != id {
+            if !list.is_empty() { out.insert(id, list) }
+            id = next
+            list = []
+        }
+        list.push(row)
+    }
+    if !list.is_empty() { out.insert(id, list) }
+    out
+}
+
+priv fn package_events(ctx: sympp.Context, ids: Vec<str>, raw: bool = false) -> Map<str, Vec<std.json.Value>> needs { sympp.Runtime } fails { sympp.Error } {
+    let out: Map<str, Vec<std.json.Value>> = Map.new()
+    if ids.is_empty() { return out }
+    let rows = ctx.db.rows("""
+        SELECT id, work_package_id, summary, body, status, sequence, created_at,
+               idempotency_key, actor_id, actor_type, agent_run_id, payload
+        FROM sympp_progress_events WHERE work_package_id IN (SELECT value FROM json_each(?))
+        ORDER BY work_package_id, sequence, inserted_at
+        """, [id_param(ids)])?
+    for row in move rows {
+        let id = sympp.text(row, "work_package_id")
+        out.push_entry(id, if raw { row } else { event(row) })
+    }
+    out
+}
+
+priv fn package_runs(ctx: sympp.Context, ids: Vec<str>) -> Map<str, Vec<std.json.Value>> needs { sympp.Runtime } fails { sympp.Error } {
+    grouped(ctx, "SELECT * FROM sympp_agent_runs WHERE work_package_id IN (SELECT value FROM json_each(?)) ORDER BY work_package_id, started_at, inserted_at", ids, "work_package_id")?
+}
+
+priv fn rows_of(all: Map<str, Vec<std.json.Value>>, id: str) -> Vec<std.json.Value> { all.get(id) ?? [] }
+
+priv fn package_contexts(ctx: sympp.Context, packages: Vec<std.json.Value>, lineage: Lineage, move history: History = History {}, visible_ids: Vec<str> = []) -> Map<str, PackageContext> needs { sympp.Runtime } fails { sympp.Error } {
+    let out: Map<str, PackageContext> = Map.new()
+    if packages.is_empty() { return out }
+    let ids = ids_in(packages)
+    let shown: Set<str> = Set.new()
+    for id in ids { let _ = shown.insert(id.clone()) }
+    for id in visible_ids { let _ = shown.insert(id.clone()) }
+    let visible: Option<Set<str>> = .Some(shown)
+    let all_events = if history.events.is_empty() { package_events(ctx, ids)? } else {
+        let missing: Vec<str> = []
+        for id in ids { if !history.events.contains(id) { missing.push(id.clone()) } }
+        package_events(ctx, missing)?
+    }
+    let all_runs = package_runs(ctx, ids)?
+    let now = wall_us()
+    for package in packages {
+        let id = sympp.text(package, "id")
+        let events = all_events.remove(id) ?? []
+        if history.events.remove(id) is .Some(rows) {
+            for row in move rows { events.push(event(row)) }
+        }
+        let runs = all_runs.remove(id) ?? []
+        let links = package_lineage(lineage, package, visible)
+        let seen = activity(runs, events, package, now)
+        let holds = blockers(events)
+        let meta = metadata(events)
+        let failures = if str_is(package, "status", "ready") { readiness_failures(package, events) } else { [] }
+        let shown = package_state(package, events, runs, holds, meta, failures, links, sympp.get(seen, "worker_signal"))
+        let latest_progress_us = latest_us(events, ["created_at"])
+        let runtime = runtime_summary(runs, now)
+        // Activity uses the last event in sequence order, even if an earlier
+        // event has the newest timestamp.
+        let last_event = events.pop() ?? .Null
+        // Recheck freshness when rendering. Terminal runs cannot become active.
+        let live_runs: Vec<std.json.Value> = []
+        for run in move runs { if is_live_status(run) { live_runs.push(run) } }
+        out.insert(id.clone(), PackageContext {
+            package: package.clone()
+            runtime, latest_progress_us, last_event, live_runs
+            activity: seen, blockers: holds, metadata: meta, state: shown
+        })
+    }
+    out
+}
+
+/// What the delivery board reads from a package context.
+priv fn board_context(context: PackageContext) -> sympp.signals.Evidence {
+    sympp.signals.Evidence {
+        package: context.package.clone()
+        progress: sympp.signals.Progress { last: context.last_event.clone(), blockers: context.blockers.clone() }
+        activity: context.activity.clone(), metadata: context.metadata.clone()
+    }
+}
+
+/// What each package's runs and blocker events say about it now, by package id.
+/// events holds decoded events by package id; the rest are read.
+pub fn activity_contexts(ctx: sympp.Context, packages: Vec<std.json.Value>, events: std.json.Value) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    let ids = ids_in(packages)
+    let missing: Vec<str> = []
+    for id in ids { if events.get_view(id).is_none() { missing.push(id.clone()) } }
+    let loaded = package_events(ctx, missing)?
+    let runs = package_runs(ctx, ids)?
+    let now = wall_us()
+    let out = std.json.object()
+    for package in packages {
+        let id = sympp.text(package, "id")
+        let own = if events.get_view(id).is_some() { sympp.items(sympp.get(events, id)) } else { rows_of(loaded, id) }
+        out.push(id, activity(rows_of(runs, id), own, package, now))
+    }
+    out.finish()
+}

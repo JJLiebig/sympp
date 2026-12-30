@@ -1,0 +1,219 @@
+namespace sympp.worktree;
+
+priv struct Remote {
+    key: str = "",
+    name: str = "",
+    url: str = "",
+    scope: str = "",
+    owner: str = "",
+}
+
+priv fn strip_git(value: str) -> str {
+    if value.ends_with(".git") { value[0..value.len()-4].clone() } else { value.clone() }
+}
+
+priv fn slug_repo(value: str) -> bool needs { sympp.domain.Pcre } {
+    sympp.domain.regex_match(r"\A[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\z", value)
+}
+
+priv fn remote(value: str, checkout: bool) -> Remote needs { sympp.domain.Pcre } {
+    let raw = value.trim()
+    if raw.contains("\0") || sympp.domain.regex_match(r"\A[A-Za-z]:[\\/]", raw) { return Remote {} }
+    let slugged = !checkout && slug_repo(raw)
+    let url = if slugged { "https://github.com/${strip_git(raw)}.git" } else { raw.clone() }
+    let uri = sympp.domain.regex_scan(r"(?i)\A(https?|ssh|git)://((?:[^/?#]*@)?)(\[[^\]]+\]|[^:/\s?#@]+)(:\d+|)(/[^?#]*)\z", url)
+    let protocol = "ssh"
+    let user = ""
+    let host = ""
+    let path = ""
+    let port = ""
+    if !uri.is_empty() {
+        let fields = uri[0]
+        protocol = std.text.ascii_lower_str(fields[1])
+        user = fields[2].clone()
+        host = std.text.ascii_lower_str(fields[3])
+        port = fields[4].clone()
+        path = fields[5].clone()
+    } else {
+        let scp = sympp.domain.regex_scan(r"\A((?:[^@:/\s]+@)?)(\[[^\]]+\]|[^:/\s]+):((?!//).+)\z", url)
+        if scp.is_empty() { return Remote {} }
+        user = scp[0][1].clone()
+        host = std.text.ascii_lower_str(scp[0][2])
+        path = scp[0][3].clone()
+    }
+    if !user.is_empty() {
+        let http = protocol == "https" || protocol == "http"
+        if !(checkout && http) && (user == "@" || sympp.domain.regex_match("(?i):|%3a", user)) { return Remote {} }
+        if http {
+            let prefix = (url.find("://") ?? 0) + 3
+            url = "${url[0..prefix]}${url[prefix+user.len()..]}"
+        }
+        if protocol != "ssh" { user = "" }
+    }
+    let name = strip_git(leaf(path))
+    if name == "" || name == ".." || name == "." { return Remote {} }
+    let default_port = match protocol {
+        "ssh" => 22
+        "https" => 443
+        "http" => 80
+        _ => 9418
+    }
+    let number = if port.is_empty() { default_port } else { std.num.parse_u64(port[1..]) ?? 0 }
+    let fields: Vec<str> = [protocol.clone(), host.clone(),"$number", user.clone(), path.clone()]
+    let key = std.json.encode(fields)
+    let segments: Vec<str> = []
+    for segment in path.split("/") {
+        if !segment.is_empty() { segments.push(segment.clone()) }
+    }
+    let owner = if segments.len() >= 2 { std.text.ascii_lower_str(segments[0]) } else { "" }
+    if host == "github.com" && number == default_port && (user.is_empty() || user == "git@") {
+        if segments.len() != 2 || owner == "." || owner == ".." { return Remote {} }
+        let repo = strip_git(std.text.ascii_lower_str(segments[1]))
+        if !slug_repo("${owner}/${repo}") || path.contains("//") { return Remote {} }
+        key = "github:${owner}/${repo}"
+    }
+    let scope = if slugged { strip_git(raw) } else { url.clone() }
+    Remote { key, name, url, scope, owner }
+}
+
+pub fn repository_scope(repo: str) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    let parsed = remote(repo, false)
+    if parsed.key.is_empty() { return .Null }
+    sympp.obj([("scope", sympp.s(parsed.scope)), ("key", sympp.s(parsed.key))])
+}
+
+priv fn origin(path: str) -> str needs { sympp.Runtime } {
+    if path.is_empty() { return "" }
+    if !exists("${path}/.git") {
+        for name in ["HEAD", "config", "objects"] {
+            let stat = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(std.path.join(path, name))) ?? return ""
+            if stat.kind != (if name == "objects" { .Dir } else { .File }) { return "" }
+        }
+    }
+    let result = sympp.process.run_limited("git", ["-C", path.clone(),"remote","get-url","origin"],"", 5000, 8193) ?? return ""
+    if result.status != 0 || !result.stdout.ends_with("\n") { return "" }
+    result.stdout.trim()
+}
+
+pub fn checkout_key(path: str) -> str needs { sympp.Runtime } fails { sympp.Error } {
+    remote(origin(path), true).key
+}
+
+priv struct Index {
+    paths: Map<str, str> = Map.new(),
+    depths: Map<str, u64> = Map.new(),
+    parents: Vec<str> = [],
+}
+
+priv fn discover(mut found: Index, root: str, dir: str, owner: str, depth: u64) needs { sympp.Runtime } fails { sympp.Error } {
+    let entries = std.sys.Fs.list(dir) ?? []
+    for entry in entries {
+        if entry.kind != .Dir || entry.name == ".git" || entry.name == ".worktrees" { continue }
+        let path = canonical(std.path.join(dir, entry.name))
+        if !inside(path, root) { continue }
+        if !exists("${path}/.git") {
+            if depth < 3 { discover(mut found, root, path, owner, depth+1)? }
+            continue
+        }
+        let key = checkout_key(path)?
+        if key.is_empty() { continue }
+        if !owner.is_empty() && key.starts_with("github:${owner}/") && !found.parents.contains(dir) {
+            found.parents.push(dir.clone())
+        }
+        // An empty value records a tie at the shallowest depth.
+        let nearest = found.depths.get(key) ?? 4
+        if depth <= nearest {
+            let _ = found.depths.insert(key.clone(), depth)
+            let _ = found.paths.insert(key, if depth == nearest { "" } else { path })
+        }
+    }
+}
+
+priv fn lookup_factory(expected: Remote, clone_for: Option<sympp.Context>) -> str needs { sympp.Runtime } fails { sympp.Error } {
+    let root = factory_root()
+    let clone_missing = clone_for.is_some()
+    if root.is_empty() || expected.key.is_empty() {
+        if clone_missing { fail sympp.err("invalid_target_repo_root") }
+        return ""
+    }
+    let found = Index {}
+    let owner = if expected.key.starts_with("github:") { expected.owner.clone() } else { "" }
+    discover(mut found, root, root, owner, 1)?
+    if found.paths.lookup(expected.key) is .Some(path) {
+        if path.is_empty() && clone_missing { fail sympp.err("ambiguous_factory_repo_checkout") }
+        return path
+    }
+    let .Some(ctx) = clone_for else { return "" }
+    let dir = if found.parents.len() == 1 { found.parents[0].clone() } else { root.clone() }
+    let path = canonical(std.path.join(dir, expected.name))
+    if !inside(path, root) { fail sympp.err("invalid_target_repo_root") }
+    if exists(path) {
+        if checkout_key(path)? == expected.key { return path }
+        fail sympp.detail("target_repo_root_scope_mismatch", sympp.obj([("target_repo_root", sympp.s(path))]))
+    }
+    std.sys.Fs.make_dir_all(parent(path)) catch { std.sys.IoError { .. } => fail sympp.err("factory_clone_failed") }
+    if transfer(ctx, "", ["clone","--", expected.url.clone(), path.clone()]).code != 0 { fail sympp.err("factory_clone_failed") }
+    path
+}
+
+priv fn workflow_signal(path: str) -> std.json.Value needs { sympp.Runtime } {
+    let dir = "${path}/.github/workflows"
+    let entries = std.sys.Fs.list(dir) ?? []
+    let ci = false
+    for entry in entries {
+        if entry.name.ends_with(".yml") || entry.name.ends_with(".yaml") {
+            let file = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(std.path.join(dir, entry.name))) catch { std.sys.IoError { .. } => continue }
+            if file.kind == .File { ci = true }
+        }
+    }
+    sympp.obj([("has_ci", .Bool(ci))])
+}
+
+// Keep the discovery snapshot in memory for dashboard reads only. Dispatch
+// always scans afresh, and a cached path must still have the requested origin.
+pub fn start() -> sympp.db.Db needs { sympp.db.Sqlite } fails { sympp.Error } {
+    let db = sympp.db.open("file:sympp-checkouts?mode=memory&cache=shared")?
+    errdefer db.close()
+    db.script("CREATE TABLE IF NOT EXISTS roots(root TEXT PRIMARY KEY, expires INTEGER, paths TEXT)")?
+    db
+}
+
+priv fn signal_index(root: str) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    let db = start()?
+    defer db.close()
+    let now = std.sys.Clock.now()
+    let cached = db.one("SELECT paths FROM roots WHERE root=? AND expires>?", [sympp.s(root), sympp.n(now)])?
+    if !cached.is_null() { return sympp.parse(sympp.text(cached, "paths")) }
+    let found = Index {}
+    discover(mut found, root, root, "", 1)?
+    let paths = std.json.object()
+    for key in found.paths.keys_view() {
+        paths.push(key.clone(), sympp.s(found.paths.get(key) ?? ""))
+    }
+    let index = std.json.ObjectBuilder.finish(move paths)
+    let _ = db.exec("INSERT OR REPLACE INTO roots VALUES (?,?,?)", [
+        sympp.s(root), sympp.n(now + 30000000000), sympp.s(std.json.encode(index))
+    ])?
+    index
+}
+
+pub fn repo_signals(repos: Vec<str>) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    let root = factory_root()
+    let index = std.json.Value.Null
+    let signals = std.json.object()
+    let seen = Set.new<str>()
+    for repo in repos {
+        if !seen.insert(repo.clone()) { continue }
+        let key = remote(repo, false).key
+        let signal = sympp.obj([])
+        if !root.is_empty() && !key.is_empty() {
+            if index.is_null() { index = signal_index(root)? }
+            let path = sympp.text(index, key)
+            if !path.is_empty() && canonical(path) == path && checkout_key(path)? == key {
+                signal = workflow_signal(path)
+            }
+        }
+        signals.push(repo, signal)
+    }
+    std.json.ObjectBuilder.finish(move signals)
+}

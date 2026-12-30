@@ -1,0 +1,168 @@
+namespace sympp.worktree;
+
+priv struct Output {
+    code: u64,
+    out: str,
+    error: str,
+}
+
+// Git creates the registration directory before its locked and commondir
+// files. A concurrent prune can delete it, and list/add can read it halfway
+// through creation. Coordinate only registry commands across linked checkouts.
+priv fn run_git(repo: str, args: Vec<str>) -> Output needs { std.sys.Process, std.sys.Fs } {
+    if args[0] != "worktree" && args[0] != "branch" { return execute_git(repo, args) }
+    let dir = execute_git(repo, ["rev-parse","--path-format=absolute","--git-common-dir"])
+    if dir.code != 0 { return dir }
+    let lock = std.sys.Fs.open(dir.out, .Read) ?? return lock_failed()
+    defer std.sys.Fs.close_quiet(move lock)
+    std.sys.Fs.lock(lock, if args[1] == "list" { .Shared } else { .Exclusive }) ?? return lock_failed()
+    execute_git(repo, args)
+}
+
+priv fn lock_failed() -> Output {
+    Output { code: 1, out: "", error: "Could not lock the Git worktree registry." }
+}
+
+priv fn git_command(repo: str, args: Vec<str>) -> std.sys.Command {
+    // Only checkout materialization should relax the factory's private umask.
+    let materialize = args[0] == "clone" || (args[0] == "worktree" && args.len() > 1 && args[1] == "add")
+    let cmd = std.sys.command(if materialize { "sh" } else { "git" })
+    if materialize {
+        cmd.args = ["-c", r#"umask 022; exec "$@""#, "sympp-git", "git"]
+    }
+    if !repo.is_empty() {
+        cmd.args.push("-C")
+        cmd.args.push(repo.clone())
+    }
+    for arg in args { cmd.args.push(arg.clone()) }
+    cmd
+}
+
+priv fn execute_git(repo: str, args: Vec<str>) -> Output needs { std.sys.Process } {
+    let result = std.sys.Process.run(git_command(repo, args)) catch {
+        std.sys.Nonzero { output } => output
+        std.sys.IoError { .. } => return Output { code: 127, out: "", error: "" }
+    }
+    captured(result)
+}
+
+// Transfers can take minutes on a new checkout. Stop their process groups
+// when the service is shutting down, without imposing a transfer deadline.
+priv fn transfer(ctx: sympp.Context, repo: str, args: Vec<str>) -> Output needs { std.sys.Process, std.sys.Clock } {
+    if !ctx.http { return execute_git(repo, args) }
+    if std.tasks.scope_cancelled() { return interrupted() }
+    let child = std.sys.spawn_io(git_command(repo, args), std.sys.SpawnOptions.piped()) catch {
+        std.sys.IoError { .. } => return Output { code: 127, out: "", error: "" }
+    }
+    child.close_stdin()
+    while !std.tasks.scope_cancelled() {
+        let status = child.wait_within(50_000_000) catch {
+            std.sys.IoError { .. } => { child.abort(); return interrupted() }
+        }
+        if status.is_some() {
+            let output = child.close() ?? return interrupted()
+            return captured(output)
+        }
+    }
+    // Give Git up to half a second of the server's two-second drain to remove
+    // partial clones. wait_within returns immediately on cancellation.
+    std.sys.Process.kill(child.pid().to_u64(), 15) ?? ()
+    for _ in 0..100 {
+        if (child.try_wait() ?? .None).is_some() { break }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    child.abort()
+    interrupted()
+}
+
+priv fn interrupted() -> Output {
+    Output { code: 143, out: "", error: "Git transfer interrupted." }
+}
+
+priv fn captured(result: std.sys.Output) -> Output {
+    let code = match result.status {
+        .Code { code } => code.to_u64()
+        .Signal { number } => 128 + number.to_u64()
+        .Unknown => 127
+    }
+    Output { code, out: result.stdout.trim(), error: result.stderr.trim() }
+}
+
+priv fn read_git(repo: str, args: Vec<str>) -> str needs { std.sys.Process, std.sys.Fs } {
+    if repo.is_empty() { return "" }
+    let result = run_git(repo, args)
+    if result.code == 0 { result.out } else { "" }
+}
+
+priv fn safe_path(path: str) -> str needs { sympp.domain.Pcre } {
+    let text = sympp.domain.redact_text(path)
+    if sympp.domain.regex_match(r"(?i)(secret|token|password|credential|bearer|api[-_]?key)", text) { "[REDACTED]" } else { text }
+}
+
+priv struct Checkout {
+    repo: str,
+    path: str,
+    branch: str,
+    base: str,
+}
+
+priv fn cleaned(c: Checkout, text: str) -> str needs { sympp.domain.Pcre } {
+    let value = sympp.domain.redact_text(text.replace(c.repo, safe_path(c.repo)).replace(c.path, safe_path(c.path)))
+    if value.len() <= 4000 { return value }
+    value[0..value.floor_char_boundary(4000)].clone()
+}
+
+priv fn git_failure(c: Checkout, args: Vec<str>, result: Output) -> sympp.Error needs { sympp.domain.Pcre } {
+    if result.code == 127 { return sympp.err("git_not_found") }
+    let values: Vec<std.json.Value> = []
+    for arg in args { values.push(sympp.s(cleaned(c, arg))) }
+    let git = sympp.obj([
+        ("status", sympp.n(result.code)),
+        ("stderr", sympp.s(cleaned(c,"${result.error}\n${result.out}".trim()))),
+        ("target_repo_root", sympp.s(safe_path(c.repo))),
+        ("worktree_path", sympp.s(safe_path(c.path))),
+        ("recorded_worktree_path", .Null), ("resolved_worktree_path", .Null), ("stage", .Null), ("rule", .Null),
+        ("branch", sympp.s(cleaned(c, c.branch))), ("base_branch", sympp.s(cleaned(c, c.base))),
+        ("git_args", sympp.arr(values))
+    ])
+    sympp.detail("git_failed", sympp.obj([("git", sympp.domain.redact_output(git))]))
+}
+
+priv fn checked(c: Checkout, args: Vec<str>) -> str needs { sympp.Runtime } fails { sympp.Error } {
+    let result = run_git(c.repo, args)
+    if result.code != 0 { fail git_failure(c, args, result) }
+    result.out
+}
+
+priv fn metadata(path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() { return false }
+    let dot = std.path.join(path,".git")
+    if directory(dot) { return exists("${dot}/HEAD") }
+    let file = (std.sys.Fs.read_text(dot) ?? "").trim()
+    if !file.starts_with("gitdir:") { return false }
+    let target = file[7..].trim()
+    let dir = if target.starts_with("/") { target } else { std.path.join(path, target) }
+    exists("${dir}/HEAD")
+}
+
+priv fn common(path: str) -> str needs { sympp.Runtime } {
+    canonical(read_git(path, ["rev-parse","--path-format=absolute","--git-common-dir"]))
+}
+
+priv fn verify_worktree(path: str, repo: str) needs { sympp.Runtime } fails { sympp.Error } {
+    let actual = common(path)
+    if actual.is_empty() || actual != common(repo) || read_git(path, ["rev-parse","--is-inside-work-tree"]) != "true" {
+        fail sympp.err("invalid_worktree_path")
+    }
+}
+
+priv fn listed(list: str, path: str) -> bool needs { sympp.Runtime } {
+    for line in list.lines() {
+        if line.starts_with("worktree ") && canonical(line[9..].clone()) == path { return true }
+    }
+    false
+}
+
+priv fn worktrees(repo: str) -> str needs { std.sys.Process, std.sys.Fs } {
+    read_git(repo, ["worktree","list","--porcelain"])
+}

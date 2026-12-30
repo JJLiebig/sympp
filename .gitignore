@@ -27,12 +27,23 @@ temp/
 
 # Build outputs and dependency caches.
 node_modules/
-_build/
-deps/
 cover/
 dist/
 .cache/
-.elixir_ls/
+
+# Generated files in existing checkouts must not block an update retry.
+/elixir/_build/
+/elixir/deps/
+/elixir/.elixir_ls/
+/elixir/.fetch/
+/elixir/doc/
+/elixir/output/
+/elixir/bin/
+/elixir/erl_crash.dump
+/elixir/status.txt
+/elixir/.codex/original-user-prompt.txt
+/elixir/*.ez
+/elixir/symphony_elixir-*.tar
 
 # Editor / OS temporary files.
 .DS_Store
@@ -42,3 +53,17 @@ Thumbs.db
 *~
 .idea/
 .vscode/
+
+# Board build output.
+/assets/*.tsbuildinfo
+/priv/static/.vite/
+/priv/static/assets/
+/priv/static/index.html
+/priv/static/splusplus-logo.png
+
+# Existing factory checkouts retain these generated files after the board moves.
+/elixir/assets/*.tsbuildinfo
+/elixir/priv/static/.vite/
+/elixir/priv/static/assets/
+/elixir/priv/static/index.html
+/elixir/priv/static/splusplus-logo.png

@@ -5,8 +5,10 @@ import { expect } from 'e2e';
 import { test } from '../support/task-tools.js';
 
 test('demo CLI requires an explicit database and force before replacing selected data', async ({ tasks }) => {
-  expect((await tasks.run(['sympp.demo_ledger'])).code).not.toBe(0);
-  const database = join(tasks.root, 'selected.sqlite3');
+  const missing = await tasks.run(['sympp.demo_ledger']);
+  expect(missing.code).toBe(1);
+  expect(missing.output).toContain('Usage: blood/bin/sympp sympp.demo_ledger --database');
+  const database = join(tasks.root, "operator's ledger.sqlite3");
   const other = join(tasks.root, 'unselected.sqlite3');
   for (const path of [database, other]) {
     const db = new DatabaseSync(path);
@@ -21,6 +23,8 @@ test('demo CLI requires an explicit database and force before replacing selected
   expect(await readFile(database)).toEqual(original);
   const seeded = await tasks.run(['sympp.demo_ledger', '--database', database, '--force']);
   expect(seeded.code).toBe(0);
+  expect(JSON.parse(seeded.output).cockpit_hint).toContain(
+    `' sympp.cockpit --database '${tasks.root}/operator'"'"'s ledger.sqlite3'`);
   const db = new DatabaseSync(database, { readOnly: true });
   try {
     expect(db.prepare('SELECT COUNT(*) AS count FROM sympp_work_requests').get()!.count).toBeGreaterThan(0);

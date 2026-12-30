@@ -1,0 +1,133 @@
+namespace sympp.worktree;
+
+priv fn candidates(repo: str, root: str) -> Vec<str> needs { sympp.Runtime } {
+    let list: Vec<str> = []
+    if !root.is_empty() { list.push(root.clone()) }
+    if !repo.is_empty() { list.push(repo.clone()) }
+    let name = strip_git(leaf(repo.trim()))
+    if !name.is_empty() {
+        if std.sys.Env.var("HOME") is .Some(home) { list.push("${home}/Code/${name}") }
+        if !root.is_empty() { list.push(std.path.join(parent(root), name)) }
+    }
+    list
+}
+
+// The local bare-name exception is narrower than a clone URL. Never
+// collapse subgroups by pairing the first and last components of an origin.
+priv fn owner_repo(url: str) -> (str, str, str) needs { sympp.domain.Pcre } {
+    let raw = strip_git(url.trim())
+    let scp = sympp.domain.regex_scan(r"\A[^@]+@([^:]+):([^/\\]+)[/\\]([^/\\]+)\z", raw)
+    if !scp.is_empty() {
+        return (std.text.ascii_lower_str(scp[0][1]), std.text.ascii_lower_str(scp[0][2]), scp[0][3].clone())
+    }
+    let uri = sympp.domain.regex_scan(r"\A[A-Za-z][A-Za-z0-9+.-]*://(?:[^/?#]*@)?(\[[^\]]+\]|[^:/?#]+)(?::\d+)?/+([^/\\?#]+)[/\\]+([^/\\?#]+)", raw)
+    if !uri.is_empty() {
+        return (std.text.ascii_lower_str(uri[0][1]), std.text.ascii_lower_str(uri[0][2]), uri[0][3].clone())
+    }
+    if slug_repo(raw) {
+        let pair = raw.split("/")
+        return ("", std.text.ascii_lower_str(pair[0]), pair[1].clone())
+    }
+    ("", "", "")
+}
+
+priv fn matches(ctx: sympp.Context, path: str, repo: str) -> bool needs { sympp.Runtime } fails { sympp.Error } {
+    if path.is_empty() || !directory(path) || repo.is_empty() { return false }
+    let expected = remote(repo, false)
+    if !expected.key.is_empty() { return expected.key == checkout_key(path)? }
+    if enabled()? { return false }
+    let local = canonical(repo)
+    if path == local { return true }
+    let url = sympp.domain.local_git_origin_remote(ctx, path)
+    if url.is_empty() { return false }
+    if !local.is_empty() && local == canonical(url) { return true }
+    let trusted: Vec<str> = []
+    let root = canonical(ctx.root)
+    if root == path { trusted.push(url.clone()) }
+    if sympp.domain.regex_match(r"\A[^/\\:]+\z", repo) {
+        let (host, owner, name) = owner_repo(url)
+        let (service_host, service_owner, _) = owner_repo(sympp.domain.local_git_origin_remote(ctx, root))
+        if !owner.is_empty() && owner == service_owner && host == service_host && name == repo { return true }
+        for candidate in candidates(repo, root) {
+            if path != root && canonical(candidate) == path { trusted.push(url.clone()) }
+        }
+    }
+    sympp.domain.repo_match(repo, url, trusted, sympp.obj([]))
+}
+
+pub fn existing_checkout(ctx: sympp.Context, repo: str) -> str needs { sympp.Runtime } fails { sympp.Error } {
+    if ctx.offline { return "" }
+    if enabled()? { return lookup_factory(remote(repo, false), .None)? }
+    for raw in candidates(repo, ctx.root) {
+        let path = canonical(raw)
+        if metadata(path) && matches(ctx, path, repo)? { return path }
+    }
+    ""
+}
+
+priv fn owner_candidate(path: str, pkg: std.json.Value, worktree: str) -> bool needs { sympp.Runtime } {
+    let id = sympp.text(pkg,"id")
+    managed_parent(path, worktree) || listed(worktrees(path), worktree)
+        || current_path(path, id, sympp.text(pkg,"branch_pattern"), worktree)
+        || current_path(path, id, prepare_branch(pkg) ?? "", worktree)
+}
+
+priv fn scope_error(code: str, repo: str, root: str, factory: bool) -> sympp.Error needs { sympp.domain.Pcre } {
+    let recovery = if factory {
+        "Use a checkout under SYMPP_REPOS_ROOT whose origin matches expected_repo. Factory mode selects the checkout on the server; target_repo_root does not override it."
+    } else {
+        "Pass target_repo_root pointing to a checkout whose origin matches expected_repo. An upstream remote alone is insufficient: preparation fetches the base from origin."
+    }
+    let label = repo.split("?")[0].split("#")[0].clone()
+    let user = sympp.domain.regex_scan(r"\A(?:[A-Za-z]+://)?([^/@\s]+@)", label)
+    if !user.is_empty() { label = label.replace(user[0][1],"") }
+    let details = sympp.obj([("expected_repo", sympp.s(label)), ("target_repo_root", if root.is_empty() { .Null } else { sympp.s(root) }), ("recovery", sympp.s(recovery))])
+    sympp.detail(code, sympp.domain.redact_output(details))
+}
+
+priv fn target(ctx: sympp.Context, pkg: std.json.Value, explicit: str) -> str needs { sympp.Runtime } fails { sympp.Error } {
+    if ctx.offline { fail sympp.err("offline_sandbox") }
+    let repo = sympp.text(pkg,"repo")
+    let recorded = sympp.text(pkg,"worktree_path")
+    let factory = enabled()?
+    if factory && recorded.is_empty() {
+        let expected = remote(repo, false)
+        if expected.key.is_empty() { fail sympp.err("invalid_target_repo_root") }
+        let root = factory_root()
+        if root.is_empty() { fail sympp.err("invalid_target_repo_root") }
+        std.sys.Fs.make_dir_all(root) catch { std.sys.IoError { .. } => fail sympp.err("factory_clone_failed") }
+        let lock = std.sys.Fs.lock_path("${root}/.sympp-clone-${compact(expected.key)}") catch { std.sys.IoError { .. } => fail sympp.err("factory_clone_failed") }
+        defer lock.release()
+        let path = lookup_factory(expected, .Some(ctx.clone())) catch {
+            sympp.Error { code, data, .. } => {
+                if code == "target_repo_root_scope_mismatch" { fail scope_error(code, repo, sympp.text(data,"target_repo_root"), true) }
+                fail sympp.detail(code, data)
+            }
+        }
+        if !matches(ctx, path, repo)? { fail scope_error("target_repo_root_scope_mismatch", repo, path, true) }
+        return path
+    }
+    if !factory && !explicit.is_empty() {
+        let path = canonical(explicit)
+        if !directory(path) { fail sympp.err("invalid_target_repo_root") }
+        if !matches(ctx, path, repo)? { fail scope_error("target_repo_root_scope_mismatch", repo, explicit, false) }
+        return path
+    }
+    let options: Vec<str> = []
+    let worktree = canonical(recorded)
+    if !recorded.is_empty() {
+        options.push(sympp.text(pkg,"worktree_target_repo_root"))
+        if metadata(worktree) {
+            let dir = common(worktree)
+            options.push(if leaf(dir) == ".git" { parent(dir) } else { dir })
+        }
+    }
+    for raw in candidates(repo, ctx.root) { options.push(raw.clone()) }
+    for raw in options {
+        let path = canonical(raw)
+        if !directory(path) { continue }
+        if !recorded.is_empty() && (worktree.is_empty() || !owner_candidate(path, pkg, worktree)) { continue }
+        if matches(ctx, path, repo)? { return path }
+    }
+    fail scope_error("target_repo_root_required", repo, if explicit.is_empty() { ctx.root.clone() } else { explicit.clone() }, factory)
+}

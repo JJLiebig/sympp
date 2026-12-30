@@ -1,0 +1,182 @@
+namespace sympp.web
+
+const HERE: str = "100.123.207.19"
+const SETTINGS: str = "/api/v1/sympp/operator/settings"
+const HYDRATED: str = "/api/v1/sympp/operator/dashboard/hydrated"
+const SESSION: str = "/api/v1/sympp/board-session"
+const NOW: i64 = 1_800_000_000_204
+
+priv fn factory() -> Factory {
+    keyed("synthetic-token")
+}
+
+priv fn keyed(value: str) -> Factory {
+    let hash = std.crypto.sha256(std.bytes.of_str(value)).to_vec()
+    Factory { service: true, board_key: board_key(hash), token_hash: hash, hostname: "factory-box" }
+}
+
+priv fn ask(peer: str, host: str, method: str, path: str, headers: Vec<(str, str)>) -> sympp.transport.Request {
+    sympp.transport.Request { method: method.clone(), target: path.clone(), path: path.clone(), headers: headers.clone(),
+        peer: peer.clone(), host: host.clone(), port: 4000 }
+}
+
+priv fn decide(peer: str, host: str, method: str, path: str, headers: Vec<(str, str)>) -> Gate {
+    gate(factory(), ask(peer, host, method, path, headers), false, NOW)
+}
+
+priv fn bearer() -> (str, str) { ("authorization", "Bearer synthetic-token") }
+
+test "outside peers need the token on every entrypoint" {
+    for path in ["/mcp", "/mcp/readiness", "/mcp/client-lease", "/api/v1/sympp/herdr/dashboard", HYDRATED, "/sympp"] {
+        assert decide("203.0.113.2", HERE, "GET", path, []) == .Refused(401)
+        assert decide("203.0.113.2", HERE, "GET", path, [("authorization", "Bearer wrong")]) == .Refused(401)
+        assert decide("203.0.113.2", HERE, "GET", path, [bearer()]) == .Remote
+        assert decide("203.0.113.2", HERE, "GET", path, [bearer(), bearer()]) == .Refused(401)
+    }
+    for peer in ["100.63.255.255", "100.128.0.0", "192.168.1.5", "8.8.8.8", "fd7a:115c:a1e1::1", "", "nonsense"] {
+        assert decide(peer, HERE, "GET", HYDRATED, []) == .Refused(401)
+    }
+}
+
+test "direct tailnet peers need no credentials and writes keep their origin" {
+    for peer in ["100.64.0.0", "100.127.255.255", "fd7a:115c:a1e0::1", "::ffff:100.64.0.2"] {
+        assert decide(peer, HERE, "GET", HYDRATED, []) == .Remote
+        assert decide(peer, HERE, "POST", SETTINGS, []) == .Remote
+    }
+    assert decide("100.64.0.2", HERE, "POST", SETTINGS, [("origin", "http://100.123.207.19:4000")]) == .Remote
+    for origin in ["http://100.123.207.19:4001", "https://100.123.207.19:4000", "http://evil.example", "null"] {
+        assert decide("100.64.0.2", HERE, "POST", SETTINGS, [("origin", origin.clone())]) == .Refused(403)
+    }
+}
+
+test "tailnet authority needs a trusted Host even when Origin matches" {
+    for host in ["100.64.0.1", "fd7a:115c:a1e0::1", "factory.tailnet.ts.net", "Factory.Tailnet.TS.net.", "localhost", "127.0.0.1", "::1", "factory-box"] {
+        let shown = if host.contains(":") { "[$host]" } else { host.clone() }
+        assert decide("100.64.0.2", host, "POST", SETTINGS, [("origin", "http://$shown:4000")]) == .Remote
+    }
+    for host in ["rebound.example", "factory.ts.net.evil.example", "100.128.0.1", ""] {
+        let origin = ("origin", "http://$host:4000")
+        assert decide("100.64.0.2", host, "POST", SETTINGS, [origin.clone()]) == .Refused(401)
+        assert decide("100.64.0.2", host, "GET", HYDRATED, []) == .Refused(401)
+        assert decide("100.64.0.2", host, "POST", SETTINGS, [origin.clone(), bearer()]) == .Remote
+    }
+}
+
+test "forwarded requests are refused with or without credentials" {
+    for name in ["forwarded", "x-real-ip", "x-forwarded-for", "x-forwarded-custom"] {
+        assert decide("100.64.0.2", HERE, "GET", HYDRATED, [(name.clone(), "127.0.0.1")]) == .Refused(401)
+        assert decide("100.64.0.2", HERE, "GET", HYDRATED, [(name.clone(), "127.0.0.1"), bearer()]) == .Refused(403)
+    }
+}
+
+test "a session cookie opens board routes only, from its own origin, until the token changes" {
+    let session = ("cookie", "theme=dark; sympp_board=${sign_session(factory().board_key, NOW)}")
+    let origin = ("origin", "http://100.123.207.19:4000")
+    assert decide("203.0.113.2", HERE, "POST", SETTINGS, [session.clone(), origin.clone()]) == .Remote
+    for path in ["/", "/sympp/board", "/assets/app.js", "/favicon.ico", HYDRATED] {
+        assert decide("203.0.113.2", HERE, "GET", path, [session.clone()]) == .Remote
+    }
+    for path in ["/mcp", "/mcp/readiness", "/api/v1/sympp/herdr/dashboard", "/api/v1/state", "/api/v1/sympp/board-sign-in-code"] {
+        assert decide("203.0.113.2", HERE, "GET", path, [session.clone(), origin.clone()]) == .Refused(401)
+    }
+    assert decide("203.0.113.2", HERE, "POST", SETTINGS, [session.clone()]) == .Refused(401)
+    assert decide("203.0.113.2", HERE, "POST", SETTINGS, [session.clone(), ("origin", "http://evil.example")]) == .Refused(401)
+    assert decide("203.0.113.2", HERE, "POST", SETTINGS, [session.clone(), origin.clone(), ("x-forwarded-for", "127.0.0.1")]) == .Refused(403)
+    let tampered = ("cookie", "${session.1}x")
+    assert decide("203.0.113.2", HERE, "POST", SETTINGS, [tampered, origin.clone()]) == .Refused(401)
+
+    let good = sign_session(factory().board_key, NOW)
+    assert decide("203.0.113.2", HERE, "GET", "/", [("cookie", "sympp_board=$good; sympp_board=bad")]) == .Remote
+    assert decide("203.0.113.2", HERE, "GET", "/", [("cookie", "sympp_board=bad; sympp_board=$good")]) == .Refused(401)
+    assert decide("203.0.113.2", HERE, "GET", "/", [("cookie", "sympp_board=bad"), ("cookie", "sympp_board=$good")]) == .Remote
+
+    let rotated = keyed("rotated")
+    let write = ask("203.0.113.2", HERE, "POST", SETTINGS, [session.clone(), origin.clone()])
+    assert gate(rotated, write, false, NOW) == .Refused(401)
+    assert gate(factory(), write, false, NOW + 2_591_999_999) == .Remote
+    assert gate(factory(), write, false, NOW + 2_592_000_000) == .Refused(401)
+    assert gate(factory(), write, false, NOW - 1) == .Refused(401)
+}
+
+test "without a token no session or bearer is accepted" {
+    let open = Factory { service: true }
+    let forged = ("cookie", "sympp_board=${sign_session([], NOW)}")
+    assert gate(open, ask("203.0.113.2", HERE, "GET", HYDRATED, [forged]), false, NOW) == .Refused(401)
+    assert gate(open, ask("203.0.113.2", HERE, "GET", HYDRATED, [("authorization", "Bearer ")]), false, NOW) == .Refused(401)
+}
+
+test "sign-in routes and the codes they accept" {
+    assert decide("203.0.113.2", HERE, "POST", SESSION, []) == .Refused(401)
+    assert decide("203.0.113.2", HERE, "POST", SESSION, [bearer()]) == .SignIn
+    assert decide("203.0.113.2", HERE, "POST", "/api/v1/sympp/board-sign-in-code", [bearer()]) == .IssueCode
+    let code: Vec<(str, str)> = [("authorization", "Board one-time")]
+    let login = ask("203.0.113.2", HERE, "POST", SESSION, code)
+    assert offered_code(login) == "one-time"
+    assert gate(factory(), login, true, NOW) == .SignIn
+    assert offered_code(ask("203.0.113.2", HERE, "POST", "/mcp", code)) == ""
+    assert offered_code(ask("203.0.113.2", HERE, "GET", SESSION, code)) == ""
+    let cookie = session_cookie(factory().board_key, false, NOW)
+    assert cookie.contains("; path=/; expires=Sun, 14 Feb 2027 08:00:00 GMT; max-age=2592000") && cookie.contains("; HttpOnly") && cookie.contains("; SameSite=Strict")
+    assert !cookie.contains("secure") && session_cookie(factory().board_key, true, NOW).contains("; secure")
+}
+
+test "loopback stays open in service mode and other modes never gate" {
+    for peer in ["127.0.0.1", "::1", "::ffff:127.0.0.1"] {
+        assert decide(peer, "untrusted.example", "POST", "/mcp", [("x-forwarded-for", "100.64.0.2")]) == .Local
+    }
+    assert gate(Factory {}, ask("203.0.113.2", HERE, "GET", "/mcp", []), false, NOW) == .Local
+}
+
+priv fn local(headers: Vec<(str, str)>) -> sympp.transport.Request {
+    ask("127.0.0.1", "localhost", "GET", HYDRATED, headers)
+}
+
+test "the browser guard needs same-origin evidence from a local page" {
+    let f = Factory { dashboard_origin: "http://spp.localhost:5174" }
+    assert !browser(f, local([]), false)
+    assert browser(f, local([("sec-fetch-site", "same-origin"), ("sec-fetch-mode", "cors")]), false)
+    assert !browser(f, local([("sec-fetch-site", "same-origin"), ("sec-fetch-mode", "navigate")]), false)
+    assert browser(f, local([("sec-fetch-site", "none"), ("sec-fetch-mode", "navigate")]), false)
+    assert !browser(f, local([("sec-fetch-site", "cross-site")]), false)
+    assert browser(f, local([("origin", "http://localhost:4000")]), false)
+    assert !browser(f, local([("origin", "http://localhost:4000"), ("sec-fetch-site", "cross-site")]), false)
+    assert !browser(f, local([("origin", "http://localhost:4001")]), false)
+    assert !browser(f, local([("origin", "https://example.invalid")]), false)
+    assert browser(f, local([("origin", "http://spp.localhost:5174"), ("sec-fetch-site", "same-site")]), false)
+    assert !browser(f, local([("origin", "http://other.localhost:5174"), ("sec-fetch-site", "same-site")]), false)
+    let origin = ("origin", "http://localhost:4000")
+    assert !browser(f, local([origin.clone(), ("x-forwarded-for", "127.0.0.1")]), false)
+    assert !browser(f, ask("::ffff:127.0.0.1", "localhost", "GET", HYDRATED, [origin.clone()]), false)
+    assert !browser(f, ask("127.0.0.1", "rebound.example", "GET", HYDRATED, [("origin", "http://rebound.example:4000")]), false)
+    assert browser(f, ask("203.0.113.2", HERE, "GET", HYDRATED, []), true)
+}
+
+test "a public dashboard origin gets neither access nor CORS headers" {
+    let public = Factory { dashboard_origin: "http://example.com:5174" }
+    let page = local([("origin", "http://example.com:5174"), ("sec-fetch-site", "same-site")])
+    assert !browser(public, page, false) && cors(public, page).is_empty()
+    let dev = Factory { dashboard_origin: "http://spp.localhost:5174/" }
+    assert cors(dev, local([("origin", "http://other.localhost:5174")])).is_empty()
+    assert cors(dev, local([("origin", "http://spp.localhost:5174")]))[0].1 == "http://spp.localhost:5174"
+}
+
+test "native writes come from a local JSON process, never a page" {
+    let json = ("content-type", "application/json; charset=utf-8")
+    assert native(local([json.clone()]), false)
+    for extra in [("origin", "http://localhost:4000"), ("sec-fetch-site", "same-origin"), ("x-forwarded-for", "127.0.0.1"), ("x-forwarded-custom", "1"), ("content-type", "application/json")] {
+        assert !native(local([json.clone(), extra.clone()]), false)
+    }
+    assert !native(local([("content-type", "text/plain")]), false) && !native(local([]), false)
+    assert native(local([json.clone(), ("origin", "http://localhost:4000")]), true)
+    assert !native(local([]), true)
+}
+
+test "a signed operator cookie matches the Phoenix wire format down to the millisecond" {
+    // Digest of Phoenix.Token.sign(sha256("synthetic-token"), "sympp-board",
+    // "operator", signed_at: 1_800_000_000.204). Keep the signed cookie private.
+    provide { std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.Duration { ns: NOW * 1_000_000 })
+        let signed = sign_session(factory().board_key, unix_millis())
+        assert sympp.domain.sha256(signed) == "ee9c9a92cb6c0cd43a476a0be958ae61a9ef2201902125f11d9ae709bdeef020"
+    }
+}

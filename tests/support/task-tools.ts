@@ -2,8 +2,9 @@ import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { once } from 'node:events';
 import { appendFile, mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { basename, delimiter, join, resolve } from 'node:path';
+import { basename, join } from 'node:path';
 import { test as base } from 'e2e';
+import { backend, backendEnv } from './backend.js';
 
 // Only candidate CLI entrypoints run here. Controlled PATH programs stand in for
 // external commands, never for the task or its persistence/HTTP implementation.
@@ -13,13 +14,11 @@ class TaskProcess {
   readonly exited: Promise<number | null>;
 
   constructor(args: string[], root: string, bin: string, env: Record<string, string>, receipt: string) {
-    this.process = spawn('mix', args, {
-      cwd: resolve('elixir'),
+    this.process = spawn(backend(), args, {
       env: {
-        PATH: `${bin}${delimiter}${process.env.PATH}`,
+        ...backendEnv(root, bin),
         HOME: join(root, 'home'), USERPROFILE: join(root, 'home'), TMPDIR: root,
-        MIX_ENV: 'dev', MIX_HOME: process.env.MIX_HOME, MIX_ARCHIVES: process.env.MIX_ARCHIVES,
-        LANG: 'C.UTF-8', ELIXIR_ERL_OPTIONS: '+S 2:2 +fnu', ...env,
+        LANG: 'C.UTF-8', ...env,
       },
       stdio: 'pipe',
     });

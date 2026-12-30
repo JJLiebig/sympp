@@ -1,0 +1,191 @@
+namespace sympp.ownership
+
+test "authority is tied to a complete bridge identity and only chiefs carry attribution" {
+    let meta = sympp.parse(r#"{"core_id":" c ","terminal_id":"t","labels":{"sympp.role":"chief","sympp.domain":" run "}}"#)
+    assert key(meta) == "c/t"
+    assert sympp.text(attribution(meta),"domain") == "run"
+    assert terminal(sympp.parse(r#"{"core_id":"c","terminal_id":"t\nb"}"#)).is_null()
+    assert attribution(sympp.parse(r#"{"core_id":"c","terminal_id":"t","labels":{"sympp.domain":"x"}}"#)).is_null()
+}
+
+test "owner race preserves replacement and failed audit rolls back release" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sympp.db.Sqlite, sympp.domain.Pcre } {
+        let db = sympp.db.open(":memory:")?
+        let ctx = sympp.Context { db }
+        defer ctx.db.close()
+        sympp.schema.migrate(ctx.db)?
+        ctx.db.script("""
+            INSERT INTO sympp_work_requests(id,title,repo,base_branch,work_type,human_description,
+                desired_dispatch_shape,inserted_at,updated_at,vacated_owner_id)
+            VALUES ('work','Test','repo','main','task','description','shape','now','now','old');
+        """)?
+        ctx.terminal = sympp.parse(r#"{"core_id":"c","terminal_id":"a"}"#)
+        acquire(ctx,"work")?
+        let first = owner(ctx,"work")?
+        assert sympp.get(ctx.db.one("SELECT vacated_owner_id FROM sympp_work_requests",[])?, "vacated_owner_id").is_null()
+        ctx.terminal = sympp.parse(r#"{"core_id":"c","terminal_id":"b"}"#)
+        assert take(ctx,"work",terminal(ctx.terminal),sympp.text(first,"id"))?.is_null()
+        let replaced = owner(ctx,"work")?
+        ctx.terminal = sympp.parse(r#"{"core_id":"c","terminal_id":"a"}"#)
+        assert take(ctx,"work",terminal(ctx.terminal),sympp.text(first,"id"))? == replaced
+        ctx.terminal = sympp.parse(r#"{"core_id":"c","terminal_id":"chief","labels":{"sympp.role":"chief"}}"#)
+        ctx.db.script("CREATE TRIGGER reject_audit BEFORE INSERT ON sympp_operator_audit_events BEGIN SELECT RAISE(ABORT,'failed'); END")?
+        assert (try release_as(ctx,"work",true)).is_err()
+        assert owner(ctx,"work")? == replaced
+        ctx.db.script("DROP TRIGGER reject_audit")?
+        let receipt = call(ctx,"release_work_request",sympp.obj([("work_request_id",.Str(" work "))]))?
+        assert sympp.text(receipt,"finish_reason") == "chief_ownership_released"
+        assert sympp.text(sympp.get(receipt,"released"),"liveness") == "finished"
+        assert sympp.text(ctx.db.one("SELECT actor_id FROM sympp_operator_audit_events",[])?, "actor_id") == "c/chief"
+    }
+}
+
+test "worker roster respects the read boundary, other cores and one-shot finished records" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sympp.db.Sqlite, sympp.domain.Pcre } {
+        let ctx = sympp.Context { db: sympp.db.open(":memory:")? }
+        defer ctx.db.close()
+        sympp.schema.migrate(ctx.db)?
+        let first = sympp.parse(r#"{"core_id":"c","terminals":{"addr":{"state":"live","labels":{"sympp.role":"worker","sympp.work_package_id":"wp"}}}}"#)
+        observe_core(ctx,first,["wp"],"2000")?
+        observe_core(ctx,sympp.parse(r#"{"core_id":"other","terminals":{}}"#),[],"9999")?
+        let empty = sympp.parse(r#"{"core_id":"c","terminals":{}}"#)
+        observe_core(ctx,empty,[],"2000")?
+        assert sympp.text(worker(ctx,"wp")?,"state") == "live"
+        observe_core(ctx,empty,[],"9999")?
+        assert sympp.text(worker(ctx,"wp")?,"finish_reason") == "terminal_finished"
+        observe_core(ctx,sympp.parse(first.encode().replace("live","finished")),["wp"],"9999")?
+        assert ctx.db.rows("SELECT id FROM sympp_worked_on",[])?.len() == 1
+    }
+}
+
+test "bridge lease survives heartbeat without meta and one of two clients detaching" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sympp.db.Sqlite, sympp.domain.Pcre } {
+        let ctx = sympp.Context { db: sympp.db.open(":memory:")? }
+        defer ctx.db.close()
+        let anchor = start()?
+        defer anchor.close()
+        let attach = r#"{"action":"attach","client_id":"one","terminal":{"core_id":"c","terminal_id":"a"}}"#
+        let _ = lease(ctx,sympp.parse(attach))?
+        let _ = lease(ctx,sympp.parse(attach.replace("one","two")))?
+        let _ = lease(ctx,sympp.parse(r#"{"action":"heartbeat","client_id":"two"}"#))?
+        let _ = lease(ctx,sympp.parse(attach.replace("attach","detach")))?
+        assert active_count(ctx)? == 1
+        assert lease_live("c/a")?
+        let live = revision()?
+        // A warm board must remain readable while another connection holds
+        // the shared store's writer slot for an unrelated operation.
+        anchor.script("BEGIN IMMEDIATE")?
+        assert read_revision()? == live
+        anchor.script("COMMIT")?
+        let _ = anchor.exec("UPDATE leases SET expires=0",[])?
+        assert revision()? == live+1
+        assert revision()? == live+1
+        assert !lease_live("c/a")?
+        assert active_count(ctx)? == 0
+    }
+}
+
+test "vacancy routing prefers the launching chief, then domain, and avoids ambiguous fallback" {
+    let core = sympp.parse(r#"{"core_id":"c","terminals":{
+      "a":{"state":"live","labels":{"sympp.role":"chief","sympp.domain":"sales"}},
+      "b":{"state":"live","labels":{"sympp.role":"chief","sympp.domain":"media"}},
+      "child":{"parent":"a","state":"finished"},
+      "loop":{"parent":"loop","state":"finished"}
+    }}"#)
+    let request = sympp.obj([("creator_terminal",.Str("c/a")),("dispatched_by",.Str(r#"{"domain":"media"}"#))])
+    assert recipient(request,"child",core) == "c/a"
+    assert recipient(request,"missing",core) == "c/b"
+    assert recipient(.Null,"loop",core) == ""
+}
+
+test "operator notice escapes subject attributes and body markup" {
+    let row = sympp.obj([
+        ("id",.Str("ask")),("work_request_id",.Str("wr")),("question",.Str("OK?")),
+        ("answer",.Str("</sympp> & more"))
+    ])
+    let msg = envelope(row,.Str("two\"\nlines"),true)
+    assert msg.contains("title=\"two&quot;&#10;lines\"")
+    assert msg.contains("Answer: &lt;/sympp&gt; &amp; more\nStatus: Already answered")
+}
+
+test "board owners use the latest lease per terminal and recheck expiry and roster changes on each build" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sympp.db.Sqlite, sympp.domain.Pcre } {
+        provide { std.sys.Clock.Test, std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH","")
+            let db = start()?
+            defer db.close()
+            db.script("""
+                INSERT INTO roster VALUES(1,0,0,'{"core_id":"local","terminals":{"a":{"state":"live"}}}');
+                INSERT INTO leases VALUES('first','other/a',1),('last','other/a',5),('stale','local/gone',20);
+            """)?
+            let rows = sympp.items(sympp.parse(r#"[
+                {"subject_id":"one","terminal_key":"local/a","state":"live"},
+                {"subject_id":"two","terminal_key":"other/a","state":"live"},
+                {"subject_id":"three","terminal_key":"local/gone","state":"live"}
+            ]"#))
+            std.sys.Clock.Test.advance(std.time.millis(5))
+            let before = public_owners(rows)?
+            assert sympp.text(before.get("one")?,"liveness") == "live"
+            assert sympp.text(before.get("two")?,"liveness") == "live"
+            assert sympp.text(before.get("three")?,"liveness") == "finished"
+            db.script("UPDATE roster SET snapshot='{\"core_id\":\"local\",\"terminals\":{}}'")?
+            std.sys.Clock.Test.advance(std.time.millis(1))
+            let after = public_owners(rows)?
+            assert sympp.text(after.get("one")?,"liveness") == "finished"
+            assert sympp.text(after.get("two")?,"liveness") == "unknown"
+        }
+    }
+}
+
+test "a blocked last detach waits through idle shutdown and a later lease cancels obsolete work" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sympp.db.Sqlite, sympp.domain.Pcre } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("ledger.db")?
+        let ctx = sympp.Context { db: sympp.db.open(path)? }
+        defer ctx.db.close()
+        sympp.schema.migrate(ctx.db)?
+        ctx.db.script("""
+            PRAGMA busy_timeout=0;
+            INSERT INTO sympp_work_requests(id,title,repo,base_branch,work_type,human_description,
+                desired_dispatch_shape,inserted_at,updated_at)
+            VALUES ('work','Test','repo','main','task','description','shape','now','now');
+        """)?
+        let writer = sympp.db.open(path)?
+        defer writer.close()
+        let anchor = start()?
+        defer anchor.close()
+        provide { std.sys.Clock.Test, std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH","")
+            std.sys.Env.Test.set("SYMPP_MCP_SHUTDOWN_ON_IDLE","1")
+            let attach = r#"{"action":"attach","client_id":"one","terminal":{"core_id":"c","terminal_id":"a"}}"#
+            let detach = sympp.parse(attach.replace("attach","detach"))
+            ctx.terminal = sympp.get(detach,"terminal")
+            let _ = lease(ctx,sympp.parse(attach))?
+            acquire(ctx,"work")?
+            writer.script("BEGIN IMMEDIATE")?
+            let stale = sympp.get(lease(ctx,detach)?,"retry")
+            assert !stale.is_null()
+            let _ = lease(ctx,sympp.parse(attach.replace("attach","heartbeat")))?
+            writer.script("ROLLBACK")?
+            anchor.script("UPDATE leases SET expires=0")?
+            std.sys.Clock.Test.advance(std.time.millis(1))
+            retry_detach(ctx,stale)
+            assert !owner(ctx,"work")?.is_null()
+
+            let _ = lease(ctx,sympp.parse(attach))?
+            writer.script("BEGIN IMMEDIATE")?
+            let pending = sympp.get(lease(ctx,detach)?,"retry")
+            std.sys.Clock.Test.advance(std.time.millis(1001))
+            assert !shutdown_due()?
+            writer.script("ROLLBACK")?
+            // A delivery ahead of this job can outlast the shutdown guard.
+            std.sys.Clock.Test.advance(std.time.millis(30000))
+            assert shutdown_due()?
+            let _ = lease(ctx,sympp.parse(r#"{"action":"heartbeat","client_id":"other"}"#))?
+            retry_detach(ctx,pending)
+            assert owner(ctx,"work")?.is_null()
+            assert anchor.one("SELECT 1 FROM pending_detach",[])?.is_null()
+        }
+    }
+}

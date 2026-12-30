@@ -1,0 +1,302 @@
+namespace sympp.web
+
+priv fn at(method: str, path: str, known: str) -> Route {
+    match_route(method, segments(path), false, known)
+}
+
+test "routes and the methods they refuse" {
+    let api = "/api/v1/sympp"
+    assert at("GET", "/", "") == .Shell && at("HEAD", "/sympp/board/wr_1", "") == .Shell
+    assert at("POST", "/", "") == .NotAllowed && at("POST", "/sympp", "") == .Missing
+    assert at("GET", "$api/operator/dashboard", "") == .Board { surface: "priority" }
+    assert match_route("GET", segments("$api/operator/dashboard"), true, "") == .Board { surface: "archived" }
+    assert at("GET", "$api/operator/dashboard/hydrated", "") == .Board { surface: "hydrated" }
+    assert at("GET", "$api/herdr/dashboard", "") == .Board { surface: "herdr" }
+    assert at("GET", "$api/operator/dashboard/events", "") == .BoardEvents
+    assert at("GET", "$api/herdr/events", "") == .HerdrEvents
+    assert at("POST", "$api/herdr/events", "") == .NotAllowed
+    assert at("GET", "$api/herdr/dashboard/hydrated", "") == .Missing
+    assert at("OPTIONS", "$api/operator/anything/here", "") == .Preflight
+    assert at("OPTIONS", "$api/herdr/dashboard", "") == .NotAllowed
+    assert at("POST", "$api/operator/settings", "POST") == .Operator
+    assert at("GET", "$api/operator/settings", "POST") == .NotAllowed
+    assert at("HEAD", "$api/operator/work-requests/wr_1", "GET") == .Operator
+    assert at("GET", "$api/operator/unknown", "") == .Missing
+    assert at("POST", "$api/board-session", "") == .Missing
+    assert at("GET", "/api/v1/state", "") == .State && at("POST", "/api/v1/refresh", "") == .Refresh
+    assert at("GET", "/api/v1/ABC-1", "") == .Issue && at("GET", "/mcp/other", "") == .Missing
+}
+
+priv fn post(kind: str, body: str) -> sympp.transport.Request {
+    sympp.transport.Request { method: "POST", query: "a=1&b=x%20y+z&a=2", body: body.clone(), headers: [("content-type", kind.clone())] }
+}
+
+test "query and body fields combine and malformed input is refused" {
+    assert params(post("application/json", "{\"b\":{\"c\":true}}"))?.encode() == "{\"a\":\"2\",\"b\":{\"c\":true}}"
+    assert params(post("application/x-www-form-urlencoded", "b=%C3%A9"))?.encode() == "{\"a\":\"2\",\"b\":\"é\"}"
+    assert params(post("application/json", ""))?.encode() == "{\"a\":\"2\",\"b\":\"x y z\"}"
+    for bad in [post("application/json", "{"), sympp.transport.Request { query: "a=%zz" }] {
+        assert (try params(bad)) is .Err(_)
+    }
+}
+
+priv fn asset(path: str, headers: Vec<(str, str)>) -> Option<sympp.transport.Captured> needs { std.sys.Fs } {
+    match static_file("/site", sympp.transport.Request { path: path.clone(), headers: headers.clone() }) {
+        .Some(r) => .Some(sympp.transport.capture(move r)),
+        .None => .None,
+    }
+}
+
+test "static files validate, serve ranges and never leave their directory" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/site/assets")?
+        std.sys.Fs.write("/site/assets/app.js", std.bytes.of_str("0123456789"))?
+        std.sys.Fs.write("/site/index.html", std.bytes.of_str("<head></head>"))?
+        std.sys.Fs.write("/secret", std.bytes.of_str("no"))?
+        let full = asset("/assets/app.js", []) ?? fail NotFound {}
+        assert full.status == 200 && full.body.len() == 10
+        assert value(full, "cache-control") == IMMUTABLE && value(full, "content-type") == "text/javascript"
+        let same = asset("/assets/app.js", [("if-none-match", value(full, "etag"))]) ?? fail NotFound {}
+        assert same.status == 304 && same.body.len() == 0
+        for item in [("bytes=2-4", "234", "bytes 2-4/10"), ("bytes=-3", "789", "bytes 7-9/10"), ("bytes=8-99", "89", "bytes 8-9/10")] {
+            let part = asset("/assets/app.js", [("range", item.0.clone())]) ?? fail NotFound {}
+            assert part.status == 206 && part.body.to_str()? == item.1 && value(part, "content-range") == item.2
+        }
+        for path in ["/assets/../index.html", "/assets/%2e%2e/%2e%2e/secret", "/assets/..%2f..%2fsecret", "/assets/%zz"] {
+            let refused = asset(path, []) ?? fail NotFound {}
+            assert refused.status == 400
+        }
+        assert asset("/assets/missing.js", []) is .None && asset("/index.html", []) is .None && asset("/assets", []) is .None
+        let page = sympp.transport.capture(shell(Options { static_dir: "/site" }, sympp.transport.Request {})).body.to_str()?
+        assert page.contains("window.SYMPP_DASHBOARD_CONFIG = {\"apiBase\":\"/api/v1/sympp/operator\"")
+        assert sympp.transport.capture(shell(Options { static_dir: "/none" }, sympp.transport.Request {})).status == 503
+        let moved = sympp.transport.capture(shell(Options { dashboard_origin: "http://spp.localhost:5174/" }, sympp.transport.Request { path: "/sympp/board", query: "a=1" }))
+        assert moved.status == 302 && value(moved, "location") == "http://spp.localhost:5174/sympp/board?a=1"
+    }
+}
+
+test "an answer schedules its delivery and hides internal fields" {
+    let payload = sympp.parse("{\"ok\":true,\"ask_id\":\"ask_1\",\"delivery\":{\"state\":\"pending\",\"assignment_refresh_failed\":[\"wp_1\"]}}")
+    let work = delivery_work(mut payload) ?? fail NotFound {}
+    assert !payload.encode().contains("assignment_refresh_failed") && payload.encode().contains("pending")
+    assert sympp.text(work, "kind") == "ask" && sympp.text(work, "id") == "ask_1" && work.encode().contains("wp_1")
+    let settled = sympp.parse("{\"decision_id\":\"d_1\",\"delivery\":{\"state\":\"delivered\"}}")
+    assert delivery_work(mut settled) is .None
+}
+
+test "a sign-in code works once, within a minute" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.sys.Env.Test } {
+        let shared = state(Options { service: true })
+        let results = std.sync.Shared.with(shared) { s =>
+            let code = issue_code(s) ?? ""
+            let first = [code.len() == 43, !consume_code(s, "other"), consume_code(s, code), !consume_code(s, code)]
+            let late = issue_code(s) ?? ""
+            std.sys.Clock.Test.advance(std.time.Duration { ns: 60_000_000_000 })
+            (first, !consume_code(s, late))
+        }
+        release(move shared)
+        assert results.0 == [true, true, true, true] && results.1
+    }
+}
+
+test "remote HTTP separates MCP and board sessions across service token rotation" {
+    provide { std.sys.Host, std.os.Libc, sympp.FileMode, sympp.db.Sqlite, sympp.domain.Pcre } { provide { std.sys.Env.Snapshot, std.tasks.PoolTasks } {
+        let core = sympp.transport.core()?
+        defer sympp.transport.release(move core)
+        let shared = state(Options { service: true, token_hash: std.crypto.sha256(std.bytes.of_str("synthetic-token")).to_vec() })
+        defer release(move shared)
+        let sessions = sympp.mcp.start()?
+        defer sessions.close()
+        let ctx = sympp.Context { db: sympp.db.open(":memory:")?, database: ":memory:", http: true, mode: "http" }
+        defer ctx.db.close()
+        sympp.schema.migrate(ctx.db)?
+        let feed = "/api/v1/sympp/operator/events"
+        let bearer = "Authorization: Bearer synthetic-token"
+        let cookie = ""
+        provide { sympp.transport.Live(core), NoOrchestrator, Live(shared) } {
+            let send = "/api/v1/sympp/board-sign-in-code"
+            let enter = "/api/v1/sympp/board-session"
+            let denied = agent_init("")?
+            assert sympp.transport.App.body_limit(denied) == 0
+            assert sympp.transport.request(ctx, denied).status == 401
+            let forwarded = agent_init("$bearer\r\nX-Forwarded-For: 127.0.0.1")?
+            assert sympp.transport.request(ctx, forwarded).status == 403
+            assert sessions.one("SELECT 1 FROM sessions", [])?.is_null()
+            let agent = agent_init(bearer)?
+            assert sympp.transport.App.body_limit(agent) >= agent.body.len()
+            let started = sympp.transport.request(ctx, agent)
+            assert started.status == 200 && sympp.mcp.holds(ctx.database, value(started, "mcp-session-id"))
+
+            assert sympp.transport.App.body_limit(remote("POST", send, "")?) == 0
+            assert sympp.transport.request(ctx, remote("POST", send, "")?).body.to_str()? == "{\"error\":\"unauthorized\"}"
+            let asked = remote("POST", send, bearer)?
+            assert sympp.transport.App.body_limit(asked) == 0
+            let issued = sympp.transport.request(ctx, asked)
+            assert issued.status == 200 && value(issued, "cache-control") == "no-store"
+            let code = "Board ${sympp.text(sympp.parse(issued.body.to_str()?), "code")}"
+            // Sizing the body must not spend the code.
+            assert sympp.transport.App.body_limit(remote("POST", enter, "Authorization: $code")?) == 0
+            // Sign-in ignores a body, so one that transport dropped does not matter.
+            let unread = remote("POST", enter, "Authorization: $code")?
+            unread.body_state = 1
+            let entered = sympp.transport.request(ctx, unread)
+            assert entered.status == 204
+            assert sympp.transport.request(ctx, remote("POST", enter, "Authorization: $code")?).status == 401
+            cookie = "Cookie: ${value(entered, "set-cookie").split(";")[0]}"
+            let opened = sympp.transport.request(ctx, remote("GET", feed, cookie)?)
+            let topics = match opened.stream { .Some(s) => s.topics.clone(), .None => [] }
+            assert opened.status == 200 && topics == ["operator"]
+            let browser = "$cookie\r\nOrigin: http://factory.example:4000"
+            let board = agent_init(browser)?
+            assert sympp.transport.request(ctx, board).status == 401
+            assert sympp.transport.request(ctx, remote("GET", feed, "")?).status == 401
+            let saved = sympp.transport.request(ctx, remote_json(SETTINGS, browser, r#"{"open_dashboard_on_boot":false}"#)?)
+            assert saved.status == 200
+            assert sympp.get(sympp.get(sympp.parse(saved.body.to_str()?), "settings"), "open_dashboard_on_boot") == .Bool(false)
+            let spoof = remote_json(SETTINGS, "$cookie\r\nOrigin: http://other.example", r#"{"open_dashboard_on_boot":true}"#)?
+            assert sympp.transport.request(ctx, spoof).status == 401
+            assert sympp.get(sympp.operator.settings(ctx)?, "open_dashboard_on_boot") == .Bool(false)
+        }
+        let rotated = state(Options { service: true, token_hash: std.crypto.sha256("replacement").to_vec() })
+        defer release(move rotated)
+        provide { sympp.transport.Live(core), NoOrchestrator, Live(rotated) } {
+            assert sympp.transport.request(ctx, agent_init(bearer)?).status == 401
+            assert sympp.transport.request(ctx, remote("GET", feed, cookie)?).status == 401
+            assert sympp.transport.request(ctx, remote("GET", feed, "Authorization: Bearer replacement")?).status == 200
+        }
+    } }
+}
+
+priv fn agent_init(headers: str) -> sympp.transport.Request fails { NotFound } {
+    let body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\",\"clientInfo\":{},\"capabilities\":{}}}"
+    remote_json("/mcp", headers, body)?
+}
+
+priv fn remote_json(path: str, headers: str, body: str) -> sympp.transport.Request fails { NotFound } {
+    let extra = if headers.is_empty() { "" } else { "\r\n$headers" }
+    let req = remote("POST", path, "Content-Type: application/json\r\nContent-Length: ${body.len()}$extra")?
+    req.body = body.clone()
+    req
+}
+
+priv fn remote(method: str, path: str, headers: str) -> sympp.transport.Request fails { NotFound } {
+    let extra = if headers.is_empty() { "" } else { "$headers\r\n" }
+    let wire = "$method $path HTTP/1.1\r\nHost: factory.example:4000\r\n$extra\r\n"
+    sympp.transport.head_of(wire, "203.0.113.2") ?? fail NotFound {}
+}
+
+test "a board on an unreadable ledger reports the failure instead of building forever" {
+    provide { std.sys.Host, std.os.Libc, sympp.FileMode, sympp.db.Sqlite, sympp.domain.Pcre } { provide { std.sys.Env.Snapshot, std.tasks.PoolTasks } {
+        let core = sympp.transport.core()?
+        defer sympp.transport.release(move core)
+        let shared = state(Options {})
+        defer release(move shared)
+        let ctx = sympp.Context { db: sympp.db.open(":memory:")?, http: true, offline: true }
+        provide { sympp.transport.Live(core), NoOrchestrator, Live(shared) } {
+            let reply = sympp.transport.request(ctx, operator_request("GET", "dashboard/hydrated", ""))
+            assert reply.status == 503 && reply.body.to_str()?.contains("storage_failed")
+        }
+        ctx.db.close()
+    } }
+}
+
+test "only a local write wakes the watcher, once however many there are" {
+    provide { std.sys.Host, std.os.Libc, sympp.FileMode, sympp.db.Sqlite, sympp.domain.Pcre } { provide { std.sys.Env.Snapshot, std.tasks.PoolTasks } {
+        let core = sympp.transport.core()?
+        defer sympp.transport.release(move core)
+        let shared = state(Options {})
+        defer release(move shared)
+        let ctx = sympp.Context { db: sympp.db.open(":memory:")?, http: true, offline: true }
+        sympp.schema.migrate(ctx.db)?
+        let body = "{\"title\":\"New\",\"repo\":\"example/repo\",\"base_branch\":\"main\",\"human_description\":\"Show it\"}"
+        provide { sympp.transport.Live(core), NoOrchestrator, Live(shared) } {
+            let _ = sympp.transport.request(ctx, operator_request("GET", "config", ""))
+            assert sympp.transport.request(ctx, operator_request("POST", "work-requests", "{")).status == 400
+            assert !woken(shared)
+            for _ in 0..2 { assert sympp.transport.request(ctx, operator_request("POST", "work-requests", body)).status == 201 }
+            assert woken(shared) && !woken(shared)
+        }
+        ctx.db.close()
+    } }
+}
+
+priv fn woken(state: std.sync.Shared<State>) -> bool { std.sync.Shared.with(state) { s => s.wakes.try_recv().is_ok() } }
+
+priv struct Heard { stop: std.sync.WaitFlag, topics: std.sync.Channel<str> }
+
+/// A Hub whose every topic has a reader, for tests without sockets.
+layer Listening(heard: std.sync.Shared<Heard>): sympp.transport.Hub {
+    fn publish(topic: str, frame: str) -> u64 {
+        std.sync.Shared.with(heard) { h => { let _ = h.topics.send(topic.clone()) } }
+        1
+    }
+    fn subscribers(topic: str) -> u64 { 1 }
+    fn after(work: std.json.Value) { }
+    fn wait(ms: u64) -> bool { std.sync.Shared.with(heard) { h => h.stop.is_set() || h.stop.wait_timeout(ms * 1_000_000) } }
+    fn stop() { std.sync.Shared.with(heard) { h => h.stop.notify_all() } }
+}
+
+priv fn next_board_event(heard: std.sync.Shared<Heard>) -> bool {
+    std.sync.Shared.with(heard) { h =>
+        loop {
+            let .Ok(topic) = h.topics.recv_timeout(10_000_000_000) else { return false }
+            if topic == "board" { return true }
+        }
+    }
+}
+
+priv fn operator_request(method: str, path: str, body: str) -> sympp.transport.Request {
+    sympp.transport.Request { method: method.clone(), path: "/api/v1/sympp/operator/$path", body: body.clone(), peer: "127.0.0.1", host: "localhost", port: 4000,
+        headers: [("origin", "http://localhost:4000"), ("content-type", "application/json")] }
+}
+
+test "an open board hears of a committed change and then reads it" {
+    provide { std.sys.Host, std.os.Libc, sympp.FileMode, sympp.db.Sqlite, sympp.domain.Pcre } { provide { std.sys.Env.Snapshot, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("ledger.db")?
+        let db = sympp.db.open(path)?
+        defer db.close()
+        sympp.schema.migrate(db)?
+        let anchors = [sympp.ownership.start()?, sympp.board.start()?, sympp.observer.start()?, sympp.worktree.start()?]
+        defer { for anchor in anchors.clone() { anchor.close() } }
+        let ctx = sympp.Context { db: db.clone(), database: path.clone(), http: true, offline: true }
+        let heard = std.sync.Shared.new(Heard { stop: std.sync.WaitFlag.new(), topics: std.sync.Channel.unbounded<str>() })
+        defer std.sync.Shared.release_with(move heard) { move h =>
+            let Heard { topics, .. } = move h
+            topics.release()
+        }
+        let shared = state(Options {})
+        defer release(move shared)
+        provide { Listening(heard), NoOrchestrator, Live(shared) } {
+            let result = scope {
+                let jobs = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+                for name in ["web:build", "web:watch"] { jobs.push_linear(fork { background(path, name) }) }
+                let outcome = try board_round_trip(ctx, heard)
+                sympp.transport.Hub.stop()
+                jobs.drain_with { move job => std.tasks.Task.join_ok(move job) }
+                outcome
+            }
+            let (first, created, heard_change, after) = result?
+            assert first == 200 && created == 201 && heard_change
+            assert after.contains("Visible to every open board")
+        }
+    } }
+}
+
+priv fn background(path: str, name: str) needs { sympp.Runtime, sympp.transport.App } {
+    let db = sympp.db.open(path) catch { e => { warn(name, e); return } }
+    sympp.transport.App.job(sympp.Context { db: db.clone(), database: path.clone(), http: true, offline: true }, name)
+    db.close()
+}
+
+priv fn board_round_trip(ctx: sympp.Context, heard: std.sync.Shared<Heard>) -> (u64, u64, bool, str) needs { sympp.transport.App } fails { std.Malformed } {
+    // Both watched views are built once the watcher starts, also for a board that has not read yet.
+    let _ = next_board_event(heard) && next_board_event(heard)
+    let first = sympp.transport.request(ctx, operator_request("GET", "dashboard/hydrated", ""))
+    let body = "{\"title\":\"Visible to every open board\",\"repo\":\"example/repo\",\"base_branch\":\"main\",\"human_description\":\"Show it\"}"
+    let created = sympp.transport.request(ctx, operator_request("POST", "work-requests", body))
+    let news = next_board_event(heard)
+    let after = sympp.transport.request(ctx, operator_request("GET", "dashboard/hydrated", ""))
+    (first.status, created.status, news, after.body.to_str()?)
+}

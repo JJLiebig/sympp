@@ -1,0 +1,131 @@
+namespace sympp.schema
+
+// Finish the live holder's migration exactly when the second opener has to wait.
+priv layer FinishMigration(holder: sympp.db.Db, lock: str): std.sys.Clock needs { std.sys.Clock, std.sys.Fs, std.sys.Random, sympp.db.Sqlite } {
+    fn now() -> u64 { std.sys.Clock.now() }
+    fn wall() -> std.time.Timestamp { std.sys.Clock.wall() }
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { std.sys.Clock.zone_offset(t)? }
+    fn sleep(_delay: std.time.Duration) {
+        assert (std.sys.Fs.read_text(lock) ?? "") == "first\n"
+        assert (holder.one("SELECT 1 FROM schema_migrations WHERE version=20261108150000", []) ?? sympp.n(1)).is_null()
+        assert (try apply_pending(holder)).is_ok()
+        release(lock, "first")
+    }
+}
+
+test "migrating an old ledger keeps group paths, consumed dependencies and open asks" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sympp.db.Sqlite } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("old.sqlite3")?
+        let db = sympp.db.open(path)?
+        defer db.close()
+        db.script("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, inserted_at TEXT)")?
+        for (version, sql) in migrations() {
+            if version == "20261108150000" { break }
+            apply_version(db, version, sql)?
+        }
+        db.script("""
+            INSERT INTO sympp_work_requests
+            (id,title,repo,base_branch,work_type,human_description,desired_dispatch_shape,inserted_at,updated_at)
+            VALUES ('wr','Release','repo','main','task','description','shape','now','now');
+            INSERT INTO sympp_product_tree_nodes
+            (id,work_request_id,title,created_at,inserted_at,updated_at)
+            VALUES ('node','wr','API / Auth','now','now','now');
+            INSERT INTO sympp_work_packages
+            (id,work_request_id,sequence,kind,title,repo,base_branch,status,inserted_at,updated_at,product_tree_node_id)
+            VALUES ('p1','wr',1,'task','First','repo','main','planned','now','now','node'),
+                   ('p2','wr',2,'task','Second','repo','main','planned','now','now',NULL);
+            INSERT INTO sympp_product_tree_dependency_edges
+            (id,work_request_id,source_kind,source_id,target_kind,target_id,kind,created_at,inserted_at,updated_at)
+            VALUES ('e','wr','product_node','node','work_package','p2','blocks','now','now','now');
+            INSERT INTO sympp_progress_events
+            (id,work_package_id,summary,status,sequence,created_at,inserted_at,updated_at,payload)
+            VALUES ('inputs','p2','Input','planned',1,'now','now','now',
+                    '{"dependency_inputs":[{"dependency_id":"e","prerequisite_work_package_id":"p1"}]}');
+            """)?
+        let digest = sympp.domain.sha256_url("wr")
+        let anchor = "SYMPP-WR-ARCH-${digest[0..16]}"
+        db.exec("INSERT INTO sympp_work_packages (id,kind,title,repo,base_branch,status,inserted_at,updated_at) VALUES (?,'delegation','Anchor','repo','main','planned','now','now')",[sympp.s(anchor)])?
+        db.exec("""
+            INSERT INTO sympp_progress_events
+            (id,work_package_id,summary,status,sequence,created_at,inserted_at,updated_at,actor_type,access_grant_id,payload)
+            VALUES ('report',?,'Report','planned',1,'2026-01-02T03:04:05.120000Z','now','now','architect','g',
+                    '{"type":"architect_operator_report","source_tool":"architect_operator_report","human_escalation":{"question":" Help? "}}')
+            """,[.Str(anchor)])?
+        let link = dir.join("alias")?
+        std.sys.Fs.symlink(path, link)?
+        let peer = sympp.db.open(link)?
+        defer peer.close()
+        let lock = "$path.migration.lock"
+        let fd = acquire(lock, "first")?
+        defer std.sys.Fs.close_quiet(move fd)
+        provide { FinishMigration(db, lock) } {
+            migrate_at(peer, link)?
+        }
+        assert db.rows("SELECT version FROM schema_migrations", [])?.len() == migrations().len()
+        assert !std.sys.Fs.exists("$link.migration.lock")?
+        assert db.one("SELECT [group] FROM sympp_work_packages WHERE id='p1'",[] )?.get("group")? == .Str("API / Auth")
+        let edge = db.one("SELECT id FROM sympp_product_tree_dependency_edges WHERE source_id='p1' AND target_id='p2'",[])?
+        let input = db.one("SELECT json_extract(payload,'$$.dependency_inputs[0].dependency_id') dependency FROM sympp_progress_events WHERE id='inputs'",[])?
+        assert edge.get("id")? == input.get("dependency")?
+        let ask = db.one("SELECT * FROM sympp_asks WHERE work_request_id='wr' AND state='open'",[])?
+        assert ask.get("question")? == .Str("Help?")
+        assert ask.get("inserted_at")? == .Str("2026-01-02T03:04:05.120000")
+        assert db.one("PRAGMA foreign_key_check",[])?.is_null()
+        assert !std.sys.Fs.exists("$path.migration.lock")?
+    }
+}
+
+test "a failed table rebuild rolls back rows and keeps foreign keys enforced" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sympp.db.Sqlite } {
+        let db = sympp.db.open(":memory:")?
+        defer db.close()
+        db.script("CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, inserted_at TEXT); CREATE TABLE parent(id INTEGER PRIMARY KEY); CREATE TABLE child(pid REFERENCES parent(id)); INSERT INTO parent VALUES(1); INSERT INTO child VALUES(1)")?
+        assert (try apply_version(db,"20261109120000","DELETE FROM parent")).is_err()
+        assert db.one("SELECT * FROM schema_migrations",[])?.is_null()
+        assert !db.one("SELECT * FROM parent",[])?.is_null()
+        assert (try db.script("DELETE FROM parent")).is_err()
+    }
+}
+
+test "an exiting migrator leaves a replacement owner's lock intact" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("ledger.migration.lock")?
+        let fd = acquire(path,"first")?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.set_times_fd(fd,.Omit,.At(std.time.Timestamp { ns: 0 }))?
+        assert !reclaim(path)
+        let stale = std.sys.Fs.stat_fd(fd)?
+        std.sys.Fs.remove(path)?
+        let other = acquire(path,"second")?
+        defer std.sys.Fs.close_quiet(move other)
+        assert !remove_stale(path,stale)
+        release(path,"first")
+        assert std.sys.Fs.read_text(path)? == "second\n"
+    }
+}
+
+test "filename aliases coordinate with both configured and SQLite migration locks" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sympp.db.Sqlite } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("ledger")?
+        let link = dir.join("alias")?
+        let db = sympp.db.open(path)?
+        defer db.close()
+        std.sys.Fs.symlink(path,link)?
+        for name in [link.clone(),path.clone()] {
+            let lock = "$name.migration.lock"
+            std.sys.write_text(lock,"stale")?
+            std.sys.Fs.set_times(lock,.Omit,.At(std.time.Timestamp {ns: 0}))?
+        }
+        let peer = sympp.db.open(link)?
+        defer peer.close()
+        migrate_at(peer,link)?
+        assert !std.sys.Fs.exists("$path.migration.lock")?
+        assert !std.sys.Fs.exists("$link.migration.lock")?
+    }
+}

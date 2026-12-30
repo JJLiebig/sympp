@@ -1,0 +1,155 @@
+namespace sympp.tasks
+
+pub fn offline() -> bool needs { std.sys.Env } {
+    (std.sys.Env.var("SYMPP_OFFLINE_SANDBOX") ?? "") == "1"
+}
+
+pub fn truthy(value: str) -> bool {
+    let word = std.text.lower(value.trim())
+    word == "1" || word == "true" || word == "yes" || word == "on"
+}
+
+// SQLite also accepts `:memory:` and `file:` URIs, which name no plain path.
+pub fn is_plain_path(database: str) -> bool { database != ":memory:" && !database.starts_with("file:") }
+
+priv fn no_directory(path: str, e: std.sys.IoError) -> Raise {
+    let reason = match e.kind {
+        .NotDir | .Exists => "not a directory",
+        .NotFound => "no such file or directory",
+        .Denied => "permission denied",
+        .NotPermitted => "not owner",
+        _ => "${e.kind}",
+    }
+    refuse("could not make directory (with -p) ${quoted(path)}: $reason")
+}
+
+/// An absolute path with `~`, `.` and `..` folded.
+pub fn expanded(path: str) -> str needs { std.sys.Fs, std.sys.Env } fails { Raise } {
+    let full = path.clone()
+    if path == "~" || path.starts_with("~/") {
+        let .Some(home) = std.sys.Env.var_non_empty("HOME") else {
+            fail refuse("could not find the user home, please set the HOME environment variable")
+        }
+        full = "$home${path[1..]}"
+    }
+    if !full.starts_with("/") {
+        let here = std.sys.Fs.resolve(".") catch { e => fail refuse("could not get the current directory: ${e.kind}") }
+        full = std.path.join(here, full)
+    }
+    std.path.normalize(full)
+}
+
+/// The ledger path as the backend opens it, with its directory in place.
+pub fn prepared(database: str) -> str needs { std.sys.Fs, std.sys.Env } fails { Raise } {
+    if !is_plain_path(database) { return database.clone() }
+    let path = expanded(database)?
+    let dir = std.path.parent(path) ?? "/"
+    std.sys.Fs.make_dir_all(dir) catch { e => fail no_directory(dir, e) }
+    path
+}
+
+/// Whether `prepared` would succeed, found without making anything: the ledger's directory is there, or the
+/// nearest thing above it that exists is a directory in which this process may make one.
+pub fn can_prepare(path: str) -> bool needs { std.sys.Fs, std.os.Libc } {
+    let dir = std.path.parent(path) ?? "/"
+    if kind_at(dir) is .Some(kind) { return kind == .Dir }
+    loop {
+        // A dangling link is in the way, although nothing is found behind it.
+        if std.sys.Fs.exists(dir) ?? true { return false }
+        if dir == "/" { return false }
+        dir = std.path.parent(dir) ?? "/"
+        if kind_at(dir) is .Some(kind) { return kind == .Dir && writable(dir) }
+    }
+}
+
+priv fn writable(dir: str) -> bool needs { std.os.Libc } {
+    let handle = std.os.DirFd.open_dir(dir) catch { std.os.Errno { .. } => return false }
+    defer std.os.DirFd.close_quiet(move handle)
+    // W_OK | X_OK
+    handle.access_bytes(std.bytes.of_str("."), 3)
+}
+
+pub fn kind_at(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { std.sys.IoError { .. } => return .None }
+    .Some(st.kind)
+}
+
+priv fn decoded(text: str) -> str {
+    let out = ""
+    std.enc.push_percent_decode_lossy(mut out, text)
+    out
+}
+
+// The file SQLite opens for a `file:` URI, or "" for an in-memory database.
+pub fn file_of(database: str) -> str {
+    if database == ":memory:" { return "" }
+    if !database.starts_with("file:") { return database.clone() }
+    let uri = database[5..database.find("#") ?? database.len()].clone()
+    // SQLite drops an empty or localhost authority and refuses any other.
+    if uri.starts_with("//") {
+        let rest = uri[2..].clone()
+        uri = rest[rest.find("/") ?? rest.len()..].clone()
+    }
+    let at = uri.find("?") ?? uri.len()
+    let query = if at < uri.len() { uri[at + 1..].clone() } else { "" }
+    let mode = ""
+    for pair in query.split("&") {
+        let eq = pair.find("=") ?? pair.len()
+        if eq < pair.len() && decoded(pair[0..eq]) == "mode" { mode = decoded(pair[eq + 1..]) }
+    }
+    let path = decoded(uri[0..at])
+    if path == ":memory:" || mode == "memory" { "" } else { path }
+}
+
+priv fn has_marker(db: sympp.db.Db) -> bool needs { sympp.db.Sqlite } fails { sympp.Error } {
+    let row = db.one("SELECT 1 AS found FROM sqlite_master WHERE type = 'table' AND name = 'sympp_offline_sandbox'", [])?
+    !row.is_null()
+}
+
+priv fn unverified(e: sympp.Error) -> Raise {
+    refuse("Cannot verify offline snapshot protection: ${quoted(e.internal)}")
+}
+
+priv fn check_mode(marked: bool) needs { std.sys.Env } fails { Raise } {
+    if marked && !offline() {
+        fail refuse("This ledger is an offline snapshot. Run SYMPP_OFFLINE_SANDBOX=1 /path/to/sympp sympp.cockpit --database <snapshot> --port 0.")
+    }
+    if offline() && !marked {
+        fail refuse("Offline mode requires a marked snapshot. Run python3 scripts/sympp_offline_snapshot.py snapshot --help for copy instructions.")
+    }
+}
+
+/// An offline snapshot must never run as a live ledger, nor a live ledger
+/// offline. Refuses before the open creates or changes a file.
+pub fn verify_snapshot(database: str) needs { std.sys.Fs, std.sys.Env, sympp.db.Sqlite } fails { Raise } {
+    let path = file_of(database)
+    if path.is_empty() || (kind_at(path) ?? .Other) != .File {
+        check_mode(false)?
+        return
+    }
+    let marked = try {
+        let db = sympp.db.open_readonly(path)?
+        defer db.close()
+        has_marker(db)?
+    } catch {
+        e => fail unverified(e),
+    }
+    check_mode(marked)?
+}
+
+/// The same rule for the file SQLite really opened, whatever spelling named
+/// it. Call after opening a ledger and before migrating it.
+pub fn verify_connection(db: sympp.db.Db) needs { std.sys.Env, sympp.db.Sqlite } fails { Raise } {
+    let marked = has_marker(db) catch { e => fail unverified(e) }
+    check_mode(marked)?
+}
+
+/// Checks the arguments and the snapshot. The caller opens and migrates the returned path.
+pub fn offline_migrate(args: Vec<str>) -> str needs { std.sys.Fs, std.sys.Env, sympp.db.Sqlite } fails { Raise } {
+    if args.len() != 2 || args[0] != "--database" {
+        fail refuse("Usage: SYMPP_OFFLINE_SANDBOX=1 /path/to/sympp sympp.offline_migrate --database <staged-snapshot>")
+    }
+    if !offline() { fail refuse("Offline snapshot migration requires SYMPP_OFFLINE_SANDBOX=1.") }
+    verify_snapshot(args[1])?
+    args[1].clone()
+}

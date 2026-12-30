@@ -1,0 +1,112 @@
+namespace sympp.db
+
+test "SQLite preserves bound values after finalizing" {
+    provide { Sqlite } {
+        let db = open(":memory:")?
+        defer db.close()
+        let name = "ê'\x00; DELETE FROM t;"
+        db.script("CREATE TABLE t(k INTEGER PRIMARY KEY, name TEXT, active INTEGER, score REAL);")?
+        assert db.exec("INSERT INTO t VALUES (?, ?, ?, ?)", [std.json.Value.from_i64(-9007199254740993), .Str(name.clone()), .Bool(true), std.json.Value.from_f64(2.5)])? == 1
+        assert db.exec("INSERT INTO t VALUES (1, ?, ?, NULL)", [.Str(""), .Null])? == 1
+        assert db.exec("CREATE INDEX names ON t(name)", [])? == 0
+        let rows = db.rows("SELECT * FROM t ORDER BY k", [])?
+        let revision = db.one("SELECT X'00FFCAA2' AS revision", [])?
+        assert revision.get("revision")? == .Str("00ffcaa2")
+        assert rows.len() == 2
+        assert rows[0].get("name")? == .Str(name.clone())
+        assert rows[0].get("k")?.as_i64() == .Some(-9007199254740993)
+        assert rows[0].get("active")?.as_i64() == .Some(1)
+        assert rows[0].get("score")?.as_f64() == .Some(2.5)
+        assert rows[1].get("name")? == .Str("")
+        assert rows[1].get("active")?.is_null()
+        assert db.one("SELECT * FROM t WHERE k=2", [])?.is_null()
+    }
+}
+
+test "constraint errors allow rollback and keep diagnostics private" {
+    provide { Sqlite } {
+        let db = open(":memory:")?
+        defer db.close()
+        db.script("CREATE TABLE parent(k INTEGER PRIMARY KEY); CREATE TABLE child(k REFERENCES parent(k)); BEGIN; INSERT INTO parent VALUES (1);")?
+        let result = try db.exec("INSERT INTO child VALUES (?)", [.Str("unmatched")])
+        let .Err(e) = result else { assert false; return }
+        assert e.code == "database_error"
+        assert e.data.is_null()
+        assert e.internal.contains("FOREIGN KEY")
+        assert (try db.exec("INSERT INTO parent VALUES (?)", [std.json.Value.from_u64(std.u64.MAX)])).is_err()
+        assert (try db.exec("INSERT INTO parent VALUES (?)", [])).is_err()
+        db.script("ROLLBACK")?
+        assert db.rows("SELECT * FROM parent", [])?.is_empty()
+        db.script("CREATE TABLE deferred_child(k REFERENCES parent(k) DEFERRABLE INITIALLY DEFERRED)")?
+        assert (try db.one("INSERT INTO deferred_child VALUES (1) RETURNING k", [])).is_err()
+        assert db.rows("SELECT * FROM deferred_child", [])?.is_empty()
+    }
+}
+
+test "read-only probes see committed changes and cannot write" {
+    provide { std.sys.Host, Sqlite } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("ledger.sqlite3")?
+        let db = open("file:$path?mode=rwc")?
+        defer db.close()
+        db.script("CREATE TABLE t(k INTEGER); BEGIN; INSERT INTO t VALUES (1);")?
+        let probe = open_readonly(path)?
+        defer probe.close()
+        assert probe.one("SELECT * FROM t", [])?.is_null()
+        db.script("COMMIT")?
+        assert probe.one("SELECT * FROM t", [])?.get("k")?.as_i64() == .Some(1)
+        assert (try probe.script("DELETE FROM t")).is_err()
+    }
+}
+
+test "competing ledger writers distinguish lock contention" {
+    provide { std.sys.Host, Sqlite } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("ledger.sqlite3")?
+        let db = open(path)?
+        defer db.close()
+        let peer = open(path)?
+        defer peer.close()
+        peer.script("PRAGMA busy_timeout=0")?
+        db.script("BEGIN IMMEDIATE")?
+        let result = try peer.script("BEGIN IMMEDIATE")
+        let .Err(e) = result else { assert false; return }
+        assert e.code == "database_busy"
+        db.script("ROLLBACK")?
+        peer.script("BEGIN IMMEDIATE; ROLLBACK")?
+    }
+}
+
+test "retrying a busy decision preserves the other writer's decision and allocates one sequence" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Sqlite, sympp.domain.Pcre } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("ledger.sqlite3")?
+        let holder = sympp.Context { db: open(path)? }
+        defer holder.db.close()
+        sympp.schema.migrate(holder.db)?
+        holder.db.script("""
+            INSERT INTO sympp_work_requests(id,title,repo,base_branch,work_type,human_description,
+                desired_dispatch_shape,inserted_at,updated_at)
+            VALUES ('wr','Report','repo','main','task','description','shape','now','now')
+        """)?
+        let peer = sympp.Context { db: open(path)?, terminal: sympp.parse(r#"{"core_id":"c","terminal_id":"b"}"#) }
+        defer peer.db.close()
+        peer.db.script("PRAGMA busy_timeout=0")?
+        let args = sympp.parse(r#"{"work_request_id":"wr","decision":"Second","rationale":"why","scope_impact":"report"}"#)
+        holder.db.script("BEGIN IMMEDIATE")?
+        let first = sympp.parse(r#"{"decision":"First","rationale":"why","scope_impact":"report","source_type":"chief","created_by":"a"}"#)
+        let _ = sympp.asks.record(holder, "wr", first)?
+        let .Err(e) = try sympp.asks.call(peer, "record_decision", args) else { assert false; return }
+        assert e.code == "database_busy"
+        holder.db.script("COMMIT")?
+        let receipt = sympp.asks.call(peer, "record_decision", args)?
+        assert sympp.get(sympp.get(receipt, "decision_log_entry"), "sequence") == sympp.n(2)
+        let rows = holder.db.rows("SELECT decision FROM sympp_work_request_decision_logs ORDER BY sequence", [])?
+        assert rows.len() == 2
+        assert sympp.text(rows[0], "decision") == "First"
+        assert sympp.text(rows[1], "decision") == "Second"
+    }
+}

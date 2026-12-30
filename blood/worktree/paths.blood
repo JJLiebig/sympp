@@ -1,0 +1,104 @@
+namespace sympp.worktree;
+
+priv fn leaf(path: str) -> str { std.path.file_name(path) ?? "" }
+priv fn parent(path: str) -> str { std.path.parent(path) ?? "/" }
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } {
+    !path.is_empty() && (std.sys.Fs.exists(path) ?? false)
+}
+
+priv fn directory(path: str) -> bool needs { std.sys.Fs } {
+    let stat = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return false }
+    stat.kind == .Dir
+}
+
+pub fn canonical(path: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    if path.is_empty() { return "" }
+    let expanded = if path.starts_with("~/") {
+        std.path.join(std.sys.Env.var("HOME") ?? "", path[2..].clone())
+    } else { path.clone() }
+    std.sys.Fs.resolve(std.path.normalize(expanded)) ?? ""
+}
+
+priv fn inside(path: str, root: str) -> bool {
+    !root.is_empty() && path != root && (root == "/" || path.starts_with("${root}/"))
+}
+
+pub fn enabled() -> bool needs { sympp.Runtime } fails { sympp.Error } {
+    std.sys.Env.var("SYMPP_REPOS_ROOT").is_some()
+}
+
+priv fn factory_root() -> str needs { std.sys.Env, std.sys.Fs } {
+    canonical(std.sys.Env.var("SYMPP_REPOS_ROOT") ?? "")
+}
+
+priv fn worktree_root() -> str needs { sympp.Runtime } fails { sympp.Error } {
+    if enabled()? {
+        let root = factory_root()
+        if root.is_empty() { fail sympp.err("invalid_target_repo_root") }
+        return canonical("${root}/.worktrees")
+    }
+    let home = std.sys.Env.var("HOME") ?? ""
+    let codex = std.sys.Env.var("CODEX_HOME") ?? "${home}/.codex"
+    canonical("${codex}/worktrees/spp_worktrees")
+}
+
+priv fn slug(value: str) -> str {
+    let out = ""
+    let gap = false
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if std.text.is_ascii_alnum(b) || b == '.' || b == '_' || b == '-' {
+            if gap && !out.is_empty() { out.push("-") }
+            gap = false
+            out.push(value[i..i+1])
+        } else { gap = true }
+    }
+    let first: u64 = 0
+    let last = out.len()
+    while first < last && out.byte(first) == '-' { first += 1 }
+    while first < last && out.byte(last-1) == '-' { last -= 1 }
+    let part = out[first..last].clone()
+    if part == "." || part == ".." { "" } else { part }
+}
+
+priv fn compact(value: str) -> str {
+    let digest = std.crypto.sha256(std.bytes.of_str(value))
+    std.text.ascii_lower_str(std.enc.base32_str(digest, .StandardNoPad)[0..16].clone())
+}
+
+priv fn fingerprint(repo: str, id: str, branch: str) -> str {
+    compact(std.text.join([repo.clone(), id.clone(), branch.clone()], "\0"))
+}
+
+priv fn legacy(display: str, value: str, short: bool) -> str {
+    let name = slug(display)
+    let length = if short && name.len() > 12 { 12 } else { name.len() }
+    let hash = sympp.domain.sha256_url(value)
+    "${name[0..length]}-${hash[0..10]}"
+}
+
+priv fn managed_parent(repo: str, path: str) -> bool {
+    let name = leaf(parent(path))
+    let hash = compact(repo)
+    name == hash || name == hash[0..8] || name == legacy(leaf(repo), repo, false) || name == legacy(leaf(repo), repo, true)
+}
+
+priv fn legacy_path(root: str, repo: str, id: str, branch: str, path: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let parts = [
+        "${compact(repo)}/${compact(id)}_${compact(branch)}",
+        "${legacy(leaf(repo),repo,true)}/${legacy(id,id,true)}-${legacy(branch,branch,true)}",
+        "${legacy(leaf(repo),repo,false)}/${slug(id)}-${legacy(branch,branch,false)}"
+    ]
+    for part in parts {
+        if canonical(std.path.join(root, part)) == path { return true }
+    }
+    false
+}
+
+priv fn current_path(repo: str, id: str, branch: str, path: str) -> bool {
+    if branch.is_empty() { return false }
+    let hash = fingerprint(repo, id, branch)
+    let name = leaf(path)
+    name == hash[0..8] || name == hash[0..12] || name == hash
+}

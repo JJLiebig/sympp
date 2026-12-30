@@ -1,0 +1,131 @@
+namespace sympp.schema
+
+priv fn remove(mut v: std.json.Value, k: str) {
+    if v is .Object { keys, values } {
+        let pairs: Vec<(str,std.json.Value)> = []
+        for i in 0..keys.len() {
+            if keys[i] != k { pairs.push((keys[i].clone(), values[i].clone())) }
+        }
+        v = sympp.obj(move pairs)
+    }
+}
+
+priv fn timestamp(raw: str, fallback: str) -> str {
+    let .Ok(stamp) = try std.time.parse_rfc3339(raw) else { return fallback.clone() }
+    let out = sympp.datetime(stamp.ns / 1000)
+    if !fallback.is_empty() { return out }
+    // DateTime.to_iso8601 retains the precision of the original report.
+    let end: u64 = 19
+    if raw.len() > 19 && raw.byte(19) == 46 {
+        end = 20
+        while end < 26 && end < raw.len() && raw.byte(end) >= 48 && raw.byte(end) <= 57 { end += 1 }
+    }
+    "${out[0..end]}Z"
+}
+
+priv fn move_asks(db: sympp.db.Db) needs { sympp.db.Sqlite, std.sys.Clock, std.sys.Random } fails { sympp.Error } {
+    let now = sympp.now()
+    for row in db.rows("SELECT id, json_extract(report, '$$.pending_ask.question') question, json_extract(report, '$$.pending_ask.raised_at') raised FROM sympp_work_requests WHERE json_extract(report, '$$.pending_ask') IS NOT NULL", [])? {
+        let question = sympp.text(row, "question").trim()
+        let id = sympp.get(row, "id")
+        if !question.is_empty() {
+            // This migration passed a DateTime directly to repo().query!.
+            // Its SQLite text omits the timezone suffix of a typed Ecto write.
+            let asked = timestamp(sympp.text(row, "raised"), now).replace("Z","")
+            db.exec("INSERT INTO sympp_asks (id,work_request_id,question,state,inserted_at,updated_at) VALUES (?1,?2,?3,'open',?4,?4)", [.Str(sympp.id("ask")?), id.clone(), .Str(question), .Str(asked)])?
+        }
+        db.exec("UPDATE sympp_work_requests SET report=json_remove(report,'$$.pending_ask') WHERE id=?", [id])?
+    }
+}
+
+priv fn move_blockers(db: sympp.db.Db) needs { sympp.db.Sqlite } fails { sympp.Error } {
+    let targets = db.rows("""
+        WITH targets AS (
+          SELECT event.work_package_id owner, json_extract(event.payload,'$.blocker_id') blocker,
+                 target.id target, event.id, event.sequence
+          FROM sympp_progress_events event JOIN sympp_work_packages target
+            ON target.id=json_extract(event.payload,'$.blocked_item.id')
+          WHERE json_extract(event.payload,'$.type')='blocker'
+            AND json_extract(event.payload,'$.blocked_item.kind')='work_package'
+            AND event.work_package_id <> target.id
+        )
+        SELECT owner,blocker,target,id,max(sequence) FROM targets
+        GROUP BY owner,blocker,CASE WHEN blocker IS NULL THEN id END
+        ORDER BY owner,blocker,id
+        """, [])?
+    for row in targets {
+        let owner = sympp.text(row, "owner")
+        let blocker = sympp.get(row, "blocker")
+        let renamed: std.json.Value = if blocker is .Str(name) { .Str("$name@$owner") } else { .Null }
+        let events = db.rows("SELECT id FROM sympp_progress_events WHERE work_package_id=?1 AND json_extract(payload,'$$.type')='blocker' AND ((?2 IS NULL AND id=?3) OR json_extract(payload,'$$.blocker_id')=?2) ORDER BY sequence", [sympp.s(owner),blocker,sympp.get(row,"id")])?
+        for event in events {
+            db.exec("""
+                UPDATE sympp_progress_events SET work_package_id=?2,
+                  sequence=(SELECT coalesce(max(sequence),0)+1 FROM sympp_progress_events WHERE work_package_id=?2),
+                  idempotency_key=idempotency_key || ':from:' || ?3,
+                  payload=json_remove(CASE WHEN ?4 IS NULL THEN payload ELSE json_set(payload,'$.blocker_id',?4) END,
+                                      '$.blocked_item','$.blocked_by')
+                WHERE id=?1
+                """, [sympp.get(event,"id"),sympp.get(row,"target"),sympp.s(owner),renamed.clone()])?
+        }
+    }
+}
+
+priv fn fold_reports(db: sympp.db.Db) needs { sympp.db.Sqlite } fails { sympp.Error } {
+    for request in db.rows("SELECT id FROM sympp_work_requests", [])? {
+        let id = sympp.text(request,"id")
+        let digest = sympp.domain.sha256_url(id)
+        let anchor = "SYMPP-WR-ARCH-${digest[0..16]}"
+        let events = db.rows("""
+            SELECT payload, created_at FROM sympp_progress_events
+            WHERE work_package_id=? AND actor_type='architect' AND access_grant_id <> ''
+              AND json_extract(payload,'$.type')='architect_operator_report'
+              AND json_extract(payload,'$.source_tool')='architect_operator_report'
+            ORDER BY sequence
+            """, [.Str(anchor)])?
+        let report = sympp.obj([])
+        for event in events {
+            let patch = sympp.parse(sympp.text(event,"payload"))
+            let at = timestamp(sympp.text(event,"created_at"), "")
+            let candidate = report.clone()
+            if apply_report(mut candidate,patch,at) {
+                if at.is_empty() { fail sympp.err("migration_failed") }
+                report = candidate
+            }
+        }
+        if report is .Object { keys, values } {
+            if keys.len() > 1 {
+                db.exec("UPDATE sympp_work_requests SET report=? WHERE id=?", [.Str(std.json.encode(report)),.Str(id)])?
+            }
+        }
+    }
+}
+
+priv fn apply_report(mut report: std.json.Value, patch: std.json.Value, at: str) -> bool {
+    for field in ["brief","eta","parking","human_escalation"] {
+        let .Ok(value) = try patch.get(field) else { continue }
+        let escalation = field == "human_escalation"
+        let key = if escalation { "pending_ask" } else { field.clone() }
+        let old = sympp.get(report,key)
+        let active = old.get_view("resumed_at").is_some() && sympp.get(old,"resumed_at") is .Null
+        if value is .Null {
+            if field != "parking" { remove(mut report,key) }
+            else if active {
+                sympp.put(mut old,"resumed_at",sympp.s(at))
+                sympp.put(mut report,key,move old)
+            }
+        } else {
+            let text_key = if escalation { "question" } else if field == "parking" { "reason" } else { "text" }
+            let text = if text_key == "text" { sympp.text(patch,field) } else { sympp.text(value,text_key) }
+            if text.trim().is_empty() { return false }
+            let time_key = if escalation { "raised_at" } else if field == "parking" { "parked_at" } else { "written_at" }
+            let prev = sympp.text(old,time_key)
+            let written = if (escalation || active) && !prev.is_empty() { prev } else { at.clone() }
+            let entry = sympp.obj([(text_key,.Str(text.trim())),(time_key,.Str(written))])
+            if field == "parking" { sympp.put(mut entry,"resumed_at",.Null) }
+            sympp.put(mut report,key,move entry)
+        }
+    }
+    sympp.put(mut report,"updated_at",sympp.s(at))
+    true
+}

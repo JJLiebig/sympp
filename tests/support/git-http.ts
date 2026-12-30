@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
+import { childPath } from './backend.js';
 
 // A Git remote over smart HTTP, served by Git's own http-backend from disposable
 // bare repositories. Clients and the factory clone and fetch it like any remote.
@@ -9,7 +10,7 @@ export class GitHttp {
     const url = new URL(request.url!, 'http://127.0.0.1');
     const backend = spawn('git', ['http-backend'], {
       env: {
-        PATH: process.env.PATH, GIT_PROJECT_ROOT: this.root, GIT_HTTP_EXPORT_ALL: '1',
+        PATH: childPath(this.root), GIT_PROJECT_ROOT: this.root, GIT_HTTP_EXPORT_ALL: '1',
         GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null',
         REQUEST_METHOD: request.method!, PATH_INFO: decodeURIComponent(url.pathname), QUERY_STRING: url.search.slice(1),
         CONTENT_TYPE: request.headers['content-type'] ?? '', REMOTE_ADDR: '127.0.0.1',

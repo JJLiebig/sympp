@@ -1,0 +1,109 @@
+namespace sympp
+
+priv const MCP_USAGE: str = "Usage: blood/bin/sympp sympp.mcp [--mode stdio] [--database <sqlite-path>] [--repo-root <path>]\nDefault ledger: preferred $$HOME/.agents/splusplus/symphony_plus_plus.sqlite3; falls back under temp/relative .agents/splusplus if home is unavailable. Use --database only for isolation."
+
+priv fn env(name: str) -> str needs { std.sys.Env } {
+    std.sys.Env.var(name) ?? ""
+}
+
+priv fn enabled(name: str) -> bool needs { std.sys.Env } {
+    sympp.tasks.truthy(env(name))
+}
+
+priv fn stdio_options(args: Vec<str>) -> Option<sympp.tasks.Options> needs { std.sys.Stdio } fails { sympp.tasks.Raise } {
+    let opts = sympp.tasks.parse(args, [
+        ("database", .Text), ("mode", .Text), ("repo-root", .Text), ("help", .Flag)
+    ], false)
+    if !opts.is_clean() { fail sympp.tasks.refuse(MCP_USAGE) }
+    if opts.is_on("help") {
+        std.sys.Stdio.write_out("$MCP_USAGE\n") ?? ()
+        return .None
+    }
+    if (opts.text("mode") ?? "stdio") != "stdio" {
+        fail sympp.tasks.refuse("Only STDIO MCP mode is supported.\n$MCP_USAGE")
+    }
+    if opts.is_blank("database") || opts.is_blank("repo-root") { fail sympp.tasks.refuse(MCP_USAGE) }
+    .Some(opts)
+}
+
+// The packaged environment trims configuration values. CLI paths are literal.
+priv fn packaged_database() -> Option<str> needs { std.sys.Env } {
+    let database = env("SYMPP_DATABASE").trim()
+    if database.is_empty() { .None } else { .Some(database.clone()) }
+}
+
+priv fn packaged_port() -> u64 needs { std.sys.Env, std.sys.Fs } fails { sympp.tasks.Raise } {
+    if !enabled("SYMPP_RUNTIME_ARTIFACT") {
+        fail sympp.tasks.refuse("SYMPP_RUNTIME_ARTIFACT is required for packaged runtime startup")
+    }
+    if !enabled("SYMPP_RUNTIME_ARTIFACT_ACKNOWLEDGED") {
+        fail sympp.tasks.refuse("SYMPP_RUNTIME_ARTIFACT_ACKNOWLEDGED is required for packaged runtime startup")
+    }
+    let workflow = env("SYMPP_WORKFLOW_FILE").trim()
+    if !workflow.is_empty() {
+        let file = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(workflow))
+        if !(file is .Ok(st) && st.kind == .File) {
+            fail sympp.tasks.refuse("SYMPP_WORKFLOW_FILE must point to a readable WORKFLOW.md file")
+        }
+    }
+    if env("SYMPP_LOGS_ROOT").trim().is_empty() {
+        fail sympp.tasks.refuse("SYMPP_LOGS_ROOT is required for packaged runtime startup")
+    }
+    let port = std.num.parse_u64(env("SYMPP_BACKEND_PORT")) ?? 65536
+    if port > 65535 { fail sympp.tasks.refuse("SYMPP_BACKEND_PORT must be a non-negative integer from 0 to 65535") }
+    port
+}
+
+priv fn folder(path: str) -> str fails { Error } {
+    std.path.parent(path) ?? fail err("invalid_path")
+}
+
+priv fn ledger_path(configured: str) -> str needs { std.sys.Fs, std.sys.Env } fails { sympp.tasks.Raise } {
+    if !configured.trim().is_empty() {
+        if configured.starts_with("file:") {
+            let path = sympp.tasks.file_of(configured)
+            if !path.is_empty() { let _ = sympp.tasks.prepared(path)? }
+            return configured.clone()
+        }
+        return sympp.tasks.prepared(configured)?
+    }
+    for path in default_ledgers() {
+        if (try sympp.tasks.prepared(path)) is .Ok(full) { return full }
+    }
+    fail sympp.tasks.refuse("Cannot create the default ledger directory.")
+}
+
+priv fn revision(value: str) -> str {
+    let hash = std.text.ascii_lower_str(value.trim())
+    if hash.len() != 40 { return "" }
+    for c in hash.chars() {
+        if !(('0' <= c && c <= '9') || ('a' <= c && c <= 'f')) { return "" }
+    }
+    hash
+}
+
+priv fn source_root() -> str needs { std.sys.Process } fails { Error } {
+    let exe = std.sys.Process.self_path() ?? fail err("executable_path_unavailable")
+    folder(folder(folder(exe)?)?)?
+}
+
+// Resolve the checkout once at startup. Never take the version of a worker
+// repository passed by the client or of a later checkout change.
+priv fn source_revision(root: str) -> str needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
+    let pinned = revision(env("SYMPP_SOURCE_REVISION"))
+    if !pinned.is_empty() { return pinned }
+    let packaged = revision(std.sys.Fs.read_text(std.path.join(root, "blood/SOURCE_REVISION")) ?? "")
+    if !packaged.is_empty() { return packaged }
+    let result = try sympp.process.run("git", ["-C", root.clone(), "rev-parse", "--verify", "HEAD"], "", [], "", 5000)
+    if result is .Ok(out) && out.status == 0 { return revision(out.stdout) }
+    ""
+}
+
+/// Where the default ledger may be, best place first.
+priv fn default_ledgers() -> Vec<str> needs { std.sys.Env } {
+    let paths: Vec<str> = []
+    for root in [env("HOME"), std.sys.Env.var("TMPDIR") ?? "/tmp", "."] {
+        if !root.is_empty() { paths.push(std.path.join(root, ".agents/splusplus/symphony_plus_plus.sqlite3")) }
+    }
+    paths
+}

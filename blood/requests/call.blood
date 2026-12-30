@@ -1,0 +1,44 @@
+namespace sympp.requests
+
+pub fn call(ctx: sympp.Context, name: str, args: std.json.Value) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    if name == "move_work_request" { return move_request(ctx,args)? }
+    let patch: std.json.Value = .Null
+    let snapshots: std.json.Value = .Null
+    if name == "set_report" {
+        patch = normalize_patch(args,sympp.ownership.role(ctx.terminal) == "chief")?
+        snapshots = initial_snapshot(ctx,sympp.items(sympp.get(sympp.get(patch,"parking"),"targets")))?
+    }
+    if name == "complete_work_request" {
+        sympp.worktree.begin_cleanup(ctx, "work_request", sympp.text(args,"work_request_id").trim())?
+    } else { ctx.db.script("BEGIN IMMEDIATE")? }
+    errdefer sympp.rollback(ctx.db)
+    let result = match name {
+        "create_work_request" => create_call(ctx,args)?,
+        "complete_work_request" => complete_call(ctx,args)?,
+        "set_report" => store_patch(ctx,sympp.text(args,"work_request_id"),patch,snapshots)?,
+        _ => fail sympp.err("unknown_tool"),
+    }
+    ctx.db.script("COMMIT")?
+    result
+}
+
+// An invalid attachment still blocks a move. Only a missing attachment
+// permits package inheritance without a PR check.
+priv fn attachment(ctx: sympp.Context, pid: str) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    let rows = ctx.db.rows("""
+        SELECT id,work_package_id,sequence,created_at,actor_id,payload FROM sympp_progress_events
+        WHERE work_package_id=? AND json_extract(payload,'$.type')='pr' AND
+          (json_extract(payload,'$.source_tool')='attach_pr' OR
+            (json_extract(payload,'$.source_tool')='sync_pr' AND json_type(payload,'$.attachment_repair')='true'))
+        ORDER BY sequence
+        """,[sympp.s(pid)])?
+    if rows.is_empty() { return .Null }
+    sympp.gh.current_attachment(rows) ?? sympp.obj([])
+}
+
+pub fn attached_pr_id(ctx: sympp.Context, pid: str) -> str needs { sympp.Runtime } fails { sympp.Error } {
+    let link = sympp.get(attachment(ctx,pid)?,"ref")
+    let repo = std.text.lower(sympp.text(link,"repository"))
+    let number = sympp.get(link,"number").as_u64() ?? 0
+    if repo.is_empty() || number == 0 { "" } else { "$repo#$number" }
+}

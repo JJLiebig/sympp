@@ -38,8 +38,12 @@
 
 ## Runtime Boundary
 
+- Use root `mise.toml` for Node. Run `make demo` or `make board` for `assets/`.
+- Linux source builds use Blood v0.0.26. Run `make build` for `blood/bin/sympp`,
+  `make native` for checks and tests, or `make release` for the archive.
+  Keep local builds separate from `just install`, which uses a published release.
 - Preserve upstream Symphony and Linear behavior unless the assigned package explicitly changes it.
-- Do not replace `elixir/WORKFLOW.md` with the sympp draft workflow template.
+- Do not replace `WORKFLOW.md` with the sympp draft workflow template.
 - Do not wire unfinished sympp config into runtime defaults.
 - Do not create live Linear state unless the assigned package and operator explicitly require it.
 - For installed sympp MCP operation, runtime scripts must resolve from the

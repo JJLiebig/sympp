@@ -1,0 +1,68 @@
+namespace sympp
+
+// The bridge asserts terminal identity. Session and local/remote access checks
+// have already run at the protocol boundary. Check liveness before validating
+// a write, so an unauthenticated caller cannot use errors to read ledger state.
+priv fn writer(ctx: Context) -> std.json.Value needs { Runtime } fails { Error } {
+    let caller = sympp.ownership.terminal(ctx.terminal)
+    if caller.is_null() {
+        fail detail("read_only_outside_herdr", obj([
+            ("message", .Str("Writes need a Herdr terminal identity from the sympp bridge. Run this agent in a Herdr terminal; reads still work here."))
+        ]))
+    }
+    if sympp.ownership.view(text(caller, "key"), true)? == "finished" {
+        fail err("terminal_not_live")
+    }
+    caller
+}
+
+priv fn target(ctx: Context, args: std.json.Value) -> str needs { Runtime } fails { Error } {
+    let id = text(args, "work_request_id")
+    if !id.is_empty() {
+        let request = ctx.db.one("SELECT id FROM sympp_work_requests WHERE id=?", [s(id)])?
+        if request.is_null() { fail err("not_found") }
+        return id
+    }
+    let pid = text(args, "work_package_id")
+    if pid.is_empty() { fail err("missing_work_request_id") }
+    let package = ctx.db.one("SELECT work_request_id FROM sympp_work_packages WHERE id=?", [s(pid)])?
+    let request = text(package, "work_request_id")
+    if request.is_empty() { fail err("not_found") }
+    request
+}
+
+priv fn authorize(ctx: Context, name: str, args: std.json.Value, caller: std.json.Value) -> std.json.Value needs { Runtime } fails { Error } {
+    let checked = sympp.mcp.validate(name, args)?
+    if !sympp.mcp.owner_gated(name) { return checked }
+    if name == "move_work_request" && text(caller, "role") == "chief" { return checked }
+    let id = target(ctx, checked)?
+    if name == "move_work_request" {
+        sympp.ownership.require_owner(ctx, id)?
+    } else {
+        // The short ownership transaction must commit independently. A failed
+        // edit still takes ownership and a slow provider never holds its lock.
+        sympp.ownership.acquire(ctx, id)?
+    }
+    put(mut checked, "work_request_id", .Str(id))
+    checked
+}
+
+pub fn call(ctx: Context, name: str, arguments: std.json.Value) -> std.json.Value needs { Runtime } fails { Error } {
+    let caller = match name {
+        "list_work_requests" | "read_work_request" | "summarize_failed_mcp_calls" => std.json.Value.Null,
+        _ => writer(ctx)?,
+    }
+    let args = authorize(ctx, name, arguments, caller)?
+    match name {
+        "list_work_requests" | "read_work_request" => sympp.reads.call(ctx, name, args)?,
+        "create_work_request" | "complete_work_request" | "move_work_request" | "set_report" =>
+            sympp.requests.call(ctx, name, args)?,
+        "release_work_request" => sympp.ownership.call(ctx, name, args)?,
+        "edit_plan" => sympp.planning.call(ctx, name, args)?,
+        "dispatch_work_package" => sympp.dispatch.call(ctx, name, args)?,
+        "sync_pr" | "close_work_package" | "approve_review" => sympp.delivery.call(ctx, name, args)?,
+        "record_decision" | "ask" | "resolve_ask" | "set_blocker" => sympp.asks.call(ctx, name, args)?,
+        "summarize_failed_mcp_calls" => sympp.mcp.summary(ctx, args)?,
+        _ => fail err("unknown_tool"),
+    }
+}

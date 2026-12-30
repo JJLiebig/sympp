@@ -1,0 +1,213 @@
+namespace sympp.board
+
+const LIVE_REQUESTS: str = "SELECT * FROM sympp_work_requests WHERE archived_at IS NULL ORDER BY inserted_at, id"
+
+/// Names repositories the way the operator's machine knows them.
+priv fn catalog(ctx: sympp.Context, requests: Vec<std.json.Value>) -> (std.json.Value, str) needs { sympp.Runtime } fails { sympp.Error } {
+    // The first recorded spelling of a repository wins, oldest package first.
+    let names: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for row in ctx.db.rows("SELECT repo FROM sympp_work_packages ORDER BY inserted_at, id", [])? {
+        let name = sympp.text(row, "repo")
+        if seen.insert(name.clone()) { names.push(name) }
+    }
+    for request in requests {
+        let name = sympp.text(request, "repo")
+        if seen.insert(name.clone()) { names.push(name) }
+    }
+    for row in ctx.db.rows("SELECT DISTINCT repo FROM sympp_work_requests WHERE repo != ''", [])? {
+        let name = sympp.text(row, "repo")
+        if seen.insert(name.clone()) { names.push(name) }
+    }
+    sympp.domain.board_catalog(ctx, names)
+}
+
+/// The same names in the ledger's own order, for views without a request list.
+priv fn stored_catalog(ctx: sympp.Context) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    let names: Vec<str> = []
+    for sql in ["SELECT DISTINCT repo FROM sympp_work_packages WHERE repo != ''", "SELECT DISTINCT repo FROM sympp_work_requests WHERE repo != ''"] {
+        for row in ctx.db.rows(sql, [])? { names.push(sympp.text(row, "repo")) }
+    }
+    sympp.domain.board_catalog(ctx, names).0
+}
+
+/// Live owners by request id.
+priv fn owners(ctx: sympp.Context, ids: Vec<str>) -> Map<str, std.json.Value> needs { sympp.Runtime } fails { sympp.Error } {
+    let rows = ctx.db.rows("SELECT * FROM sympp_worked_on WHERE subject_kind = 'work_request' AND state = 'live' AND subject_id IN (SELECT value FROM json_each(?))", [id_param(ids)])?
+    sympp.ownership.public_owners(rows)?
+}
+
+/// Adds where the request belongs on the board and who works on it.
+priv fn put_labels(mut request: std.json.Value, config: std.json.Value, owners: Map<str, std.json.Value>) {
+    sympp.put(mut request, "area_path", area_path(config, request))
+    if owners.get_view(sympp.text(request, "id")) is .Some(owner) { sympp.put(mut request, "worked_on", owner.to_owned()) }
+}
+
+priv fn request_list(move cards: Vec<std.json.Value>) -> std.json.Value {
+    let total = sympp.n(cards.len())
+    sympp.obj([("work_requests", sympp.arr(move cards)), ("total_count", total)])
+}
+
+/// The sections that need no package evidence, so they can show first.
+priv fn priority(ctx: sympp.Context, loaded: Loaded, names: std.json.Value, config: std.json.Value, owners: Map<str, std.json.Value>) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    let cards: Vec<std.json.Value> = []
+    for card in move priority_cards(ctx, loaded, names)? {
+        put_labels(mut card, config, owners)
+        cards.push(card)
+    }
+    let ids = loaded.package_ids.clone()
+    ids.sort()
+    sympp.obj([
+        ("generated_at", .Str(sympp.now())),
+        ("ledger", sympp.obj([("database", sympp.s(ctx.database))])),
+        ("settings", sympp.operator.settings(ctx)?),
+        ("linked_work_package_ids", strs(ids)),
+        ("work_requests", request_list(cards)),
+        ("deferred", sympp.obj([("dashboard_sections", .Bool(true))])),
+    ])
+}
+
+/// What a package is doing now, for the board's live signals.
+priv fn package_signal(context: PackageContext, now: i64) -> std.json.Value {
+    let active = active_of(context.blockers)
+    sympp.obj([
+        ("id", sympp.get(context.package, "id")),
+        ("active_agent_run", latest_active_run(context.live_runs, now)),
+        ("active_blocker_count", sympp.n(active.len())),
+        ("active_blockers", sympp.arr(active.clone())),
+        ("runtime", context.runtime.clone()),
+        ("metadata", only(context.metadata, ["pr"])),
+        ("latest_progress_at", us_value(context.latest_progress_us)),
+        ("inserted_at", timestamp(sympp.get(context.package, "inserted_at"))),
+        ("updated_at", timestamp(sympp.get(context.package, "updated_at"))),
+    ])
+}
+
+/// An active blocker as an edge from its package to what it waits for.
+priv fn blocking_edge(blocker: std.json.Value, package: std.json.Value) -> std.json.Value {
+    let id = sympp.text(blocker, "id")
+    let pid = sympp.text(package, "id")
+    let target = sympp.get(blocker, "target")
+    let kind: str = "legacy_hold"
+    let to = id.clone()
+    if target.is_object() {
+        kind = sympp.text(target, "kind")
+        to = sympp.text(target, "id")
+    }
+    let out = only(blocker, ["summary", "state", "next_action", "body", "updated_at"])
+    sympp.put(mut out, "id", .Str("active_blocking_edge_${sympp.domain.sha256_url("$id:work_package:$pid:$kind:$to")}"))
+    sympp.put(mut out, "blocker_id", .Str(id))
+    sympp.put(mut out, "from", sympp.obj([("kind", .Str("work_package")), ("id", .Str(pid.clone()))]))
+    sympp.put(mut out, "to", sympp.obj([("kind", .Str(kind)), ("id", .Str(to))]))
+    sympp.put(mut out, "work_request_id", sympp.get(package, "work_request_id"))
+    sympp.put(mut out, "work_package_id", .Str(pid))
+    out
+}
+
+priv fn blocking_edges(contexts: Map<str, PackageContext>, ids: Vec<str>) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    let seen: Set<str> = Set.new()
+    for id in ids {
+        if contexts.get_view(id) is .Some(context) {
+            for blocker in active_of(context.blockers) {
+                let edge = blocking_edge(blocker, context.package)
+                if seen.insert(sympp.text(edge, "id")) { out.push(edge) }
+            }
+        }
+    }
+    out.sort_by { a, b =>
+        let by_time = sympp.text(a, "updated_at").cmp(sympp.text(b, "updated_at"))
+        if by_time is .Equal { sympp.text(a, "id").cmp(sympp.text(b, "id")) } else { by_time }
+    }
+    sympp.arr(move out)
+}
+
+/// Attach the worker's location while the package payloads are still mutable.
+priv fn put_locations(mut packages: Vec<std.json.Value>, contexts: Map<str, PackageContext>, config: std.json.Value) {
+    for package in mut packages {
+        if contexts.get_view(sympp.text(package, "id")) is .Some(context) {
+            let session = sympp.get(context.activity, "current_worker_session")
+            let host = sympp.get(session, "worker_host")
+            if filled(host) && filled(sympp.get(session, "session_id")) {
+                let location = configured_location(config, host.as_str() ?? "")
+                if !location.is_null() { sympp.put(mut package, "session_location", location) }
+            }
+        }
+    }
+}
+
+priv fn card_days(ctx: sympp.Context) -> u64 needs { sympp.Runtime } fails { sympp.Error } { sympp.get(sympp.operator.settings(ctx)?, "card_retention_days").as_u64() ?? 30 }
+
+priv fn ticket_cards(ctx: sympp.Context) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } { sympp.arr(sympp.cards.list(ctx, card_days(ctx)?)?) }
+
+/// The sections that need every package's evidence.
+priv fn execution(ctx: sympp.Context, mut base: std.json.Value, all: Projected) needs { sympp.Runtime } fails { sympp.Error } {
+    let ids = all.loaded.package_ids.clone()
+    let edges = blocking_edges(all.contexts, ids)
+    ids.sort()
+    let now = wall_us()
+    let signals: Vec<std.json.Value> = []
+    for id in ids { if all.contexts.get_view(id) is .Some(context) { signals.push(package_signal(context, now)) } }
+    sympp.put(mut base, "generated_at", .Str(sympp.now()))
+    sympp.put(mut base, "active_blocking_edges", edges)
+    sympp.put(mut base, "work_packages", sympp.arr(move signals))
+    sympp.put(mut base, "cards", ticket_cards(ctx)?)
+    sympp.put(mut base, "deferred", sympp.obj([("dashboard_sections", .Bool(false))]))
+}
+
+/// A payload and the deployment signals it shows.
+priv struct Built {
+    payload: std.json.Value
+    deployments: std.json.Value = .Null
+    checkout: Checkout = Checkout {}
+}
+
+priv fn payload(ctx: sympp.Context, view: str, archive: Option<view std.sync.Mutex<Archive>> = .None) -> Built needs { sympp.Runtime } fails { sympp.Error } {
+    if view == "archived" {
+        let requests = ctx.db.rows("SELECT * FROM sympp_work_requests WHERE archived_at IS NOT NULL ORDER BY inserted_at, id", [])?
+        let names = stored_catalog(ctx)?
+        let loaded = load(ctx, requests, false)?
+        let history = archive_rows(ctx, loaded, archive)?
+        let cards = full_cards(ctx, loaded, names, history)?
+        return Built {
+            payload: sympp.obj([("generated_at", .Str(sympp.now())), ("archived_work_requests", request_list(cards))]),
+            checkout: Checkout { key: sympp.domain.sha256(names.encode()) }
+        }
+    }
+    let config = board_config()
+    let requests = ctx.db.rows(if view == "herdr" { "SELECT * FROM sympp_work_requests ORDER BY inserted_at, id" } else { LIVE_REQUESTS }, [])?
+    let (names, origin) = if view == "priority" { (stored_catalog(ctx)?, "") } else { catalog(ctx, requests)? }
+    let ids = ids_in(requests)
+    let loaded = load(ctx, requests, view == "priority")?
+    if view == "priority" { return Built { payload: priority(ctx, loaded, names, config, Map.new())? } }
+    let working = owners(ctx, ids)?
+    if view == "herdr" {
+        let signals = sympp.worktree.repo_signals(repos_of(loaded))?
+        let details = panel_details(ctx, loaded, names, config, working, archive, signals)?
+        let deployments: std.json.Value = if ctx.offline { .Null } else { put_deployments(mut details, config)? }
+        let root = std.sys.Env.var("SYMPP_REPOS_ROOT")
+        let out = sympp.obj([
+            ("generated_at", .Str(sympp.now())),
+            ("work_request_details", sympp.arr([native_detail(detail) for detail in details])),
+            ("cards", ticket_cards(ctx)?),
+            ("runtime", sympp.obj([("offline", .Bool(ctx.offline)), ("repos_root", if root is .Some(path) { .Str(path) } else { .Null })])),
+        ])
+        return Built { payload: out, deployments, checkout: Checkout { key: origin, signals } }
+    }
+    let base = if view == "hydrated" { priority(ctx, loaded, names, config, working)? } else { sympp.obj([]) }
+    let all = project(ctx, loaded, true)?
+    execution(ctx, mut base, all)?
+    let details = board_details(ctx, all, names, config, working)?
+    let deployments: std.json.Value = .Null
+    if view == "hydrated" {
+        sympp.put(mut base, "runtime", sympp.obj([("offline", .Bool(ctx.offline))]))
+        if !ctx.offline {
+            deployments = put_deployments(mut details, config)?
+            let cards = sympp.items(sympp.get(sympp.get(base, "work_requests"), "work_requests"))
+            copy_deployments(mut cards, details)
+            sympp.put(mut base, "work_requests", request_list(cards))
+        }
+    }
+    sympp.put(mut base, "work_request_details", sympp.arr(move details))
+    Built { payload: base, deployments }
+}

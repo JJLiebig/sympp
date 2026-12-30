@@ -1,0 +1,37 @@
+namespace sympp.gh;
+
+priv fn normalize_cli(raw: std.json.Value, pr_ref: std.json.Value) -> std.json.Value {
+    let state = lower(text(raw, "state").trim())
+    let result = sympp.obj([("provider_snapshot_complete", .Bool(true)),
+        ("head", sympp.obj([("sha", field(raw, "headRefOid")), ("ref", field(raw, "headRefName"))])),
+        ("base", sympp.obj([("sha", field(raw, "baseRefOid")), ("ref", field(raw, "baseRefName"))])),
+        ("merged", .Bool(state == "merged" || text(raw, "mergedAt").trim() != ""))])
+    for (key, source) in [("number", "number"), ("html_url", "url")] {
+        let value = field(raw, source)
+        sympp.put(mut result, key, if value.is_null() { field(pr_ref, source) } else { value })
+    }
+    for (key, source) in [("provider_reference", "id"), ("changed_files", "files"), ("check_rollup", "statusCheckRollup"),
+        ("draft", "isDraft"), ("mergeable", "mergeable")] {
+        optional(mut result, key, field(raw, source))
+    }
+    for (key, source) in [("review_decision", "reviewDecision"), ("merged_at", "mergedAt"), ("created_at", "createdAt"), ("updated_at", "updatedAt")] {
+        let value = field(raw, source)
+        optional(mut result, key, if value.is_str() { clean(value) } else { value })
+    }
+    for (key, source) in [("state", "state"), ("mergeable_state", "mergeStateStatus")] {
+        if field(raw, source).is_str() { sympp.put(mut result, key, sympp.s(lower(text(raw, source).trim()))) }
+    }
+    optional(mut result, "merge_commit_sha", clean(first(field(raw, "mergeCommit"), ["oid", "sha"])))
+    let count = field(raw, "changedFiles")
+    if count.as_u64().is_some() { sympp.put(mut result, "changed_files_count", move count) }
+    // gh returns at most the first 100 commits, so a full page cannot prove completeness.
+    let commits = field(raw, "commits")
+    if commits.is_array() && commits.len() < 100 {
+        let ids: Vec<std.json.Value> = []
+        for entry in sympp.items(commits) {
+            if field(entry, "oid").is_str() { ids.push(field(entry, "oid")) }
+        }
+        if ids.len() == commits.len() { sympp.put(mut result, "commits", sympp.arr(ids)) }
+    }
+    result
+}

@@ -1,0 +1,125 @@
+namespace sympp.tasks
+
+priv const BOARD: str = "/sympp/board"
+
+priv const COCKPIT_USAGE: str = "Usage: blood/bin/sympp sympp.cockpit [--host <loopback-host>] [--port <port>] [--database <sqlite-path>] [--dashboard-origin <vite-origin>] [--open-dashboard|--no-open-dashboard]\nDefault ledger: preferred $$HOME/.agents/splusplus/symphony_plus_plus.sqlite3; falls back under temp/relative .agents/splusplus if home is unavailable. Use --database only for isolation."
+
+/// Checked cockpit options with the environment applied. `open_dashboard` is
+/// .None when neither the flag nor the environment chose, so the saved
+/// operator setting decides.
+pub struct Cockpit {
+    pub database: Option<str>
+    pub host: str
+    pub port: u64
+    pub dashboard_origin: Option<str>
+    pub open_dashboard: Option<bool>
+}
+
+priv fn is_loopback(host: str) -> bool {
+    let name = std.text.lower(host)
+    name == "127.0.0.1" || name == "localhost" || name == "::1" || name == "[::1]"
+}
+
+// Read as a browser reads it, since the browser opens this address.
+priv fn is_local_origin(origin: str) -> bool {
+    let text = origin.trim()
+    let .Ok(url) = try std.url.parse(text) else { return false }
+    std.text.lower(text).starts_with("http://") && (is_loopback(url.host) || url.host.ends_with(".localhost"))
+}
+
+/// .None after printing the usage for --help.
+pub fn cockpit(args: Vec<str>) -> Option<Cockpit> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { Raise } {
+    let options = parse(args, [
+        ("database", .Text), ("host", .Text), ("port", .Integer), ("dashboard-origin", .Text),
+        ("open-dashboard", .Flag), ("help", .Flag),
+    ], false)
+    if !options.is_clean() { fail refuse(COCKPIT_USAGE) }
+    if options.is_on("help") {
+        info(COCKPIT_USAGE)
+        return .None
+    }
+    if options.is_blank("database") || options.is_blank("host") || options.is_blank("dashboard-origin") {
+        fail refuse(COCKPIT_USAGE)
+    }
+    let dashboard_origin = options.text("dashboard-origin")
+    if dashboard_origin.is_none() { dashboard_origin = std.sys.Env.var_non_empty("SYMPP_DASHBOARD_ORIGIN") }
+    if dashboard_origin is .Some(origin) {
+        if !is_local_origin(origin) { fail refuse("sympp.cockpit dashboard origin must be a loopback http origin.") }
+    }
+    let host = options.text("host") ?? "127.0.0.1"
+    if !is_loopback(host) {
+        fail refuse("sympp.cockpit host must be loopback: 127.0.0.1, localhost, ::1, or [::1].")
+    }
+    let port = std.num.parse_i64(options.text("port") ?? "19998") ?? -1
+    if port < 0 || port > 65535 { fail refuse("sympp.cockpit port must be an integer from 0 to 65535.") }
+    let open_dashboard: Option<bool> = .None
+    if options.has("open-dashboard") {
+        open_dashboard = .Some(options.is_on("open-dashboard"))
+    } else if std.sys.Env.var("SYMPP_OPEN_DASHBOARD") is .Some(value) {
+        open_dashboard = .Some(truthy(value))
+    }
+    let database: Option<str> = .None
+    if options.text("database") is .Some(path) { database = .Some(prepared(path)?) }
+    .Some(Cockpit { database, host, port: port.to_u64(), dashboard_origin, open_dashboard })
+}
+
+priv fn api_url(options: Cockpit, port: u64) -> str {
+    let host = if options.host == "::1" { "[::1]" } else { options.host.clone() }
+    "http://$host:$port"
+}
+
+pub fn board_url(options: Cockpit, port: u64) -> str {
+    let origin = options.dashboard_origin.clone() ?? api_url(options, port)
+    while origin.ends_with("/") { origin = origin[0..origin.len() - 1].clone() }
+    "$origin$BOARD"
+}
+
+pub fn cockpit_bind_failed(options: Cockpit, reason: str) -> Raise {
+    refuse("sympp.cockpit could not bind ${api_url(options, options.port)}. Stop the existing local daemon or pass --port 0 / --port <port>. Reason: $reason")
+}
+
+/// Opens the desktop browser and waits for its launcher. "" on success, else the reason.
+pub fn open_url(url: str) -> str needs { std.sys.Process } {
+    let .Some((status, _)) = command("xdg-open", [url.clone()]) else { return ":no_browser_open_command" }
+    if status == 0 { "" } else { "{:exit_status, $status}" }
+}
+
+/// Reports the listening cockpit and opens the board. The flag beats the
+/// environment, which beats `setting`. An offline copy never opens a browser,
+/// and `deferred` leaves opening to the first MCP client.
+pub fn cockpit_started(options: Cockpit, port: u64, setting: bool, is_offline: bool, deferred: bool) needs { std.sys.Process, std.sys.Stdio } {
+    let opens = !is_offline && (options.open_dashboard ?? setting)
+    let url = board_url(options, port)
+    info("sympp local operator dashboard: $url")
+    info("sympp API bridge: ${api_url(options, port)}")
+    if opens && deferred {
+        info("Dashboard browser open deferred until an MCP client connects.")
+    } else if opens {
+        let reason = open_url(url)
+        if !reason.is_empty() { info("sympp dashboard browser open skipped: $reason") }
+        info("Dashboard browser open attempted.")
+    } else {
+        info("Dashboard browser auto-open disabled; pass --open-dashboard or set SYMPP_OPEN_DASHBOARD=1 to open it.")
+    }
+    info("Press Ctrl+C to stop.")
+}
+
+/// Builds the board's static files when the cockpit serves them itself and
+/// they are missing.
+pub fn cockpit_assets(options: Cockpit, root: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Raise } {
+    let index = std.path.join(root, "priv/static/index.html")
+    if options.dashboard_origin.is_some() || kind_at(index).is_some() { return }
+    let assets = expanded(std.path.join(root, "assets"))?
+    if (kind_at(assets) ?? .Other) != .Dir { fail refuse("sympp dashboard assets directory is missing: $assets") }
+    let build = std.sys.command("npm")
+    std.sys.arg(mut build, "run")
+    std.sys.arg(mut build, "build")
+    std.sys.in_dir(mut build, assets)
+    build.stderr = .MergeStdout
+    let out = std.sys.Process.run_status(build) catch {
+        _ => fail refuse("sympp dashboard assets are missing and npm was not found. Run npm install/build in $assets.")
+    }
+    let status = match out.status { .Code { code } => code.to_u64(), .Signal { number } => 128 + number.to_u64(), .Unknown => 1 }
+    if status != 0 { fail refuse("sympp dashboard asset build failed with exit $status:\n${out.stdout}") }
+    if kind_at(index).is_none() { fail refuse("sympp dashboard asset build completed but $index was not created.") }
+}

@@ -1,0 +1,47 @@
+namespace sympp.ownership
+
+// The observer reads a roster before applying it. Do not retire an owner
+// acquired after the read, or on another core.
+pub fn observe_core(ctx: sympp.Context, core: std.json.Value, ids: Vec<str>, read_at: str) needs { sympp.Runtime } fails { sympp.Error } {
+    let id = sympp.text(core,"core_id")
+    let records = sympp.get(core,"terminals")
+    if id == "" || !records.is_object() { return }
+    let rows = ctx.db.rows("SELECT id,terminal_key FROM sympp_worked_on WHERE state='live' AND started_at<?",[sympp.s(read_at)])?
+    for row in rows {
+        if state_in(core,sympp.text(row,"terminal_key")) == "finished" {
+            finish(ctx,row,"terminal_finished")?
+        }
+    }
+    if records is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let labels = sympp.get(values[i],"labels")
+            let pid = sympp.text(labels,"sympp.work_package_id")
+            if sympp.text(labels,"sympp.role") != "worker" || !ids.contains(pid) || sympp.get(values[i],"state").is_null() {
+                continue
+            }
+            let live = sympp.text(values[i],"state") == "live"
+            start_worker(ctx,pid,core,keys[i],live)?
+        }
+    }
+}
+
+priv fn start_worker(ctx: sympp.Context, pid: str, core: std.json.Value, address: str, live: bool) needs { sympp.Runtime } fails { sympp.Error } {
+    let now = sympp.now()
+    let id = sympp.text(core,"core_id")
+    let name = sympp.text(core,"core_name")
+    // Record a worker first seen already finished once, but never let it
+    // displace a previously observed worker or the currently live row.
+    let _ = ctx.db.exec("""
+        INSERT INTO sympp_worked_on(id,subject_kind,subject_id,terminal_key,display_address,role,state,
+            started_at,inserted_at,updated_at,finished_at,finish_reason)
+        SELECT ?,'work_package',?,?,?,'worker',?,?,?,?,?,?
+        WHERE NOT EXISTS (SELECT 1 FROM sympp_worked_on WHERE subject_kind='work_package'
+            AND subject_id=? AND (state='live' OR NOT ?))
+        ON CONFLICT(subject_kind,subject_id) WHERE state='live' DO NOTHING
+        """,[
+            .Str(sympp.id("wo")?),sympp.s(pid),.Str("$id/$address"),.Str(display(name,address)),
+            .Str(if live { "live" } else { "finished" }),sympp.s(now),sympp.s(now),sympp.s(now),
+            if live { .Null } else { sympp.s(now) },if live { .Null } else { .Str("terminal_finished") },
+            sympp.s(pid),.Bool(live)
+        ])?
+}

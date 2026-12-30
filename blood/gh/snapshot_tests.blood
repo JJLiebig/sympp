@@ -1,0 +1,35 @@
+namespace sympp.gh;
+
+test "Branch lookup uses GraphQL variables and prefers an open PR from the same owner" {
+    let branch = sympp.obj([("owner", sympp.s("org")), ("repo", sympp.s("project")), ("branch", sympp.s("dev/topic")), ("base", sympp.s("main"))])
+    let numbered = parse_number(sympp.n(1), "org/project")?
+    let (query, variables) = document([branch.clone(), numbered], false)
+    assert query.contains(r"pullRequest(number: $n1)")
+    assert query.contains(r"baseRefName: $t0")
+    assert !query.contains("dev/topic")
+    assert text(variables, "b0") == "dev/topic"
+    let nodes = sympp.arr([
+        sympp.obj([("number", sympp.n(4)), ("state", sympp.s("OPEN")), ("headRepositoryOwner", sympp.obj([("login", sympp.s("fork"))]))]),
+        sympp.obj([("number", sympp.n(3)), ("state", sympp.s("CLOSED")), ("headRepositoryOwner", sympp.obj([("login", sympp.s("org"))]))]),
+        sympp.obj([("number", sympp.n(2)), ("state", sympp.s("OPEN")), ("headRepositoryOwner", sympp.obj([("login", sympp.s("Org"))]))]),
+    ])
+    let found = decode_entry(branch, sympp.obj([("pullRequests", sympp.obj([("nodes", nodes)]))]))?
+    assert field(found, "number") == sympp.n(2)
+    assert text(field(found, "ci"), "status") == "unknown"
+}
+
+test "Last Codex review retains the reviewed head independently of CI" {
+    let review = sympp.obj([("author", sympp.obj([("login", sympp.s("chatgpt-codex-connector"))])), ("state", sympp.s("APPROVED")), ("commit", sympp.obj([("oid", sympp.s("first"))]))])
+    let node = sympp.obj([("headRefOid", sympp.s("second")), ("reviews", sympp.obj([("nodes", sympp.arr([review]))]))])
+    let pr = decode_pr(node, "org", "repo")
+    assert text(field(pr, "github_review"), "commit") == "first"
+    assert text(field(pr, "github_review"), "state") == "approved"
+    assert text(pr, "head_sha") == "second"
+}
+
+test "CLI cannot establish complete ancestry from a capped page" {
+    let data = sympp.obj([("commits", sympp.arr(Vec.filled(100, sympp.obj([("oid", sympp.s("id"))]))))])
+    assert field(normalize_cli(data, .Null), "commits").is_null()
+    sympp.put(mut data, "commits", sympp.arr([sympp.obj([("oid", sympp.s("id"))])]))
+    assert field(normalize_cli(data, .Null), "commits") == sympp.arr([sympp.s("id")])
+}

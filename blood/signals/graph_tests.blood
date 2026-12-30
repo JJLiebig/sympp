@@ -1,0 +1,59 @@
+namespace sympp.signals
+
+priv fn package(id: str, status: str) -> std.json.Value {
+    sympp.obj([("id", sympp.s(id)), ("work_request_id", sympp.s("wr_1")), ("status", sympp.s(status))])
+}
+
+priv fn delivery(id: str, outcome: str, at: str, successor: str) -> std.json.Value {
+    sympp.obj([
+        ("work_package_id", sympp.s(id)), ("outcome", sympp.s(outcome)), ("recorded_at", sympp.s(at)),
+        ("pr_merged_at", if outcome == "pr_merged" { sympp.s(at) } else { .Null }),
+        ("successor_work_package_id", optional(successor)),
+    ])
+}
+
+priv fn depends(id: str, dependent: str, prerequisite: str) -> std.json.Value {
+    sympp.obj([("id", sympp.s(id)), ("kind", sympp.s("depends_on")), ("source_id", sympp.s(dependent)), ("target_id", sympp.s(prerequisite)), ("reason", .Null)])
+}
+
+priv fn row_for(graph: std.json.Value, key: str, id: str) -> std.json.Value {
+    for row in sympp.items(sympp.get(graph, key)) { if sympp.text(row, "work_package_id") == id { return row.clone() } }
+    .Null
+}
+
+test "a superseded prerequisite delivers through its successor" {
+    let packages: Vec<std.json.Value> = [package("a", "ended"), package("b", "dispatched"), package("c", "planned")]
+    let edges: Vec<std.json.Value> = [depends("d1", "c", "a")]
+    let ended: Vec<std.json.Value> = [delivery("a", "superseded", "2026-01-01 00:00:00.000000", "b")]
+    let open = evaluate(edges, packages, ended, .Null)
+    let unmet = row_for(open, "unmet_dependencies", "c")
+    assert sympp.get(unmet, "waiting_for") == sympp.arr([wait("b", sympp.s("a"), "")])
+    ended.push(delivery("b", "pr_merged", "2026-01-02T00:00:00.000000Z", ""))
+    let done = evaluate(edges, packages, ended, .Null)
+    assert row_for(done, "unmet_dependencies", "c").is_null()
+    assert texts(done, "dependency_ready_work_package_ids").contains("c")
+}
+
+test "a cycle blocks every merge" {
+    let packages: Vec<std.json.Value> = [package("a", "ready"), package("b", "ready"), package("c", "ready")]
+    let graph = evaluate([depends("d1", "a", "b"), depends("d2", "b", "a")], packages, [], .Null)
+    assert sympp.get(graph, "cycles").encode() == "[[\"a\",\"b\"]]"
+    assert texts(graph, "dependency_ready_work_package_ids").is_empty()
+    assert !flag(row_for(graph, "merge_eligibility", "c"), "eligible")
+}
+
+test "a dependent merged before its prerequisite is out of order" {
+    let packages: Vec<std.json.Value> = [package("a", "ended"), package("b", "ended")]
+    let deliveries: Vec<std.json.Value> = [delivery("a", "pr_merged", "2026-01-02 00:00:00.000000", ""), delivery("b", "pr_merged", "2026-01-01 00:00:00.000000", "")]
+    let graph = evaluate([depends("d1", "b", "a")], packages, deliveries, .Null)
+    assert texts(row_for(graph, "merge_eligibility", "b"), "reason_codes") == ["delivery_order_violation"]
+}
+
+test "scoping keeps the hold a hidden prerequisite causes" {
+    let packages: Vec<std.json.Value> = [package("a", "dispatched"), package("b", "ready")]
+    let shown: Set<str> = Set.new()
+    let _ = shown.insert("b")
+    let graph = scoped(evaluate([depends("d1", "b", "a")], packages, [], .Null), shown)
+    assert sympp.items(sympp.get(graph, "effective_edges")).is_empty()
+    assert !flag(row_for(graph, "merge_eligibility", "b"), "eligible")
+}

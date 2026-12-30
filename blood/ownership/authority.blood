@@ -1,0 +1,212 @@
+namespace sympp.ownership
+
+pub fn owner(ctx: sympp.Context, id: str) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    ctx.db.one("SELECT * FROM sympp_worked_on WHERE subject_kind='work_request' AND subject_id=? AND state='live'", [sympp.s(id)])?
+}
+
+pub fn launch_owner(ctx: sympp.Context, id: str) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    let row = owner(ctx,id)?
+    if !row.is_null() && view(sympp.text(row,"terminal_key"),true)? == "finished" { return .Null }
+    row
+}
+
+pub fn owned_by(ctx: sympp.Context, target: str) -> Vec<std.json.Value> needs { sympp.Runtime } fails { sympp.Error } {
+    ctx.db.rows("SELECT * FROM sympp_worked_on WHERE terminal_key=? AND subject_kind='work_request' AND state='live' ORDER BY started_at DESC", [sympp.s(target)])?
+}
+
+pub fn worker(ctx: sympp.Context, id: str) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    ctx.db.one("SELECT * FROM sympp_worked_on WHERE subject_kind='work_package' AND role='worker' AND subject_id=? ORDER BY state='live' DESC, started_at DESC LIMIT 1", [sympp.s(id)])?
+}
+
+pub fn liveness(ctx: sympp.Context, row: std.json.Value) -> str needs { sympp.Runtime } fails { sympp.Error } {
+    if sympp.text(row,"state") == "finished" { return "finished" }
+    let target = sympp.text(row,"terminal_key")
+    let state = view(target,false)?
+    if state == "live" || state == "finished" { return state }
+    if lease_live(target)? { "live" } else { "unknown" }
+}
+
+pub fn public_owner(ctx: sympp.Context, row: std.json.Value) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    if row.is_null() { return .Null }
+    owner_payload(row, liveness(ctx,row)?)
+}
+
+// A dashboard projects all live WorkRequest owners together. Keep the read
+// inputs local to that projection, never shared with a write or a later read.
+pub fn public_owners(rows: Vec<std.json.Value>) -> Map<str, std.json.Value> needs { sympp.Runtime } fails { sympp.Error } {
+    let out: Map<str, std.json.Value> = Map.new()
+    if rows.is_empty() { return out }
+    let core = current()?
+    let leases = lease_deadlines()?
+    for row in rows {
+        let target = sympp.text(row,"terminal_key")
+        let status = owner_state(core,leases,target)
+        out.insert(sympp.text(row,"subject_id"), owner_payload(row,status))
+    }
+    out
+}
+
+priv fn owner_state(core: std.json.Value, leases: Map<str,u64>, target: str) -> str needs { std.sys.Clock } {
+    let state = state_in(core,target)
+    if state == "live" || state == "finished" { state }
+    else if leases.lookup(target) is .Some(until) && until >= now_ms() { "live" }
+    else { "unknown" }
+}
+
+/// Compare the cached roster only where it can affect this board. The ledger
+/// revision already covers assignments. Never start hc from a cache check.
+pub fn board_terminals(ctx: sympp.Context, surface: str) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    if surface == "priority" { return .Str("") }
+    // The archive computes operational states from workers only. Herdr
+    // includes all requests. The other boards show active requests and cards.
+    let rows = ctx.db.rows("""
+        SELECT a.id, a.subject_kind, a.terminal_key FROM sympp_worked_on AS a
+        LEFT JOIN sympp_work_packages AS p ON a.subject_kind='work_package' AND p.id=a.subject_id
+        LEFT JOIN sympp_work_requests AS r ON r.id=coalesce(p.work_request_id,a.subject_id)
+        WHERE a.state='live' AND (a.subject_kind IN ('work_request','card') OR
+            (a.subject_kind='work_package' AND a.role='worker'))
+          AND (?1='herdr' OR CASE WHEN ?1='archived'
+               THEN a.subject_kind='work_package' AND r.archived_at IS NOT NULL
+               ELSE a.subject_kind='card' OR r.archived_at IS NULL END)
+        ORDER BY a.id
+        """,[sympp.s(surface)])?
+    if rows.is_empty() { return .Str("") }
+    let db = start()?
+    defer db.close()
+    let row = cache_attempt() { try db.one("SELECT snapshot FROM roster WHERE id=1",[]) }?
+    let core = sympp.parse(sympp.text(row,"snapshot"))
+    let leases = lease_deadlines()?
+    let values: Vec<std.json.Value> = []
+    for assignment in rows {
+        values.push(sympp.get(assignment,"id"))
+        let target = sympp.text(assignment,"terminal_key")
+        if sympp.text(assignment,"subject_kind") == "work_package" {
+            values.push(worker_in(core,target))
+        } else {
+            values.push(.Str(owner_state(core,leases,target)))
+        }
+    }
+    sympp.s(sympp.domain.sha256(sympp.arr(move values).encode()))
+}
+
+priv fn owner_payload(row: std.json.Value, status: str) -> std.json.Value {
+    let result = sympp.obj([
+        ("address",sympp.get(row,"display_address")),
+        ("role",sympp.get(row,"role")),
+        ("liveness",sympp.s(status)),
+        ("since",.Str(sympp.datetime(sympp.timestamp(sympp.text(row,"started_at")))))
+    ])
+    let domain = sympp.get(row,"domain")
+    if !domain.is_null() { sympp.put(mut result,"domain",move domain) }
+    result
+}
+
+priv fn refusal(row: std.json.Value) -> sympp.Error needs { sympp.Runtime } fails { sympp.Error } {
+    let display = sympp.text(row,"display_address")
+    let status = board_worker(sympp.text(row,"terminal_key"))?
+    let other = sympp.obj([
+        ("address",sympp.s(display)),
+        ("role",sympp.get(row,"role")),
+        ("status_state",sympp.get(status,"status_state")),
+        ("since",.Str(sympp.datetime(sympp.timestamp(sympp.text(row,"started_at")))))
+    ])
+    sympp.detail("owned_by_other_terminal",sympp.obj([
+        ("state",.Str("owned")),("owner",other),
+        ("next_action",.Str("Ask $display to act or wait for it to finish. If the owner is stuck, ask a chief to call release_work_request."))
+    ]))
+}
+
+pub fn require_owner(ctx: sympp.Context, id: str) needs { sympp.Runtime } fails { sympp.Error } {
+    let row = owner(ctx,id)?
+    if row.is_null() {
+        fail sympp.detail("work_request_unowned",sympp.obj([
+            ("message",.Str("This WorkRequest has no owner.")),
+            ("next_action",.Str("Ask a chief to move this WorkRequest or take ownership through a plan write."))
+        ]))
+    }
+    if sympp.text(row,"terminal_key") != key(ctx.terminal) { fail refusal(row)? }
+}
+
+priv fn writable(ctx: sympp.Context, id: str) needs { sympp.Runtime } fails { sympp.Error } {
+    let request = ctx.db.one("SELECT archived_at FROM sympp_work_requests WHERE id=?", [sympp.s(id)])?
+    if request.is_null() { fail sympp.err("not_found") }
+    if !sympp.get(request,"archived_at").is_null() { fail sympp.err("work_request_archived") }
+}
+
+priv fn finish(ctx: sympp.Context, row: std.json.Value, reason: str) needs { sympp.Runtime } fails { sympp.Error } {
+    let at = sympp.now()
+    let _ = ctx.db.exec("UPDATE sympp_worked_on SET state='finished',finish_reason=?,finished_at=?,updated_at=? WHERE id=? AND state='live'",
+        [sympp.s(reason),sympp.s(at),sympp.s(at),sympp.get(row,"id")])?
+}
+
+priv fn take(ctx: sympp.Context, id: str, caller: std.json.Value, replace: str) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    writable(ctx,id)?
+    let existing = owner(ctx,id)?
+    let target = sympp.get(caller,"key")
+    let at = sympp.now()
+    if !existing.is_null() {
+        if sympp.get(existing,"terminal_key") == target {
+            let _ = ctx.db.exec("UPDATE sympp_worked_on SET role='orchestrator', domain=NULL, display_address=?, updated_at=? WHERE id=?",
+                [sympp.get(caller,"display_address"),sympp.s(at),sympp.get(existing,"id")])?
+            return .Null
+        }
+        if replace == "" || sympp.text(existing,"id") != replace { return existing }
+        finish(ctx,existing,"taken_over")?
+    }
+    let _ = ctx.db.exec("INSERT INTO sympp_worked_on (id,subject_kind,subject_id,terminal_key,display_address,role,state,started_at,inserted_at,updated_at) VALUES (?,'work_request',?,?,?,'orchestrator','live',?,?,?)",
+        [.Str(sympp.id("wo")?),sympp.s(id),target,sympp.get(caller,"display_address"),sympp.s(at),sympp.s(at),sympp.s(at)])?
+    let _ = ctx.db.exec("UPDATE sympp_work_requests SET vacated_owner_id=NULL,updated_at=? WHERE id=? AND vacated_owner_id IS NOT NULL", [sympp.s(at),sympp.s(id)])?
+    .Null
+}
+
+priv fn lock(ctx: sympp.Context, id: str, target: str, replace: str) needs { sympp.Runtime } fails { sympp.Error } {
+    let result = try ctx.db.script("BEGIN IMMEDIATE")
+    let .Err(e) = result else { return }
+    if e.code != "database_busy" { fail e }
+    let row = owner(ctx,id)?
+    if !row.is_null() && sympp.text(row,"terminal_key") != target && sympp.text(row,"id") != replace {
+        fail refusal(row)?
+    }
+    std.sys.Clock.sleep(std.time.millis(20))
+    ctx.db.script("BEGIN IMMEDIATE")?
+}
+
+// Acquisition survives a failed tool call. Confirm the old terminal outside
+// SQLite, then replace only the row whose identity was checked.
+pub fn acquire(ctx: sympp.Context, id: str) needs { sympp.Runtime } fails { sympp.Error } {
+    let caller = terminal(ctx.terminal)
+    if caller.is_null() { fail sympp.err("read_only_outside_herdr") }
+    writable(ctx,id)?
+    if sympp.text(caller,"role") == "chief" { return }
+    let row = owner(ctx,id)?
+    let target = sympp.text(caller,"key")
+    let replace = ""
+    if !row.is_null() {
+        if sympp.text(row,"terminal_key") == target {
+            if sympp.get(row,"display_address") == sympp.get(caller,"display_address") &&
+                sympp.text(row,"role") == "orchestrator" && sympp.get(row,"domain").is_null() { return }
+        } else if view(sympp.text(row,"terminal_key"),true)? == "finished" {
+            replace = sympp.text(row,"id")
+        }
+    }
+    lock(ctx,id,target,replace)?
+    let occupied = locked_take(ctx,id,caller,replace)?
+    if !occupied.is_null() { fail refusal(occupied)? }
+}
+
+priv fn locked_take(ctx: sympp.Context, id: str, caller: std.json.Value, replace: str) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    errdefer sympp.rollback(ctx.db)
+    let occupied = take(ctx,id,caller,replace)?
+    ctx.db.script("COMMIT")?
+    occupied
+}
+
+pub fn end_subject(ctx: sympp.Context, kind: str, id: str) needs { sympp.Runtime } fails { sympp.Error } {
+    let at = sympp.now()
+    let _ = ctx.db.exec("UPDATE sympp_worked_on SET state='finished',finish_reason='subject_ended',finished_at=?,updated_at=? WHERE subject_kind=? AND subject_id=? AND state='live'",
+        [sympp.s(at),sympp.s(at),sympp.s(kind),sympp.s(id)])?
+}
+
+pub fn delete_subject(ctx: sympp.Context, kind: str, id: str) needs { sympp.Runtime } fails { sympp.Error } {
+    let _ = ctx.db.exec("DELETE FROM sympp_worked_on WHERE subject_kind=? AND subject_id=?", [sympp.s(kind),sympp.s(id)])?
+}

@@ -1,0 +1,60 @@
+namespace sympp.domain;
+
+// PCRE2's 8-bit interface on Linux x86_64. The Blood [u8] ABI passes pointer
+// and length together, so subjects may contain NULs.
+pub shareable extern service Pcre {
+    fn compile(pattern: [u8], flags: u32, mut error: i32, mut offset: u64, context: u64) -> u64 = "pcre2_compile_8"
+    fn free(code: u64) = "pcre2_code_free_8"
+    fn data(code: u64, context: u64) -> u64 = "pcre2_match_data_create_from_pattern_8"
+    fn release(data: u64) = "pcre2_match_data_free_8"
+    fn run(code: u64, subject: [u8], start: u64, options: u32, data: u64, context: u64) -> i32 = "pcre2_match_8"
+    fn vector(data: u64) -> u64 = "pcre2_get_ovector_pointer_8"
+    fn copy(@ptr mut dest: [u64], src: u64, bytes: u64) -> u64 = "memcpy"
+}
+
+pub fn regex_match(pattern: str, value: str) -> bool needs { Pcre } {
+    return !matches(pattern, value, true).is_empty()
+}
+
+pub fn regex_scan(pattern: str, value: str) -> Vec<Vec<str>> needs { Pcre } {
+    return matches(pattern, value, false)
+}
+
+priv fn matches(pattern: str, value: str, first: bool) -> Vec<Vec<str>> needs { Pcre } {
+    let rows: Vec<Vec<str>> = []
+    let error: i32 = 0
+    let offset: u64 = 0
+    let code = Pcre.compile(pattern, 0x00080000, mut error, mut offset, 0) // PCRE2_UTF
+    if code == 0 { return [] }
+    defer Pcre.free(code)
+    let data = Pcre.data(code, 0)
+    if data == 0 { return [] }
+    defer Pcre.release(data)
+    let pos: u64 = 0
+    while pos <= value.len() {
+        let count = Pcre.run(code, value, pos, 0, data, 0)
+        if count <= 0 { break }
+        // Successful matches have two size_t offsets per reported capture.
+        let size = 2 * count.to_u64()
+        let spans = Vec.filled<u64>(size, 0)
+        let _ = Pcre.copy(mut spans.items.slice_mut(0, size), Pcre.vector(data), size * 8)
+        let row: Vec<str> = []
+        for i in 0..count.to_u64() {
+            let a = spans[2 * i]
+            let b = spans[2 * i + 1]
+            if a <= b && b <= value.len() && value.is_char_boundary(a) && value.is_char_boundary(b) {
+                row.push(value[a..b].clone())
+            } else {
+                row.push("")
+            }
+        }
+        rows.push(move row)
+        if first { break }
+        pos = spans[1]
+        if pos <= spans[0] {
+            pos += 1
+            while pos < value.len() && !value.is_char_boundary(pos) { pos += 1 }
+        }
+    }
+    return rows
+}

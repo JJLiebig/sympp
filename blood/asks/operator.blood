@@ -1,0 +1,149 @@
+namespace sympp.asks
+
+priv fn delivery_reason(row: std.json.Value, key: str) -> std.json.Value needs { sympp.Runtime } {
+    let reason = sympp.get(row, "undelivered_reason")
+    if reason == sympp.s("delivering") {
+        let start = sympp.timestamp(sympp.text(row, key))
+        if start > 0 && std.time.wall_ns() / 1000 >= start + 90001000 { return .Str("delivery_interrupted") }
+    }
+    reason
+}
+
+priv fn delivery_status(row: std.json.Value) -> std.json.Value needs { sympp.Runtime } {
+    if sympp.get(row, "delivered_at") is .Str(_) {
+        return sympp.obj([("state", .Str("delivered")), ("to", sympp.get(row, "asked_by_address"))])
+    }
+    match delivery_reason(row, "resolved_at") {
+        .Null => .Null
+        .Str("delivering") => sympp.obj([("state", .Str("pending"))])
+        reason => sympp.obj([("state", .Str("not_delivered")), ("reason", reason)])
+    }
+}
+
+priv fn apply_scope(ctx: sympp.Context, row: std.json.Value, prompt: std.json.Value, params: std.json.Value) -> bool needs { sympp.Runtime } fails { sympp.Error } {
+    if sympp.domain.trim(sympp.text(params, "answer_choice")) != "approve_change" { return false }
+    let .Str(expected) = sympp.get(row, "scope_base") else { return false }
+    let id = sympp.text(row, "work_request_id")
+    let request = sympp.requests.writable(ctx, id)?
+    let scope = sympp.text(request, "approved_scope")
+    if sympp.domain.sha256(scope) != expected { fail sympp.err("stale_scope") }
+    for entry in sympp.items(sympp.get(prompt, "options")) {
+        if sympp.text(entry, "id") == "approve_change" {
+            let change = sympp.text(entry, "description")
+            if change.is_empty() { fail sympp.err("invalid_scope_change") }
+            if sympp.get(request, "approved_scope") != std.json.Value.Null { scope.push("\n") }
+            scope.push(change)
+            ctx.db.exec("UPDATE sympp_work_requests SET approved_scope=?,updated_at=? WHERE id=?",
+                [sympp.s(sympp.domain.redact_text(scope)),sympp.s(sympp.now()),sympp.s(id)])?
+            return true
+        }
+    }
+    fail sympp.err("invalid_scope_change")
+}
+
+priv fn pending(reason: std.json.Value) -> std.json.Value {
+    if reason == sympp.s("delivering") { return sympp.obj([("state", .Str("pending"))]) }
+    sympp.obj([("state", .Str("not_delivered")), ("reason", reason.clone())])
+}
+
+priv fn operator_answer(ctx: sympp.Context, params: std.json.Value) -> (std.json.Value, bool) needs { sympp.Runtime } fails { sympp.Error } {
+    let id = sympp.text(params, "ask_id")
+    let row = ask_row(ctx, id)?
+    require_open(ctx, row)?
+    let prompt = json_column(row, "decision_prompt")
+    let answer = sympp.domain.redact_text(sympp.domain.trim(answer_text(prompt, params)?))
+    if answer.is_empty() { fail sympp.err("missing_answer") }
+    let changed = apply_scope(ctx, row, prompt, params)?
+    let reason = if sympp.get(row, "asked_by_terminal") is .Null { sympp.s("no_asking_terminal") } else { sympp.s("delivering") }
+    close_ask(ctx, id, "answered", sympp.s(answer), .Str("operator"), reason)?
+    let result = select_fields(row, ["card_id", "work_request_id"], true)
+    sympp.put(mut result, "ask_id", sympp.s(id))
+    sympp.put(mut result, "delivery", pending(reason))
+    (result, changed)
+}
+
+priv fn operator_review(ctx: sympp.Context, action: str, params: std.json.Value) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    let id = sympp.text(params, "decision_id")
+    let feedback: std.json.Value = if action == "feedback" { .Str(required(params, "text", "missing_feedback")?) } else { .Null }
+    let row = decision_row(ctx, id)?
+    sympp.requests.writable(ctx, sympp.text(row, "work_request_id"))?
+    let current = review_state(row)
+    let next = next_action(row)
+    if (action == "dismiss" && next != "dismiss") || (action != "dismiss" && current != "recorded") {
+        fail precondition("decision_transition_refused", current, next)
+    }
+    let result = sympp.obj([("decision_id", sympp.s(id)), ("work_request_id", sympp.get(row, "work_request_id"))])
+    let now = sympp.s(sympp.now())
+    if action == "dismiss" {
+        ctx.db.exec("UPDATE sympp_work_request_decision_logs SET undelivered_reason=NULL,updated_at=? WHERE id=?", [now,sympp.s(id)])?
+        sympp.put(mut result, "review_state", sympp.s(current))
+        return result
+    }
+    let state = if action == "feedback" { "feedback" } else { "acknowledged" }
+    let reason: std.json.Value = .Null
+    if state == "feedback" {
+        reason = if sympp.get(row, "recorded_by_terminal") is .Null { sympp.s("no_recording_terminal") } else { sympp.s("delivering") }
+        sympp.put(mut result, "delivery", pending(reason))
+    }
+    ctx.db.exec("""
+        UPDATE sympp_work_request_decision_logs SET review_state=?,feedback=?,undelivered_reason=?,reviewed_at=?,updated_at=?
+        WHERE id=?
+    """, [sympp.s(state),feedback,reason,now.clone(),now,sympp.s(id)])?
+    sympp.put(mut result, "review_state", sympp.s(state))
+    result
+}
+
+pub fn operator(ctx: sympp.Context, action: str, params: std.json.Value) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    if action == "delivery" {
+        let id = sympp.text(params, "ask_id")
+        let row = ctx.db.one("SELECT * FROM sympp_asks WHERE id=?", [sympp.s(id)])?
+        if row is .Null { fail sympp.err("ask_not_found") }
+        return sympp.obj([("ask_id", sympp.s(id)), ("delivery", delivery_status(row))])
+    }
+    ctx.db.script("BEGIN IMMEDIATE")?
+    errdefer { sympp.rollback(ctx.db) }
+    let (result, changed) = match action {
+        "answer" => operator_answer(ctx, params)?
+        "ack" | "feedback" | "dismiss" => (operator_review(ctx, action, params)?, false)
+        _ => fail sympp.err("not_found")
+    }
+    ctx.db.script("COMMIT")?
+    if changed {
+        let refresh = sympp.dispatch.refresh_assignments(ctx, sympp.text(result, "work_request_id"), [sympp.obj([("op", .Str("update_request"))])])?
+        let failed = sympp.get(refresh, "assignment_refresh_failed")
+        if failed != std.json.Value.Null {
+            let delivery = sympp.get(result, "delivery")
+            if sympp.text(delivery, "state") == "pending" {
+                sympp.put(mut delivery, "assignment_refresh_failed", move failed)
+                sympp.put(mut result, "delivery", move delivery)
+            } else {
+                ctx.db.exec("UPDATE sympp_asks SET assignment_refresh_failed=? WHERE id=?", [stored_json(failed),sympp.get(params, "ask_id")])?
+            }
+        }
+    }
+    result
+}
+
+// Called off the request connection. Persist only if this delivery is still pending.
+pub fn deliver(ctx: sympp.Context, kind: str, id: str, delivery: std.json.Value) needs { sympp.Runtime } fails { sympp.Error } {
+    let ask = kind == "ask"
+    let row = if ask { ask_row(ctx, id)? } else { decision_row(ctx, id)? }
+    if sympp.text(row, "undelivered_reason") != "delivering" { return }
+    let failed = sympp.get(delivery, "assignment_refresh_failed")
+    if ask { put_present(mut row, "assignment_refresh_failed", failed) }
+    let error = sympp.ownership.operator_delivery(ctx, row)?
+    let reason: std.json.Value = if error.is_empty() { .Null } else { sympp.s(error) }
+    let now = sympp.s(sympp.now())
+    if ask {
+        let at: std.json.Value = if error.is_empty() { now.clone() } else { .Null }
+        let _ = ctx.db.exec("""
+            UPDATE sympp_asks SET delivered_at=?,undelivered_reason=?,updated_at=?,assignment_refresh_failed=?
+            WHERE id=? AND undelivered_reason='delivering'
+        """, [at,reason,now,stored_json(failed),sympp.s(id)])?
+    } else {
+        let _ = ctx.db.exec("""
+            UPDATE sympp_work_request_decision_logs SET undelivered_reason=?,updated_at=?
+            WHERE id=? AND undelivered_reason='delivering'
+        """, [reason,now,sympp.s(id)])?
+    }
+}

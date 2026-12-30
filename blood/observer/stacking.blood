@@ -1,0 +1,190 @@
+namespace sympp.observer
+
+priv bundle Compare = { std.sys.Process, std.sys.Clock, std.sys.Env, sympp.db.Sqlite, std.tasks.Tasks }
+
+priv struct Pull {
+    id: str,
+    repo: str,
+    number: u64,
+    state: str,
+    head: str,
+    branch: str,
+    tip: str,
+    commits: Option<Set<str>>,
+}
+
+priv fn pull(id: str, pr: std.json.Value) -> Pull {
+    let commits = sympp.get(pr, "commits")
+    let list = Set.new<str>()
+    for c in sympp.items(commits) { let _ = list.insert(c.as_str() ?? "") }
+    Pull {
+        id: id.clone(), repo: sympp.text(pr, "repository"),
+        number: sympp.get(pr, "number").as_u64() ?? 0, state: sympp.text(pr, "state"),
+        head: sympp.text(pr, "head_sha"), branch: sympp.text(pr, "base_branch"),
+        tip: sympp.text(pr, "base_tip_sha"), commits: if commits.is_array() { .Some(move list) } else { .None },
+    }
+}
+
+priv fn same_repo(a: str, b: str) -> bool {
+    !a.is_empty() && std.text.ascii_lower_str(a) == std.text.ascii_lower_str(b)
+}
+
+@derive(Copy, std.Eq)
+priv enum Direction { Neither, Left, Right, Unknown }
+
+priv fn reverse(d: Direction) -> Direction {
+    match d { .Left => .Right, .Right => .Left, _ => d }
+}
+
+priv fn younger(a: Pull, b: Pull) -> Direction {
+    if a.number == 0 || b.number == 0 || a.number == b.number { return .Neither }
+    if a.number > b.number { .Left } else { .Right }
+}
+
+priv fn list_direction(a: Pull, b: Pull, mine: Set<str>, theirs: Set<str>) -> Direction {
+    let shared: u64 = 0
+    for hash in mine.items_view() {
+        if theirs.contains(hash) { shared += 1 }
+    }
+    if shared == 0 { return .Neither }
+    if shared == mine.len() && shared < theirs.len() { return .Right }
+    if shared == theirs.len() && shared < mine.len() { return .Left }
+    younger(a, b)
+}
+
+priv struct Comparison {
+    repo: str,
+    mode: str,
+    deadline: u64,
+}
+
+priv fn compare(ctx: sympp.Context, check: Comparison, a: str, b: str) -> std.json.Value needs { Compare } {
+    if a.is_empty() || b.is_empty() { return .Null }
+    let mode = if std.sys.Clock.now() >= check.deadline { "cached_only" } else { check.mode.clone() }
+    sympp.gh.compare_until(ctx, check.repo, a, b, mode, if mode == "cached_only" { 0 } else { check.deadline }) ?? .Null
+}
+
+priv fn reachable(ctx: sympp.Context, check: Comparison, sha: str, tip: str) -> Option<bool> needs { Compare } {
+    if sha == tip { return .Some(true) }
+    let base = sympp.text(compare(ctx, check, sha, tip), "merge_base")
+    if base.is_empty() { .None } else { .Some(base == sha) }
+}
+
+priv fn retained(ctx: sympp.Context, check: Comparison, a: Pull, b: Pull) -> Option<bool> needs { Compare } {
+    if a.tip == b.tip { return .Some(true) }
+    let base = sympp.text(compare(ctx, check, a.tip, b.tip), "merge_base")
+    if base.is_empty() { return .None }
+    if base == b.tip { return .Some(true) }
+    if base != a.tip { return .None }
+    let before = sympp.get(compare(ctx, check, a.tip, a.head), "ahead")
+    let after = sympp.get(compare(ctx, check, b.tip, a.head), "ahead")
+    if before.is_null() || after.is_null() { return .None }
+    .Some(before == after)
+}
+
+priv fn containing(ctx: sympp.Context, check: Comparison, ancestor: Pull, child: Pull) -> Direction needs { Compare } {
+    if younger(ancestor, child) == .Right { return .Right }
+    match retained(ctx, check, ancestor, child) {
+        .Some(yes) => if yes { .Right } else { younger(ancestor, child) },
+        .None => .Unknown,
+    }
+}
+
+// A shared merge base proves overlap only when neither target branch contains it.
+// If a target contains it, rule out another common ancestor outside that target.
+priv fn ancestry(ctx: sympp.Context, check: Comparison, a: Pull, b: Pull) -> Direction needs { Compare } {
+    let result = compare(ctx, check, a.head, b.head)
+    let shared = sympp.text(result, "merge_base")
+    if shared.is_empty() { return .Unknown }
+    let left = reachable(ctx, check, shared, a.tip)
+    let right = if a.tip == b.tip { left } else { reachable(ctx, check, shared, b.tip) }
+    if left == .Some(true) || right == .Some(true) {
+        let ahead = sympp.get(result, "ahead")
+        if ahead == sympp.n(0) || sympp.get(result, "behind") == sympp.n(0) { return .Neither }
+        let common = compare(ctx, check, shared, b.head)
+        if sympp.text(common, "merge_base") == shared && sympp.get(common, "ahead") == ahead { return .Neither }
+        return .Unknown
+    }
+    if left.is_none() || right.is_none() { return .Unknown }
+    if a.head == b.head {
+        let l = retained(ctx, check, a, b) ?? return .Unknown
+        let r = retained(ctx, check, b, a) ?? return .Unknown
+        if l && r { return younger(a, b) }
+        if l { return .Right }
+        if r { return .Left }
+        return .Unknown
+    }
+    if shared == a.head { return containing(ctx, check, a, b) }
+    if shared == b.head { return reverse(containing(ctx, check, b, a)) }
+    younger(a, b)
+}
+
+priv fn pair(ctx: sympp.Context, a: Pull, b: Pull, mode: str, deadline: u64) -> Direction needs { Compare } {
+    if !same_repo(a.repo, b.repo) || a.state == "closed" || a.state == "merged" || b.state == "closed" || b.state == "merged" { return .Neither }
+    if a.state != "open" || b.state != "open" { return .Unknown }
+    if a.commits is .Some(mine) {
+        if b.commits is .Some(theirs) { return list_direction(a, b, mine, theirs) }
+    }
+    let check = Comparison { repo: a.repo.clone(), mode: mode.clone(), deadline }
+    if a.head <= b.head { ancestry(ctx, check, a, b) } else { reverse(ancestry(ctx, check, b, a)) }
+}
+
+priv fn verdict(ids: Vec<str>, unknown: bool) -> std.json.Value {
+    if ids.is_empty() && unknown { return .Str("unknown") }
+    let sorted = ids.clone()
+    sorted.sort()
+    let out: Vec<std.json.Value> = []
+    for id in sorted { out.push(.Str(id.clone())) }
+    sympp.arr(out)
+}
+
+pub fn next_action(ids: std.json.Value) -> str {
+    let names: Vec<str> = []
+    for id in sympp.items(ids) { names.push(id.as_str() ?? "") }
+    let others = std.text.join(names, ", ")
+    "remove $others's unmerged commits, or wait for its PR to merge"
+}
+
+priv fn resolve_tip(ctx: sympp.Context, mut tips: Map<str,str>, repo: str, branch: str) -> str needs { Compare } {
+    if branch.is_empty() { return "" }
+    if tips.lookup(branch) is .Some(tip) { return tip }
+    let tip = sympp.gh.read_base_tip(ctx, repo, branch).as_str() ?? ""
+    tips.insert(branch.clone(), tip.clone())
+    tip
+}
+
+pub fn stacking(ctx: sympp.Context, pkg: std.json.Value, metadata: std.json.Value, payload: std.json.Value) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    let own = payload.clone()
+    sympp.put(mut own, "commits", sympp.get(metadata, "commits"))
+    sympp.put(mut own, "state", .Str("open"))
+    let a = pull(sympp.text(pkg, "id"), own)
+    let tips = Map.new<str,str>()
+    let ids: Vec<str> = []
+    let unknown = false
+    for p in packages(ctx)? {
+        let id = sympp.text(p, "id")
+        if id == a.id { continue }
+        let events = progress_events(ctx, id)?
+        let current = sympp.gh.current_pr_state(events, false) ?? .Null
+        let reference = sympp.get(current, "ref")
+        if !same_repo(sympp.text(reference, "repository"), a.repo) { continue }
+        let raw = sympp.gh.fetch_pull_request(ctx, reference) ?? .Null
+        let other = reference.clone()
+        let state = if sympp.get(raw, "merged") == .Bool(true) { "merged" } else { std.text.ascii_lower_str(sympp.text(raw, "state")) }
+        sympp.put(mut other, "state", .Str(state.clone()))
+        sympp.put(mut other, "head_sha", sympp.get(sympp.get(raw, "head"), "sha"))
+        sympp.put(mut other, "base_branch", sympp.get(sympp.get(raw, "base"), "ref"))
+        sympp.put(mut other, "commits", sympp.get(raw, "commits"))
+        let b = pull(id, other)
+        if state == "open" && (a.commits.is_none() || b.commits.is_none()) {
+            a.tip = resolve_tip(ctx, mut tips, a.repo, a.branch)
+            b.tip = resolve_tip(ctx, mut tips, a.repo, b.branch)
+        }
+        match pair(ctx, a, b, "fetch", std.u64.MAX) {
+            .Left => ids.push(id.clone()),
+            .Unknown => unknown = true,
+            _ => (),
+        }
+    }
+    verdict(ids, unknown)
+}

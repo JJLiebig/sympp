@@ -1,0 +1,338 @@
+/// WORKFLOW.md: front matter, prompt, defaults and validation.
+namespace sympp.upstream
+
+pub struct Workflow { config: std.json.Value, prompt: str }
+
+pub struct Settings {
+    tracker_kind: Option<str>
+    endpoint: str
+    api_key: Option<str>
+    project_slug: Option<str>
+    assignee: Option<str>
+    active_states: Vec<str>
+    terminal_states: Vec<str>
+    interval_ms: i64
+    root: str
+    ssh_hosts: Vec<str>
+    per_host: Option<i64>
+    max_agents: i64
+    max_turns: i64
+    max_backoff_ms: i64
+    by_state: Vec<(str, i64)>
+    command: str
+    approval_policy: std.json.Value
+    thread_sandbox: Option<str>
+    turn_sandbox_policy: std.json.Value
+    turn_timeout_ms: i64
+    read_timeout_ms: i64
+    stall_timeout_ms: i64
+    after_create: Option<str>
+    before_run: Option<str>
+    after_run: Option<str>
+    before_remove: Option<str>
+    hook_timeout_ms: i64
+    dashboard_enabled: bool
+    refresh_ms: i64
+    render_ms: i64
+    port: Option<i64>
+    host: str
+}
+
+pub const DEFAULT_PROMPT: str = "You are working on a Linear issue.\n\nIdentifier: {{ issue.identifier }}\nTitle: {{ issue.title }}\n\nBody:\n{% if issue.description %}\n{{ issue.description }}\n{% else %}\nNo description provided.\n{% endif %}\n"
+
+/// The POSIX name Erlang gives an I/O failure.
+pub fn posix(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "enoent"
+        .Denied => "eacces"
+        .Exists => "eexist"
+        .NotDir => "enotdir"
+        .IsDir => "eisdir"
+        .Invalid => "einval"
+        .NotEmpty => "enotempty"
+        .TimedOut => "etimedout"
+        .BrokenPipe => "epipe"
+        .UnexpectedEof => "eof"
+        .WouldBlock => "eagain"
+        .NotPermitted => "eperm"
+        .Other(code) => if code == 36 { "enametoolong" } else if code == 40 { "eloop" } else { "errno_$code" }
+    }
+}
+
+pub fn parse_workflow(content: str) -> Workflow fails { Fault } {
+    let lines = content.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    let front: Vec<str> = []
+    let body: Vec<str> = []
+    if lines.len() > 0 && lines[0] == "---" {
+        let closed = false
+        for i in 1..lines.len() {
+            if closed { body.push(lines[i].clone()) }
+            else if lines[i] == "---" { closed = true }
+            else { front.push(lines[i].clone()) }
+        }
+    } else { body = lines }
+    let source = std.text.join(front, "\n")
+    let config = jobj([])
+    if !source.trim().is_empty() {
+        config = yaml_value(source)?
+        if !config.is_object() { fail fault(":workflow_front_matter_not_a_map") }
+    }
+    Workflow { config, prompt: std.text.join(body, "\n").trim() }
+}
+
+priv fn yaml_value(source: str) -> std.json.Value fails { Fault } {
+    let doc = try { yaml.parse(source)? } catch { yaml.Error { line, msg, .. } => fail fault("{:workflow_parse_error, ${inspect_str("line $line: $msg")}}") }
+    match doc.root_id() { .Some(id) => yaml_node(doc, id, 0), .None => std.json.Value.Null }
+}
+
+priv fn yaml_node(doc: yaml.Doc, at: yaml.NodeId, depth: u64) -> std.json.Value {
+    if depth > 64 { return .Null }
+    let id = match doc.resolve(at) { .Some(x) => x, .None => return .Null }
+    match doc.kind(id) {
+        .Map => {
+            let pairs: Vec<(str, std.json.Value)> = []
+            let next = doc.first_child(id)
+            loop {
+                let .Some(k) = next else { break }
+                let .Some(v) = doc.next_child(id, k) else { break }
+                let name = match doc.resolve(k) { .Some(x) => doc.as_str(x) ?? "", .None => "" }
+                pairs.push((name, yaml_node(doc, v, depth + 1)))
+                next = doc.next_child(id, v)
+            }
+            jobj(pairs)
+        }
+        .Seq => {
+            let items: Vec<std.json.Value> = []
+            let next = doc.first_child(id)
+            loop {
+                let .Some(v) = next else { break }
+                items.push(yaml_node(doc, v, depth + 1))
+                next = doc.next_child(id, v)
+            }
+            jlist(items)
+        }
+        .Doc => match doc.first_child(id) { .Some(x) => yaml_node(doc, x, depth + 1), .None => std.json.Value.Null }
+        _ => {
+            if doc.is_null(id) { return .Null }
+            if doc.as_bool(id) is .Some(b) { return .Bool(b) }
+            if doc.as_i64(id) is .Some(n) { return ji(n) }
+            if doc.as_f64(id) is .Some(f) { return std.json.Value.from_f64(f) }
+            js(doc.as_str(id) ?? "")
+        }
+    }
+}
+
+/// Reads one section's fields, collecting the messages Ecto's changesets give.
+priv struct Reader { section: str, data: std.json.Value, errors: Vec<str> }
+
+priv fn wrong(mut r: Reader, key: str, message: str) { r.errors.push("${r.section}.$key $message") }
+
+priv fn section(config: std.json.Value, name: str, mut errors: Vec<str>) -> Reader {
+    let data = field(config, name)
+    if !data.is_null() && !data.is_object() {
+        errors.push("$name is invalid")
+        data = std.json.Value.Null
+    }
+    Reader { section: name.clone(), data, errors: [] }
+}
+
+priv fn opt_str(mut r: Reader, key: str) -> Option<str> {
+    let v = field(r.data, key)
+    if v.is_null() { return .None }
+    if !v.is_str() {
+        wrong(mut r, key, "is invalid")
+        return .None
+    }
+    v.as_str()
+}
+
+priv fn str_or(mut r: Reader, key: str, default: str) -> str { opt_str(mut r, key) ?? default.clone() }
+
+priv fn str_list(mut r: Reader, key: str, default: Vec<str>) -> Vec<str> {
+    let v = field(r.data, key)
+    if v.is_null() { return default.clone() }
+    let items = items_of(v)
+    if !v.is_array() || !items.all({ x => x.is_str() }) {
+        wrong(mut r, key, "is invalid")
+        return default.clone()
+    }
+    items.map({ x => x.as_str() ?? "" })
+}
+
+priv fn opt_int(mut r: Reader, key: str, floor: i64) -> Option<i64> {
+    let v = field(r.data, key)
+    if v.is_null() { return .None }
+    let n = match v.as_i64() {
+        .Some(i) => i
+        .None => {
+            let text = v.as_str() ?? ""
+            let parsed = text.parse_i64() ?? std.i64.MIN
+            if parsed == std.i64.MIN {
+                wrong(mut r, key, "is invalid")
+                return .None
+            }
+            parsed
+        }
+    }
+    if n < floor { wrong(mut r, key, if floor == 0 { "must be greater than or equal to 0" } else { "must be greater than 0" }) }
+    .Some(n)
+}
+
+priv fn int_or(mut r: Reader, key: str, default: i64, floor: i64) -> i64 { opt_int(mut r, key, floor) ?? default }
+
+priv fn bool_or(mut r: Reader, key: str, default: bool) -> bool {
+    let v = field(r.data, key)
+    if v.is_null() { return default }
+    if v.as_bool() is .Some(b) { return b }
+    let text = v.as_str() ?? ""
+    if text == "true" || text == "1" { return true }
+    if text == "false" || text == "0" { return false }
+    wrong(mut r, key, "is invalid")
+    default
+}
+
+priv fn without_nulls(v: std.json.Value) -> std.json.Value {
+    if v.is_object() {
+        let out: Vec<(str, std.json.Value)> = []
+        for p in pairs_of(v) { if !p.1.is_null() { out.push((p.0.clone(), without_nulls(p.1))) } }
+        return jobj(out)
+    }
+    if v.is_array() { return jlist(items_of(v).map({ x => without_nulls(x) })) }
+    v.clone()
+}
+
+priv fn env_name(value: str) -> Option<str> {
+    if !value.starts_with("$$") || value.len() < 2 { return .None }
+    let name = cut(value, 1, value.len())
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !(std.text.is_ascii_alpha(b) || b == 95 || (i > 0 && std.text.is_ascii_digit(b))) { return .None }
+    }
+    .Some(name)
+}
+
+priv fn secret(value: Option<str>, fallback: str) -> Option<str> needs { std.sys.Env } {
+    let plain = std.sys.Env.var(fallback)
+    let found = match value {
+        .None => plain
+        .Some(v) => match env_name(v) {
+            .Some(name) => match std.sys.Env.var(name) { .Some(x) => Option.Some(x), .None => plain }
+            .None => Option.Some(v.clone())
+        }
+    }
+    match found { .Some(v) => if v.is_empty() { .None } else { .Some(v) }, .None => .None }
+}
+
+pub fn temp_dir() -> str needs { std.sys.Env } {
+    for name in ["TMPDIR", "TEMP", "TMP"] {
+        if std.sys.Env.var(name) is .Some(v) { if !v.is_empty() { return v } }
+    }
+    "/tmp"
+}
+
+/// A blank name would mean this machine.
+priv fn host_names(raw: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for h in raw { if !h.trim().is_empty() && !out.contains(h.trim()) { out.push(h.trim()) } }
+    out
+}
+
+pub fn read_settings(source: std.json.Value) -> Settings needs { std.sys.Env } fails { Fault } {
+    let config = without_nulls(source)
+    let errors: Vec<str> = []
+    let tracker = section(config, "tracker", mut errors)
+    let polling = section(config, "polling", mut errors)
+    let workspace = section(config, "workspace", mut errors)
+    let worker = section(config, "worker", mut errors)
+    let agent = section(config, "agent", mut errors)
+    let codex = section(config, "codex", mut errors)
+    let hooks = section(config, "hooks", mut errors)
+    let observability = section(config, "observability", mut errors)
+    let server = section(config, "server", mut errors)
+
+    let default_root = "${temp_dir()}/symphony_workspaces"
+    let root = str_or(mut workspace, "root", default_root)
+    if env_name(root) is .Some(name) { root = std.sys.Env.var(name) ?? "" }
+    if root.is_empty() { root = default_root }
+
+    let by_state: Vec<(str, i64)> = []
+    let limits = field(agent.data, "max_concurrent_agents_by_state")
+    if !limits.is_null() && !limits.is_object() { wrong(mut agent, "max_concurrent_agents_by_state", "is invalid") }
+    for p in pairs_of(limits) {
+        let n = p.1.as_i64() ?? 0
+        if p.0.is_empty() { wrong(mut agent, "max_concurrent_agents_by_state", "state names must not be blank") }
+        else if n <= 0 { wrong(mut agent, "max_concurrent_agents_by_state", "limits must be positive integers") }
+        by_state.push((p.0.lower(), n))
+    }
+
+    let policy = field(codex.data, "approval_policy")
+    if policy.is_null() {
+        policy = jobj([("reject", jobj([("sandbox_approval", std.json.Value.Bool(true)), ("rules", std.json.Value.Bool(true)), ("mcp_elicitations", std.json.Value.Bool(true))]))])
+    } else if !policy.is_str() && !policy.is_object() { wrong(mut codex, "approval_policy", "is invalid") }
+    let sandbox = field(codex.data, "turn_sandbox_policy")
+    if !sandbox.is_null() && !sandbox.is_object() { wrong(mut codex, "turn_sandbox_policy", "is invalid") }
+    let command = str_or(mut codex, "command", "codex app-server")
+    if command.trim().is_empty() { wrong(mut codex, "command", "can't be blank") }
+
+    let settings = Settings {
+        tracker_kind: opt_str(mut tracker, "kind")
+        endpoint: str_or(mut tracker, "endpoint", "https://api.linear.app/graphql")
+        api_key: secret(opt_str(mut tracker, "api_key"), "LINEAR_API_KEY")
+        project_slug: opt_str(mut tracker, "project_slug")
+        assignee: secret(opt_str(mut tracker, "assignee"), "LINEAR_ASSIGNEE")
+        active_states: str_list(mut tracker, "active_states", ["Todo", "In Progress"])
+        terminal_states: str_list(mut tracker, "terminal_states", ["Closed", "Cancelled", "Canceled", "Duplicate", "Done"])
+        interval_ms: int_or(mut polling, "interval_ms", 30000, 1)
+        root
+        ssh_hosts: host_names(str_list(mut worker, "ssh_hosts", []))
+        per_host: opt_int(mut worker, "max_concurrent_agents_per_host", 1)
+        max_agents: int_or(mut agent, "max_concurrent_agents", 10, 1)
+        max_turns: int_or(mut agent, "max_turns", 20, 1)
+        max_backoff_ms: int_or(mut agent, "max_retry_backoff_ms", 300000, 1)
+        by_state
+        command
+        approval_policy: policy
+        thread_sandbox: .Some(str_or(mut codex, "thread_sandbox", "workspace-write"))
+        turn_sandbox_policy: sandbox
+        turn_timeout_ms: int_or(mut codex, "turn_timeout_ms", 3600000, 1)
+        read_timeout_ms: int_or(mut codex, "read_timeout_ms", 5000, 1)
+        stall_timeout_ms: int_or(mut codex, "stall_timeout_ms", 300000, 0)
+        after_create: opt_str(mut hooks, "after_create")
+        before_run: opt_str(mut hooks, "before_run")
+        after_run: opt_str(mut hooks, "after_run")
+        before_remove: opt_str(mut hooks, "before_remove")
+        hook_timeout_ms: int_or(mut hooks, "timeout_ms", 60000, 1)
+        dashboard_enabled: bool_or(mut observability, "dashboard_enabled", true)
+        refresh_ms: int_or(mut observability, "refresh_ms", 1000, 1)
+        render_ms: int_or(mut observability, "render_interval_ms", 16, 1)
+        port: opt_int(mut server, "port", 0)
+        host: str_or(mut server, "host", "127.0.0.1")
+    }
+    for r in [agent.errors, codex.errors, hooks.errors, observability.errors, polling.errors, server.errors, tracker.errors, worker.errors, workspace.errors] {
+        for e in r { errors.push(e.clone()) }
+    }
+    if !errors.is_empty() { fail fault("{:invalid_workflow_config, ${inspect_str(std.text.join(errors, ", "))}}") }
+    settings
+}
+
+/// The checks beyond types that a poll needs before it dispatches.
+pub fn check_settings(s: Settings) fails { Fault } {
+    let kind = match s.tracker_kind { .Some(k) => k.clone(), .None => fail fault(":missing_tracker_kind") }
+    if kind != "linear" && kind != "memory" { fail fault("{:unsupported_tracker_kind, ${inspect_str(kind)}}") }
+    if kind == "linear" {
+        if s.api_key is .None { fail fault(":missing_linear_api_token") }
+        if s.project_slug is .None { fail fault(":missing_linear_project_slug") }
+    }
+}
+
+pub fn state_limit(s: Settings, state: str) -> i64 {
+    match s.by_state.find({ p => p.0 == state.lower() }) { .Some(p) => p.1, .None => s.max_agents }
+}
+
+pub fn default_sandbox(workspace: str) -> std.json.Value {
+    jobj([
+        ("type", js("workspaceWrite")), ("writableRoots", jlist([js(workspace)])),
+        ("readOnlyAccess", jobj([("type", js("fullAccess"))])), ("networkAccess", std.json.Value.Bool(false)),
+        ("excludeTmpdirEnvVar", std.json.Value.Bool(false)), ("excludeSlashTmp", std.json.Value.Bool(false)),
+    ])
+}

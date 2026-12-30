@@ -1,0 +1,123 @@
+namespace sympp.reads;
+
+priv const MAX_BYTES: u64 = 17500
+
+priv fn shorten(mut row: std.json.Value, fields: Vec<str>) {
+    for field in fields {
+        let sha = sympp.text(row, field)
+        if sha.len() > 7 {
+            sympp.put(mut row, field, sympp.s(sha[0..sha.floor_char_boundary(7)].clone()))
+        }
+    }
+}
+
+// The human-readable representation abbreviates SHAs. Keep full values
+// in structuredContent for follow-up operations.
+pub fn board_text(payload: std.json.Value) -> std.json.Value {
+    let board = sympp.get(payload, "delivery_board")
+    if board.is_null() { return payload.clone() }
+    let rows = sympp.items(sympp.get(board, "work_packages"))
+    for row in mut rows {
+        shorten(mut row, ["head_sha", "current_head_sha"])
+        let review = sympp.get(row, "review")
+        if review.is_object() {
+            shorten(mut review, ["accepted_head", "reviewed_head", "current_head"])
+            sympp.put(mut row, "review", move review)
+        }
+    }
+    sympp.put(mut board, "work_packages", sympp.arr(rows))
+    let result = payload.clone()
+    sympp.put(mut result, "delivery_board", move board)
+    result
+}
+
+priv fn fits(page: std.json.Value, budget: u64) -> bool {
+    page.encode().len() <= budget && sympp.mcp.toon(board_text(page)).len() <= budget
+}
+
+priv fn more(mut page: std.json.Value, scope: str, offset: u64, size: u64) {
+    if offset < size {
+        sympp.put(mut page, "next_cursor", sympp.s("$scope.$offset"))
+    }
+}
+
+priv fn document(payload: std.json.Value, id: str, view_name: str, subject: str, cursor: str) -> std.json.Value fails { sympp.Error } {
+    let safe = sympp.mcp.agent_safe(payload)
+    if cursor.is_empty() && fits(safe, MAX_BYTES) { return safe }
+    let json = safe.encode()
+    let scope = document_key(id, view_name, subject, json)
+    let start = position(scope, cursor)?
+    if start >= json.len() || !json.is_char_boundary(start) { fail sympp.err("invalid_cursor") }
+    let high = std.num.min(json.len(), start + MAX_BYTES)
+    let low = start + 1
+    let end = high
+    let best = std.json.Value.Null
+    while low <= high {
+        let boundary = json.floor_char_boundary(end)
+        let page = sympp.obj([("chunk", sympp.s(json[start..boundary].clone()))])
+        more(mut page, scope, boundary, json.len())
+        if fits(page, MAX_BYTES) {
+            best = move page
+            low = end + 1
+        } else {
+            high = end - 1
+        }
+        end = (low + high) / 2
+    }
+    best
+}
+
+priv fn set_section(mut payload: std.json.Value, path: Vec<str>, move rows: std.json.Value) {
+    if path.len() == 1 {
+        sympp.put(mut payload, path[0], move rows)
+    } else {
+        let inner = sympp.get(payload, path[0])
+        sympp.put(mut inner, path[1], move rows)
+        sympp.put(mut payload, path[0], move inner)
+    }
+}
+
+priv fn row_page(payload: std.json.Value, id: str, view_name: str, cursor: str, paths: Vec<Vec<str>>) -> std.json.Value fails { sympp.Error } {
+    let base = sympp.mcp.agent_safe(payload)
+    let budget: u64 = if view_name == "overview" { 4096 } else { MAX_BYTES }
+    if cursor.is_empty() && fits(base, budget) { return base }
+    let sections: Vec<Section> = []
+    let size: u64 = 0
+    for path in paths {
+        let value = sympp.get(base, path[0])
+        if path.len() == 2 { value = sympp.get(value, path[1]) }
+        let rows = sympp.items(value)
+        size += rows.len()
+        sections.push(Section { path: path.clone(), rows: move rows })
+        set_section(mut base, path, sympp.arr([]))
+    }
+    let scope = rows_key(id, view_name, sections, size)
+    let start = position(scope, cursor)?
+    if !cursor.is_empty() && start >= size { fail sympp.err("invalid_cursor") }
+    let low = start + 1
+    let high = size
+    let end = size
+    let best = std.json.Value.Null
+    while low <= high {
+        let page = base.clone()
+        let at: u64 = 0
+        for section in sections {
+            let next = at + section.rows.len()
+            if at < end && next > start {
+                let rows = section.rows.slice(std.num.max(at, start) - at, std.num.min(next, end) - at)
+                set_section(mut page, section.path, sympp.arr(rows))
+            }
+            at = next
+        }
+        more(mut page, scope, end, size)
+        if fits(page, budget) {
+            best = move page
+            low = end + 1
+        } else {
+            high = end - 1
+        }
+        end = (low + high) / 2
+    }
+    if best.is_null() { fail sympp.err("row_exceeds_read_budget") }
+    best
+}

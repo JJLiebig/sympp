@@ -1,0 +1,164 @@
+namespace sympp.reads;
+
+priv fn required(args: std.json.Value, field: str) -> str fails { sympp.Error } {
+    let value = sympp.domain.trim(sympp.text(args, field))
+    if value.is_empty() { fail sympp.err("missing_$field") }
+    value
+}
+
+priv fn found(row: std.json.Value) -> std.json.Value fails { sympp.Error } {
+    if row.is_null() { fail sympp.err("not_found") }
+    row.clone()
+}
+
+priv fn request_row(ctx: sympp.Context, id: str) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    found(ctx.db.one("SELECT * FROM sympp_work_requests WHERE id=?", [sympp.s(id)])?)?
+}
+
+priv fn package_document(ctx: sympp.Context, request: std.json.Value, pid: str) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    let id = sympp.text(request, "id")
+    let pkg = found(ctx.db.one("SELECT * FROM sympp_work_packages WHERE id=? AND work_request_id=?", [sympp.s(pid), sympp.s(id)])?)?
+    let edges = sympp.signals.effective_edges(ctx, id)?
+    let decisions = selected(ctx, request, pkg, direct_edges(edges, pid))?
+    let contract = take(work_package(pkg), "id title goal group status kind repo base_branch branch_pattern allowed_file_globs forbidden_file_globs acceptance_criteria validation_steps review stop_conditions")
+    present(mut contract, "approved_scope", sympp.get(request, "approved_scope"))
+    if !decisions.is_empty() { sympp.put(mut contract, "selected_decisions", sympp.arr(decisions)) }
+    sympp.put(mut contract, "revision", sympp.get(pkg, "contract_revision"))
+    let inputs: Vec<std.json.Value> = []
+    let dependents: Vec<std.json.Value> = []
+    for edge in edges {
+        if sympp.text(edge, "dependent_work_package_id") == pid {
+            inputs.push(sympp.get(edge, "prerequisite_work_package_id"))
+        }
+        if sympp.text(edge, "prerequisite_work_package_id") == pid {
+            dependents.push(sympp.get(edge, "dependent_work_package_id"))
+        }
+    }
+    sympp.put(mut contract, "depends_on", sympp.arr(inputs))
+    sympp.put(mut contract, "dependents", sympp.arr(dependents))
+    sympp.obj([("work_package", contract)])
+}
+
+priv fn decision(ctx: sympp.Context, id: str, ref_id: str) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    let digits = if ref_id.starts_with("D") { ref_id[1..ref_id.len()].clone() } else { ref_id.clone() }
+    let number = std.num.parse_i64(digits) ?? 0
+    let by_sequence = number > 0 && "$number" == digits
+    let column = if by_sequence { "sequence" } else { "id" }
+    let target = if by_sequence { std.json.Value.from_i64(number) } else { sympp.s(ref_id) }
+    let row = found(ctx.db.one("SELECT * FROM sympp_work_request_decision_logs WHERE work_request_id=? AND $column=?", [sympp.s(id), target])?)?
+    sympp.asks.public_decision(row)?
+}
+
+priv fn headline(row: std.json.Value) -> std.json.Value needs { sympp.domain.Pcre } {
+    let result = sympp.obj([("id", sympp.get(row, "id")), ("headline", preview(sympp.get(row, "decision"), 120))])
+    if sympp.get(row, "flagged").as_u64() == .Some(1) {
+        sympp.put(mut result, "review_state", sympp.s(sympp.get(row, "review_state").as_str() ?? "recorded"))
+    }
+    result
+}
+
+priv fn flagged(ctx: sympp.Context, id: str, cursor: str) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    let scope = flagged_key(id)
+    let before = position(scope, cursor)?
+    let sql = "SELECT id,sequence,decision,flagged,review_state FROM sympp_work_request_decision_logs WHERE work_request_id=? AND flagged=1 AND (?=0 OR sequence<?) ORDER BY sequence DESC LIMIT 13"
+    let rows = ctx.db.rows(sql, [sympp.s(id), sympp.n(before), sympp.n(before)])?
+    let decisions: Vec<std.json.Value> = []
+    for i in 0..std.num.min(rows.len(), 12) {
+        decisions.push(headline(rows[i]))
+    }
+    let result = sympp.obj([("work_request_id", sympp.s(id)), ("decisions", sympp.arr(decisions))])
+    if rows.len() > 12 {
+        let offset = sympp.get(rows[11], "sequence").as_u64() ?? 0
+        sympp.put(mut result, "next_cursor", sympp.s("$scope.$offset"))
+    }
+    document(result, id, "flagged_decisions", "", "")?
+}
+
+priv fn snapshot(ctx: sympp.Context, request: std.json.Value, args: std.json.Value, view_name: str, cursor: str) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    let id = sympp.text(request, "id")
+    match view_name {
+        "overview" | "board" | "plan" => live(ctx, request, view_name, cursor)?,
+        "request" => {
+            let fields = "id title repo base_branch work_type human_description approved_scope constraints desired_dispatch_shape default_review_mode"
+            let payload = sympp.obj([("work_request", take(work_request(request), fields))])
+            document(payload, id, view_name, "", cursor)?
+        }
+        "package" => {
+            let pid = required(args, "work_package_id")?
+            document(package_document(ctx, request, pid)?, id, view_name, pid, cursor)?
+        }
+        "ask" => {
+            let aid = required(args, "ask_id")?
+            let ask = found(ctx.db.one("SELECT * FROM sympp_asks WHERE id=? AND work_request_id=?", [sympp.s(aid), sympp.s(id)])?)?
+            document(sympp.obj([("ask", sympp.asks.public_ask(ask)?)]), id, view_name, aid, cursor)?
+        }
+        "decision" => {
+            let entry = decision(ctx, id, required(args, "decision_id")?)?
+            document(sympp.obj([("decision", entry.clone())]), id, view_name, sympp.text(entry, "id"), cursor)?
+        }
+        "flagged_decisions" => flagged(ctx, id, cursor)?,
+        _ => fail sympp.err("invalid_view")
+    }
+}
+
+priv fn launch_target(ctx: sympp.Context, request: std.json.Value) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    let id = sympp.text(request, "id")
+    if !sympp.get(request, "archived_at").is_null() { fail sympp.err("work_request_archived") }
+    let owner = sympp.ownership.launch_owner(ctx, id)?
+    if owner.is_null() {
+        let cwd = sympp.worktree.existing_checkout(ctx, sympp.text(request, "repo"))?
+        if cwd.is_empty() { fail sympp.err("target_repo_root_required") }
+        let labels = sympp.obj([("sympp.role", sympp.s("orchestrator")), ("sympp.work_request_id", sympp.s(id))])
+        return sympp.obj([("machine", sympp.s(sympp.ownership.machine_name()?)), ("cwd", sympp.s(cwd)), ("name", sympp.s(id)), ("labels", labels)])
+    }
+    let terminal = sympp.text(owner, "terminal_key")
+    let slash = terminal.find("/") ?? 0
+    if slash == 0 || slash + 1 >= terminal.len() { fail sympp.err("invalid_owner_terminal") }
+    sympp.obj([("owner", sympp.obj([
+        ("core_id", sympp.s(terminal[0..slash].clone())),
+        ("address", sympp.s(terminal[slash+1..terminal.len()].clone())),
+        ("display_address", sympp.get(owner, "display_address")),
+    ]))])
+}
+
+pub fn call(ctx: sympp.Context, name: str, args: std.json.Value) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    if name == "list_work_requests" { return list_requests(ctx, args)? }
+    let id = required(args, "work_request_id")?
+    let view_name = read_view(args)?
+    let cursor = optional(args, "cursor")?
+    if view_name == "board" && !ctx.offline {
+        let request = request_row(ctx, id)?
+        if sympp.get(request, "archived_at").is_null() {
+            sympp.observer.refresh(ctx, id, "", true)?
+        }
+    }
+    ctx.db.script("BEGIN")?
+    errdefer { sympp.rollback(ctx.db) }
+    let request = request_row(ctx, id)?
+    let result = snapshot(ctx, request, args, view_name, cursor)?
+    ctx.db.script("COMMIT")?
+    if view_name == "request" && ctx.launch {
+        sympp.put(mut result, "_meta", sympp.obj([("herdr/launch", launch_target(ctx, request)?)]))
+    }
+    result
+}
+
+priv fn optional(args: std.json.Value, field: str) -> str fails { sympp.Error } {
+    let value = sympp.get(args, field)
+    if value.is_null() { return "" }
+    let .Str(raw) = value else { fail sympp.err("invalid_$field") }
+    sympp.domain.trim(raw)
+}
+
+priv fn read_view(args: std.json.Value) -> str fails { sympp.Error } {
+    if args.get_view("view").is_none() { return "overview" }
+    let names: Vec<str> = ["overview", "plan", "board", "package", "request", "ask", "decision", "flagged_decisions"]
+    let selected_name = sympp.text(args, "view")
+    if names.contains(selected_name) { return selected_name }
+    let validation = sympp.obj([
+        ("field", sympp.s("view")),
+        ("reason", sympp.s("invalid_value")),
+        ("allowed_values", sympp.arr(names.map { name => sympp.s(name) })),
+    ])
+    fail sympp.detail("invalid_view", sympp.obj([("validation_errors", sympp.arr([validation]))]))
+}

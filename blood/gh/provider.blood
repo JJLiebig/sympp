@@ -1,0 +1,98 @@
+namespace sympp.gh;
+
+priv fn truthy(value: std.json.Value) -> bool {
+    let token = lower(string(value).trim())
+    value.as_bool() == .Some(true) || token == "true" || token == "merged"
+}
+
+priv fn state_value(value: std.json.Value) -> str fails { sympp.Error } {
+    if value.is_null() { return "unknown" }
+    if !value.is_str() { fail sympp.err("provider_malformed") }
+    lower(string(value).trim())
+}
+
+priv fn provider_state(value: std.json.Value, review: bool) -> str fails { sympp.Error } {
+    let raw = if value.is_object() { first(value, ["status", "conclusion", "state", "decision"]) } else { value.clone() }
+    let state = state_value(raw)?
+    if review {
+        return match state {
+            "approved" | "unknown" | "changes_requested" | "review_required" => state,
+            "changesrequested" => "changes_requested",
+            "reviewrequired" => "review_required",
+            _ => fail sympp.err("provider_malformed"),
+        }
+    }
+    match state {
+        "passing" | "success" | "successful" | "passed" => "passing",
+        "failing" | "failure" | "failed" | "error" | "cancelled" | "timed_out" | "startup_failure" | "action_required" => "failing",
+        "pending" | "queued" | "in_progress" | "expected" => "pending",
+        "unknown" => "unknown",
+        _ => fail sympp.err("provider_malformed"),
+    }
+}
+
+priv fn merge_status(value: std.json.Value) -> str fails { sympp.Error } {
+    let state = value.clone()
+    if value.is_object() {
+        if truthy(field(value, "merged")) { return "merged" }
+        if lower(text(value, "state").trim()) == "closed" { return "closed" }
+        if conflicting(value) { return "conflicting" }
+        state = first(value, ["status", "mergeable_state", "state"])
+        if state.is_null() { state = field(value, "mergeable") }
+    }
+    if state.is_bool() { return if state.as_bool() == .Some(true) { "clean" } else { "blocked" } }
+    let normalized = state_value(state)?
+    match normalized {
+        "mergeable" | "clean" | "has_hooks" => "clean",
+        "unstable" | "blocked" | "behind" | "draft" => "blocked",
+        "dirty" => "conflicting",
+        "open" => "unknown",
+        _ => normalized,
+    }
+}
+
+priv fn check_rollup(checks: std.json.Value) -> str fails { sympp.Error } {
+    if checks.is_null() { return "unknown" }
+    if !checks.is_array() { fail sympp.err("provider_malformed") }
+    if checks.len() == 0 { return "unknown" }
+    let outcome = "passing"
+    for check in sympp.items(checks) {
+        match lower(string(first(check, ["conclusion", "state"]))) {
+            "success" | "neutral" | "skipped" => {},
+            "failure" | "error" | "cancelled" | "timed_out" | "startup_failure" | "action_required" | "stale" => return "failing",
+            "pending" | "expected" => { outcome = "pending" },
+            _ => {
+                match lower(text(check, "status")) {
+                    "queued" | "in_progress" | "pending" | "requested" | "waiting" => { outcome = "pending" },
+                    _ => { if outcome != "pending" { outcome = "unknown" } },
+                }
+            },
+        }
+    }
+    outcome
+}
+
+pub fn provider_snapshot(raw: std.json.Value, pr_ref: std.json.Value, expected_head: str) -> std.json.Value needs { std.sys.Clock } fails { sympp.Error } {
+    if field(raw, "provider_snapshot_complete").as_bool() == .Some(false) { fail sympp.err("provider_malformed") }
+    let payload = metadata(raw, pr_ref, "") catch { sympp.Error { .. } => fail sympp.err("provider_malformed") }
+    let head = text(payload, "head_sha")
+    if expected_head != "" && !head_sha_matches(head, expected_head) {
+        fail sympp.detail("provider_head_mismatch", sympp.obj([("expected", sympp.s(expected_head)), ("actual", sympp.s(head))]))
+    }
+    let reference = provider_id(first(raw, ["provider_reference", "node_id", "id", "html_url", "url"]))
+    if reference.is_null() { fail sympp.err("provider_malformed") }
+    let check = if raw.get_view("check_summary").is_some() {
+        provider_state(field(raw, "check_summary"), false)?
+    } else {
+        check_rollup(first(raw, ["check_rollup", "statusCheckRollup"]))?
+    }
+    let review = provider_state(first(raw, ["review_state", "review_decision", "reviewDecision"]), true)?
+    let merge = if raw.get_view("merge_state").is_some() { merge_status(field(raw, "merge_state"))? } else { merge_status(raw)? }
+    sympp.put(mut payload, "check_summary", sympp.obj([("status", sympp.s(check))]))
+    sympp.put(mut payload, "review_state", sympp.obj([("status", sympp.s(review))]))
+    sympp.put(mut payload, "merge_state", sympp.obj([("status", sympp.s(merge)), ("merged", .Bool(merge == "merged"))]))
+    sympp.put(mut payload, "provider_reference", move reference)
+    sympp.put(mut payload, "observed_at", sympp.s(sympp.iso()))
+    sympp.put(mut payload, "observation_order", sympp.n(std.sys.Clock.now()))
+    payload
+}

@@ -1,0 +1,179 @@
+namespace sympp.operator
+
+test "operator settings and their audit commit together" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sympp.db.Sqlite, sympp.domain.Pcre } {
+        let ctx = sympp.Context { db: sympp.db.open(":memory:")? }
+        defer ctx.db.close()
+        sympp.schema.migrate(ctx.db)?
+        let path: Vec<str> = ["operator", "settings"]
+        let request = sympp.parse(r#"{"path":"/api/v1/sympp/operator/settings","method":"POST","host":"localhost","remote_ip":"127.0.0.1","body":"private"}"#)
+        let update = sympp.parse(r#"{"card_retention_days":"14","hidden_work_package_ids":["forged"],"open_dashboard_on_boot":false}"#)
+        hide_packages(ctx, ["wp_a", "wp_a"])?
+        ctx.db.script("CREATE TRIGGER refuse_audit BEFORE INSERT ON sympp_operator_audit_events BEGIN SELECT raise(ABORT, 'refuse audit'); END;")?
+        let (failure_status, _) = route(ctx, "POST", path, update, request)?
+        assert failure_status >= 500
+        assert sympp.get(settings(ctx)?, "card_retention_days") == sympp.n(30)
+        ctx.db.script("DROP TRIGGER refuse_audit")?
+        let (invalid, _) = route(ctx, "POST", path, sympp.parse(r#"{"card_retention_days":0}"#), request)?
+        assert invalid == 422
+        let (status, reply) = route(ctx, "POST", path, update, request)?
+        assert status == 200
+        let current = settings(ctx)?
+        assert sympp.get(reply, "settings") == current
+        assert sympp.get(current, "work_request_archive_after_days") == sympp.n(3)
+        assert sympp.get(current, "card_retention_days") == sympp.n(14)
+        assert sympp.get(current, "open_dashboard_on_boot") == .Bool(false)
+        assert sympp.get(current, "hidden_work_package_ids") == sympp.parse(r#"["wp_a"]"#)
+        let audits = ctx.db.rows("SELECT * FROM sympp_operator_audit_events", [])?
+        assert audits.len() == 1
+        assert sympp.text(audits[0], "target_type") == "ledger"
+        assert sympp.text(audits[0], "action") == "dangerous_override"
+        let captured = sympp.parse(sympp.text(audits[0], "request_metadata"))
+        assert sympp.text(captured, "path") == "/api/v1/sympp/operator/settings"
+        assert sympp.get(captured, "body").is_null()
+    }
+}
+
+test "Herdr cannot invoke browser-only operator actions" {
+    assert route_method(["herdr", "settings"]) == ""
+    assert route_method(["herdr", "work-packages", "wp", "archive"]) == ""
+    assert route_method(["herdr", "work-packages", "wp", "blockers", "id", "clear"]) == ""
+    assert route_method(["operator", "work-packages", "wp", "blockers", "id", "clear"]) == "POST"
+    assert route_method(["operator", "work-requests", "wr", "clear"]) == ""
+}
+
+test "release takes its target from the route and rolls back a failed audit" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sympp.db.Sqlite, sympp.domain.Pcre } {
+        let ctx = sympp.Context { db: sympp.db.open(":memory:")? }
+        defer ctx.db.close()
+        sympp.schema.migrate(ctx.db)?
+        let attrs = create_attrs(sympp.parse(r#"{"title":"Review","repo":"team/repo","base_branch":"main","human_description":"Review changes"}"#))
+        let row = sympp.requests.create(ctx, attrs)?
+        let id = sympp.text(row, "id")
+        let now = sympp.now()
+        let _ = ctx.db.exec("""
+            INSERT INTO sympp_worked_on (
+                id,subject_kind,subject_id,terminal_key,display_address,role,state,started_at,inserted_at,updated_at
+            ) VALUES ('active','work_request',?,'c/t','chief','chief','live',?2,?2,?2)
+            """, [sympp.s(id), sympp.s(now)])?
+        let path: Vec<str> = ["herdr", "work-requests", id.clone(), "release"]
+        let payload = sympp.parse(r#"{"work_request_id":"different"}"#)
+        ctx.db.script("CREATE TRIGGER refuse_audit BEFORE INSERT ON sympp_operator_audit_events BEGIN SELECT raise(ABORT, 'refuse audit'); END;")?
+        let (failed, _) = route(ctx, "POST", path, payload, .Null)?
+        assert failed >= 500
+        assert !sympp.ownership.owner(ctx, id)?.is_null()
+        ctx.db.script("DROP TRIGGER refuse_audit")?
+        let (status, reply) = route(ctx, "POST", path, payload, .Null)?
+        assert status == 200
+        assert sympp.text(reply, "work_request_id") == id
+        assert sympp.text(sympp.get(reply, "released"), "liveness") == "finished"
+        assert sympp.ownership.owner(ctx, id)?.is_null()
+        let (again, _) = route(ctx, "POST", path, payload, .Null)?
+        assert again == 409
+        let audits = ctx.db.rows("SELECT * FROM sympp_operator_audit_events", [])?
+        assert audits.len() == 1
+        assert sympp.text(audits[0], "target_work_request_id") == id
+        assert sympp.text(sympp.parse(sympp.text(audits[0], "tool_metadata")), "name") == "operator_release_work_request"
+    }
+}
+
+test "delete proves every old checkout before queueing and retention skips only blocked requests" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sympp.db.Sqlite, sympp.domain.Pcre } {
+        let tmp = std.r#test.TempDir.with_prefix("sympp-old")?
+        defer tmp.close_quiet()
+        let env = std.sys.EnvMap.from([("HOME", tmp.path()), ("SYMPP_REPOS_ROOT", tmp.path())])?
+        provide { std.sys.Env.Fixed(move env) } {
+            let ctx = sympp.Context { db: sympp.db.open(":memory:")? }
+            defer ctx.db.close()
+            sympp.schema.migrate(ctx.db)?
+            let missing = "${tmp.path()}/gone"
+            let trees = "${tmp.path()}/.worktrees"
+            std.sys.Fs.make_dir_all("$trees/old")?
+            std.sys.Fs.make_dir_all("$trees/blocked")?
+            for id in ["first", "later", "blocked"] {
+                let attrs = create_attrs(sympp.parse(r#"{"title":"History","repo":"team/repo","base_branch":"main","human_description":"Archived work"}"#))
+                sympp.put(mut attrs, "id", sympp.s(id))
+                let _ = sympp.requests.create(ctx, attrs)?
+            }
+            let _ = ctx.db.exec("""
+                INSERT INTO sympp_work_packages(id,sequence,kind,title,repo,base_branch,status,work_request_id,
+                    worktree_path,worktree_target_repo_root,inserted_at,updated_at)
+                VALUES ('ready',1,'feature','First',?1,'main','planned','first',?2,?3,?4,?4),
+                       ('legacy',2,'feature','Second',?1,'main','planned','first',?5,NULL,?4,?4),
+                       ('older',1,'feature','Archived',?1,'main','ended','blocked',?6,NULL,?4,?4)
+                """, [sympp.s(missing), sympp.s("$trees/ready"), sympp.s(tmp.path()), sympp.s(sympp.now()), sympp.s("$trees/old"), sympp.s("$trees/blocked")])?
+            let changes = "SELECT total_changes() AS total"
+            let before = ctx.db.one(changes, [])?
+            let (status, reply) = route(ctx, "POST", ["operator", "work-requests", "first", "delete"], .Null, .Null)?
+            assert status == 409
+            assert sympp.text(sympp.get(reply, "error"), "code") == "request_delete_cleanup_failed"
+            // SQLite counts even rolled-back inserts. The first checkout must still be unqueued.
+            assert ctx.db.one(changes, [])? == before
+            let expired = sympp.datetime(cutoff(sympp.timestamp(sympp.now()), 31))
+            let _ = ctx.db.exec("UPDATE sympp_work_requests SET archive_reason='age', archived_at=? WHERE id!='blocked'", [sympp.s(expired)])?
+            let _ = ctx.db.exec("UPDATE sympp_work_requests SET operator_completed_at=? WHERE id='blocked'", [sympp.s(expired)])?
+            retention(ctx, true)?
+            assert ctx.db.one("SELECT id FROM sympp_work_requests WHERE id='later'", [])?.is_null()
+            assert !ctx.db.one("SELECT id FROM sympp_work_requests WHERE id='first' AND archived_at IS NOT NULL", [])?.is_null()
+            assert !ctx.db.one("SELECT id FROM sympp_work_requests WHERE id='blocked' AND archived_at IS NULL", [])?.is_null()
+        }
+    }
+}
+
+test "expiry rechecks restores and preserves never-started history at deletion time" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sympp.db.Sqlite, sympp.domain.Pcre } {
+        let ctx = sympp.Context { db: sympp.db.open(":memory:")? }
+        defer ctx.db.close()
+        sympp.schema.migrate(ctx.db)?
+        let stamp = "2025-02-10T10:00:00.000000Z"
+        let expiry = sympp.timestamp(stamp)
+        for id in ["expired", "restored", "unstarted", "boundary"] {
+            let attrs = create_attrs(sympp.parse(r#"{"title":"History","repo":"team/repo","base_branch":"main","human_description":"Archived work"}"#))
+            sympp.put(mut attrs, "id", sympp.s(id))
+            let _ = sympp.requests.create(ctx, attrs)?
+            let reason = if id == "unstarted" { "never_started" } else { "manual" }
+            let archived = sympp.datetime(if id == "boundary" { expiry } else { expiry - 1 })
+            let _ = ctx.db.exec("UPDATE sympp_work_requests SET archived_at=?,archive_reason=? WHERE id=?", [sympp.s(archived), sympp.s(reason), sympp.s(id)])?
+        }
+        let (status, _) = route(ctx, "POST", ["operator", "work-requests", "restored", "restore"], .Null, .Null)?
+        assert status == 200
+        for id in ["expired", "restored", "unstarted", "boundary"] {
+            remove_expired(ctx, id, expiry)?
+        }
+        assert ctx.db.rows("SELECT id FROM sympp_work_requests", [])?.len() == 3
+        assert ctx.db.one("SELECT id FROM sympp_work_requests WHERE id='expired'", [])?.is_null()
+    }
+}
+
+test "retention uses separate creation and completion clocks and caps done work per branch" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sympp.db.Sqlite, sympp.domain.Pcre } {
+        let ctx = sympp.Context { db: sympp.db.open(":memory:")? }
+        defer ctx.db.close()
+        sympp.schema.migrate(ctx.db)?
+        let now = sympp.now()
+        let us = sympp.timestamp(now)
+        let previous = sympp.datetime(cutoff(us, 31))
+        let insert = """
+            INSERT INTO sympp_work_requests (
+                id,title,repo,base_branch,work_type,human_description,desired_dispatch_shape,
+                inserted_at,updated_at,operator_completed_at,restored_at
+            ) VALUES (?,'History','team/repo',?,'feature','Scope','single_package',?,?,?,?)
+            """
+        for i in 0..12 {
+            let branch = if i == 11 { "other" } else { "main" }
+            let completed = sympp.datetime(us - 100 + i.to_i64())
+            let _ = ctx.db.exec(insert, [sympp.s("done_$i"), sympp.s(branch), sympp.s(previous), sympp.s(now), sympp.s(completed), .Null])?
+        }
+        for id in ["old", "restored", "unstarted"] {
+            let ended: std.json.Value = if id == "unstarted" { .Null } else { sympp.s(previous) }
+            let restored: std.json.Value = if id == "restored" { sympp.s(now) } else { .Null }
+            let _ = ctx.db.exec(insert, [sympp.s(id), sympp.s("other"), sympp.s(previous), sympp.s(now), ended, restored])?
+        }
+        archive_history(ctx, now, cutoff(us, 3), cutoff(us, 30))?
+        let rows = ctx.db.rows("SELECT id, archive_reason FROM sympp_work_requests WHERE archived_at IS NOT NULL ORDER BY id", [])?
+        assert rows.len() == 3
+        assert sympp.text(rows[0], "id") == "done_0" && sympp.text(rows[0], "archive_reason") == "limit"
+        assert sympp.text(rows[1], "id") == "old" && sympp.text(rows[1], "archive_reason") == "age"
+        assert sympp.text(rows[2], "id") == "unstarted" && sympp.text(rows[2], "archive_reason") == "never_started"
+    }
+}

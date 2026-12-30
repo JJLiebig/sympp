@@ -1,0 +1,380 @@
+/// Issue workspaces: safe paths, creation, lifecycle hooks, and commands here or over SSH.
+namespace sympp.upstream
+
+/// Who a hook runs for, in log lines.
+pub struct IssueRef { id: Option<str>, identifier: str }
+
+pub fn issue_log(i: IssueRef) -> str { "issue_id=${i.id ?? "n/a"} issue_identifier=${i.identifier}" }
+
+pub struct Ran { status: i64, output: str }
+
+/// Why a command gave no status: it ran past its limit, or its worker was stopped.
+pub enum Halt { Timeout, Stopped, Failed { reason: str } }
+
+pub const WINDOW_NS: u64 = 50000000
+/// How long output is still read once its command has ended.
+pub const DRAINED_NS: u64 = 200000000
+
+pub fn exit_status(e: std.sys.Exit) -> i64 {
+    match e { .Code(code) => code.to_i64(), .Signal(number) => 128 + number.to_i64(), .Unknown => 255 }
+}
+
+/// Lets go of a process that has ended, and of what it left running.
+pub fn leave(move child: std.sys.IoChild) needs { std.sys.Process } {
+    match child.detach() {
+        .Ok(_) => ()
+        .Err(e) => {
+            let std.sys.IoDetachError { child: back, .. } = move e
+            back.abort()
+        }
+    }
+}
+
+/// Runs a command with stderr merged into its output, until it exits, times out or `run` is stopped.
+pub fn exec(argv: Vec<str>, cwd: str, timeout_ms: i64, run: u64) -> Ran needs { std.sys.Process, std.sys.Clock, Daemon } fails { Halt } {
+    let cmd = std.sys.argv_command(argv)
+    cmd.cwd = cwd.clone()
+    let opts = std.sys.SpawnOptions.piped()
+    opts.stdin = .Null
+    opts.stderr = .MergeStdout
+    let child = try { std.sys.spawn_io(cmd, opts)? } catch { std.sys.IoError { kind, .. } => fail .Failed(":${posix(kind)}") }
+    let deadline = std.sys.Clock.now() + timeout_ms.to_u64() * 1000000
+    let buf = std.bytes.Bytes.new()
+    let ended: Option<std.sys.Exit> = .None
+    let last: u64 = 0
+    loop {
+        if Daemon.stopped(run) {
+            child.abort()
+            fail .Stopped
+        }
+        if ended is .None && std.sys.Clock.now() >= deadline {
+            child.abort()
+            fail .Timeout
+        }
+        let quiet = false
+        let got = try { child.read_stdout_within(mut buf, WINDOW_NS)? } catch {
+            std.sys.IoError { kind, .. } => {
+                quiet = kind is .TimedOut
+                0
+            }
+        }
+        // A command that left something running, such as a dev server, has ended all the same. What it left
+        // stays, and may go on writing, so only what is there at the end is read.
+        if ended is .Some(e) {
+            if got == 0 || std.sys.Clock.now() >= last {
+                // A child holding stdout open may outlive the shell. A stop
+                // during the final read still applies to that group.
+                if Daemon.stopped(run) {
+                    child.abort()
+                    fail .Stopped
+                }
+                leave(move child)
+                return Ran { status: exit_status(e), output: buf.into_str_lossy() }
+            }
+            continue
+        }
+        ended = child.try_wait() ?? .None
+        if ended is .Some(_) { last = std.sys.Clock.now() + DRAINED_NS }
+        if got == 0 && !quiet && ended is .None { std.sys.Clock.sleep(std.time.Duration { ns: 5000000 }) }
+    }
+}
+
+/// The program `name` names on PATH.
+pub fn find_program(name: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    for dir in (std.sys.Env.var("PATH") ?? "").split(":") {
+        let path = "$dir/$name"
+        let stat = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))? } catch { std.sys.IoError { .. } => continue }
+        if stat.kind is .File && (stat.mode.to_u64() / 64 % 2) + (stat.mode.to_u64() / 8 % 2) + (stat.mode.to_u64() % 2) > 0 { return .Some(path) }
+    }
+    .None
+}
+
+pub fn shell_quote(s: str) -> str { "'${s.replace("'", "'\"'\"'")}'" }
+
+/// The arguments after `ssh` that run `command` in a login shell on `host`.
+pub fn ssh_args(host: str, command: str) -> Vec<str> needs { std.sys.Env } {
+    let args: Vec<str> = []
+    let config = std.sys.Env.var("SYMPHONY_SSH_CONFIG") ?? ""
+    if !config.is_empty() {
+        args.push("-F")
+        args.push(config)
+    }
+    args.push("-T")
+    let (destination, port) = ssh_target(host)
+    if !port.is_empty() {
+        args.push("-p")
+        args.push(port)
+    }
+    args.push(destination)
+    args.push("bash -lc ${shell_quote(command)}")
+    args
+}
+
+/// ssh reads "host:port" as one name, so that shorthand is split here; IPv6 needs brackets.
+pub fn ssh_target(host: str) -> (str, str) {
+    let target = host.trim()
+    let pair = try { target.rsplit_once(":")? } catch { std.NotFound {} => return (target, "") }
+    let bracketed = pair.before.contains("[") && pair.before.contains("]")
+    if digits(pair.after) && !pair.before.is_empty() && (!pair.before.contains(":") || bracketed) { return (pair.before, pair.after) }
+    (target, "")
+}
+
+pub fn exec_remote(host: str, script: str, timeout_ms: i64, run: u64) -> Ran needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs, Daemon } fails { Halt } {
+    let ssh = match find_program("ssh") { .Some(p) => p, .None => fail .Failed(":ssh_not_found") }
+    let argv: Vec<str> = [ssh]
+    for a in ssh_args(host, script) { argv.push(a.clone()) }
+    exec(argv, "", timeout_ms, run)?
+}
+
+/// An absolute path with `~`, `.` and `..` folded, as `Path.expand` gives it.
+pub fn expand_path(path: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let full = path.clone()
+    if path == "~" || path.starts_with("~/") { full = "${std.sys.Env.var("HOME") ?? ""}${cut(path, 1, path.len())}" }
+    if !full.starts_with("/") { full = "${std.sys.Fs.resolve(".") ?? "/"}/$full" }
+    let parts: Vec<str> = []
+    for p in full.split("/") {
+        if p == ".." { let _ = parts.pop() ?? "" }
+        else if !p.is_empty() && p != "." { parts.push(p.clone()) }
+    }
+    "/${std.text.join(parts, "/")}"
+}
+
+/// Resolves every symbolic link of `path`; what does not exist yet stays as written.
+pub fn canonical_path(path: str) -> str needs { std.sys.Env, std.sys.Fs } fails { Fault } {
+    let expanded = expand_path(path)
+    // A link target can itself cross a link before "..". Resolve those
+    // components in filesystem order, including missing and non-directory parents.
+    std.sys.Fs.resolve(expanded) catch {
+        std.sys.IoError { kind, .. } => fail fault("{:path_canonicalize_failed, ${inspect_str(expanded)}, :${posix(kind)}}")
+    }
+}
+
+/// Refuses a workspace that is the root itself or, once links are resolved, lies outside it.
+pub fn check_workspace(workspace: str, root: str) needs { std.sys.Env, std.sys.Fs } fails { Fault } {
+    let expanded = expand_path(workspace)
+    let expanded_root = expand_path(root)
+    let (real, real_root) = try { (canonical_path(expanded)?, canonical_path(expanded_root)?) } catch {
+        Fault { text } => fail fault(text.replace("{:path_canonicalize_failed", "{:workspace_path_unreadable"))
+    }
+    if real == real_root { fail fault("{:workspace_equals_root, ${inspect_str(real)}, ${inspect_str(real_root)}}") }
+    if real.starts_with("$real_root/") { return () }
+    if expanded.starts_with("$expanded_root/") { fail fault("{:workspace_symlink_escape, ${inspect_str(expanded)}, ${inspect_str(real_root)}}") }
+    fail fault("{:workspace_outside_root, ${inspect_str(real)}, ${inspect_str(real_root)}}")
+}
+
+pub fn safe_name(identifier: str) -> str {
+    let out = ""
+    for c in identifier.chars() {
+        let n: u32 = c
+        let keep = n < 128 && (std.text.is_ascii_alnum(n.to_u8()) || n == 45 || n == 46 || n == 95)
+        if keep { out.push_char(c) } else { out.push("_") }
+    }
+    out
+}
+
+priv fn workspace_for(identifier: str, host: str, s: Settings) -> str needs { std.sys.Env, std.sys.Fs } fails { Fault } {
+    let path = "${s.root}/${safe_name(identifier)}"
+    if host.is_empty() { canonical_path(path)? } else { path }
+}
+
+/// The issue's workspace, created and set up when it is new. A failed setup is tried again.
+pub fn prepare_workspace(issue: IssueRef, host: str, run: u64) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs, Daemon } fails { Fault } {
+    let s = settings()?
+    let workspace = workspace_for(issue.identifier, host, s)?
+    if !host.is_empty() { return prepare_remote(workspace, issue, host, run, s)? }
+    check_workspace(workspace, s.root)?
+    let created = try {
+        if dir_at(workspace) { false } else {
+            std.sys.Fs.make_dir_all(std.path.parent(workspace) ?? "/")?
+            // Only replace a stale file. Another start may already have created the directory.
+            if std.sys.Fs.exists(workspace)? && !dir_at(workspace) { std.sys.Fs.remove(workspace)? }
+            match try std.sys.Fs.create_dir_mode(workspace, 0o777) {
+                .Ok(_) => true
+                .Err(e) => {
+                    if e.kind != .Exists || !dir_at(workspace) { fail e }
+                    false
+                }
+            }
+        }
+    } catch {
+        std.sys.IoError { kind, path } => {
+            oops("Workspace creation failed ${issue_log(issue)} worker_host=local error=could not make directory (with -p) ${inspect_str(path)}: ${posix(kind)}")
+            fail fault("%File.Error{reason: :${posix(kind)}, path: ${inspect_str(path)}, action: \"make directory (with -p)\"}")
+        }
+    }
+    // A hook may replace the directory. Lock its sibling marker until setup succeeds or the owner exits.
+    try {
+        let running = marker(workspace, "running")
+        let failed = marker(workspace, "failed")
+        let (path, how): (str, std.sys.OpenHow) = if std.sys.Fs.exists(running)? {
+            (running, .ReadNonBlockNoFollow)
+        } else if std.sys.Fs.exists(failed)? {
+            (failed, .ReadNonBlockNoFollow)
+        } else {
+            if !created || s.after_create.is_none() { return workspace }
+            (running, .CreateNew)
+        }
+        let lock = std.sys.Fs.open(path, how)?
+        defer std.sys.Fs.close_quiet(move lock)
+        std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?
+        // Another owner may have finished between opening the marker and taking the lock.
+        if std.sys.Fs.stat_fd(lock)?.file_id() != std.sys.Fs.lstat(path)?.file_id() { return workspace }
+        if s.after_create is .Some(command) { run_hook(command, workspace, issue, "after_create", "", run)? }
+        clear_markers(workspace)
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind != .WouldBlock && kind != .NotFound { fail fault(":${posix(kind)}") }
+        }
+        _ => ?
+    }
+    workspace
+}
+
+pub fn dir_at(path: str) -> bool needs { std.sys.Fs } {
+    let stat = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))? } catch { std.sys.IoError { .. } => return false }
+    stat.kind is .Dir
+}
+
+priv fn marker(workspace: str, status: str) -> str {
+    "${std.path.parent(workspace) ?? "/"}/.symphony-after-create-$status-${std.path.file_name(workspace) ?? ""}"
+}
+
+priv fn clear_markers(workspace: str) needs { std.sys.Fs } {
+    std.sys.Fs.remove(marker(workspace, "failed")) ?? ()
+    std.sys.Fs.remove(marker(workspace, "running")) ?? ()
+}
+
+priv fn halted(h: Halt, hook: str, timeout_ms: i64) -> Fault {
+    match h {
+        .Timeout => fault("{:workspace_hook_timeout, ${inspect_str(hook)}, $timeout_ms}")
+        .Stopped => fault(":stopped")
+        .Failed(reason) => fault(reason)
+    }
+}
+
+/// Runs one hook in `workspace`, here or on `host`.
+pub fn run_hook(command: str, workspace: str, issue: IssueRef, hook: str, host: str, run: u64) needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs, Daemon } fails { Fault } {
+    let s = settings()?
+    let limit = s.hook_timeout_ms
+    // An earlier hook may have replaced the directory. before_remove also serves checkouts outside the root.
+    if host.is_empty() && hook != "before_remove" { check_workspace(workspace, s.root)? }
+    let place = if host.is_empty() { "local" } else { host.clone() }
+    info("Running workspace hook hook=$hook ${issue_log(issue)} workspace=$workspace worker_host=$place")
+    let ran = try {
+        if host.is_empty() {
+            let shell = match find_program("sh") { .Some(p) => p, .None => fail Halt.Failed(":shell_not_found") }
+            exec([shell, "-lc", command.clone()], workspace, limit, run)?
+        } else { exec_remote(host, "${remote_enter(s.root, workspace)}\n$command", limit, run)? }
+    } catch {
+        h => {
+            if h is .Timeout && host.is_empty() { warn("Workspace hook timed out hook=$hook ${issue_log(issue)} workspace=$workspace worker_host=local timeout_ms=$limit") }
+            fail halted(h, if host.is_empty() { hook } else { "remote_command" }, limit)
+        }
+    }
+    check_hook(ran, workspace, issue, hook, s.api_key)?
+}
+
+priv fn check_hook(ran: Ran, workspace: str, issue: IssueRef, hook: str, api_key: Option<str>) needs { Daemon, std.sys.Env } fails { Fault } {
+    if ran.status == 0 { return () }
+    let output = scrub_hook(ran.output, api_key)
+    let shown = if output.len() <= 2048 { output.clone() } else { "${cut(output, 0, output.floor_char_boundary(2048))}... (truncated)" }
+    warn("Workspace hook failed hook=$hook ${issue_log(issue)} workspace=$workspace status=${ran.status} output=${inspect_str(shown)}")
+    fail fault("{:workspace_hook_failed, ${inspect_str(hook)}, ${ran.status}, ${inspect_str(shown)}}")
+}
+
+pub fn remote_assign(name: str, path: str) -> str {
+    "$name=${shell_quote(path)}\ncase \"$$$name\" in\n  '~') $name=\"$$HOME\" ;;\n  '~/'*) $name=\"$$HOME/$${$name#??}\" ;;\nesac"
+}
+
+/// Shell that enters `$workspace`, and exits unless that really lies under `$root`.
+pub const REMOTE_ENTER: str = "root=$$(cd \"$$root\" && pwd -P) || exit 1\ncd \"$$workspace\" || exit 1\ncase \"$$(pwd -P)\" in\n  \"$${root%/}\"/?*) ;;\n  *) echo 'workspace is outside its root' >&2; exit 1 ;;\nesac"
+
+priv fn remote_enter(root: str, workspace: str) -> str {
+    "${remote_assign("root", root)}\n${remote_assign("workspace", workspace)}\n$REMOTE_ENTER"
+}
+
+/// The launch already checked the first turn. Later turns reuse the session's
+/// exact cwd, which the agent may have replaced while working.
+priv fn check_continuation(workspace: str, host: str, run: u64) needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs, Daemon } fails { Fault } {
+    let s = settings()?
+    if host.is_empty() { return check_workspace(workspace, s.root)? }
+    let ran = exec_remote(host, remote_enter(s.root, workspace), s.hook_timeout_ms, run) catch {
+        h => fail halted(h, "remote_command", s.hook_timeout_ms)
+    }
+    if ran.status != 0 {
+        fail fault("{:workspace_check_failed, ${inspect_str(host)}, ${ran.status}, ${inspect_str(scrub(ran.output))}}")
+    }
+}
+
+priv fn prepare_remote(workspace: str, issue: IssueRef, host: str, run: u64, s: Settings) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs, Daemon } fails { Fault } {
+    if workspace.trim().is_empty() { fail fault("{:workspace_path_unreadable, ${inspect_str(workspace)}, :empty}") }
+    if workspace.contains("\n") || workspace.contains("\r") || workspace.contains("\0") { fail fault("{:workspace_path_unreadable, ${inspect_str(workspace)}, :invalid_characters}") }
+    let script = std.text.join([
+        "set -eu", remote_assign("root", s.root), remote_assign("workspace", workspace),
+        "created=0", "if [ ! -d \"$$workspace\" ]; then",
+        "  mkdir -p -- \"$$root\"", "  if [ -e \"$$workspace\" ] && [ ! -d \"$$workspace\" ]; then rm -f -- \"$$workspace\"; fi",
+        "  if mkdir -- \"$$workspace\"; then created=1; else [ -d \"$$workspace\" ] || exit 1; fi",
+        "fi", REMOTE_ENTER,
+        "printf '%s\\t%s\\t%s\\n' '__SYMPHONY_WORKSPACE__' \"$$created\" \"$$(pwd -P)\"",
+    ], "\n")
+    let ran = exec_remote(host, script, s.hook_timeout_ms, run) catch { h => fail halted(h, "remote_command", s.hook_timeout_ms) }
+    if ran.status != 0 { fail fault("{:workspace_prepare_failed, ${inspect_str(host)}, ${ran.status}, ${inspect_str(scrub_hook(ran.output, s.api_key))}}") }
+    for line in ran.output.split("\n") {
+        let parts = line.splitn("\t", 3)
+        if parts.len() != 3 || parts[0] != "__SYMPHONY_WORKSPACE__" || parts[2].is_empty() { continue }
+        if parts[1] != "0" && parts[1] != "1" { continue }
+        let path = parts[2].trim()
+        if parts[1] == "1" { if s.after_create is .Some(command) { run_hook(command, path, issue, "after_create", host, run)? } }
+        return path
+    }
+    fail fault("{:workspace_prepare_failed, :invalid_output, ${inspect_str(scrub_hook(ran.output, s.api_key))}}")
+}
+
+/// Runs the before_remove hook if there is one; its failure never keeps a workspace.
+pub fn run_before_remove(workspace: str, host: str) needs { std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs, Daemon } {
+    let s = settings() catch { Fault { .. } => return () }
+    let .Some(command) = s.before_remove else { return () }
+    let who = IssueRef { id: .None, identifier: std.path.file_name(workspace) ?? "" }
+    if host.is_empty() {
+        if !dir_at(workspace) { return () }
+        let .Some(local) = native_hook(command, std.sys.Process.self_path() ?? "") else {
+            let message = "Skipping before_remove hook: cannot locate the running sympp executable"
+            warn(message)
+            std.sys.Stdio.eprintln(message)
+            return ()
+        }
+        run_hook(local, workspace, who, "before_remove", "", 0) ?? ()
+        return ()
+    }
+    let script = "${remote_assign("root", s.root)}\n${remote_assign("workspace", workspace)}\nif [ -d \"$$workspace\" ]; then\n$REMOTE_ENTER\n  $command\nfi"
+    let ran = exec_remote(host, script, s.hook_timeout_ms, 0) catch { Halt.Timeout | Halt.Stopped | Halt.Failed { .. } => return () }
+    check_hook(ran, workspace, who, "before_remove", s.api_key) ?? ()
+}
+
+/// Local hooks can use the running binary even when it is outside PATH.
+priv fn native_hook(command: str, executable: str) -> Option<str> {
+    if !command.contains("SYMPP_EXECUTABLE") { return .Some(command.clone()) }
+    if executable.is_empty() { return .None }
+    .Some("SYMPP_EXECUTABLE=${shell_quote(executable)}\n$command")
+}
+
+/// Removes an issue's workspace here, or on every SSH host unless one is named.
+pub fn remove_workspaces(identifier: str, host: str) needs { std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs, Daemon } {
+    let s = settings() catch { Fault { .. } => return () }
+    let hosts: Vec<str> = if host.is_empty() { s.ssh_hosts.clone() } else { [host.clone()] }
+    if hosts.is_empty() {
+        let workspace = workspace_for(identifier, "", s) catch { Fault { .. } => return () }
+        if std.sys.Fs.exists(workspace) ?? false {
+            check_workspace(workspace, s.root) catch { Fault { .. } => return () }
+            run_before_remove(workspace, "")
+            std.sys.Fs.remove_tree(workspace) ?? ()
+        }
+        return ()
+    }
+    for h in hosts {
+        if Daemon.stopped(EVERY) { return () }
+        let workspace = workspace_for(identifier, h, s) catch { Fault { .. } => continue }
+        run_before_remove(workspace, h)
+        let _ = exec_remote(h, "${remote_assign("workspace", workspace)}\nrm -rf \"$$workspace\"", s.hook_timeout_ms, 0) catch { Halt.Timeout | Halt.Stopped | Halt.Failed { .. } => continue }
+    }
+}

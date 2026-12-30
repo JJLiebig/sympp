@@ -1,0 +1,307 @@
+namespace sympp.board
+
+/// Decodes the stored payload of each progress event row.
+pub fn events(rows: Vec<std.json.Value>) -> Vec<std.json.Value> {
+    [event(row.clone()) for row in rows]
+}
+
+priv fn event(move row: std.json.Value) -> std.json.Value {
+    if row.get_view("payload") is .Some(value) {
+        if value is .Str(text) {
+            let decoded = sympp.parse(text)
+            sympp.put(mut row, "payload", decoded)
+        }
+    }
+    row
+}
+
+/// Where an event falls in time, then in the ledger.
+@derive(Eq, Ord)
+priv struct Order {
+    at: i64
+    seq: i64
+    id: str
+    index: u64
+}
+
+priv fn seq_of(event: std.json.Value) -> Option<i64> {
+    if event.get_view("sequence") is .Some(v) { v.as_i64() } else { .None }
+}
+
+priv fn order_of(event: std.json.Value, index: u64) -> Order {
+    Order {
+        at: field_us(event, "created_at")
+        seq: seq_of(event) ?? 0
+        id: sympp.text(event, "id")
+        index
+    }
+}
+
+priv fn field_us(row: std.json.Value, key: str) -> i64 {
+    if row.get_view(key) is .Some(v) { time_us(v) } else { -1 }
+}
+
+priv fn orders(events: Vec<std.json.Value>) -> Vec<Order> {
+    let out: Vec<Order> = []
+    for i in 0..events.len() { out.push(order_of(events[i], i)) }
+    out.sort()
+    out
+}
+
+pub fn chronological(events: Vec<std.json.Value>) -> Vec<std.json.Value> {
+    [events[o.index].clone() for o in orders(events)]
+}
+
+pub fn normalized_status(v: std.json.Value) -> str {
+    if v is .Str(text) { std.text.lower(text.trim()) } else { "" }
+}
+
+priv fn filled(v: std.json.Value) -> bool {
+    if v is .Str(text) { text.trim().len() > 0 } else { false }
+}
+
+priv fn str_is(v: std.json.Value, key: str, want: str) -> bool {
+    if v.get_view(key) is .Some(found) {
+        if found is .Str(text) { return text == want }
+    }
+    false
+}
+
+priv fn is_true(v: std.json.Value, key: str) -> bool {
+    if v.get_view(key) is .Some(found) { found.as_bool() ?? false } else { false }
+}
+
+/// Whether the event records this type of payload from this tool.
+priv fn payload_is(event: std.json.Value, kind: str, tool: str) -> bool {
+    if event.get_view("payload") is .Some(payload) {
+        payload.is_object() && str_is(payload, "type", kind) && str_is(payload, "source_tool", tool)
+    } else { false }
+}
+
+priv fn payload_of(event: std.json.Value) -> std.json.Value {
+    let payload = sympp.get(event, "payload")
+    if payload.is_object() { payload } else { .Null }
+}
+
+/// The payload's head, exactly as recorded, or empty when it is blank.
+priv fn payload_head(payload: std.json.Value) -> str {
+    let head = sympp.text(payload, "head_sha")
+    if head.trim().len() == 0 { "" } else { head }
+}
+
+/// The newest recorded branch head, reading events from last to first.
+pub fn head_sha(events: Vec<std.json.Value>) -> str {
+    let i: u64 = events.len()
+    while i > 0 {
+        i -= 1
+        if payload_is(events[i], "branch", "attach_branch") {
+            let head = payload_head(payload_of(events[i]))
+            if head.len() > 0 { return head }
+        }
+    }
+    ""
+}
+
+priv fn url_host(url: str) -> str {
+    let start: u64 = url.find("//") ?? url.len()
+    if start == url.len() { return "" }
+    let end: u64 = start + 2
+    while end < url.len() && url.byte(end) != '/' && url.byte(end) != '?' && url.byte(end) != '#' { end += 1 }
+    let host: str = url[start + 2..end]
+    if (try host.find("@")) is .Ok(at) { host = host[at + 1..] }
+    if (try host.find(":")) is .Ok(at) { host = host[..at] }
+    std.text.lower(host)
+}
+
+priv fn is_integer(v: std.json.Value) -> bool {
+    if v is .Number(n) { !n.text.contains(".") && !n.text.contains("e") && !n.text.contains("E") } else { false }
+}
+
+/// Identifies the PR a payload names. A number and its text form stay distinct
+/// references, as they are in the ledger. Empty when it names none.
+priv fn pr_ref(payload: std.json.Value) -> str {
+    let repository = sympp.get(payload, "repository")
+    let number = sympp.get(payload, "number")
+    if repository is .Str(name) {
+        if is_integer(number) { return "n:${std.text.lower(name)}#${number.encode()}" }
+        if number is .Str(text) { return "t:${std.text.lower(name)}#$text" }
+    }
+    let url = sympp.get(payload, "url")
+    let .Str(address) = url else { return "" }
+    let args = std.json.object()
+    args.push("url", url)
+    match (try sympp.gh.parse(args.finish(), "")) {
+        .Ok(found) => "n:${std.text.lower(sympp.text(found, "repository"))}#${sympp.get(found, "number").encode()}",
+        .Err(_) => if url_host(address) == "github.com" { "" } else { "u:$address" }
+    }
+}
+
+/// The event that attached the current PR. A repair sync stands in for a lost attach.
+priv struct Attached {
+    pr: str
+    index: u64
+    repair: bool
+}
+
+priv fn attached_pr(events: Vec<std.json.Value>, order: Vec<Order>) -> Option<Attached> {
+    let i: u64 = order.len()
+    while i > 0 {
+        i -= 1
+        let index: u64 = order[i].index
+        let attach = payload_is(events[index], "pr", "attach_pr")
+        if !attach && !payload_is(events[index], "pr", "sync_pr") { continue }
+        let payload = payload_of(events[index])
+        if !attach && !is_true(payload, "attachment_repair") { continue }
+        let pr = pr_ref(payload)
+        if pr.len() > 0 { return .Some(Attached { pr, index, repair: !attach }) }
+    }
+    .None
+}
+
+/// Whether an event was recorded after the attach. Ledger sequence decides, and
+/// event time only stands in for an attach that has no sequence.
+priv fn after_attach(events: Vec<std.json.Value>, index: u64, attach: u64) -> bool {
+    let a = order_of(events[index], 0)
+    let b = order_of(events[attach], 0)
+    if seq_of(events[attach]).is_none() { return a > b }
+    if seq_of(events[index]).is_none() { return false }
+    if a.seq != b.seq { return a.seq > b.seq }
+    if a.at != b.at { return a.at > b.at }
+    a.id > b.id
+}
+
+/// Whether the event carries PR state for the current attachment.
+priv fn current_pr_event(events: Vec<std.json.Value>, index: u64, attached: Attached) -> bool {
+    if payload_is(events[index], "pr", "sync_pr") {
+        return after_attach(events, index, attached.index) || (attached.repair && index == attached.index)
+    }
+    !attached.repair && index == attached.index
+}
+
+priv fn semantic_text(payload: std.json.Value, key: str, fields: Vec<str>) -> bool {
+    let state = sympp.get(payload, key)
+    for field in fields {
+        let v = sympp.get(state, field)
+        if !filled(v) { continue }
+        if field != "state" { return true }
+        let status = normalized_status(v)
+        if status != "open" && status != "closed" { return true }
+    }
+    false
+}
+
+/// Whether the payload reports checks, review or mergeability, not only identity.
+priv fn semantic_pr(payload: std.json.Value) -> bool {
+    let merge = sympp.get(payload, "merge_state")
+    semantic_text(payload, "check_summary", ["conclusion", "state", "status"]) ||
+        semantic_text(payload, "review_state", ["decision", "state", "status"]) ||
+        semantic_text(payload, "merge_state", ["mergeable_state", "state", "status"]) ||
+        sympp.get(merge, "mergeable").is_bool() || sympp.get(merge, "merged").is_bool()
+}
+
+/// An empty head accepts every payload.
+priv fn head_matches(payload: std.json.Value, head: str) -> bool {
+    head.len() == 0 || sympp.gh.head_sha_matches(sympp.text(payload, "head_sha"), head)
+}
+
+priv fn latest_pr(events: Vec<std.json.Value>, order: Vec<Order>, head: str, attached: Attached) -> Option<u64> {
+    let shown: Option<u64> = .None
+    let i: u64 = order.len()
+    while i > 0 && shown.is_none() {
+        i -= 1
+        let index: u64 = order[i].index
+        if !payload_is(events[index], "pr", "attach_pr") && !current_pr_event(events, index, attached) { continue }
+        let payload = payload_of(events[index])
+        if head_matches(payload, head) && pr_ref(payload) == attached.pr { shown = .Some(index) }
+    }
+    if shown is .Some(index) {
+        if payload_is(events[index], "pr", "sync_pr") || semantic_pr(payload_of(events[index])) { return shown }
+    }
+    i = order.len()
+    while i > 0 {
+        i -= 1
+        let index: u64 = order[i].index
+        if !current_pr_event(events, index, attached) { continue }
+        let payload = payload_of(events[index])
+        if head_matches(payload, head) && pr_ref(payload) == attached.pr && semantic_pr(payload) { return .Some(index) }
+    }
+    shown
+}
+
+/// The newest payload that names a head for this branch.
+priv fn branch_head(events: Vec<std.json.Value>, order: Vec<Order>, branch: str) -> str {
+    if branch.len() == 0 { return "" }
+    let i: u64 = order.len()
+    while i > 0 {
+        i -= 1
+        let index: u64 = order[i].index
+        if !payload_is(events[index], "branch", "attach_branch") { continue }
+        let payload = payload_of(events[index])
+        if sympp.text(payload, "branch").trim() == branch {
+            let head = payload_head(payload)
+            if head.len() > 0 { return head }
+        }
+    }
+    ""
+}
+
+/// The current branch and PR a package's events record: {branch, pr}.
+pub fn metadata(events: Vec<std.json.Value>) -> std.json.Value {
+    let order = orders(events)
+    let branch: std.json.Value = .Null
+    let i: u64 = order.len()
+    while i > 0 && branch.is_null() {
+        i -= 1
+        let index: u64 = order[i].index
+        if payload_is(events[index], "branch", "attach_branch") { branch = redacted_json(payload_of(events[index])) }
+    }
+    let head = payload_head(branch)
+    if head.len() == 0 { head = branch_head(events, order, sympp.text(branch, "branch").trim()) }
+    let pr: std.json.Value = .Null
+    if attached_pr(events, order) is .Some(attached) {
+        let found = latest_pr(events, order, head, attached)
+        if found.is_none() && head.len() > 0 { found = latest_pr(events, order, "", attached) }
+        if found is .Some(index) {
+            pr = redacted_json(payload_of(events[index]))
+            if head.len() > 0 {
+                let stale = !sympp.gh.head_sha_matches(sympp.text(pr, "head_sha"), head)
+                sympp.put(mut pr, "stale", .Bool(stale))
+                sympp.put(mut pr, "current_head_sha", .Str(head))
+            }
+        }
+    }
+    let out = std.json.object()
+    out.push("branch", branch)
+    out.push("pr", pr)
+    out.finish()
+}
+
+/// Whether the branch or PR is recorded for this head.
+priv fn recorded_for_head(events: Vec<std.json.Value>, kind: str, head: str) -> bool {
+    if head.len() == 0 { return false }
+    if kind == "branch" {
+        for event in events {
+            if payload_is(event, "branch", "attach_branch") && head_matches(payload_of(event), head) { return true }
+        }
+        return false
+    }
+    let .Some(attached) = attached_pr(events, orders(events)) else { return false }
+    for event in events {
+        if !payload_is(event, "pr", "attach_pr") && !payload_is(event, "pr", "sync_pr") { continue }
+        let payload = payload_of(event)
+        if head_matches(payload, head) && pr_ref(payload) == attached.pr { return true }
+    }
+    false
+}
+
+/// Whether synced PR state is recorded for this head.
+priv fn pr_state_for_head(events: Vec<std.json.Value>, head: str) -> bool {
+    if head.len() == 0 { return false }
+    let .Some(attached) = attached_pr(events, orders(events)) else { return false }
+    for i in 0..events.len() {
+        if !current_pr_event(events, i, attached) { continue }
+        let payload = payload_of(events[i])
+        if head_matches(payload, head) && pr_ref(payload) == attached.pr && semantic_pr(payload) { return true }
+    }
+    false
+}

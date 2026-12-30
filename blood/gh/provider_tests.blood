@@ -1,0 +1,48 @@
+namespace sympp.gh;
+
+test "Reject conflicting PR references and head evidence" {
+    let args = sympp.obj([("url", sympp.s(" https://GitHub.com/Org/Project/pull/12/files?ref=4 ")), ("repository", sympp.s("org/project")), ("number", sympp.s("12"))])
+    let pr = parse(args, "")?
+    assert text(pr, "url") == "https://github.com/Org/Project/pull/12"
+    sympp.put(mut args, "number", sympp.n(13))
+    assert (try parse(args, "")).is_err()
+    assert (try metadata(sympp.obj([("repository", sympp.s("fork/project")), ("head_sha", sympp.s("abc"))]), pr, "")).is_err()
+    assert !head_sha_matches("abcdef", "abcdef12345")
+    assert head_sha_matches("abcdef1", "abcdef12345")
+}
+
+test "CLI evidence distinguishes conflicts, failing checks and incomplete pages" {
+    provide { std.sys.Clock.Fixed } {
+        let pr = parse_number(sympp.n(12), "org/project")?
+        let data = sympp.obj([("id", sympp.s("node")), ("state", sympp.s("OPEN")), ("headRefOid", sympp.s("abcdef1000")),
+            ("mergeable", sympp.s("CONFLICTING")), ("changedFiles", sympp.n(2)), ("files", sympp.arr([sympp.obj([("filename", sympp.s("test.txt"))])])),
+            ("statusCheckRollup", sympp.arr([sympp.obj([("status", sympp.s("IN_PROGRESS"))]), sympp.obj([("conclusion", sympp.s("FAILURE"))])]))])
+        let raw = normalize_cli(data, pr)
+        let snapshot = provider_snapshot(raw, pr, "abcdef1")?
+        assert text(field(snapshot, "check_summary"), "status") == "failing"
+        assert conflicting(field(snapshot, "merge_state"))
+        assert field(snapshot, "changed_files_available") == .Bool(false)
+        assert (try provider_snapshot(raw, pr, "abcdef2")).is_err()
+        sympp.put(mut raw, "provider_snapshot_complete", .Bool(false))
+        assert (try provider_snapshot(raw, pr, "")).is_err()
+    }
+}
+
+test "A later manual sync wins even within one clock tick" {
+    let pr = metadata(sympp.obj([]), parse_number(sympp.n(1), "org/project")?, "abcdef123")?
+    sympp.put(mut pr, "observed_at", sympp.s("2026-01-01T12:00:00Z"))
+    sympp.put(mut pr, "observation_order", sympp.n(2))
+    let event = sympp.obj([("payload", sympp.s(pr.encode())), ("sequence", sympp.n(3)), ("actor_type", sympp.s("chief"))])
+    sympp.put(mut pr, "observation_order", sympp.n(1))
+    assert newer_manual_snapshot([event.clone()], pr)
+    sympp.put(mut pr, "observed_at", sympp.s("2026-01-01T12:00:00.001Z"))
+    assert !newer_manual_snapshot([event], pr)
+}
+
+test "Repository rename redirects retain the authenticated origin" {
+    let origin = "https://api.github.com"
+    assert redirect_url(origin, "/repositories/7")? == "https://api.github.com/repositories/7"
+    assert redirect_url(origin, "https://api.github.com/repositories/7")? == "https://api.github.com/repositories/7"
+    assert (try redirect_url(origin, "//other.invalid/repos/a/b")).is_err()
+    assert (try redirect_url(origin, "https://api.github.com.other.invalid/repos/a/b")).is_err()
+}

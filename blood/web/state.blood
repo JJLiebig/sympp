@@ -1,0 +1,97 @@
+namespace sympp.web
+
+const CODE_SECONDS: u64 = 60
+
+pub struct Options {
+    pub service: bool = false
+    /// Raw SHA-256 of the service token, from tasks.service().
+    pub token_hash: Vec<u8> = []
+    pub dashboard_origin: str = ""
+    pub static_dir: str = ""
+    /// The --open-dashboard flag. Unset falls back to the environment, then to the stored setting.
+    pub open_dashboard: Option<bool> = .None
+}
+
+/// One unused sign-in code. Codes live in memory only and end with the process.
+priv struct Code { value: str, expires: u64 }
+
+priv struct Cells {
+    codes: Vec<Code> = []
+    /// The ledger that every slot belongs to.
+    ledger: str = ""
+    slots: Vec<Slot>
+    version: u64 = 0
+}
+
+/// Web state shared by request, delivery and job threads.
+pub struct State {
+    priv options: Options
+    priv factory: Factory
+    priv cells: std.sync.Mutex<Cells>
+    priv archive: std.sync.Mutex<sympp.board.Archive>
+    priv builds: std.sync.Channel<u64>
+    /// Holds at most one wake for the watcher, so any number of writes asks for one more look.
+    priv wakes: std.sync.Channel<bool>
+    /// The bound port, for the browser opener. 0 until the server listens.
+    priv port: std.sync.Atomic<u64>
+}
+
+pub fn state(options: Options) -> std.sync.Shared<State> needs { std.sys.Env } {
+    let factory = Factory {
+        service: options.service,
+        token_hash: options.token_hash.clone(),
+        board_key: board_key(options.token_hash),
+        hostname: std.sys.Env.hostname() ?? "",
+        dashboard_origin: options.dashboard_origin.clone(),
+    }
+    let slots = Vec.new_linear<Slot>()
+    for _ in SURFACES { slots.push_linear(Slot {}) }
+    std.sync.Shared.new(State {
+        options: options.clone(),
+        factory,
+        cells: std.sync.Mutex.new(Cells { slots }),
+        archive: std.sync.Mutex.new(sympp.board.Archive {}),
+        builds: std.sync.Channel.unbounded<u64>(),
+        wakes: std.sync.Channel.new<bool>(1),
+        port: std.sync.Atomic.new(0),
+    })
+}
+
+/// Tells the browser opener where the board listens. Call from serve's ready callback.
+pub fn listening(state: std.sync.Shared<State>, port: u64) {
+    std.sync.Shared.with(state) { s => s.port.store(port, .Release) }
+}
+
+pub fn release(move state: std.sync.Shared<State>) {
+    std.sync.Shared.release_with(move state) { move s =>
+        let State { builds, wakes, cells, archive, .. } = move s
+        let _ = std.sync.Mutex.into_inner(move archive)
+        builds.release()
+        wakes.release()
+        let Cells { slots, .. } = std.sync.Mutex.into_inner(move cells)
+        slots.drain_with { move slot => slot.release() }
+    }
+}
+
+priv fn issue_code(state: State) -> str needs { std.sys.Random, std.sys.Clock } fails { std.os.Errno } {
+    let value = std.enc.base64_str(std.sys.Random.bytes(32)?, .UrlNoPad)
+    let now = std.sys.Clock.now() / 1_000_000_000
+    std.sync.Mutex.with(state.cells) { mut c =>
+        c.codes.retain { code => code.expires > now }
+        c.codes.push(Code { value: value.clone(), expires: now + CODE_SECONDS })
+    }
+    value
+}
+
+/// True once for a code that has not expired.
+priv fn consume_code(state: State, value: str) -> bool needs { std.sys.Clock } {
+    let now = std.sys.Clock.now() / 1_000_000_000
+    std.sync.Mutex.with(state.cells) { mut c =>
+        for i in 0..c.codes.len() {
+            if std.crypto.ct_eq(std.bytes.of_str(c.codes[i].value), std.bytes.of_str(value)) {
+                return (c.codes.try_remove(i) ?? return false).expires > now
+            }
+        }
+        false
+    }
+}

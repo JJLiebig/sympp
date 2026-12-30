@@ -1,0 +1,112 @@
+namespace sympp.observer
+
+priv fn packages(ctx: sympp.Context) -> Vec<std.json.Value> needs { sympp.Runtime } fails { sympp.Error } {
+    ctx.db.rows("SELECT p.* FROM sympp_work_packages p JOIN sympp_work_requests r ON r.id=p.work_request_id WHERE p.status IN ('dispatched','ready') AND r.archived_at IS NULL ORDER BY p.id", [])?
+}
+
+priv fn progress_events(ctx: sympp.Context, id: str) -> Vec<std.json.Value> needs { sympp.Runtime } fails { sympp.Error } {
+    ctx.db.rows("SELECT * FROM sympp_progress_events WHERE work_package_id=? ORDER BY sequence", [sympp.s(id)])?
+}
+
+priv fn attachment(ctx: sympp.Context, id: str) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    let events = progress_events(ctx, id)?
+    sympp.gh.current_attachment(events) ?? .Null
+}
+
+priv fn observation(ctx: sympp.Context, id: str) -> std.json.Value needs { sympp.db.Sqlite, std.sys.Clock } fails { sympp.Error } {
+    ctx.db.one("SELECT * FROM sympp_work_package_observations WHERE work_package_id=?", [sympp.s(id)])?
+}
+
+priv fn field(row: std.json.Value, k: str) -> std.json.Value {
+    let value = sympp.get(row, k)
+    if value is .Str(text) { return sympp.parse(text) }
+    value
+}
+
+priv fn column(value: std.json.Value) -> std.json.Value {
+    if value.is_null() { .Null } else { .Str(value.encode()) }
+}
+
+pub fn github_hold(row: std.json.Value) -> std.json.Value needs { sympp.db.Sqlite } {
+    if !sympp.items(field(row, "stale")).contains(.Str("github")) { return .Null }
+    let hold = field(row, "github_failure")
+    if !hold.is_object() { hold = sympp.obj([("category", .Str("unknown")), ("failed_at", .Null)]) }
+    sympp.put(mut hold, "next_sweep_at", scheduled() ?? .Null)
+    hold
+}
+
+priv fn review_payload(row: std.json.Value, result: std.json.Value) -> std.json.Value {
+    let previous = field(row, "review")
+    if result.is_object() { return snapshot(result, previous) }
+    if result == .Str("not_started") { return sympp.obj([("status", .Str("not_started"))]) }
+    if result == .Str("none") { return .Null }
+    previous
+}
+
+priv fn review_stale(row: std.json.Value, result: std.json.Value) -> std.json.Value {
+    let stale = sympp.items(field(row, "stale"))
+    if result == .Str("deferred") { return sympp.arr(stale) }
+    if result != .Str("unknown") { return sympp.arr(stale.filter { item => item != .Str("review") }) }
+    if !stale.contains(.Str("review")) { stale.push(.Str("review")) }
+    sympp.arr(stale)
+}
+
+// Manual sync owns the authoritative timestamp. A sweep closes the display
+// window first and publishes all current evidence once qualification commits.
+pub fn record_observation(ctx: sympp.Context, pid: str, review: std.json.Value) needs { sympp.db.Sqlite, std.sys.Clock } fails { sympp.Error } {
+    if review == .Str("sweep") {
+        let _ = ctx.db.exec("UPDATE sympp_work_package_observations SET pr_absent=0 WHERE work_package_id=? AND pr_absent=1", [sympp.s(pid)])?
+        return
+    }
+    let row = observation(ctx, pid)?
+    let now = sympp.s(sympp.now())
+    let _ = ctx.db.exec("INSERT INTO sympp_work_package_observations(work_package_id,observed_at,updated_at,inserted_at,review,stale,pr_absent) VALUES (?1,?2,?2,?2,?3,?4,0) ON CONFLICT(work_package_id) DO UPDATE SET review=excluded.review,stale=excluded.stale,observed_at=excluded.observed_at,updated_at=excluded.updated_at,pr_absent=0",
+        [sympp.s(pid), now, column(review_payload(row, review)), column(review_stale(row, review))])?
+}
+
+priv fn reviewed(pkg: std.json.Value) -> bool {
+    let mode = sympp.text(pkg, "review_mode")
+    (mode == "normal" || mode == "fast" || mode == "deep") && sympp.get(pkg, "review_id").is_str()
+}
+
+priv fn review_cycle(ctx: sympp.Context, pkg: std.json.Value, core: std.json.Value) -> (str,str) needs { sympp.Runtime } fails { sympp.Error } {
+    let worker = sympp.ownership.worker(ctx, sympp.text(pkg, "id"))?
+    (sympp.text(pkg, "review_id"), sympp.delivery.review_route(sympp.text(pkg, "launch_machine"), worker, core))
+}
+
+priv fn publish_display(ctx: sympp.Context, row: std.json.Value, review: std.json.Value) needs { sympp.Runtime } fails { sympp.Error } {
+    let id = sympp.text(row, "work_package_id")
+    let verified = sympp.delivery.verify(ctx, id, review)?
+    let payload = review_payload(row, verified)
+    let stale = review_stale(row, verified)
+    if payload == field(row, "review") && stale == field(row, "stale") { return }
+    let _ = ctx.db.exec("UPDATE sympp_work_package_observations SET review=?,stale=?,updated_at=? WHERE work_package_id=? AND updated_at=? AND pr_absent=1",
+        [column(payload),column(stale),sympp.s(sympp.now()),sympp.s(id),sympp.get(row, "updated_at")])?
+}
+
+
+priv struct Evidence {
+    pr: std.json.Value,
+    absent: bool,
+    review: std.json.Value,
+    stale: std.json.Value,
+    stacks: std.json.Value,
+    failure: std.json.Value,
+}
+
+priv fn store(ctx: sympp.Context, pid: str, previous: std.json.Value, e: Evidence, unknown: bool) needs { sympp.db.Sqlite, std.sys.Clock } fails { sympp.Error } {
+    let absent = sympp.n(if e.absent { 1 } else { 0 })
+    let closing = !e.absent && sympp.get(previous, "pr_absent") == sympp.n(1)
+    let write_review = (closing && !unknown) || field(previous, "review") != e.review
+    let write_stale = closing || field(previous, "stale") != e.stale
+    if !write_review && !write_stale && sympp.get(previous, "pr_absent") == absent && field(previous, "pr") == e.pr && field(previous, "stacked_on") == e.stacks && field(previous, "github_failure") == e.failure { return }
+    let params: Vec<std.json.Value> = [sympp.s(pid), sympp.s(sympp.now()), absent, column(e.pr), column(e.review), column(e.stale), column(e.stacks), column(e.failure)]
+    if previous.is_null() {
+        let _ = ctx.db.exec("INSERT INTO sympp_work_package_observations(work_package_id,observed_at,updated_at,inserted_at,pr_absent,pr,review,stale,stacked_on,github_failure) VALUES (?1,?2,?2,?2,?3,?4,?5,?6,?7,?8) ON CONFLICT(work_package_id) DO NOTHING", params)?
+    } else {
+        params.push(sympp.get(previous, "observed_at"))
+        params.push(sympp.n(if write_review { 1 } else { 0 }))
+        params.push(sympp.n(if write_stale { 1 } else { 0 }))
+        let _ = ctx.db.exec("UPDATE sympp_work_package_observations SET observed_at=?2,updated_at=?2,pr_absent=?3,pr=?4,review=CASE WHEN ?10 THEN ?5 ELSE review END,stale=CASE WHEN ?11 THEN ?6 ELSE stale END,stacked_on=?7,github_failure=?8 WHERE work_package_id=?1 AND observed_at=?9", params)?
+    }
+}

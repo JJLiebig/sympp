@@ -1,0 +1,101 @@
+namespace sympp.gh;
+
+
+priv fn field(v: std.json.Value, key: str) -> std.json.Value { sympp.get(v, key) }
+priv fn text(v: std.json.Value, key: str) -> str { sympp.text(v, key) }
+priv fn lower(value: str) -> str { std.text.lower(value) }
+priv fn string(value: std.json.Value) -> str { value.as_str() ?? "" }
+
+priv fn first(v: std.json.Value, keys: Vec<str>) -> std.json.Value {
+    for k in keys {
+        let value = field(v, k)
+        if !value.is_null() && value.as_bool() != .Some(false) { return value }
+    }
+    .Null
+}
+
+priv fn positive(value: std.json.Value) -> u64 fails { sympp.Error } {
+    let raw = string(value).trim()
+    let digits = if raw.starts_with("+") { raw[1..raw.len()].clone() } else { raw }
+    let number = value.as_u64() ?? (std.num.parse_u64(digits) ?? 0)
+    if number == 0 { fail sympp.err("invalid_pr_number") }
+    number
+}
+
+priv fn valid_part(part: str) -> bool {
+    for b in std.bytes.of_str(part) {
+        if !((b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 45 || b == 46 || b == 95) {
+            return false
+        }
+    }
+    !part.is_empty()
+}
+
+priv fn repo_parts(repo: str) -> Vec<str> fails { sympp.Error } {
+    let parts = repo.trim().split("/")
+    if parts.len() < 2 { fail sympp.err("missing_repository") }
+    if parts.len() != 2 || !valid_part(parts[0]) || !valid_part(parts[1]) {
+        fail sympp.err("invalid_repository")
+    }
+    parts
+}
+
+pub fn parse_number(number: std.json.Value, repository: str) -> std.json.Value fails { sympp.Error } {
+    let n = positive(number)?
+    let parts = repo_parts(repository)?
+    let name = repository.trim()
+    sympp.obj([("owner", sympp.s(parts[0])), ("repo", sympp.s(parts[1])), ("repository", sympp.s(name)),
+        ("number", sympp.n(n)), ("url", sympp.s("https://github.com/$name/pull/$n"))])
+}
+
+priv fn parse_url(url: str) -> std.json.Value fails { sympp.Error } {
+    let parts = url.trim().split("?")[0].split("#")[0].split("/")
+    if parts.len() < 7 || !(lower(parts[0]) == "http:" || lower(parts[0]) == "https:") || parts[1] != "" || lower(parts[2]) != "github.com" {
+        fail sympp.err("invalid_pr_url")
+    }
+    let path: Vec<str> = []
+    for i in 3..parts.len() {
+        if parts[i] != "" { path.push(parts[i].clone()) }
+    }
+    if path.len() < 4 || path[2] != "pull" { fail sympp.err("invalid_pr_url") }
+    parse_number(sympp.s(path[3]), "${path[0]}/${path[1]}")?
+}
+
+priv fn metadata_ref(raw: std.json.Value) -> std.json.Value {
+    let url = parse_url(string(first(raw, ["html_url", "url"]))) ?? .Null
+    let repository = field(raw, "repository")
+    let name = if repository.is_str() { repository } else { field(repository, "full_name") }
+    if !name.is_str() {
+        for side in ["base", "head"] {
+            name = field(field(field(raw, side), "repo"), "full_name")
+            if name.is_str() { break }
+        }
+    }
+    if !name.is_str() { name = field(url, "repository") }
+    let n = field(raw, "number")
+    sympp.obj([("repository", name), ("number", if n.is_null() { field(url, "number") } else { n })])
+}
+
+pub fn parse(args: std.json.Value, package_repo: str) -> std.json.Value fails { sympp.Error } {
+    let url = text(args, "url").trim()
+    let repo = text(args, "repository")
+    if url != "" {
+        let pr = parse_url(url)?
+        if args.get_view("number").is_some() && sympp.n(positive(field(args, "number"))?) != field(pr, "number") {
+            fail sympp.err("pr_reference_mismatch")
+        }
+        if args.get_view("repository").is_some() {
+            let _ = repo_parts(repo)?
+            if lower(repo.trim()) != lower(text(pr, "repository")) { fail sympp.err("pr_reference_mismatch") }
+        }
+        return pr
+    }
+    if args.get_view("number").is_none() { fail sympp.err("missing_pr_reference") }
+    if field(args, "repository").is_null() {
+        repo = package_repo.clone()
+        if (try repo_parts(repo)).is_err() {
+            repo = field(metadata_ref(field(args, "metadata")), "repository").as_str() ?? repo
+        }
+    }
+    parse_number(field(args, "number"), repo)?
+}

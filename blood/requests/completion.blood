@@ -1,0 +1,116 @@
+namespace sympp.requests
+
+priv fn packages(ctx: sympp.Context, id: str) -> Vec<std.json.Value> needs { sympp.Runtime } fails { sympp.Error } {
+    ctx.db.rows("SELECT * FROM sympp_work_packages WHERE work_request_id=? ORDER BY sequence,id",[sympp.s(id)])?
+}
+
+// Called by both trusted local operators and MCP. Completion is never an
+// implicit claim, even if there is no live owner.
+pub fn complete(ctx: sympp.Context, id: str) needs { sympp.Runtime } fails { sympp.Error } {
+    let row = writable(ctx,id)?
+    let actor = "operator"
+    if !ctx.terminal.is_null() {
+        let terminal = sympp.ownership.terminal(ctx.terminal)
+        if sympp.text(terminal,"role") != "chief" {
+            let owner = sympp.ownership.owner(ctx,id)?
+            if owner.is_null() || sympp.text(owner,"terminal_key") != sympp.text(terminal,"key") {
+                fail sympp.detail("work_request_owner_required",sympp.obj([("next_action",sympp.s("Ask the owning orchestrator or a chief to complete the WorkRequest."))]))
+            }
+        }
+        actor = sympp.text(terminal,"display_address")
+    }
+    let rows = packages(ctx,id)?
+    sympp.worktree.backfill_roots(ctx, rows)?
+    for p in rows {
+        let pid = sympp.text(p,"id")
+        let status = sympp.text(p,"status")
+        if status == "ended" { continue }
+        let attrs = sympp.obj([
+            ("idempotency_key",sympp.s("complete_work_request:$pid")),
+            ("recorded_by",sympp.s(actor)),
+            ("outcome",sympp.s(if status == "planned" { "skipped" } else { "abandoned" }))
+        ])
+        if status == "dispatched" || status == "ready" {
+            sympp.put(mut attrs,"abandoned_rationale",sympp.s("WorkRequest completed by $actor."))
+        }
+        let _ = sympp.delivery.record(ctx,id,pid,attrs)?
+    }
+    sympp.asks.withdraw(ctx,"work_request",id)?
+    for p in rows {
+        if sympp.text(p,"status") == "ended" { sympp.delivery.terminal_effects(ctx,sympp.text(p,"id"))? }
+    }
+    if sympp.get(row,"operator_completed_at").is_null() {
+        let _ = ctx.db.exec("UPDATE sympp_work_requests SET operator_completed_at=?1,updated_at=?1 WHERE id=?2",[sympp.s(sympp.now()),sympp.s(id)])?
+    }
+}
+
+pub fn archive(ctx: sympp.Context, id: str) needs { sympp.Runtime } fails { sympp.Error } {
+    let current = phase(ctx,id)?
+    if current == "archived" { return }
+    if current != "done" && current != "unresolved" { fail sympp.err("not_completed") }
+    let ended = packages(ctx,id)?.filter({ p => sympp.text(p,"status") == "ended" })
+    sympp.worktree.backfill_roots(ctx, ended)?
+    archive_selected(ctx,id,"manual")?
+}
+
+/// The caller verified eligibility and resolved checkout roots in this transaction.
+pub fn archive_selected(ctx: sympp.Context, id: str, reason: str) needs { sympp.Runtime } fails { sympp.Error } {
+    let count = ctx.db.exec("UPDATE sympp_work_requests SET archived_at=?1,updated_at=?1,archive_reason=?2 WHERE id=?3 AND archived_at IS NULL",
+        [sympp.s(sympp.now()),sympp.s(reason),sympp.s(id)])?
+    if count != 1 { fail sympp.err("not_completed") }
+    sympp.ownership.end_subject(ctx,"work_request",id)?
+    sympp.asks.withdraw(ctx,"work_request",id)?
+    for p in packages(ctx,id)? { sympp.worktree.enqueue_terminal(ctx,p)? }
+}
+
+pub fn restore(ctx: sympp.Context, id: str) needs { sympp.Runtime } fails { sympp.Error } {
+    let _ = request(ctx,id)?
+    let _ = ctx.db.exec("UPDATE sympp_work_requests SET archived_at=NULL,archive_reason=NULL,restored_at=?1,updated_at=?1 WHERE id=?2 AND archived_at IS NOT NULL",
+        [sympp.s(sympp.now()),sympp.s(id)])?
+}
+
+pub fn delete(ctx: sympp.Context, id: str) needs { sympp.Runtime } fails { sympp.Error } {
+    let _ = request(ctx,id)?
+    let rows = packages(ctx,id)?
+    sympp.worktree.enqueue_for_deletion(ctx,rows)?
+    let ids = rows.map({ p => sympp.text(p,"id") })
+    if !ids.is_empty() { sympp.operator.hide_packages(ctx,ids)? }
+    sympp.ownership.delete_subject(ctx,"work_request",id)?
+    for pid in ids { sympp.ownership.delete_subject(ctx,"work_package",pid)? }
+    let count = ctx.db.exec("DELETE FROM sympp_work_requests WHERE id=?",[sympp.s(id)])?
+    if count != 1 { fail sympp.err("not_found") }
+}
+
+priv fn audit_completion(ctx: sympp.Context, id: str, action: str) needs { sympp.Runtime } fails { sympp.Error } {
+    let metadata = sympp.obj([("name",sympp.s("complete_work_request")),("then",sympp.s(action))])
+    let actor = sympp.domain.redact_text(sympp.ownership.key(ctx.terminal))
+    let _ = ctx.db.exec("""
+        INSERT INTO sympp_operator_audit_events
+          (id,actor_id,actor_role,actor_source,action,target_type,target_id,target_work_request_id,
+           decision,reason,request_metadata,tool_metadata,created_at,inserted_at,updated_at)
+        VALUES (?1,?2,'chief','mcp','dangerous_delete','work_request',?3,?3,
+                'not_applicable','chief_work_request_completed','{"method":"tools/call"}',?4,?5,?5,?5)
+        """,[sympp.s(sympp.id("opa")?),sympp.s(actor),sympp.s(sympp.domain.redact_text(id)),sympp.s(metadata.encode()),sympp.s(sympp.now())])?
+}
+
+priv fn complete_call(ctx: sympp.Context, args: std.json.Value) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    let id = sympp.text(args,"work_request_id").trim()
+    let result = "done"
+    if args.get_view("then").is_some() {
+        if sympp.ownership.role(ctx.terminal) != "chief" { fail sympp.err("chief_only") }
+        let action = sympp.text(args,"then")
+        if action != "archive" && action != "delete" { fail sympp.err("invalid_completion_action") }
+        if sympp.get(request(ctx,id)?,"archived_at").is_null() { complete(ctx,id)? }
+        if action == "archive" {
+            archive(ctx,id)?
+            result = "archived"
+        } else {
+            delete(ctx,id)?
+            result = "deleted"
+        }
+        audit_completion(ctx,id,action)?
+    } else {
+        complete(ctx,id)?
+    }
+    sympp.obj([("work_request_id",sympp.s(id)),("phase",sympp.s(result))])
+}

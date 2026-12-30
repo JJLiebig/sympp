@@ -1,0 +1,152 @@
+namespace sympp.cards
+
+// Empty means hidden. Only an explicit "no PR" result can finish a
+// working card when its terminal is gone.
+priv fn decide(item: std.json.Value, result: std.json.Value) -> str {
+    let card = sympp.get(item, "card")
+    let state = sympp.text(card, "state")
+    let pr = sympp.get(result, "ok")
+    let status = sympp.text(pr, "state")
+    if active(state) {
+        if status == "merged" { return "merged" }
+        if status == "closed" { return "done" }
+        if status == "open" { return "review_ci" }
+        if state == "working" && sympp.text(item, "terminal") == "finished" && result.get_view("ok").is_some() && pr.is_null() {
+            return "done"
+        }
+        return state
+    }
+    let info = sympp.get(item, "git")
+    if sympp.text(item, "terminal") != "live" || !sympp.get(info, "branch").is_str() || sympp.get(info, "branch") == sympp.get(card, "branch") {
+        return ""
+    }
+    if status == "open" { return "review_ci" }
+    if pr.get_view("state").is_some() || !working_branch(info) { return "" }
+    "working"
+}
+
+priv fn pick(value: std.json.Value, keys: Vec<str>) -> std.json.Value {
+    let out = std.json.object()
+    for key in keys {
+        if value.get_view(key) is .Some(v) { out.push(key, v) }
+    }
+    out.finish()
+}
+
+priv fn stored(v: std.json.Value) -> std.json.Value {
+    if v.is_null() { .Null } else { .Str(v.encode()) }
+}
+
+priv fn refresh(card: std.json.Value, item: std.json.Value, result: std.json.Value, review: std.json.Value, state: str) -> std.json.Value {
+    let info = sympp.get(item, "git")
+    let pr = sympp.get(result, "ok")
+    let opening = !active(sympp.text(card, "state"))
+    let next = if opening { sympp.obj([]) } else { card.clone() }
+    sympp.put(mut next, "state", sympp.s(state))
+    if sympp.text(item, "terminal") == "live" {
+        for key in ["title", "cwd", "review_id"] { sympp.put(mut next, key, sympp.get(item, key)) }
+        if opening || state == "working" {
+            for key in ["repository", "base_branch"] { sympp.put(mut next, key, sympp.get(info, key)) }
+            if opening || working_branch(info) { sympp.put(mut next, "branch", sympp.get(info, "branch")) }
+        }
+    }
+    if pr.is_object() {
+        let selected = pick(pr, ["repository", "number", "url", "state", "draft", "merged", "merged_at", "head_sha", "branch", "base_branch", "ci", "github_review"])
+        sympp.put(mut next, "pr", stored(selected))
+        if !opening && sympp.get(pr, "branch").is_str() { sympp.put(mut next, "branch", sympp.get(pr, "branch")) }
+    }
+
+    let stale: Vec<std.json.Value> = []
+    if result.get_view("error").is_some() { stale.push(.Str("github")) }
+    if review == sympp.s("unknown") { stale.push(.Str("review")) }
+    sympp.put(mut next, "stale", stored(sympp.arr(stale)))
+
+    // The last successful review belongs to one cycle only.
+    let previous: std.json.Value = if !opening && sympp.get(card, "review_id") == sympp.get(next, "review_id") {
+        sympp.parse(sympp.text(card, "review"))
+    } else { .Null }
+    let payload = if review.is_object() {
+        sympp.observer.snapshot(review, previous)
+    } else if review == sympp.s("not_started") {
+        sympp.obj([("status", review.clone())])
+    } else { previous }
+    sympp.put(mut next, "review", stored(payload))
+    next
+}
+
+priv fn end_card(ctx: sympp.Context, id: str) needs { sympp.Runtime } fails { sympp.Error } {
+    sympp.asks.withdraw_for_cards(ctx, [id.clone()])?
+    sympp.ownership.end_subject(ctx, "card", id)?
+}
+
+
+priv fn persist(ctx: sympp.Context, item: std.json.Value, card: std.json.Value, next: std.json.Value) needs { sympp.Runtime } fails { sympp.Error } {
+    let key = sympp.text(item, "key")
+    let id = if card.is_null() { card_id(key) } else { sympp.text(card, "id") }
+    let now = sympp.s(sympp.now())
+    let ended = !active(sympp.text(next, "state"))
+    ctx.db.script("BEGIN IMMEDIATE")?
+    errdefer sympp.rollback(ctx.db)
+    // A dismissal between discovery and publication wins, including its
+    // original PR evidence. Don't recreate a card removed by retention.
+    let current = ctx.db.one("SELECT state FROM sympp_cards WHERE id=?", [sympp.s(id)])?
+    if sympp.get(current, "state") == sympp.get(card, "state") {
+        let _ = ctx.db.exec("""
+            INSERT INTO sympp_cards(id,terminal_key,state,title,cwd,repository,base_branch,branch,
+              pr,review_id,review,stale,ended_at,observed_at,updated_at,inserted_at)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            ON CONFLICT(id) DO UPDATE SET state=excluded.state,title=excluded.title,cwd=excluded.cwd,
+              repository=excluded.repository,base_branch=excluded.base_branch,branch=excluded.branch,
+              pr=excluded.pr,review_id=excluded.review_id,review=excluded.review,stale=excluded.stale,
+              ended_at=excluded.ended_at,observed_at=excluded.observed_at,updated_at=excluded.updated_at
+            """, [sympp.s(id), sympp.s(key), sympp.get(next, "state"), sympp.get(next, "title"),
+                sympp.get(next, "cwd"), sympp.get(next, "repository"), sympp.get(next, "base_branch"),
+                sympp.get(next, "branch"), sympp.get(next, "pr"), sympp.get(next, "review_id"),
+                sympp.get(next, "review"), sympp.get(next, "stale"), if ended { now.clone() } else { .Null },
+                now.clone(), now.clone(), now.clone()])?
+        if ended {
+            end_card(ctx, id)?
+        } else if !active(sympp.text(card, "state")) {
+            let _ = ctx.db.exec("""
+                INSERT INTO sympp_worked_on(id,subject_kind,subject_id,terminal_key,display_address,
+                  role,state,started_at,inserted_at,updated_at)
+                SELECT ?,'card',?,?,?,'card','live',?,?,? WHERE NOT EXISTS
+                  (SELECT 1 FROM sympp_worked_on WHERE subject_kind='card' AND subject_id=? AND state='live')
+                """, [sympp.s(sympp.id("wo")?), sympp.s(id), sympp.s(key), sympp.get(item, "address"),
+                    now.clone(), now.clone(), now.clone(), sympp.s(id)])?
+        }
+    }
+    ctx.db.script("COMMIT")?
+}
+
+pub fn apply(ctx: sympp.Context, items: Vec<std.json.Value>, results: std.json.Value) needs { sympp.Runtime } fails { sympp.Error } {
+    let changes: Vec<(u64, std.json.Value, str, Option<u64>)> = []
+    let cycles: Vec<(str, str)> = []
+    for i in 0..items.len() {
+        let item = items[i].clone()
+        let wanted = sympp.get(item, "entry")
+        let result = sympp.get(results, wanted.encode())
+        if !wanted.is_null() && result.is_null() { result = sympp.obj([("error", sympp.s("request_failed"))]) }
+        let state = decide(item, result)
+        if state == "" { continue }
+        let card = sympp.get(item, "card")
+        let cycle = sympp.get(item, "review_id")
+        if cycle.is_null() { cycle = sympp.get(card, "review_id") }
+        let index: Option<u64> = .None
+        if !ctx.offline && sympp.text(sympp.get(result, "ok"), "state") == "open" {
+            if cycle is .Str(id) {
+                index = .Some(cycles.len())
+                cycles.push((id.clone(), ""))
+            }
+        }
+        changes.push((i, result, state, index))
+    }
+    // Finish external reads before starting the first write transaction.
+    let reviews: Vec<std.json.Value> = if cycles.is_empty() { [] } else { sympp.observer.read_reviews(cycles)? }
+    for (i, result, state, index) in changes {
+        let review: std.json.Value = if index is .Some(j) { reviews.get(j) ?? sympp.s("unknown") } else { .Null }
+        let card = sympp.get(items[i], "card")
+        let next = refresh(card, items[i], result, review, state)
+        if next != card { persist(ctx, items[i], card, next)? }
+    }
+}

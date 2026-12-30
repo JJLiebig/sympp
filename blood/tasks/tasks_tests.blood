@@ -1,0 +1,97 @@
+namespace sympp.tasks
+
+priv fn env_of(home: str, service: str) -> std.sys.EnvMap fails { std.Malformed } {
+    std.sys.EnvMap.from([
+        ("SYMPP_HOME", home.clone()), ("SYMPP_SERVICE_MODE", service.clone()),
+        ("SYMPP_RUNTIME_ARTIFACT", "1"), ("SYMPP_SERVICE_HOST", "192.0.2.10"),
+    ])?
+}
+
+priv fn set_mode(path: str, mode: u32) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.os.fchmod(fd.borrow().raw_fd(), mode)?
+}
+
+test "a service token is private, kept across starts and never empty" {
+    provide { std.sys.Host, std.os.Libc, sympp.FileMode } {
+        let tmp = std.r#test.TempDir.with_prefix("sympp-token")?
+        defer tmp.close_quiet()
+        let home = tmp.path()
+        let path = std.path.join(home, "remote-token")
+        let off = env_of(home, "0")?
+        provide { std.sys.Env.Fixed(move off) } { assert service()?.is_none() }
+        assert !std.sys.Fs.exists(path)?
+        let homeless = std.sys.EnvMap.from([
+            ("SYMPP_SERVICE_MODE", "1"), ("SYMPP_RUNTIME_ARTIFACT", "1"), ("SYMPP_SERVICE_HOST", "192.0.2.10"),
+        ])?
+        provide { std.sys.Env.Fixed(move homeless) } {
+            let refused = try service()
+            assert refused.is_err()
+            assert (refused.err() ?? refuse("")).message.contains("HOME")
+        }
+        let on = env_of(home, "1")?
+        provide { std.sys.Env.Fixed(move on) } {
+            let .Some(first) = service()? else { assert false; return }
+            let token = std.sys.Fs.read_text(path)?
+            assert token.trim().len() == 43
+            assert first.token_hash == std.crypto.sha256(token.trim()).to_vec()
+            assert std.sys.Fs.list(home)?.len() == 1
+
+            // Too open, and closed even to its owner.
+            for mode in [420u32, 0u32] {
+                set_mode(path, mode)?
+                let .Some(again) = service()? else { assert false; return }
+                assert again.token_hash == first.token_hash
+                assert std.sys.Fs.stat(path)?.mode & 511 == 384
+                assert std.sys.Fs.read_text(path)? == token
+            }
+
+            std.sys.write_text(path, "chosen-by-operator\n")?
+            let .Some(second) = service()? else { assert false; return }
+            assert second.token_hash == std.crypto.sha256("chosen-by-operator").to_vec()
+
+            std.sys.write_text(path, "\n")?
+            assert (try service()).is_err()
+        }
+    }
+}
+
+test "a ledger opens only in the mode its offline marker allows" {
+    provide { std.sys.Host, sympp.db.Sqlite } {
+        let tmp = std.r#test.TempDir.with_prefix("sympp-offline")?
+        defer tmp.close_quiet()
+        let live = std.path.join(tmp.path(), "live.sqlite3")
+        let snapshot = std.path.join(tmp.path(), "snapshot.sqlite3")
+        for (path, table) in [(live.clone(), "work"), (snapshot.clone(), "sympp_offline_sandbox")] {
+            let db = sympp.db.open(path)?
+            db.script("CREATE TABLE $table(k INTEGER)")?
+            db.close()
+        }
+        for (mode, allowed, refused) in [("0", live.clone(), snapshot.clone()), ("1", snapshot.clone(), live.clone())] {
+            let env = std.sys.EnvMap.from([("SYMPP_OFFLINE_SANDBOX", mode.clone())])?
+            provide { std.sys.Env.Fixed(move env) } {
+                verify_snapshot(allowed)?
+                verify_snapshot("file:$allowed?mode=rw")?
+                for (path, accepted) in [(allowed.clone(), true), (refused.clone(), false)] {
+                    let db = sympp.db.open(path)?
+                    defer db.close()
+                    assert (try verify_connection(db)).is_ok() == accepted
+                }
+                assert (try verify_snapshot(refused)).is_err()
+                for uri in ["file:$refused?mode=rw", "file://$refused", "file://localhost$refused#part", "file:$refused?mode%3Dmemory"] {
+                    assert (try verify_snapshot(uri)).is_err()
+                }
+            }
+        }
+    }
+}
+
+test "only loopback http origins reach the cockpit" {
+    for origin in ["http://localhost:5174", " HTTP://127.0.0.1/ ", "http://[::1]:80", "http://app.localhost", "http://user@localhost:1"] {
+        assert is_local_origin(origin)
+    }
+    for origin in ["https://localhost", "localhost:5174", "http://localhost.example.com", "http://localhost@example.com", "http://127.0.0.1.example.com", "http://[::1", "http://", "http:/localhost:5174", "http://example.com\\@localhost"] {
+        assert !is_local_origin(origin)
+    }
+}

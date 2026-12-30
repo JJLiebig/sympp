@@ -1,0 +1,68 @@
+namespace sympp.ownership
+
+
+// Match the bridge boundary. A process id changes on restart and isn't part
+// of the terminal's identity.
+priv fn label(value: str) -> str {
+    let s = value.trim()
+    if s.len() > 256 { return "" }
+    for c in s.chars() {
+        if (c < 32 && c != 7 && c != 8 && c != 9 && c != 11 && c != 12 && c != 27) ||
+            (c >= 127 && c < 160) || c == 65534 || c == 65535 { return "" }
+    }
+    s
+}
+
+priv fn display(name: str, address: str) -> str {
+    if name == "" { address.clone() } else { "$name/$address" }
+}
+
+pub fn terminal(meta: std.json.Value) -> std.json.Value {
+    let core = label(sympp.text(meta,"core_id"))
+    let address = label(sympp.text(meta,"terminal_id"))
+    if core == "" || address == "" { return .Null }
+    let labels = sympp.get(meta,"labels")
+    let chief = sympp.text(labels,"sympp.role") == "chief"
+    let domain = if chief { label(sympp.text(labels,"sympp.domain")) } else { "" }
+    sympp.obj([
+        ("key", .Str("$core/$address")),
+        ("core_id", .Str(core)),
+        ("address", .Str(address.clone())),
+        ("display_address", .Str(display(label(sympp.text(meta,"core_name")),address))),
+        ("role", .Str(if chief { "chief" } else { "orchestrator" })),
+        ("domain", if domain == "" { .Null } else { .Str(domain) })
+    ])
+}
+
+pub fn key(meta: std.json.Value) -> str { sympp.text(terminal(meta),"key") }
+pub fn role(meta: std.json.Value) -> str { sympp.text(terminal(meta),"role") }
+
+pub fn attribution(meta: std.json.Value) -> std.json.Value {
+    let domain = sympp.get(terminal(meta),"domain")
+    if domain.is_null() { return .Null }
+    sympp.obj([("kind",.Str("chief")),("domain", domain)])
+}
+
+priv fn split_key(value: str) -> (str,str) {
+    let at = value.find("/") ?? 0
+    if at == 0 || at+1 == value.len() { return ("","") }
+    (value[0..at].clone(), value[at+1..value.len()].clone())
+}
+
+pub fn worker_name(id: str) -> str {
+    let name = ""
+    for c in std.text.lower(id).chars() {
+        if name.len() == 32 { break }
+        if (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 45 || c == 95 {
+            std.text.push_char(mut name,c)
+        } else { name.push("-") }
+    }
+    if name == "" { "worker" } else { name }
+}
+
+pub fn live_worker_package_id(record: std.json.Value) -> str {
+    let labels = sympp.get(record,"labels")
+    let id = sympp.text(labels,"sympp.work_package_id")
+    if sympp.text(record,"state") == "live" && sympp.text(labels,"sympp.role") == "worker" &&
+        sympp.text(record,"name") == worker_name(id) { id } else { "" }
+}

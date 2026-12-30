@@ -1,0 +1,164 @@
+/// The local MCP endpoints: who may call them, and how protocol results become HTTP replies.
+namespace sympp.transport
+
+priv const MCP_BODY: u64 = 1000000
+
+/// The body limit for the MCP endpoints, for use by App.body_limit.
+pub fn mcp_body_limit() -> u64 { MCP_BODY }
+
+/// Answers /mcp, /mcp/readiness and /mcp/client-lease. authenticated means the access gate already
+/// verified a remote caller, who is then exempt from the loopback and origin rules.
+pub fn mcp(ctx: sympp.Context, req: Request, authenticated: bool, dashboard_ready: bool) -> Reply needs { sympp.Runtime } {
+    if req.path == "/mcp/readiness" {
+        if req.method != "GET" { return not_allowed("GET") }
+        let refused = local_error(req, authenticated)
+        if refused != "" { return rpc_error(403, refused) }
+        return match try sympp.mcp.readiness(ctx, dashboard_ready) {
+            .Ok(value) => json(200, value),
+            .Err(_) => rpc_error(503, "ledger_unavailable"),
+        }
+    }
+    if ctx.offline { return rpc_error(403, "offline_sandbox") }
+    let refused = local_error(req, authenticated)
+    if refused != "" { return rpc_error(403, refused) }
+    let lease = req.path == "/mcp/client-lease"
+    if !lease && req.method != "POST" { return not_allowed("POST") }
+    if req.body_state == 1 || req.body.len() > MCP_BODY { return rpc_error(413, "body_too_large") }
+    if req.body_state == 2 || req.body == "" { return rpc_error(400, "invalid_json") }
+    if lease { client_lease(ctx, req) } else { call(ctx, req) }
+}
+
+priv fn call(ctx: sympp.Context, req: Request) -> Reply needs { sympp.Runtime } {
+    let pairs: Vec<(str, std.json.Value)> = []
+    for i in 0..req.headers.len() {
+        let (name, value) = req.headers[i]
+        if name != "mcp-session-id" { pairs.push((name.clone(), sympp.s(value))) }
+    }
+    let sessions = header_values(req, "mcp-session-id")
+    // An ambiguous session is passed on as empty, which the protocol layer rejects and records.
+    if sessions.len() == 1 { pairs.push(("mcp-session-id", sympp.s(sessions[0]))) }
+    else if sessions.len() > 1 { pairs.push(("mcp-session-id", sympp.s(""))) }
+    match try sympp.mcp.http(ctx, sympp.obj(pairs), req.body) {
+        .Err(_) => rpc_error(503, "ledger_unavailable"),
+        .Ok(result) => {
+            let reply = text(result.status, "application/json; charset=utf-8", result.body)
+            if result.body == "" { reply.headers = [] }
+            if result.session != "" { reply.headers.push(("mcp-session-id", result.session.clone())) }
+            if result.binding != "" { reply.headers.push(("sympp-herdr-binding", result.binding.clone())) }
+            reply
+        },
+    }
+}
+
+priv fn client_lease(ctx: sympp.Context, req: Request) -> Reply needs { sympp.Runtime } {
+    let payload = std.json.Value.parse(req.body) catch { std.json.Bad { .. } => return rpc_error(400, "invalid_json") }
+    match try sympp.ownership.lease(ctx, payload) {
+        .Ok(result) => {
+            let reply = json(200, sympp.obj([
+                ("active_client_count", sympp.get(result, "active_client_count")),
+                ("factory_owned_worktrees", .Bool(std.sys.Env.var("SYMPP_REPOS_ROOT") is .Some(_))),
+                ("stale_after_ms", sympp.get(result, "stale_after_ms")),
+                ("status", sympp.s("ok")),
+            ]))
+            let retry = sympp.get(result, "retry")
+            if !retry.is_null() { reply.after.push(retry) }
+            reply
+        },
+        .Err(err) => if err.code == "invalid_request" || err.code == "invalid_client_id" || err.code == "invalid_action" {
+            rpc_error(400, "invalid_request")
+        } else {
+            rpc_error(503, "ledger_unavailable")
+        },
+    }
+}
+
+priv fn not_allowed(method: str) -> Reply {
+    let reply = rpc_error(405, "method_not_allowed")
+    reply.headers.push(("allow", method.clone()))
+    reply
+}
+
+priv fn rpc_error(status: u64, reason: str) -> Reply {
+    let (code, message): (i64, str) = match reason {
+        "invalid_json" => (-32700, "Parse error"),
+        "ledger_unavailable" => (-32000, "Server error"),
+        "offline_sandbox" => (-32003, "Offline beta sandbox"),
+        "method_not_allowed" => (-32601, "Method not found"),
+        _ => (-32600, "Invalid Request"),
+    }
+    json(status, sympp.obj([
+        ("error", sympp.obj([
+            ("code", std.json.Value.from_i64(code)),
+            ("data", sympp.obj([("reason", sympp.s(reason))])),
+            ("message", sympp.s(message)),
+        ])),
+        ("id", .Null),
+        ("jsonrpc", sympp.s("2.0")),
+    ]))
+}
+
+/// Empty when the request comes from this machine. A proxy on this machine also has a loopback
+/// address, so forwarding headers disqualify a request, and Origin keeps web pages out.
+pub fn local_error(req: Request, authenticated: bool) -> str {
+    if authenticated { return "" }
+    if !loopback(req.peer) || !loopback_host(req.host) { return "local_only" }
+    for i in 0..req.headers.len() {
+        let name = req.headers[i].0
+        if name == "forwarded" || name == "x-real-ip" || name.starts_with("x-forwarded-") { return "local_only" }
+    }
+    let origins = header_values(req, "origin")
+    if origins.len() == 0 { return "" }
+    if origins.len() == 1 && same_origin(origins[0], req) { return "" }
+    "origin_not_allowed"
+}
+
+priv fn loopback(address: str) -> bool {
+    match try std.sys.Ipv4Addr.parse(address) {
+        .Ok(ip) => return ip.bits() >> 24 == 127,
+        .Err(_) => (),
+    }
+    match try std.sys.Ipv6Addr.parse(address) {
+        .Ok(ip) => (ip.hi == 0 && ip.lo == 1) || (ip.hi == 0 && ip.lo >> 24 == 0xffff7f),
+        .Err(_) => false,
+    }
+}
+
+priv fn visible(value: str) -> bool {
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b < 0x21 || b > 0x7e { return false }
+    }
+    true
+}
+
+priv fn plain_host(host: str) -> str {
+    let name = std.text.ascii_lower_str(host)
+    if name.starts_with("[") && name.ends_with("]") { name[1..name.len() - 1].clone() } else { name }
+}
+
+priv fn loopback_host(host: str) -> bool {
+    if !visible(host) { return false }
+    let name = plain_host(host)
+    name == "localhost" || loopback(name)
+}
+
+priv fn same_origin(origin: str, req: Request) -> bool {
+    if !visible(origin) { return false }
+    let at = origin.find("://") ?? return false
+    let scheme = std.text.ascii_lower_str(origin[0..at].clone())
+    let rest = origin[at + 3..]
+    let end = rest.len()
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if b == '/' || b == '?' || b == '#' { end = i; break }
+    }
+    let authority = rest[0..end].clone()
+    if authority.contains("@") { return false }
+    let (host, port) = split_authority(authority)
+    if !authority_has_port(authority) && scheme == "https" { port = 443 }
+    scheme == req.scheme && loopback_host(host) && plain_host(host) == plain_host(req.host) && port == req.port
+}
+
+priv fn authority_has_port(authority: str) -> bool {
+    if authority.starts_with("[") { authority.contains("]:") } else { authority.contains(":") }
+}

@@ -1,0 +1,93 @@
+namespace sympp.ownership
+
+priv fn is_chief(record: std.json.Value) -> bool {
+    sympp.text(record,"state") == "live" && sympp.text(sympp.get(record,"labels"),"sympp.role") == "chief"
+}
+
+// Prefer the chief that started the orchestrator. Terminal parents may
+// contain a cycle if the roster was assembled from inconsistent reads.
+priv fn recipient(request: std.json.Value, address: str, core: std.json.Value) -> str {
+    let records = sympp.get(core,"terminals")
+    let id = sympp.text(core,"core_id")
+    let parent = sympp.text(sympp.get(records,address),"parent")
+    let seen: Set<str> = Set.new()
+    while parent != "" && seen.insert(parent.clone()) {
+        let record = sympp.get(records,parent)
+        if is_chief(record) { return "$id/$parent" }
+        parent = sympp.text(record,"parent")
+    }
+
+    // Domain, then creator. With no match, a single chief is unambiguous.
+    let creator = sympp.text(request,"creator_terminal")
+    let domain = sympp.get(sympp.parse(sympp.text(request,"dispatched_by")),"domain")
+    let best = ""
+    let rank: u64 = 4
+    let count: u64 = 0
+    let only = ""
+    if records is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if !is_chief(values[i]) { continue }
+            count += 1
+            let target = "$id/${keys[i]}"
+            only = target.clone()
+            let labels = sympp.get(values[i],"labels")
+            let same = !domain.is_null() && sympp.get(labels,"sympp.domain") == domain
+            if !same && target != creator { continue }
+            let score: u64 = if !same { 2 } else if target == creator { 0 } else { 1 }
+            if score < rank || (score == rank && target < best) {
+                best = target
+                rank = score
+            }
+        }
+    }
+    if count == 1 { only } else { best }
+}
+
+priv fn open_phase(ctx: sympp.Context, id: str) -> bool needs { sympp.Runtime } fails { sympp.Error } {
+    let phase = sympp.requests.phase(ctx,id)?
+    phase != "done" && phase != "archived"
+}
+
+priv fn mark_vacancies(ctx: sympp.Context, core: std.json.Value, read_at: str) -> Vec<(str,str,str)> needs { sympp.Runtime } fails { sympp.Error } {
+    ctx.db.script("BEGIN IMMEDIATE")?
+    errdefer sympp.rollback(ctx.db)
+    let ended = ctx.db.rows("""
+        SELECT r.id,r.dispatched_by,r.creator_terminal,o.id AS owner_id,o.terminal_key
+        FROM sympp_worked_on o JOIN sympp_work_requests r ON r.id=o.subject_id
+        WHERE o.subject_kind='work_request' AND o.role='orchestrator'
+          AND o.state='finished' AND o.finish_reason='terminal_finished'
+          AND o.started_at<? AND r.vacated_owner_id IS NULL
+          AND r.archived_at IS NULL AND r.operator_completed_at IS NULL
+          AND NOT EXISTS (SELECT 1 FROM sympp_worked_on n
+            WHERE n.subject_kind='work_request' AND n.subject_id=o.subject_id
+              AND (n.state='live' OR (n.started_at,n.id)>(o.started_at,o.id)))
+        """,[sympp.s(read_at)])?
+    let notices: Vec<(str,str,str)> = []
+    for row in ended {
+        let (origin,address) = split_key(sympp.text(row,"terminal_key"))
+        if origin == "" || origin != sympp.text(core,"core_id") { continue }
+        let record = sympp.get(sympp.get(core,"terminals"),address)
+        if !record.is_null() && sympp.text(record,"state") != "finished" { continue }
+        let id = sympp.text(row,"id")
+        if !open_phase(ctx,id)? { continue }
+        let owner_id = sympp.text(row,"owner_id")
+        let _ = ctx.db.exec("UPDATE sympp_work_requests SET vacated_owner_id=?,updated_at=? WHERE id=?",
+            [sympp.s(owner_id),.Str(sympp.now()),sympp.s(id)])?
+        let target = recipient(row,address,core)
+        if target != "" { notices.push((id,owner_id,target)) }
+    }
+    ctx.db.script("COMMIT")?
+    notices
+}
+
+pub fn vacancies(ctx: sympp.Context, core: std.json.Value, read_at: str) needs { sympp.Runtime } fails { sympp.Error } {
+    if !sympp.get(core,"terminals").is_object() { return }
+    let notices = mark_vacancies(ctx,core,read_at)?
+    if notices.is_empty() || refresh()?.is_null() { return }
+    for (id,owner_id,target) in notices {
+        let pending = ctx.db.one("SELECT 1 FROM sympp_work_requests WHERE id=? AND vacated_owner_id=?",[sympp.s(id),sympp.s(owner_id)])?
+        if !pending.is_null() && open_phase(ctx,id)? {
+            let _ = deliver(target,"<sympp> $id No owner. Assign an orchestrator.</sympp>")?
+        }
+    }
+}

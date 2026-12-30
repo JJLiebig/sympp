@@ -1,0 +1,234 @@
+namespace sympp.domain;
+
+priv fn slug(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        if !std.text.is_ascii_alnum(s.byte(i)) && !member("_.-", s.byte(i)) { return false }
+    }
+    return true
+}
+
+pub fn github_repository(value: str) -> str {
+    let raw = trim(value)
+    let parts = raw.split("/")
+    if parts.len() == 2 && slug(parts[0]) && slug(parts[1]) { return raw }
+    for prefix in ["github.com:", "github.com/"] {
+        let pos = raw.rfind(prefix) ?? raw.len()
+        if pos == raw.len() { continue }
+        let rest = raw[pos + prefix.len()..raw.len()].clone()
+        let pair = (rest.strip_suffix("/") ?? rest).split("/")
+        if pair.len() == 2 && slug(pair[0]) && slug(pair[1]) {
+            let name = pair[1].strip_suffix(".git") ?? pair[1].clone()
+            if name.is_empty() { return std.text.join(pair, "/") }
+            return std.text.join([pair[0].clone(), name], "/")
+        }
+    }
+    return ""
+}
+
+priv fn normalized_path(raw: str) -> str {
+    let end = std.num.min(raw.find("?") ?? raw.len(), raw.find("#") ?? raw.len())
+    let lower = std.text.ascii_lower_str(raw)
+    if lower.starts_with("git@github.com:") && end == raw.len() && end > 15 {
+        return raw[15..end].clone()
+    }
+    let scheme = lower.find("://") ?? lower.len()
+    if scheme >= end { return raw.clone() }
+    let protocol = lower[0..scheme].clone()
+    if protocol != "http" && protocol != "https" && protocol != "ssh" { return raw.clone() }
+    let slash = raw.find_from("/", scheme + 3) ?? raw.len()
+    if slash >= end { return raw.clone() }
+    let authority = raw[scheme+3..slash].clone()
+    let user = authority.rfind("@") ?? authority.len()
+    if user < authority.len() && protocol == "ssh" && authority[0..user] != "git" { return raw.clone() }
+    let host = if user == authority.len() { authority } else { authority[user+1..authority.len()].clone() }
+    let components = host.split(":")
+    if !std.text.eq_ignore_ascii_case(components[0], "github.com") || components.len() > 2 { return raw.clone() }
+    if components.len() == 2 {
+        for i in 0..components[1].len() {
+            if !std.text.is_ascii_digit(components[1].byte(i)) { return raw.clone() }
+        }
+    }
+    let start = slash
+    while start < end && raw.byte(start) == '/' { start += 1 }
+    return raw[start..end].clone()
+}
+
+priv fn local_absolute(path: str) -> bool {
+    let p = path.replace("/", "\\")
+    if p.starts_with("\\\\") { return p.starts_with("\\\\?\\") && !p.starts_with("\\\\?\\UNC\\") }
+    return path.starts_with("/") || (p.len() > 2 && std.text.is_ascii_alpha(p.byte(0)) && at(p, 1, ":\\"))
+}
+
+priv struct Repo {
+    raw: str
+    name: str
+    full: str
+    remote: bool = false
+    bare: bool = false
+    local: bool = false
+}
+
+priv fn key(s: str) -> str {
+    return std.text.lower(trim(s))
+}
+
+priv fn parse_repo(raw: str) -> Repo {
+    let path = normalized_path(trim(raw))
+    let base = path.strip_suffix(".git") ?? path.clone()
+    let parts = base.split("/").filter { p => !p.is_empty() }
+    if parts.len() == 1 {
+        return Repo {raw: raw.clone(), name: parts[0].clone(), full: parts[0].clone(), bare: true}
+    }
+    if parts.len() == 2 {
+        return Repo {raw: raw.clone(), name: parts[1].clone(), full: std.text.join(parts, "/"), remote: true}
+    }
+    return Repo {raw: raw.clone(), name: path.clone(), full: path}
+}
+
+priv fn nullable(s: str) -> std.json.Value {
+    if s.is_empty() { return .Null }
+    return .Str(s.clone())
+}
+
+priv fn identity(name: str, remote: str, aliases: Vec<str>) -> std.json.Value {
+    let sorted = aliases.clone()
+    sorted.sort_by { a,b => std.text.lower(a).cmp(std.text.lower(b)) }
+    let values: Vec<std.json.Value> = []
+    for alias in sorted { values.push(.Str(alias.clone())) }
+    let out = std.json.object()
+    out.push("repo_key", nullable(key(name)))
+    out.push("repo_display", nullable(name))
+    out.push("repo_remote", nullable(remote))
+    out.push("repo_aliases", .List {items: values.items})
+    return std.json.ObjectBuilder.finish(move out)
+}
+
+priv fn add_alias(mut aliases: Vec<str>, value: str) {
+    if !aliases.contains(value) { aliases.push(value.clone()) }
+}
+
+// A checkout keeps its own alias group. Its origin only associates a bare
+// name with an explicit remote if every known owner agrees.
+priv fn fields(info: Repo, repos: Vec<Repo>, trusted: Vec<str>, conflicts: Vec<str>) -> std.json.Value {
+    let name = key(info.name)
+    let conflict = conflicts.contains(name)
+    if info.local {
+        let aliases: Vec<str> = [info.raw.clone()]
+        if !conflict { add_alias(mut aliases, info.name) }
+        add_alias(mut aliases, info.full)
+        return identity(if conflict { info.full.clone() } else { info.name.clone() }, info.full, aliases)
+    }
+
+    let display = ""
+    let bare = ""
+    let remote = ""
+    for repo in repos {
+        if display.is_empty() { display = repo.name.clone() }
+        if repo.bare && bare.is_empty() { bare = repo.name.clone() }
+        if repo.remote && remote.is_empty() { remote = repo.full.clone() }
+    }
+    let collapse = !conflict && (remote.is_empty() || (!bare.is_empty() && trusted.contains(key(remote))))
+    let aliases: Vec<str> = []
+    let selected = ""
+    for repo in repos {
+        if !collapse && (repo.remote != info.remote || (info.remote && key(info.full) != key(repo.full))) { continue }
+        if selected.is_empty() && repo.remote { selected = repo.full.clone() }
+        add_alias(mut aliases, repo.full)
+    }
+    if !collapse && info.remote { display = info.full.clone() }
+    else if !bare.is_empty() { display = bare }
+    return identity(display, selected, aliases)
+}
+
+pub fn repo_catalog(repos: Vec<str>, trusted: Vec<str>, origins: std.json.Value) -> std.json.Value {
+    let infos: Vec<Repo> = []
+    let known: Vec<str> = []
+    let seen = Set.new<str>()
+    let owners = Map.new<str,str>()
+    let conflicts: Vec<str> = []
+    for raw in repos {
+        let value = trim(raw)
+        if value.is_empty() || !seen.insert(value.clone()) { continue }
+        let info = parse_repo(raw)
+        if local_absolute(value) {
+            let origin = parse_repo((origins.get(value) ?? .Null).as_str() ?? "")
+            if origin.remote {
+                info = origin
+                info.raw = raw.clone()
+                info.local = true
+                add_alias(mut known, key(info.full))
+            }
+        }
+        if !info.name.is_empty() { infos.push(move info) }
+    }
+    let count = infos.len()
+    for raw in trusted {
+        let remote = parse_repo(raw)
+        if remote.remote {
+            add_alias(mut known, key(remote.full))
+            infos.push(move remote)
+        }
+    }
+    for repo in infos {
+        if !repo.remote { continue }
+        let name = key(repo.name)
+        let owner = key(repo.full)
+        if owners.lookup(name) is .Some(previous) {
+            if previous != owner { add_alias(mut conflicts, name) }
+        } else {
+            owners.insert(name, owner)
+        }
+    }
+    let catalog = std.json.object()
+    let groups = Map.new<str,Vec<Repo>>()
+    for i in 0..count {
+        let repo = infos[i]
+        if repo.local {
+            catalog.push(repo.raw, fields(repo, [], known, conflicts))
+            continue
+        }
+        let name = key(repo.name)
+        let group = groups.remove(name) ?? []
+        group.push(repo.clone())
+        groups.insert(name, move group)
+    }
+    for name in groups.keys_view() {
+        let group = groups.get(name) ?? []
+        for repo in group {
+            catalog.push(repo.raw, fields(repo, group, known, conflicts))
+        }
+    }
+    return std.json.ObjectBuilder.finish(move catalog)
+}
+
+pub fn repo_fields(catalog: std.json.Value, raw: str) -> std.json.Value {
+    if catalog.get_view(raw) is .Some(v) { return v.to_owned() }
+    let fallback = repo_catalog([raw.clone()], [], .Null)
+    return fallback.get(raw) ?? identity("", "", [])
+}
+
+priv fn identity_values(fields: std.json.Value) -> Vec<str> {
+    let values: Vec<str> = []
+    for name in ["repo_key","repo_display","repo_remote"] {
+        if (fields.get(name) ?? .Null).as_str() is .Some(v) { values.push(std.text.lower(v)) }
+    }
+    let aliases = fields.get("repo_aliases") ?? .Null
+    for i in 0..aliases.len() {
+        if (aliases.at(i) ?? .Null).as_str() is .Some(v) { values.push(std.text.lower(v)) }
+    }
+    return values
+}
+
+pub fn repo_match(expected: str, actual: str, trusted: Vec<str>, origins: std.json.Value) -> bool {
+    let catalog = repo_catalog([expected.clone(), actual.clone()], trusted, origins)
+    let left = identity_values(repo_fields(catalog, expected))
+    for item in identity_values(repo_fields(catalog, actual)) {
+        if left.contains(item) { return true }
+    }
+    return false
+}
+
+pub fn scope_match(expected: str, actual: str) -> bool {
+    return repo_match(expected, actual, [], .Null)
+}

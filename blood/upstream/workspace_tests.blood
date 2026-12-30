@@ -1,0 +1,247 @@
+namespace sympp.upstream
+
+priv fn scratch(name: str) -> str needs { sympp.Runtime } fails { std.sys.IoError } {
+    let dir = "${temp_dir()}/sympp-$name-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+    std.sys.Fs.make_dir_all(dir)?
+    dir
+}
+
+priv fn failure_of(workspace: str, root: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    try { check_workspace(workspace, root)?; "" } catch { Fault { text } => text }
+}
+
+test "a workspace never resolves to its root or outside it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sympp.db.Sqlite, sympp.domain.Pcre } {
+        let dir = scratch("escape")?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        let root = "$dir/workspaces"
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.Fs.make_dir_all("$dir/outside")?
+        std.sys.Fs.symlink("$dir/outside", "$root/MT-LINK")?
+        std.sys.Fs.symlink(root, "$dir/linked")?
+        assert(failure_of(root, root).starts_with("{:workspace_equals_root"))
+        assert(failure_of("$dir/outside", root).starts_with("{:workspace_outside_root"))
+        assert(failure_of("$root/MT-LINK", root).starts_with("{:workspace_symlink_escape"))
+        assert(failure_of("$dir/linked/MT-1", root) == "")
+        let flow = Workflow { config: jobj([("workspace", jobj([("root", js("$dir/linked"))]))]), prompt: "" }
+        provide { Daemon.Live("$dir/none.md", "", flow, std.sys.EnvMap.empty()) } {
+            let refused = [".", "..", "MT-LINK"].all({ name =>
+                try { let _ = prepare_workspace(IssueRef { id: .None, identifier: name.clone() }, "", 0)?; false } catch { Fault { .. } => true }
+            })
+            assert(refused)
+            assert(prepare_workspace(IssueRef { id: .None, identifier: "MT/1" }, "", 0)? == canonical_path("$root/MT_1")?)
+            remove_workspaces("..", "")
+            remove_workspaces("MT-LINK", "")
+        }
+        assert(dir_at(root))
+        assert(dir_at("$dir/outside"))
+    }
+}
+
+test "a remote command reaches the login shell as one literal argument" {
+    provide { std.sys.Host } {
+        let args = ssh_args("build@example.test:2222", "printf '%s\\n' \"$$HOME\"")
+        let tail = args.slice(args.len() - 4, args.len())
+        let expected: Vec<str> = ["-p", "2222", "build@example.test", "bash -lc 'printf '\"'\"'%s\\n'\"'\"' \"$$HOME\"'"]
+        assert(tail == expected)
+        assert(ssh_target("::1").1 == "")
+        assert(ssh_target("[::1]:22").1 == "22")
+    }
+}
+
+test "a packaged workflow file supplies the before_remove hook" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sympp.db.Sqlite, sympp.domain.Pcre } {
+        let dir = scratch("packaged")?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        std.sys.Fs.make_dir_all("$dir/checkout")?
+        std.sys.write_text("$dir/service.md", "---\nhooks:\n  before_remove: touch hooked\n---\nx")?
+        let env = std.sys.EnvMap.from([("PATH", "/usr/bin:/bin"), ("SYMPP_WORKFLOW_FILE", " $dir/service.md ")])?
+        provide { std.sys.Env.Fixed(env) } { before_remove("$dir/checkout") }
+        assert(std.sys.Fs.exists("$dir/checkout/hooked")?)
+    }
+}
+
+test "the shipped hook invokes this binary only for the upstream checkout" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sympp.db.Sqlite, sympp.domain.Pcre } {
+        let dir = scratch("native hook")?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        std.sys.Fs.symlink("/bin/touch", "$dir/touch")?
+        let hook = read_settings(load_workflow("../WORKFLOW.md")?.config)?.before_remove ?? ""
+        assert(native_hook(hook, "").is_none())
+        assert(native_hook("touch hooked", "") == .Some("touch hooked"))
+        let script = native_hook(hook, "$dir/touch") ?? ""
+        for (origin, expected) in [("other", false), ("https://github.com/openai/symphony", true)] {
+            let cmd = std.sys.argv_command(["/bin/sh", "-c", "git() { echo '$origin'; }\n$script"])
+            cmd.cwd = dir.clone()
+            let _ = std.sys.Process.run(cmd)?
+            assert(std.sys.Fs.exists("$dir/workspace.before_remove")? == expected)
+        }
+    }
+}
+
+test "children can be ended although this program holds back its own signals" {
+    provide { std.sys.Host, Daemon.Live("none.md", "", Workflow { config: .Null, prompt: "" }, std.sys.EnvMap.empty()) } {
+        let signals = std.sys.Signals.open([.Term, .Int])?
+        let ran = exec(["/bin/sh", "-c", "while read -r name mask; do case $$name in SigBlk:) echo $$mask;; esac; done < /proc/self/status"], "/", 5000, 0) catch { Halt.Timeout | Halt.Stopped | Halt.Failed { .. } => Ran { status: 1, output: "" } }
+        std.sys.Signals.close(move signals) ?? ()
+        assert(ran.output.trim() == "0000000000000000")
+    }
+}
+
+test "what a hook leaves running outlives it" {
+    provide { std.sys.Host, Daemon.Live("none.md", "", Workflow { config: .Null, prompt: "" }, std.sys.EnvMap.empty()) } {
+        let ran = exec(["/bin/sh", "-c", "sleep 60 >/dev/null 2>&1 & echo $$!"], "/", 5000, NEVER) catch { Halt.Timeout | Halt.Stopped | Halt.Failed { .. } => Ran { status: 1, output: "" } }
+        let busy = exec(["/bin/sh", "-c", "(trap '' PIPE; while :; do echo x; done) & echo $$! >&2; exit 3"], "/", 5000, NEVER) catch { Halt.Timeout | Halt.Stopped | Halt.Failed { .. } => Ran { status: 1, output: "" } }
+        let pid = busy.output.split("\n").find({ l => l.len() > 1 }) ?? ""
+        let _ = exec(["/bin/sh", "-c", "kill -9 $pid"], "/", 5000, NEVER) catch { Halt.Timeout | Halt.Stopped | Halt.Failed { .. } => Ran { status: 1, output: "" } }
+        assert(busy.status == 3)
+        let ended = exec(["/bin/sh", "-c", "kill ${ran.output.trim()}"], "/", 5000, NEVER) catch { Halt.Timeout | Halt.Stopped | Halt.Failed { .. } => Ran { status: 1, output: "" } }
+        assert(ran.status == 0 && ended.status == 0)
+    }
+}
+
+test "a remote workspace that links outside its root is refused" {
+    provide { std.sys.Host, Daemon.Live("none.md", "", Workflow { config: .Null, prompt: "" }, std.sys.EnvMap.empty()) } {
+        let script = "set -eu; dir=$$(mktemp -d); trap 'rm -rf \"$$dir\"' EXIT; mkdir -p \"$$dir/out\" \"$$dir/real/MT-1\"; ln -s \"$$dir/out\" \"$$dir/real/MT-2\"; ln -s \"$$dir/real\" \"$$dir/root\"; root=\"$$dir/root\"; for n in MT-1 MT-2 . MT-1/../../gone; do workspace=\"$$dir/root/$$n\"; [ \"$$n\" = MT-1/../../gone ] && { workspace=\"$$dir/real/MT-1\"; root=\"$$dir/gone\"; }; (${REMOTE_ENTER}\n) 2>/dev/null && echo yes || echo no; done"
+        let ran = exec(["/bin/sh", "-c", script], "/", 5000, NEVER) catch { Halt.Timeout | Halt.Stopped | Halt.Failed { .. } => Ran { status: 1, output: "" } }
+        assert(ran.output == "yes\nno\nno\nno\n")
+    }
+}
+
+test "a remote path under the home directory is found there" {
+    provide { std.sys.Host, Daemon.Live("none.md", "", Workflow { config: .Null, prompt: "" }, std.sys.EnvMap.empty()) } {
+        let ran = exec(["bash", "-c", "HOME=/h; ${remote_assign("root", "~/work")}\necho \"$$root\""], "/", 5000, NEVER) catch { Halt.Timeout | Halt.Stopped | Halt.Failed { .. } => Ran { status: 1, output: "" } }
+        assert(ran.output == "/h/work\n")
+    }
+}
+
+/// Every credential in here holds "opaque".
+priv const HOOK_OUTPUT: str = """
+fetching dependencies
+DATABASE_DSN=opaque one two=opaque three
+declare -x SETTINGS="first
+opaque second"
++ MODE=ci DEPLOY_KEY='it'\\''s
+opaque' ./deploy
+{"apiKey": "opaque", "n": 1}
+db_password: opaque
+"db_pass" => opaque words
+caller passphrase: opaque
+db_pass: |
+  opaque
+
+  opaque
+port: 5432
+ftp_pass: # set by CI
+# rotated
+  opaque
+host: ftp
++ migrate --db-pass opaque
++ migrate --db.passphrase opaque
+"credentials": ["opaque",
+  "opaque"],
+"region": "north"
+{"name": "DB_PASS", "value": "opaque", "error": "connection refused"}
+- name: SMTP_PASS # set by CI
+  fallback_pass: opaque
+  # rotated
+  value: opaque
+    opaque
+  status: failed
+- name: FTP_PASS
+  value: |
+    opaque
+  state: absent
+- credentials: &deploy
+    pass: opaque
+  zone: east
+- name: MODE
+  value: ci
+- name: IMAP_PASS # set by CI
+  # name: IMAP_USER
+  source:
+    name: vault
+    value: opaque
+  value: opaque
+- metric: latency
+  value: 42
+{"name":
+  "LDAP_PASS", "source": {"name": "vault", "value": "opaque"}, "value": "opaque", "code": "E17"}
+GET https://store.example.test/box?part=1&sig=opaque
+> Authorization: token opaque
+"credentials": {
+  "user": "opaque"
+}
+smtp_passwd:
+- opaque
+issued Bearer opaque-remote
+> Authorization: Basic opaque
+> Cookie: session=opaque
++ docker login --username ci --password opaque registry.example.test
++ MODE=ci login --password 'first
+opaque' registry.example.test
+fatal: unable to access 'https://user:opaque+A=@example.test/repo.git/'
+-----BEGIN RSA PRIVATE KEY-----
+opaque
+-----END RSA PRIVATE KEY-----
+cloned with github_pat_opaque1234
+error: lockfile is out of date (é)
+"""
+
+test "failed hook output shows no credentials in the log or the error, also where it is cut" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sympp.db.Sqlite, sympp.domain.Pcre } {
+        let dir = scratch("hook-output")?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        std.sys.Fs.make_dir_all("$dir/root/MT-1")?
+        let last = "${std.text.repeat("z", 1100)}secret: ${std.text.repeat("opaque", 200)}\n${std.text.repeat(".", 3000)}"
+        std.sys.write_text("$dir/output", "$HOOK_OUTPUT\nheld opaque-inherited opaque-tracker b3BhcXVl/AQ== https://hooks.example.test/opaque?token=other db:0paq1\n$last\n")?
+        // Stands in for ssh as well.
+        std.sys.write_text("$dir/ssh", "#!/bin/sh\ncat '$dir/output'\nexit 17\n")?
+        let _ = std.sys.Process.run(std.sys.argv_command(["chmod", "+x", "$dir/ssh"]))?
+        let flow = Workflow { config: jobj([("workspace", jobj([("root", js("$dir/root"))])), ("tracker", jobj([("api_key", js("opaque-tracker"))]))]), prompt: "" }
+        let env = std.sys.EnvMap.from([("PATH", "$dir:/usr/bin:/bin"), ("HOOK_TEST_TOKEN", "opaque-inherited"), ("HOOK_TEST_DB_PASS", "0paq1"), ("TOKEN_TYPE", "Bearer"), ("TOKEN_NAME", "Authorization"), ("TOKEN_HEADER", "Authorization: token"), ("SECRET_STORE", "https://store.example.test/box"), ("PADDED_PASSWORD", "b3BhcXVl/AQ=="), ("WEBHOOK_SECRET", "https://hooks.example.test/opaque?token=other")])?
+        provide { std.sys.Env.Fixed(env), Daemon.Live("$dir/none.md", "$dir/log", flow, std.sys.EnvMap.empty()) } {
+            let who = IssueRef { id: .None, identifier: "MT-1" }
+            let said: Vec<str> = []
+            for host in ["", "build.test"] {
+                said.push(try { run_hook("cat '$dir/output'; exit 17", "$dir/root/MT-1", who, "before_run", host, NEVER)?; "" } catch { Fault { text } => text.clone() })
+            }
+            said.push(std.sys.Fs.read_text("$dir/log.1")?)
+            for text in said {
+                assert(!text.contains("opaque") && !text.contains("0paq1") && !text.contains("b3BhcXVl"))
+                for kept in ["before_run", "17", "fetching dependencies", "DATABASE_DSN=[REDACTED]", "port: 5432", "host: ftp", "north", "connection refused", "status: failed", "state: absent", "zone: east", "value: ci", "value: 42", "E17", "@example.test/repo.git/", "error: lockfile is out of date (é)", "(truncated)"] { assert(text.contains(kept)) }
+            }
+            let prepared = try { prepare_workspace(who, "build.test", NEVER)? } catch { Fault { text } => text }
+            assert(prepared.contains("workspace_prepare_failed") && !prepared.contains("opaque"))
+        }
+    }
+}
+
+test "hook output without credentials stays as it is" {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("USE_TOKEN", "true"), ("HOME", "/home/me")])?) } {
+        let plain = "npm error code E404\nx=1 name=value\nuntrue: /home/me/tokens/a.txt\nsrc/token.ts:12:5 - error TS2304: Cannot find name\ncat: config/secrets.yml: No such file or directory\nSyntaxError: Unexpected token: punc (})\nsee https://registry.test/@scope/pkg and git@example.test:me/app\n-----BEGIN CERTIFICATE-----\nabc\n-----END CERTIFICATE-----\nAuthorization failed for user"
+        assert(scrub_hook(plain, .None) == plain)
+        assert(scrub_hook("KEY=\"-----BEGIN PRIVATE KEY-----\nopaque\n-----END PRIVATE KEY-----\"\nnext \"line\"", .None) == "KEY=[REDACTED]\nnext \"line\"")
+        assert(scrub_hook("ftp.passwd: 123456", .None) == "ftp.passwd: [REDACTED]")
+        assert(!scrub_hook("-----BEGIN PRIVATE KEY-----\nopaque", .None).contains("opaque"))
+    }
+}
+
+test "folded and diffed records keep the name of their credential" {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.empty()) } {
+        // Each stands alone, because a name that is still held would hide the next case.
+        for record in [
+            "  {\"name\": \"DB_PASS\",\n\"value\": \"opaque\"}",
+            "level=debug value=opaque name=SMTP_PASS",
+            "level=debug value=it's-opaque name=SMTP_PASS",
+            "level=debug Value=\"opaque words\" Name=SMTP_PASS",
+            "Name=SMTP_PASS Value=opaque",
+            "{\"token\":\"first\",\"credentials\":\n  {\"user\":\"opaque\"}}",
+            "   - name: DB_PASS\n-    value: opaque\n+    value: opaque",
+            " \t\"name\": \"DB_PASS\",\n-\t\"value\": \"opaque\",\n+\t\"value\": \"opaque\",",
+        ] { assert(!scrub_hook(record, .None).contains("opaque")) }
+        let cause = "level=error value=3 err=\"can't connect\""
+        assert(scrub_hook("value='opaque name=SMTP_PASS\n$cause", .None).ends_with(cause))
+        assert(scrub_hook("- name: DB_PASS\n  value: opaque\n- name: MODE\n  value: ci", .None) == "- name: DB_PASS\n  value: [REDACTED]\n- name: MODE\n  value: ci")
+    }
+}

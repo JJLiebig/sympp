@@ -1,0 +1,45 @@
+namespace sympp.process;
+
+test "child receives literal arguments, cwd, environment and stdin and preserves both streams" {
+    provide { std.sys.Host } {
+        let result = run("/bin/sh", ["-c", r#"printf '%s:%s:%s:' "$PWD" "$1" "$SYMPP_TEST"; /bin/cat; echo error >&2; exit 17"#, "sh", "$(false)"], "/", [("SYMPP_TEST", "a=b")], "input\n", 5000)?
+        assert(result.status == 17)
+        assert(result.stdout == "/:$(false):a=b:input\n")
+        assert(result.stderr == "error\n")
+    }
+}
+
+test "limit rejects truncated output and accepts a complete response at the boundary" {
+    provide { std.sys.Host } {
+        let complete = run_limited("/usr/bin/printf", ["text"], "", 5000, 4)?
+        assert(complete.stdout == "text")
+        let failure = try run_limited("/usr/bin/printf", ["texts"], "", 5000, 4)
+        let .Err(error) = failure else {
+            assert(false)
+            return
+        }
+        assert(error.code == "process_truncated")
+    }
+}
+
+test "deadline terminates a nonresponding child" {
+    provide { std.sys.Host } {
+        let failure = try run("/bin/sh", ["-c", "while :; do :; done"], "", [], "", 1)
+        let .Err(error) = failure else {
+            assert(false)
+            return
+        }
+        assert(error.code == "process_timeout")
+    }
+}
+
+test "missing executable is distinct from a child returning nonzero" {
+    provide { std.sys.Host } {
+        let failure = try run("/dev/null/missing", [], "", [], "", 1000)
+        let .Err(error) = failure else {
+            assert(false)
+            return
+        }
+        assert(error.code == "process_failed")
+    }
+}

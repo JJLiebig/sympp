@@ -1,0 +1,45 @@
+namespace sympp.asks
+
+pub fn withdraw(ctx: sympp.Context, kind: str, id: str) needs { sympp.Runtime } fails { sympp.Error } {
+    let column = match kind {
+        "card" => "card_id"
+        "work_request" => "work_request_id"
+        "work_package" => "work_package_id"
+        _ => fail sympp.err("invalid_subject")
+    }
+    let now = sympp.s(sympp.now())
+    let _ = ctx.db.exec("""
+        UPDATE sympp_asks SET state='withdrawn',answered_by='subject_ended',resolved_at=?,updated_at=?
+        WHERE $column=? AND state='open'
+    """, [now.clone(), now, sympp.s(id)])?
+}
+
+pub fn withdraw_for_cards(ctx: sympp.Context, ids: Vec<str>) needs { sympp.Runtime } fails { sympp.Error } {
+    for id in ids { withdraw(ctx, "card", id)? }
+}
+
+pub fn delete_for_cards(ctx: sympp.Context, ids: Vec<str>) needs { sympp.Runtime } fails { sympp.Error } {
+    for id in ids { ctx.db.exec("DELETE FROM sympp_asks WHERE card_id=?", [sympp.s(id)])? }
+}
+
+pub fn recent_by_card(ctx: sympp.Context, id: str) -> Vec<std.json.Value> needs { sympp.Runtime } fails { sympp.Error } {
+    ctx.db.rows("""
+        SELECT * FROM sympp_asks WHERE card_id=? AND state IN ('open','answered')
+        ORDER BY inserted_at DESC, id DESC LIMIT 10
+    """, [sympp.s(id)])?
+}
+
+pub fn open_by_card(ctx: sympp.Context, ids: Vec<str>) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    let result = sympp.obj([])
+    let rows = ctx.db.rows("""
+        SELECT * FROM sympp_asks WHERE card_id IN (SELECT value FROM json_each(?)) AND state='open'
+        ORDER BY inserted_at DESC,id DESC
+    """, [sympp.s(std.json.encode(ids))])?
+    for row in rows {
+        let id = sympp.text(row, "card_id")
+        let values = sympp.items(sympp.get(result, id))
+        values.push(row.clone())
+        sympp.put(mut result, id, sympp.arr(move values))
+    }
+    result
+}

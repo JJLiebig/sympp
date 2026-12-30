@@ -1,0 +1,50 @@
+namespace sympp.ownership
+
+priv fn escape(value: str) -> str {
+    value.replace("&","&amp;").replace("<","&lt;").replace(">","&gt;")
+}
+
+priv fn attribute(value: str) -> str {
+    escape(value).replace("\"","&quot;").replace("\t","&#9;").replace("\n","&#10;").replace("\r","&#13;")
+}
+
+priv fn answer_status(row: std.json.Value) -> str {
+    let ids: Vec<str> = []
+    for item in sympp.items(sympp.get(row,"assignment_refresh_failed")) {
+        if item is .Str(value) { ids.push(value.clone()) }
+    }
+    if ids.is_empty() { return "Already answered and resolved. No resolve_ask is needed." }
+    let list = std.text.join(ids,", ")
+    "Scope approved. Assignment refresh failed for $list. Have the owner replay dispatch_work_package with the same review_mode and machine before review."
+}
+
+priv fn envelope(row: std.json.Value, title: std.json.Value, ask: bool) -> str {
+    let kind = if ask { "ask" } else { "decision" }
+    let id = attribute(sympp.text(row,"id"))
+    let header = "<sympp from=\"operator\" $kind=\"$id\""
+    if sympp.get(row,"work_request_id") is .Str(request) {
+        header.push(" work_request=\"${attribute(request)}\"")
+        if title is .Str(name) {
+            header.push(" title=\"${attribute(sympp.domain.redact_text(name))}\"")
+        }
+    }
+    if ask {
+        let question = escape(sympp.text(row,"question"))
+        let answer = escape(sympp.text(row,"answer"))
+        let status = escape(answer_status(row))
+        return "$header>\nQuestion: $question\nAnswer: $answer\nStatus: $status\n</sympp>"
+    }
+    let decision = escape(sympp.text(row,"decision"))
+    let feedback = escape(sympp.text(row,"feedback"))
+    "$header>\nDecision: $decision\nFeedback: $feedback\n</sympp>"
+}
+
+pub fn operator_delivery(ctx: sympp.Context, row: std.json.Value) -> str needs { sympp.Runtime } fails { sympp.Error } {
+    let request = sympp.get(row,"work_request_id")
+    let title = if request.is_null() { std.json.Value.Null } else {
+        sympp.get(ctx.db.one("SELECT title FROM sympp_work_requests WHERE id=?",[request])?,"title")
+    }
+    let ask = sympp.get(row,"question").is_str()
+    let recipient = if ask { "asked_by_terminal" } else { "recorded_by_terminal" }
+    deliver_result(sympp.text(row,recipient),envelope(row,title,ask))?
+}

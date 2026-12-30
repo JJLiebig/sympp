@@ -1,0 +1,229 @@
+namespace sympp
+
+priv const USAGE: str = "Usage: blood/bin/sympp <command> [options]\nCommands: start | sympp.mcp | sympp.cockpit | sympp.demo_ledger | sympp.offline_migrate | workspace.before_remove | upstream | provider-api | watcher\nRun from the Linux package root. The desktop command is sympp."
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, sympp.db.Sqlite, sympp.domain.Pcre, FileMode } {
+        let _ = sympp.db.initialize()
+        // Environment reads on worker threads must use one immutable snapshot.
+        provide { std.sys.Env.Snapshot, std.tasks.PoolTasks } {
+            run(std.os.args()) catch {
+                sympp.tasks.Raise { message } => {
+                    std.sys.Stdio.write_err_bytes_no_sigpipe("sympp: $message\n") ?? ()
+                    1
+                },
+                Error { code, .. } => {
+                    std.sys.Stdio.write_err_bytes_no_sigpipe("sympp failed: $code\n") ?? ()
+                    1
+                },
+            }
+        }
+    }
+}
+
+priv fn run(argv: Vec<str>) -> u8 needs { Runtime, std.os.Libc, std.sys.Tty, FileMode } fails { Error, sympp.tasks.Raise } {
+    if argv.is_empty() { fail sympp.tasks.refuse(USAGE) }
+    let command = argv[0]
+    let args = argv.slice(1, argv.len())
+    match command {
+        "upstream" => return sympp.upstream.main(args),
+        "provider-api" => return sympp.upstream.provider_api(args),
+        "workspace.before_remove" => sympp.tasks.before_remove(args)?,
+        "sympp.offline_migrate" => {
+            let database = sympp.tasks.offline_migrate(args)?
+            let db = migrated(database, false)?
+            db.close()
+        },
+        "sympp.demo_ledger" => {
+            if sympp.tasks.demo_ledger(args)? is .Some(demo) {
+                sympp.tasks.verify_snapshot(demo.database)?
+                let db = migrated(demo.database, false)?
+                defer db.close()
+                let ctx = Context { db: db.clone(), database: demo.database.clone() }
+                sympp.tasks.info(seed(ctx, demo)?)
+            }
+        },
+        "sympp.mcp" => {
+            if stdio_options(args)? is .Some(opts) {
+                let root = ""
+                if opts.text("repo-root") is .Some(path) { root = sympp.tasks.expanded(path)? }
+                return launch(Launch { database: opts.text("database"), root, http: false })?
+            }
+        },
+        "sympp.cockpit" => {
+            if sympp.tasks.cockpit(args)? is .Some(options) {
+                return launch(Launch { database: options.database.clone(), port: options.port, cockpit: .Some(options) })?
+            }
+        },
+        "start" => {
+            if !args.is_empty() { fail sympp.tasks.refuse(USAGE) }
+            let port = packaged_port()?
+            let database = packaged_database()
+            let service: Option<sympp.tasks.Service> = if sympp.tasks.offline() { .None } else { sympp.tasks.service()? }
+            return launch(Launch { database, port, service, packaged: true })?
+        },
+        "watcher" => {
+            if !args.is_empty() { fail sympp.tasks.refuse(USAGE) }
+            let database = std.sys.Env.var_non_empty("SYMPP_DATABASE") ?? fail sympp.tasks.refuse("SYMPP_DATABASE is required")
+            if database.trim().is_empty() { fail sympp.tasks.refuse("SYMPP_DATABASE is required") }
+            let github_api = std.sys.Env.var_non_empty("ACCEPTANCE_GITHUB") ?? fail sympp.tasks.refuse("ACCEPTANCE_GITHUB is required")
+            return launch(Launch { database: .Some(database), github_api, packaged: true })?
+        },
+        "--help" | "-h" => sympp.tasks.info(USAGE),
+        _ => fail sympp.tasks.refuse(USAGE),
+    }
+    0
+}
+
+priv struct Launch {
+    database: Option<str>
+    root: str = ""
+    packaged: bool = false
+    http: bool = true
+    port: u64 = 0
+    github_api: str = ""
+    cockpit: Option<sympp.tasks.Cockpit> = .None
+    service: Option<sympp.tasks.Service> = .None
+}
+
+priv fn seed(ctx: Context, demo: sympp.tasks.Demo) -> str needs { Runtime } fails { Error } {
+    ctx.db.script("BEGIN IMMEDIATE")?
+    errdefer rollback(ctx.db)
+    let report = sympp.tasks.seed_demo(ctx, demo)?
+    ctx.db.script("COMMIT")?
+    report
+}
+
+/// Checks the offline marker on the very connection it returns, before that can change the file.
+priv fn verified(path: str) -> sympp.db.Db needs { Runtime } fails { Error, sympp.tasks.Raise } {
+    let db = sympp.db.open_unconfigured(path)?
+    errdefer db.close()
+    sympp.tasks.verify_connection(db)?
+    db.configure()?
+    db
+}
+
+priv fn migrated(database: str, shared: bool) -> sympp.db.Db needs { Runtime } fails { Error, sympp.tasks.Raise } {
+    let db = verified(if shared { sympp.transport.connection(database) } else { database.clone() })?
+    errdefer db.close()
+    if shared {
+        sympp.schema.migrate_at(db, database)?
+    } else {
+        sympp.schema.migrate(db)?
+    }
+    db
+}
+
+priv fn launch(opts: Launch) -> u8 needs { Runtime, std.os.Libc, FileMode } fails { Error, sympp.tasks.Raise } {
+    let root = source_root()?
+    let database = ledger_path(opts.database.clone() ?? "")?
+    sympp.tasks.verify_snapshot(database)?
+    if opts.cockpit is .Some(options) {
+        sympp.tasks.cockpit_assets(options, root)?
+    }
+    if !opts.http {
+        on_ledger(opts, root, database)?
+        return 0
+    }
+    let log_path = ""
+    if opts.packaged && opts.github_api.is_empty() {
+        let dir = std.path.join(sympp.tasks.expanded(env("SYMPP_LOGS_ROOT").trim())?, "log")
+        std.sys.Fs.make_dir_all(dir) catch { _ => fail sympp.tasks.refuse("Cannot create the packaged service log directory.") }
+        log_path = std.path.join(dir, "symphony.log")
+    }
+    provide { sympp.upstream.ServiceLog(log_path) } {
+        on_ledger(opts, root, database) catch {
+            sympp.tasks.Raise { message } => {
+                std.sys.Stdio.eprintln("sympp: $message")
+                return 1
+            },
+            Error { code, .. } => {
+                std.sys.Stdio.eprintln("sympp failed: $code")
+                return 1
+            },
+        }
+    }
+    0
+}
+
+priv fn on_ledger(opts: Launch, root: str, database: str) needs { Runtime, std.os.Libc, FileMode } fails { Error, sympp.tasks.Raise } {
+    // The signal watcher must be installed before migration spawns its
+    // heartbeat thread. STDIO clients control lifetime through EOF instead.
+    let core: Option<std.sync.Shared<sympp.transport.Core>> = if opts.http { .Some(sympp.transport.core()?) } else { .None }
+    defer {
+        match move core {
+            .Some(server) => sympp.transport.release(move server),
+            .None => (),
+        }
+    }
+    let db = migrated(database, opts.http)?
+    defer db.close()
+    let ctx = Context {
+        db: db.clone(), database: database.clone(), root: opts.root.clone(), home: env("HOME"),
+        offline: sympp.tasks.offline(), http: opts.http, packaged: opts.packaged, explicit_database: opts.database.is_some(),
+        github_api: opts.github_api.clone(), version: "0.1.0", revision: source_revision(root),
+        mode: if opts.http { "http" } else { "stdio" },
+        profile: if opts.http { "canonical" } else { "full" },
+    }
+
+    // Shared-memory registries live exactly as long as this service. A worker
+    // holds its own SQLite connection whenever it reads or writes a registry.
+    let leases = sympp.ownership.start()?
+    defer leases.close()
+    let github = sympp.gh.start()?
+    defer github.close()
+    let refresh = sympp.observer.start()?
+    defer refresh.close()
+    let repos = sympp.worktree.start()?
+    defer repos.close()
+    if core is .Some(server) {
+        let badges = sympp.board.start()?
+        defer badges.close()
+        let sessions = sympp.mcp.start()?
+        defer sessions.close()
+        serve(ctx, opts, root, server)?
+    } else {
+        stdio(ctx)?
+    }
+}
+
+priv fn serve(ctx: Context, opts: Launch, root: str, core: std.sync.Shared<sympp.transport.Core>) needs { Runtime, std.os.Libc, FileMode } fails { Error, sympp.tasks.Raise } {
+    let host = "127.0.0.1"
+    let web = sympp.web.Options { static_dir: std.path.join(root, "priv/static") }
+    let opens = false
+    if opts.cockpit is .Some(options) {
+        if options.host == "::1" || options.host == "[::1]" { host = "::1" }
+        web.dashboard_origin = options.dashboard_origin.clone() ?? ""
+        web.open_dashboard = options.open_dashboard
+        if !ctx.offline && options.open_dashboard.is_none() {
+            let settings = sympp.operator.settings(ctx) ?? .Null
+            opens = get(settings, "open_dashboard_on_boot").as_bool() ?? true
+        }
+    }
+    let binds: Vec<(str, u64)> = [(host, opts.port)]
+    if opts.service is .Some(service) {
+        web.service = true
+        web.token_hash = service.token_hash.clone()
+        binds.push((service.host.clone(), opts.port))
+    }
+    let state = sympp.web.state(web)
+    defer sympp.web.release(move state)
+    let deferred = env("SYMPP_DEFER_DASHBOARD_OPEN") == "1"
+    let cfg = sympp.transport.Config { context: ctx.clone(), binds }
+    provide { sympp.transport.Live(core), sympp.web.NoOrchestrator, sympp.web.Live(state) } {
+        let result = try sympp.transport.serve(core, cfg) { ports =>
+            sympp.web.listening(state, ports[0])
+            if opts.cockpit is .Some(options) {
+                sympp.tasks.cockpit_started(options, ports[0], opens, ctx.offline, deferred)
+            } else {
+                sympp.tasks.info("sympp API bridge: http://127.0.0.1:${ports[0]}")
+            }
+        }
+        if result is .Err(e) {
+            if e.code == "listen_failed" && opts.cockpit is .Some(options) {
+                fail sympp.tasks.cockpit_bind_failed(options, e.internal)
+            }
+            fail e
+        }
+    }
+}

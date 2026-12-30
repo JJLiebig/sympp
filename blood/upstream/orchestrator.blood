@@ -1,0 +1,406 @@
+/// The poll loop: picks issues, runs one worker for each, and retries or stops them.
+namespace sympp.upstream
+
+priv const CONTINUE_MS: i64 = 1000
+priv const RETRY_BASE_MS: i64 = 10000
+priv const NO_SLOTS: str = "no available orchestrator slots"
+
+@derive(Copy)
+pub enum StopReason { Terminal, Released, Stalled { quiet: i64 } }
+
+/// Times are monotonic milliseconds. `due` is absent from a tick until its poll ends.
+/// Stopping workers keep their claim and slot until they confirm their exit.
+pub struct Core {
+    interval: i64
+    max_agents: i64
+    due: Option<u64>
+    cycle: Option<u64>
+    running: Vec<Entry>
+    claimed: Set<str>
+    retries: Vec<Retry>
+    stopping: Map<u64, StopReason>
+    totals: Totals
+    limits: std.json.Value
+    last_run: u64
+}
+
+pub fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1000000 }
+pub fn wall_us() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1000 }
+
+pub fn new_core(s: Settings) -> Core needs { std.sys.Clock } {
+    Core { interval: s.interval_ms, max_agents: s.max_agents, due: .Some(now_ms()), cycle: .None, running: [], claimed: Set.new(), retries: [], stopping: Map.new(), totals: Totals {}, limits: .Null, last_run: 0 }
+}
+
+priv fn about(i: Issue) -> str { "issue_id=${i.id} issue_identifier=${i.identifier}" }
+
+priv fn plain(state: str) -> str { state.trim().lower() }
+
+priv fn among(state: str, states: Vec<str>) -> bool {
+    let s = plain(state)
+    !s.is_empty() && states.any({ x => plain(x) == s })
+}
+
+/// Removes the workspaces of issues that ended while Symphony was down.
+pub fn startup_cleanup() needs { sympp.Runtime, Daemon } {
+    let found = try { fetch_by_states(settings()?.terminal_states)? } catch { Fault { text } => {
+        warn("Skipping startup terminal workspace cleanup; failed to fetch terminal issues: $text")
+        return
+    } }
+    for i in found { if !i.identifier.is_empty() && !Daemon.stopped(EVERY) { remove_workspaces(i.identifier, "") } }
+}
+
+/// Runs every timer that is due. Each accepted issue goes to `jobs` at once.
+pub fn step(mut c: Core, jobs: std.sync.Channel<Job>) needs { sympp.Runtime, Daemon } {
+    let now = now_ms()
+    if c.due is .Some(at) {
+        if at <= now {
+            adopt_settings(mut c)
+            c.due = .None
+            c.cycle = .Some(now + 20)
+        }
+    }
+    if c.cycle is .Some(at) {
+        if at <= now {
+            c.cycle = .None
+            adopt_settings(mut c)
+            poll(mut c, jobs) catch { Fault { text } => oops("Failed to fetch from Linear: $text") }
+            c.due = .Some(now_ms() + c.interval.to_u64())
+        }
+    }
+    let ready: Vec<Retry> = []
+    for r in c.retries { if r.due <= now_ms() { ready.push(r.clone()) } }
+    for r in ready { retry(mut c, r, jobs) }
+}
+
+/// Milliseconds until the next timer.
+pub fn idle_ms(c: Core) -> u64 needs { std.sys.Clock } {
+    let next = now_ms() + 1000
+    if c.due is .Some(at) { if at < next { next = at } }
+    if c.cycle is .Some(at) { if at < next { next = at } }
+    for r in c.retries { if r.due < next { next = r.due } }
+    let now = now_ms()
+    if next > now { next - now } else { 0 }
+}
+
+priv fn adopt_settings(mut c: Core) needs { sympp.Runtime, Daemon } {
+    let s = settings() catch { Fault { text } => {
+        oops("Invalid WORKFLOW.md config: $text")
+        return
+    } }
+    c.interval = s.interval_ms
+    c.max_agents = s.max_agents
+}
+
+priv fn poll(mut c: Core, jobs: std.sync.Channel<Job>) needs { sympp.Runtime, Daemon } fails { Fault } {
+    let s = settings()?
+    stop_stalled(mut c, s)
+    refresh_running(mut c, s)
+    try { check_settings(s)? } catch { Fault { text } => {
+        let said = "Unsupported tracker kind in WORKFLOW.md: $text"
+        if text == ":missing_linear_api_token" { said = "Linear API token missing in WORKFLOW.md" }
+        if text == ":missing_linear_project_slug" { said = "Linear project slug missing in WORKFLOW.md" }
+        if text == ":missing_tracker_kind" { said = "Tracker kind missing in WORKFLOW.md" }
+        oops(said)
+        return
+    } }
+    let issues = fetch_candidates()?
+    if free_slots(c) == 0 { return }
+    issues.sort_by({ a, b => dispatch_order(a, b) })
+    for i in issues {
+        if !wanted(i, s) || c.claimed.contains(i.id) || (running_at(c, i.id) is .Some(_)) { continue }
+        if free_slots(c) == 0 || !state_has_room(c, s, i.state) || (pick_host(c, s, "") is .None) { continue }
+        let fresh = match look_again(i, s) { .Some(x) => x, .None => continue }
+        // The issue may have moved to a state that is already full.
+        if !state_has_room(c, s, fresh.state) { continue }
+        launch(mut c, s, fresh, .None, "", jobs)
+    }
+}
+
+priv fn free_slots(c: Core) -> i64 {
+    let used = c.running.len().to_i64()
+    if c.max_agents > used { c.max_agents - used } else { 0 }
+}
+
+priv fn urgency(i: Issue) -> i64 { match i.priority { .Some(p) => if p >= 1 && p <= 4 { p } else { 5 }, .None => 5 } }
+
+priv fn dispatch_order(a: Issue, b: Issue) -> std.Ordering {
+    let never = std.i64.MAX
+    let x = (urgency(a), a.created ?? never, if a.identifier.is_empty() { a.id.clone() } else { a.identifier.clone() })
+    let y = (urgency(b), b.created ?? never, if b.identifier.is_empty() { b.id.clone() } else { b.identifier.clone() })
+    std.Ord.cmp(x, y)
+}
+
+/// An active issue of ours that nothing blocks.
+priv fn wanted(i: Issue, s: Settings) -> bool {
+    for k in ["id", "identifier", "title", "state"] { if !field(i.view, k).is_str() { return false } }
+    if !i.routed || !among(i.state, s.active_states) || among(i.state, s.terminal_states) { return false }
+    if plain(i.state) != "todo" { return true }
+    !i.blockers.any({ b => match b { .Some(state) => !among(state, s.terminal_states), .None => true } })
+}
+
+priv fn state_has_room(c: Core, s: Settings, state: str) -> bool {
+    let used: i64 = 0
+    for e in c.running { if plain(e.issue.state) == plain(state) { used += 1 } }
+    state_limit(s, state.trim()) > used
+}
+
+/// The host for a new worker: "" is this machine, nothing means every host is full.
+priv fn pick_host(c: Core, s: Settings, preferred: str) -> Option<str> {
+    if s.ssh_hosts.is_empty() { return .Some("") }
+    let best: Option<str> = .None
+    let least = std.i64.MAX
+    for h in s.ssh_hosts {
+        let used: i64 = 0
+        for e in c.running { if e.host == h { used += 1 } }
+        if s.per_host is .Some(limit) { if limit > 0 && used >= limit { continue } }
+        if h == preferred { return .Some(h.clone()) }
+        if used < least {
+            least = used
+            best = .Some(h.clone())
+        }
+    }
+    best
+}
+
+priv fn running_at(c: Core, id: str) -> Option<u64> {
+    for n in 0..c.running.len() { if c.running[n].issue.id == id { return .Some(n) } }
+    .None
+}
+
+/// The issue as it is now, if it still wants a worker.
+priv fn look_again(known: Issue, s: Settings) -> Option<Issue> needs { sympp.Runtime, Daemon } {
+    let found = fetch_by_ids([known.id.clone()]) catch { Fault { text } => {
+        warn("Skipping dispatch; issue refresh failed for ${about(known)}: $text")
+        return .None
+    } }
+    if found.is_empty() {
+        info("Skipping dispatch; issue no longer active or visible: ${about(known)}")
+        return .None
+    }
+    let issue = found[0].clone()
+    if !wanted(issue, s) {
+        info("Skipping stale dispatch after issue refresh: ${about(issue)} state=${inspect_str(issue.state)} blocked_by=${issue.blockers.len()}")
+        return .None
+    }
+    .Some(issue)
+}
+
+/// Hands `issue`, just looked up, to a new worker.
+priv fn launch(mut c: Core, s: Settings, issue: Issue, attempt: Option<i64>, preferred: str, jobs: std.sync.Channel<Job>) needs { sympp.Runtime, Daemon } {
+    let host = match pick_host(c, s, preferred) {
+        .Some(h) => h
+        .None => {
+            Daemon.log("debug", "No SSH worker slots available for ${about(issue)} preferred_worker_host=${if preferred.is_empty() { "nil" } else { inspect_str(preferred) }}")
+            return
+        }
+    }
+    c.last_run += 1
+    let tries = match attempt { .Some(n) => "$n", .None => "nil" }
+    info("Dispatching issue to agent: ${about(issue)} run=${c.last_run} attempt=$tries worker_host=${if host.is_empty() { "local" } else { host.clone() }}")
+    c.running.push(Entry {
+        run: c.last_run, issue: issue.clone(), host: host.clone(), workspace: "", session: .None, pid: "", event: "", at: .None, message: .Null
+        input: 0, output: 0, total: 0, seen_input: 0, seen_output: 0, seen_total: 0, turns: 0, attempt: attempt ?? 0, started: wall_us()
+    })
+    let _ = c.claimed.insert(issue.id.clone())
+    c.retries.retain({ r => r.id != issue.id })
+    let _ = std.sync.Channel.send(jobs, Job { run: c.last_run, issue: issue.clone(), attempt, host })
+}
+
+/// Takes the running entry of `id` out and books its running time.
+priv fn take(mut c: Core, id: str) -> Option<Entry> needs { std.sys.Clock } {
+    let at = match running_at(c, id) { .Some(n) => n, .None => return .None }
+    let e = c.running.remove(at) catch { std.NotFound { .. } => return .None }
+    let seconds = (wall_us() - e.started) / 1000000
+    if seconds > 0 { c.totals.seconds += seconds }
+    .Some(e)
+}
+
+priv fn stop_worker(mut c: Core, id: str, reason: StopReason) needs { Daemon } {
+    let .Some(at) = running_at(c, id) else { return }
+    let run = c.running[at].run
+    if c.stopping.get_view(run).is_some() { return }
+    c.stopping.insert(run, reason)
+    Daemon.stop(run)
+}
+
+priv fn stop_stalled(mut c: Core, s: Settings) needs { sympp.Runtime, Daemon } {
+    if s.stall_timeout_ms <= 0 { return }
+    let stalled: Vec<(str, i64)> = []
+    for e in c.running {
+        if c.stopping.get_view(e.run).is_some() { continue }
+        let quiet = (wall_us() - (e.at ?? e.started)) / 1000
+        if quiet > s.stall_timeout_ms {
+            warn("Issue stalled: ${about(e.issue)} session_id=${e.session ?? "n/a"} elapsed_ms=$quiet; restarting with backoff")
+            stalled.push((e.issue.id.clone(), quiet))
+        }
+    }
+    for x in stalled { stop_worker(mut c, x.0, .Stalled { quiet: x.1 }) }
+}
+
+priv fn next_try(e: Entry) -> i64 { if e.attempt > 0 { e.attempt + 1 } else { 1 } }
+
+priv fn refresh_running(mut c: Core, s: Settings) needs { sympp.Runtime, Daemon } {
+    let ids: Vec<str> = []
+    for e in c.running { if c.stopping.get_view(e.run).is_none() { ids.push(e.issue.id.clone()) } }
+    if ids.is_empty() { return }
+    let issues = fetch_by_ids(ids) catch { Fault { text } => {
+        Daemon.log("debug", "Failed to refresh running issue states: $text; keeping active workers")
+        return
+    } }
+    for i in issues {
+        if among(i.state, s.terminal_states) {
+            info("Issue moved to terminal state: ${about(i)} state=${i.state}; stopping active agent")
+            stop_worker(mut c, i.id, .Terminal)
+        } else if !i.routed {
+            info("Issue no longer routed to this worker: ${about(i)} assignee=${inspect(field(i.view, "assignee_id"))}; stopping active agent")
+            stop_worker(mut c, i.id, .Released)
+        } else if among(i.state, s.active_states) {
+            if running_at(c, i.id) is .Some(n) { c.running[n].issue = i.clone() }
+        } else {
+            info("Issue moved to non-active state: ${about(i)} state=${i.state}; stopping active agent")
+            stop_worker(mut c, i.id, .Released)
+        }
+    }
+    for id in ids {
+        if issues.any({ i => i.id == id }) { continue }
+        let name = match running_at(c, id) { .Some(n) => " issue_identifier=${c.running[n].issue.identifier}", .None => "" }
+        info("Issue no longer visible during running-state refresh: issue_id=$id$name; stopping active agent")
+        stop_worker(mut c, id, .Released)
+    }
+}
+
+/// Books a retry. `delay` above zero replaces the backoff.
+priv fn schedule(mut c: Core, attempt: i64, delay: i64, r: Retry) needs { sympp.Runtime, Daemon } {
+    let wait = delay
+    if wait <= 0 {
+        wait = RETRY_BASE_MS
+        for n in 1..attempt { if n <= 10 { wait = wait * 2 } }
+        let limit = try { settings()?.max_backoff_ms } catch { Fault { .. } => wait }
+        if wait > limit { wait = limit }
+    }
+    c.retries.retain({ x => x.id != r.id })
+    warn("Retrying issue_id=${r.id} issue_identifier=${r.identifier} in ${wait}ms (attempt $attempt)${if r.error.is_empty() { "" } else { " error=${r.error}" }}")
+    let next = r.clone()
+    next.attempt = attempt
+    next.error = scrub(r.error)
+    next.due = now_ms() + wait.to_u64()
+    c.retries.push(next)
+}
+
+priv fn retry(mut c: Core, r: Retry, jobs: std.sync.Channel<Job>) needs { sympp.Runtime, Daemon } {
+    c.retries.retain({ x => x.id != r.id })
+    let found = try { (settings()?, fetch_by_ids([r.id.clone()])?) } catch { Fault { text } => {
+        warn("Retry poll failed for issue_id=${r.id} issue_identifier=${r.identifier}: $text")
+        let again = r.clone()
+        again.error = "retry poll failed: $text"
+        schedule(mut c, r.attempt + 1, 0, again)
+        return
+    } }
+    let (s, issues) = found
+    let issue = match issues.find({ i => i.id == r.id }) {
+        .Some(i) => i.clone()
+        .None => {
+            Daemon.log("debug", "Issue no longer visible, removing claim issue_id=${r.id}")
+            let _ = c.claimed.remove(r.id)
+            return
+        }
+    }
+    if among(issue.state, s.terminal_states) {
+        info("Issue state is terminal: ${about(issue)} state=${issue.state}; removing associated workspace")
+        remove_workspaces(issue.identifier, r.host)
+        let _ = c.claimed.remove(r.id)
+        return
+    }
+    if !wanted(issue, s) {
+        Daemon.log("debug", "Issue left active states, removing claim ${about(issue)}")
+        let _ = c.claimed.remove(r.id)
+        return
+    }
+    if free_slots(c) > 0 && state_has_room(c, s, issue.state) && (pick_host(c, s, r.host) is .Some(_)) {
+        launch(mut c, s, issue, .Some(r.attempt), r.host, jobs)
+        return
+    }
+    Daemon.log("debug", "No available slots for retrying ${about(issue)}; retrying again")
+    let again = r.clone()
+    again.identifier = issue.identifier.clone()
+    again.error = NO_SLOTS.clone()
+    schedule(mut c, r.attempt + 1, 0, again)
+}
+
+pub fn on_runtime(mut c: Core, run: u64, host: str, workspace: str) {
+    for n in 0..c.running.len() {
+        if c.running[n].run == run {
+            if !host.is_empty() { c.running[n].host = host.clone() }
+            c.running[n].workspace = workspace.clone()
+        }
+    }
+}
+
+pub fn on_update(mut c: Core, run: u64, event: str, at: i64, data: std.json.Value) {
+    for n in 0..c.running.len() {
+        if c.running[n].run != run { continue }
+        let added = integrate(mut c.running[n], event, at, data)
+        c.totals.input += added.input
+        c.totals.output += added.output
+        c.totals.total += added.total
+        let limits = limits_in(field(data, "payload"))
+        if !limits.is_null() { c.limits = limits }
+    }
+}
+
+pub fn on_exit(mut c: Core, run: u64, issue: str, failure: Option<str>) needs { sympp.Runtime, Daemon } {
+    Daemon.forget(run)
+    let at = match running_at(c, issue) { .Some(n) => n, .None => return }
+    if c.running[at].run != run { return }
+    let e = match take(mut c, issue) { .Some(e) => e, .None => return }
+    if c.stopping.remove(run) is .Some(reason) {
+        // The worker sends Exit only once its hook or app-server has ended.
+        if reason is .Stalled { quiet } {
+            schedule(mut c, next_try(e), 0, Retry { id: issue.clone(), identifier: e.issue.identifier.clone(), attempt: 0, due: 0, error: "stalled for ${quiet}ms without codex activity", host: "", workspace: "" })
+        } else {
+            if reason is .Terminal { remove_workspaces(e.issue.identifier, e.host) }
+            let _ = c.claimed.remove(issue)
+        }
+        // The slot became available after the poll that requested the stop.
+        let _ = request_poll(mut c)
+        return
+    }
+    let session = e.session ?? "n/a"
+    let next = Retry { id: issue.clone(), identifier: e.issue.identifier.clone(), attempt: 0, due: 0, error: "", host: e.host.clone(), workspace: e.workspace.clone() }
+    match failure {
+        .None => {
+            info("Agent task completed for issue_id=$issue session_id=$session; scheduling active-state continuation check")
+            schedule(mut c, 1, CONTINUE_MS, next)
+            info("Agent task finished for issue_id=$issue session_id=$session reason=:normal")
+        }
+        .Some(reason) => {
+            warn("Agent task exited for issue_id=$issue session_id=$session reason=$reason; scheduling retry")
+            next.error = "agent exited: $reason"
+            schedule(mut c, next_try(e), 0, next)
+            info("Agent task finished for issue_id=$issue session_id=$session reason=$reason")
+        }
+    }
+}
+
+/// Polls now unless a poll already runs or is due. Answers whether one was.
+pub fn request_poll(mut c: Core) -> bool needs { std.sys.Clock } {
+    let already = c.cycle is .Some(_)
+    if c.due is .Some(at) { if at <= now_ms() { already = true } }
+    if !already { c.due = .Some(now_ms()) }
+    already
+}
+
+pub fn snapshot(c: Core) -> Snap needs { std.sys.Clock } {
+    let now = now_ms()
+    let running = c.running.clone()
+    running.sort_by_key({ e => e.issue.id.clone() })
+    let retrying: Vec<Retry> = []
+    for r in c.retries {
+        let x = r.clone()
+        x.due = if r.due > now { r.due - now } else { 0 }
+        retrying.push(x)
+    }
+    retrying.sort_by_key({ r => r.id.clone() })
+    let next: Option<u64> = match c.due { .Some(at) => Option.Some(if at > now { at - now } else { 0 }), .None => Option.None }
+    Snap { running, retrying, totals: c.totals, limits: c.limits.clone(), next_ms: next, interval: c.interval }
+}

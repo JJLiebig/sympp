@@ -1,0 +1,156 @@
+namespace sympp.board
+
+/// One request for the inspector. pid adds that package's contract. herdr adds
+/// every decision and the plan as the board shows it.
+pub fn detail(ctx: sympp.Context, id: str, pid: str, herdr: bool) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    let request = request_row(ctx, id)?
+    let loaded = load(ctx, [request.clone()], false)?
+    let selected: std.json.Value = .Null
+    if pid.len() > 0 {
+        for package in rows_of(loaded.packages, id) { if str_is(package, "id", pid) { selected = package.clone() } }
+        if selected.is_null() { fail sympp.err("not_found") }
+    }
+    let payload = request_fields(request)
+    put_description(mut payload, request)
+    merge(mut payload, phase_fields(request, phase_of(loaded, request)))
+    sympp.put(mut payload, "blockers", sympp.arr(sympp.requests.blockers(column(request, "report"))))
+
+    let asks = rows_of(asks_by_request(ctx, [id.clone()])?, id)
+    let ask_payloads: Vec<std.json.Value> = []
+    for row in asks { ask_payloads.push(ask(row)?) }
+    let decisions = request_decisions(ctx, id)?
+    let decision_payloads: Vec<std.json.Value> = []
+    let i: u64 = decisions.len()
+    while i > 0 && (herdr || decision_payloads.len() < 3) {
+        i -= 1
+        decision_payloads.push(decision(decisions[i])?)
+    }
+    let out = sympp.obj([
+        ("work_request", payload),
+        ("asks", sympp.arr(move ask_payloads)),
+        ("decision_logs", sympp.arr(move decision_payloads)),
+        ("summary", sympp.obj([("open_ask_count", open_count(asks)), ("decision_count", sympp.n(decisions.len()))])),
+    ])
+    if !selected.is_null() { sympp.put(mut out, "work_packages", sympp.arr([package_payload(selected, false)])) }
+    if herdr { put_plan(mut out, project(ctx, loaded, true)?, id) }
+    out
+}
+
+/// Adds the packages, the plan, what needs attention and live worker sessions.
+priv fn put_plan(mut out: std.json.Value, all: Projected, id: str) needs { std.sys.Clock } {
+    let shown = shown_of(all, id, true)
+    let graph = board_field(all, id, "execution_graph")
+    let tree = product_tree(all.plans, id, graph, shown.payloads)
+    sympp.put(mut out, "execution_graph", sympp.get(tree, "execution_graph"))
+    sympp.put(mut out, "product_tree", tree)
+    let now = wall_us()
+    let sessions: Vec<std.json.Value> = []
+    for package in rows_of(all.loaded.packages, id) {
+        if all.contexts.get_view(sympp.text(package, "id")) is .Some(context) {
+            let session = sympp.get(latest_active_run(context.live_runs, now), "session_id")
+            if sympp.text(sympp.obj([("id", session.clone())]), "id").len() > 0 {
+                sessions.push(sympp.obj([("work_package_id", sympp.get(package, "id")), ("agent_session_id", session)]))
+            }
+        }
+    }
+    sympp.put(mut out, "attention_keys", strs(attention_keys(shown.payloads)))
+    sympp.put(mut out, "worker_sessions", sympp.arr(move sessions))
+    sympp.put(mut out, "work_packages", sympp.arr(std.mem.replace(mut shown.payloads, [])))
+}
+
+/// Packages needing attention and every group above them, so the inspector can
+/// open the way to each. A group's id is its path.
+priv fn attention_keys(packages: Vec<std.json.Value>) -> Vec<str> {
+    let keys: Set<str> = Set.new()
+    for package in packages {
+        if sympp.get(sympp.get(package, "operational_state"), "attention_items").len() == 0 { continue }
+        let _ = keys.insert("work_package:${sympp.text(package, "id")}")
+        if !sympp.get(package, "group").is_str() { continue }
+        let path: str = ""
+        for name in sympp.text(package, "group").split(" / ") {
+            path = if path.len() == 0 { name.clone() } else { "$path / $name" }
+            let _ = keys.insert("group:$path")
+        }
+    }
+    let out: Vec<str> = [k.clone() for k in keys.items_view()]
+    out.sort()
+    out
+}
+
+priv fn plan_node(node: std.json.Value) -> std.json.Value {
+    let out = only(node, ["id", "status", "position"])
+    for key in ["title", "body"] { sympp.put(mut out, key, redacted_text(sympp.get(node, key))) }
+    for key in ["created_at", "updated_at"] { sympp.put(mut out, key, timestamp(sympp.get(node, key))) }
+    out
+}
+
+priv fn progress_event(event: std.json.Value) -> std.json.Value {
+    let out = only(event, ["id", "status", "sequence", "agent_run_id"])
+    for key in ["summary", "body"] { sympp.put(mut out, key, redacted_text(sympp.get(event, key))) }
+    sympp.put(mut out, "actor", actor(event))
+    sympp.put(mut out, "payload", redacted_json(or_object(sympp.get(event, "payload"))))
+    sympp.put(mut out, "created_at", timestamp(sympp.get(event, "created_at")))
+    out
+}
+
+priv fn artifact(row: std.json.Value) -> std.json.Value {
+    let out = only(row, ["id", "kind", "sequence"])
+    for key in ["path", "title"] { sympp.put(mut out, key, redacted_text(sympp.get(row, key))) }
+    sympp.put(mut out, "uri", redacted_uri(sympp.get(row, "uri")))
+    sympp.put(mut out, "created_at", timestamp(sympp.get(row, "created_at")))
+    out
+}
+
+/// A package's contract as the inspector shows it.
+priv fn contract(package: std.json.Value, names: std.json.Value) -> std.json.Value {
+    let out = only(package, ["id", "kind", "repo", "base_branch", "branch_pattern", "status", "parent_id", "phase_id", "owner_id"])
+    for key in ["title", "product_description", "engineering_scope", "policy_template"] { sympp.put(mut out, key, redacted_text(sympp.get(package, key))) }
+    sympp.put(mut out, "allowed_file_globs", or_empty(column(package, "allowed_file_globs")))
+    sympp.put(mut out, "acceptance_criteria", sympp.arr([redacted_text(v) for v in sympp.items(column(package, "acceptance_criteria"))]))
+    for key in ["inserted_at", "updated_at"] { sympp.put(mut out, key, timestamp(sympp.get(package, key))) }
+    put_repo(mut out, names, sympp.text(package, "repo"))
+    out
+}
+
+/// Everything the ledger holds about one package.
+pub fn package_detail(ctx: sympp.Context, pid: str) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    let package = ctx.db.one("SELECT * FROM sympp_work_packages WHERE id = ?", [sympp.s(pid)])?
+    if package.is_null() { fail sympp.err("not_found") }
+    let names = stored_catalog(ctx)?
+    let key: Vec<std.json.Value> = [sympp.s(pid)]
+    let events = events(ctx.db.rows("SELECT * FROM sympp_progress_events WHERE work_package_id = ? ORDER BY sequence, inserted_at", key)?)
+    let nodes = ctx.db.rows("SELECT * FROM sympp_plan_nodes WHERE work_package_id = ? ORDER BY position, inserted_at", key)?
+    let artifacts = ctx.db.rows("SELECT * FROM sympp_artifacts WHERE work_package_id = ? ORDER BY sequence, inserted_at", key)?
+    let runs = ctx.db.rows("SELECT * FROM sympp_agent_runs WHERE work_package_id = ? ORDER BY started_at, id", key)?
+    let now = wall_us()
+    let holds = blockers(events)
+    let runtime = runtime_summary(runs, now)
+    let live: u64 = 0
+    for run in runs { if is_live_status(run) { live += 1 } }
+    let summary = sympp.obj([
+        ("artifact_count", sympp.n(artifacts.len())),
+        ("progress_event_count", sympp.n(events.len())),
+        ("active_blocker_count", sympp.n(active_of(holds).len())),
+        ("agent_run_count", sympp.n(runs.len())),
+        ("active_agent_run_count", sympp.n(live)),
+        ("queued_agent_run_count", sympp.get(runtime, "queued_count")),
+        ("stopped_agent_run_count", sympp.get(runtime, "stopped_count")),
+        ("failed_agent_run_count", sympp.get(runtime, "failed_count")),
+        ("stale_agent_run_count", sympp.get(runtime, "stale_count")),
+        ("runtime", runtime.clone()),
+        ("latest_progress_at", us_value(latest_us(events, ["created_at"]))),
+        ("plan", plan_summary(nodes)),
+    ])
+    sympp.obj([
+        ("work_package", contract(package, names)),
+        ("lineage", package_lineage(try_lineage(ctx, [pid.clone()]), package, .None)),
+        ("summary", summary),
+        ("plan", sympp.arr([plan_node(n) for n in nodes])),
+        ("progress", sympp.arr([progress_event(e) for e in events])),
+        ("artifacts", sympp.arr([artifact(a) for a in artifacts])),
+        ("blockers", sympp.arr(holds.clone())),
+        ("agent_runs", sympp.arr([agent_run(r, now) for r in runs])),
+        ("metadata", metadata(events)),
+        ("alert_indicators", sympp.arr(alerts(package, readiness_failures(package, events), holds, runtime))),
+    ])
+}

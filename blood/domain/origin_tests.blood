@@ -1,0 +1,46 @@
+namespace sympp.domain;
+
+test "only complete origin output from a local Git root can establish trust" {
+    provide { std.sys.Host, sympp.db.Sqlite } {
+        let tmp = std.r#test.TempDir.with_prefix("repo-identity")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let db = sympp.db.open(":memory:")?
+        let ctx = sympp.Context { db }
+        defer ctx.db.close()
+        let url = "https://github.com/alpha/shared.git"
+        assert(sympp.process.run("git", ["init", "-q"], root, [], "", 5000)?.status == 0)
+        assert(sympp.process.run("git", ["remote", "add", "origin", url.clone()], root, [], "", 5000)?.status == 0)
+        assert(local_git_origin_remote(ctx, root) == url)
+        assert(local_scope_match(ctx, root, "alpha/shared", []))
+        std.sys.Fs.make_dir_all("$root/subdir")?
+        assert(local_git_origin_remote(ctx, "$root/subdir").is_empty())
+        ctx.offline = true
+        assert(local_git_origin_remote(ctx, root).is_empty())
+        ctx.offline = false
+        let long = ""
+        for _ in 0..8193 { long.push("x") }
+        assert(sympp.process.run("git", ["remote", "set-url", "origin", long], root, [], "", 5000)?.status == 0)
+        assert(local_git_origin_remote(ctx, root).is_empty())
+    }
+}
+
+test "bare mirror identity follows linked config and object storage" {
+    provide { std.sys.Host, sympp.db.Sqlite } {
+        let tmp = std.r#test.TempDir.with_prefix("repo-mirror")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let repo = "$root/mirror.git"
+        let ctx = sympp.Context { db: sympp.db.open(":memory:")? }
+        defer ctx.db.close()
+        let url = "https://github.com/alpha/shared.git"
+        assert(sympp.process.run("git", ["init", "-q", "--bare", repo.clone()], root, [], "", 5000)?.status == 0)
+        assert(sympp.process.run("git", ["remote", "add", "origin", url.clone()], repo, [], "", 5000)?.status == 0)
+        for item in ["config", "objects"] {
+            std.sys.Fs.rename("$repo/$item", "$root/$item")?
+            std.sys.Fs.symlink("$root/$item", "$repo/$item")?
+        }
+        assert(sympp.process.run("git", ["remote", "get-url", "origin"], repo, [], "", 5000)?.stdout.trim() == url)
+        assert(local_scope_match(ctx, repo, "alpha/shared", []))
+    }
+}

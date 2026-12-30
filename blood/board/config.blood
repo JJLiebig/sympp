@@ -1,0 +1,76 @@
+namespace sympp.board
+
+priv fn config_path() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("SYMPP_OPERATOR_CONFIG") is .Some(path) { return path }
+    let home = std.sys.Env.var("SYMPP_HOME") ?? "${std.sys.Env.var("HOME") ?? ""}/.agents/splusplus"
+    "$home/operator-board.json"
+}
+
+/// The operator's board config: {repos, machines}. Unreadable means empty.
+priv fn board_config() -> std.json.Value needs { std.sys.Env, std.sys.Fs } {
+    let raw = sympp.parse(std.sys.Fs.read_text(config_path()) ?? "")
+    let repos = std.json.object()
+    if sympp.get(raw, "repos") is .Object { keys, values } {
+        for i in 0..keys.len() { repos.push(std.text.lower(keys.get(i)), values.get(i).clone()) }
+    }
+    sympp.obj([("repos", repos.finish()), ("machines", or_object(sympp.get(raw, "machines")))])
+}
+
+/// One to three names that place a repository on the board, or Null.
+priv fn configured_area(config: std.json.Value, repo: str) -> std.json.Value {
+    let area = sympp.get(sympp.get(sympp.get(config, "repos"), repo), "area")
+    if !area.is_array() || area.len() == 0 || area.len() > 3 { return .Null }
+    for name in sympp.items(area) { if !filled(name) { return .Null } }
+    area
+}
+
+priv fn configured_location(config: std.json.Value, host: str) -> std.json.Value {
+    let entry = sympp.get(sympp.get(config, "machines"), host)
+    let label = sympp.get(entry, "label")
+    match sympp.text(entry, "kind") {
+        "desktop" | "laptop" | "server" => if filled(label) { sympp.obj([("label", label), ("kind", sympp.get(entry, "kind"))]) } else { .Null },
+        _ => .Null
+    }
+}
+
+priv fn area_path(config: std.json.Value, request: std.json.Value) -> std.json.Value {
+    let remote = sympp.get(request, "repo_remote")
+    let .Str(url) = remote else { return .Null }
+    configured_area(config, sympp.text(sympp.domain.repo_fields(.Null, url), "repo_key"))
+}
+
+/// Workflows that deploy a repository, by environment.
+priv fn deploy_workflows(config: std.json.Value, repo: str) -> std.json.Value {
+    let .Some(repos) = config.get_view("repos") else { return sympp.obj([]) }
+    let .Some(entry) = repos.get_view(repo) else { return sympp.obj([]) }
+    let .Some(named) = entry.get_view("deploy_workflows") else { return sympp.obj([]) }
+    let out = std.json.object()
+    for environment in ["dev", "prod"] {
+        let name = sympp.get(named, environment)
+        if filled(name) { out.push(environment, name) }
+    }
+    out.finish()
+}
+
+/// Changes whenever a setting the board shows changes.
+pub fn config_revision(ctx: sympp.Context) -> str needs { std.sys.Env, std.sys.Fs } { sympp.domain.sha256(used_config(board_config()).encode()) }
+
+/// The parts of the config the board shows.
+priv fn used_config(config: std.json.Value) -> std.json.Value {
+    let repos = std.json.object()
+    if sympp.get(config, "repos") is .Object { keys, .. } {
+        for i in 0..keys.len() {
+            let area = configured_area(config, keys.get(i))
+            let workflows = deploy_workflows(config, keys.get(i))
+            if !area.is_null() || workflows.len() > 0 { repos.push(keys.get(i).clone(), sympp.arr([area, workflows])) }
+        }
+    }
+    let machines = std.json.object()
+    if sympp.get(config, "machines") is .Object { keys, .. } {
+        for i in 0..keys.len() {
+            let location = configured_location(config, keys.get(i))
+            if !location.is_null() { machines.push(keys.get(i).clone(), location) }
+        }
+    }
+    sympp.arr([repos.finish(), machines.finish()])
+}

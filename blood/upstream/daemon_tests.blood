@@ -1,0 +1,39 @@
+namespace sympp.upstream
+
+test "a reload that parses but breaks a rule keeps the last good workflow" {
+    provide { std.sys.Host } {
+        let path = "${temp_dir()}/sympp-reload-${std.sys.Process.pid()}-${std.sys.Clock.now()}.md"
+        defer { std.sys.Fs.remove(path) ?? () }
+        std.sys.Fs.write(path, std.text.into_bytes("---\ntracker: {kind: linear, project_slug: p, api_key: $$GOOD_KEY}\nagent:\n  max_concurrent_agents: 3\n---\nGood\n").into_vec())?
+        provide { Daemon.Live(path, "", load_workflow(path)?, std.sys.EnvMap.from([("GOOD_KEY", "k")])?) } {
+            assert(settings()?.max_agents == 3)
+            for bad in ["tracker: {kind: linear, project_slug: p, api_key: $$GOOD_KEY}\nagent: {max_concurrent_agents: 0}", "tracker: {kind: linear, api_key: $$GOOD_KEY}\nagent: {max_concurrent_agents: 5}", "tracker: {kind: linear, project_slug: p, api_key: $$NO_SUCH_KEY}\nagent: {max_concurrent_agents: 5}"] {
+                std.sys.Fs.write(path, std.text.into_bytes("---\n$bad\n---\nBad\n").into_vec())?
+                assert(settings()?.max_agents == 3)
+                assert(Daemon.workflow()?.prompt.trim() == "Good")
+            }
+        }
+    }
+}
+
+test "a packaged service restart wraps the last full log and keeps reporting worker diagnostics" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.new()?
+        defer tmp.close_quiet()
+        let path = "${tmp.path()}/symphony.log"
+        let last = "$path.$LOG_FILES"
+        let fd = std.sys.Fs.open(last, .CreateNew)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.truncate(fd, LOG_BYTES)?
+        provide { ServiceLog(path) } {
+            scope {
+                let job = fork { std.sys.Stdio.eprintln("worker diagnostic") }
+                std.tasks.Task.join_ok(move job)
+            }
+        }
+        let body = std.sys.Fs.read_text("$path.1")?
+        assert body.contains("Starting sympp service")
+        assert body.contains("worker diagnostic")
+        assert std.sys.Fs.stat(last)?.len == LOG_BYTES
+    }
+}

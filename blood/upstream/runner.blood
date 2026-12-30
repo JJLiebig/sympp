@@ -1,0 +1,89 @@
+/// One worker: a workspace, its hooks, and Codex turns while the issue stays active.
+namespace sympp.upstream
+
+pub struct Job { run: u64, issue: Issue, attempt: Option<i64>, host: str }
+
+/// Runs a job and reports its end. `failure` is absent after a normal end.
+pub fn work(job: Job, out: std.sync.Sink<Msg>) needs { sympp.Runtime, Daemon } {
+    let who = "issue_id=${job.issue.id} issue_identifier=${job.issue.identifier}"
+    let place = if job.host.is_empty() { "local" } else { job.host.clone() }
+    info("Starting agent run for $who worker_host=$place")
+    info("Starting worker attempt for $who worker_host=$place")
+    let failure: Option<str> = try {
+        attempt(job, out)?
+        Option.None
+    } catch { Fault { text } => Option.Some(scrub(text)) }
+    if failure is .Some(text) {
+        if !Daemon.stopped(job.run) { oops("Agent run failed for $who: $text") }
+        failure = .Some("{%RuntimeError{message: ${inspect_str("Agent run failed for $who: $text")}}, []}")
+    }
+    let _ = out.send(.Exit { run: job.run, issue: job.issue.id.clone(), failure })
+}
+
+priv fn attempt(job: Job, out: std.sync.Sink<Msg>) needs { sympp.Runtime, Daemon } fails { Fault } {
+    let ref = issue_ref(job.issue)
+    let workspace = prepare_workspace(ref, job.host, job.run)?
+    let _ = out.send(.Runtime { run: job.run, issue: job.issue.id.clone(), host: job.host.clone(), workspace: workspace.clone() })
+    let failure: Option<str> = try {
+        let s = settings()?
+        if s.before_run is .Some(command) { run_hook(command, workspace, ref, "before_run", job.host, job.run)? }
+        run_turns(job, workspace, s.max_turns, out)?
+        Option.None
+    } catch { Fault { text } => Option.Some(text) }
+    // A worker told to stop ends at once, without its after_run hook.
+    if Daemon.stopped(job.run) { fail fault(":stopped") }
+    if settings()?.after_run is .Some(command) { run_hook(command, workspace, ref, "after_run", job.host, job.run) ?? () }
+    if failure is .Some(text) { fail fault(text) }
+}
+
+priv fn run_turns(job: Job, workspace: str, max_turns: i64, out: std.sync.Sink<Msg>) needs { sympp.Runtime, Daemon } fails { Fault } {
+    let session = start_session(workspace, job.host, job.run)?
+    let group = std.sync.Shared.share(session.group)
+    defer std.sync.Shared.release_mutex(move group)
+    let run = job.run
+    let done = std.sync.Channel.unbounded<bool>()
+    let failure: Option<str> = .None
+    scope {
+        let guard = fork { provide { std.sys.Env.Snapshot, std.tasks.PoolTasks } { end_when_stopped(group, run, done) } }
+        try { turns(mut session, job, workspace, max_turns, out)? } catch { Fault { text } => { failure = .Some(text) } }
+        // Once the guard joins, only the owned child handle can stop the group.
+        let _ = std.sync.Channel.send(done, true)
+        std.tasks.Task.join_ok(move guard)
+    }
+    std.sync.Channel.release(move done)
+    end_session(move session)
+    if failure is .Some(text) { fail fault(text) }
+}
+
+priv fn turns(mut session: Session, job: Job, workspace: str, max_turns: i64, out: std.sync.Sink<Msg>) needs { sympp.Runtime, Daemon } fails { Fault } {
+    let issue = job.issue.clone()
+    let turn: i64 = 1
+    loop {
+        let prompt = if turn == 1 { first_prompt(issue, job.attempt)? } else { next_prompt(turn, max_turns) }
+        if turn > 1 { check_continuation(session.workspace, job.host, job.run)? }
+        let id = run_turn(mut session, prompt, issue, out)?
+        let who = "issue_id=${issue.id} issue_identifier=${issue.identifier}"
+        info("Completed agent run for $who session_id=$id workspace=$workspace turn=$turn/$max_turns")
+        let found = fetch_by_ids([issue.id.clone()]) catch { Fault { text } => fail fault("{:issue_state_refresh_failed, $text}") }
+        if found.is_empty() { return () }
+        issue = found[0].clone()
+        let now = issue.state.trim().lower()
+        if !settings()?.active_states.any({ s => s.trim().lower() == now }) { return () }
+        if turn >= max_turns {
+            info("Reached agent.max_turns for $who with issue still active; returning control to orchestrator")
+            return ()
+        }
+        info("Continuing agent run for $who after normal turn completion turn=$turn/$max_turns")
+        turn += 1
+    }
+}
+
+pub fn first_prompt(issue: Issue, attempt: Option<i64>) -> str needs { std.sys.Clock, Daemon } fails { Fault } {
+    let prompt = Daemon.workflow()?.prompt
+    if prompt.trim().is_empty() { prompt = DEFAULT_PROMPT.clone() }
+    render_prompt(prompt, jobj([("attempt", match attempt { .Some(n) => ji(n), .None => std.json.Value.Null }), ("issue", issue.view.clone())]), wall_us())?
+}
+
+priv fn next_prompt(turn: i64, max_turns: i64) -> str {
+    "Continuation guidance:\n\n- The previous Codex turn completed normally, but the Linear issue is still in an active state.\n- This is continuation turn #$turn of $max_turns for the current agent run.\n- Resume from the current workspace and workpad state instead of restarting from scratch.\n- The original task instructions and prior turn context are already present in this thread, so do not restate them before acting.\n- Focus on the remaining ticket work and do not end the turn while the issue stays active unless you are truly blocked.\n"
+}

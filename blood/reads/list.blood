@@ -1,0 +1,107 @@
+namespace sympp.reads;
+
+const MAX_LIST_SIZE: u64 = 200
+
+priv fn phase_fields(request: std.json.Value, phase: str) -> std.json.Value {
+    let result = sympp.obj([("id", sympp.get(request, "id")), ("phase", sympp.s(phase))])
+    if phase == "archived" { sympp.put(mut result, "next_action", sympp.s("restore")) }
+    if phase == "unresolved" { sympp.put(mut result, "next_action", sympp.s("complete_or_archive")) }
+    if phase != "done" && phase != "archived" && sympp.get(request, "vacated_owner_id").is_str() {
+        sympp.put(mut result, "owner_status", sympp.s("No owner"))
+    }
+    result
+}
+
+priv fn card(request: std.json.Value, phase: str) -> std.json.Value needs { sympp.domain.Pcre } {
+    let result = phase_fields(request, phase)
+    sympp.put(mut result, "title", sympp.s(sympp.domain.redact_text(sympp.text(request, "title"))))
+    sympp.put(mut result, "repo", sympp.s(sympp.domain.redact_text(sympp.text(request, "repo"))))
+    let open = sympp.get(request, "open_asks").as_u64() ?? 0
+    if open > 0 { sympp.put(mut result, "open_asks", sympp.n(open)) }
+    if phase == "active" {
+        let report = decoded(request, "report")
+        let brief = sympp.get(report, "brief")
+        present(mut result, "brief", preview(sympp.get(brief, "text"), 320))
+        present(mut result, "brief_written_at", sympp.get(brief, "written_at"))
+        let parking = sympp.get(report, "parking")
+        if parking.get_view("resumed_at").is_some() && sympp.get(parking, "resumed_at").is_null() {
+            let key_name = if parking.get_view("hold").is_some() { "hold" } else { "reason" }
+            present(mut result, "hold", preview(sympp.get(parking, key_name), 140))
+        }
+    }
+    result
+}
+
+priv fn list_position(cursor: str) -> (str, str) fails { sympp.Error } {
+    if cursor.is_empty() { return ("", "") }
+    let value = sympp.parse(sympp.domain.base64url_decode(cursor))
+    let id = sympp.text(value, "id")
+    if id.trim().is_empty() { fail sympp.err("invalid_cursor") }
+    let at = std.time.parse_rfc3339(sympp.text(value, "inserted_at")) catch {
+        std.Malformed { .. } => fail sympp.err("invalid_cursor")
+    }
+    (sympp.datetime(at.ns / 1000), id)
+}
+
+priv fn list_cursor(row: std.json.Value) -> std.json.Value {
+    let value = sympp.obj([("id", sympp.get(row, "id")), ("inserted_at", sympp.board.timestamp(sympp.get(row, "inserted_at")))])
+    sympp.s(sympp.domain.base64url(value.encode()))
+}
+
+priv fn list_requests(ctx: sympp.Context, args: std.json.Value) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    let wanted = sympp.domain.trim(sympp.text(args,"phase"))
+    let filters = sympp.obj([])
+    if args.get_view("phase").is_some() {
+        let valid: Vec<str> = ["active", "intake", "planned", "unresolved", "done", "archived"]
+        if !valid.contains(wanted) {
+            fail sympp.err("invalid_phase")
+        }
+        sympp.put(mut filters, "phase", sympp.s(wanted))
+    }
+    let repo = optional(args, "repo")?
+    if !repo.is_empty() { sympp.put(mut filters, "repo", sympp.s(repo)) }
+    let input = sympp.get(args, "limit")
+    let limit = if input.is_null() { 20 } else { input.as_u64() ?? 0 }
+    if limit == 0 { fail sympp.err("invalid_limit") }
+    if limit > MAX_LIST_SIZE { fail sympp.err("limit_exceeds_maximum") }
+    let (at, id) = list_position(optional(args, "cursor")?)?
+    let cards: Vec<std.json.Value> = []
+    let last = std.json.Value.Null
+    let more_rows = false
+    let archive = if wanted == "archived" { "IS NOT NULL" } else { "IS NULL" }
+    let scan = limit + 1
+    // Scope aliases and derived phases are resolved after the SQL filters.
+    // Keep scanning until we have a matching row beyond the page.
+    while !more_rows {
+        let sql = "SELECT id,title,repo,archived_at,operator_completed_at,report,vacated_owner_id,inserted_at,(SELECT COUNT(*) FROM sympp_asks WHERE work_request_id=r.id AND state='open') AS open_asks FROM sympp_work_requests r WHERE archived_at $archive AND (?='' OR (inserted_at,id)<(?,?)) ORDER BY inserted_at DESC,id DESC LIMIT ?"
+        let batch = ctx.db.rows(sql, [sympp.s(at), sympp.s(at), sympp.s(id), sympp.n(scan)])?
+        let count = batch.len()
+        if count == 0 { break }
+        at = sympp.text(batch[count - 1], "inserted_at")
+        id = sympp.text(batch[count - 1], "id")
+        if !repo.is_empty() {
+            batch = batch.filter({ row => sympp.domain.scope_match(repo, sympp.text(row, "repo")) })
+        }
+        for (row, summary) in move sympp.requests.summaries(ctx, batch)? {
+            let phase = sympp.text(summary, "phase")
+            if !wanted.is_empty() && phase != wanted { continue }
+            if cards.len() == limit {
+                more_rows = true
+                break
+            }
+            cards.push(card(row, phase))
+            last = row.clone()
+        }
+        if count < scan { break }
+        // Sparse matches can otherwise force a full rescan for each tiny page.
+        scan = MAX_LIST_SIZE + 1
+    }
+    let result = sympp.obj([
+        ("total_count", sympp.n(cards.len())),
+        ("work_requests", sympp.arr(cards)),
+        ("filters", sympp.domain.redact_output(filters)),
+        ("limit", sympp.n(limit)),
+    ])
+    if more_rows { sympp.put(mut result, "next_cursor", list_cursor(last)) }
+    result
+}

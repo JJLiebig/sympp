@@ -1,0 +1,510 @@
+/// What the orchestrator knows about its workers, and how it is shown.
+namespace sympp.upstream
+
+pub struct Entry {
+    run: u64
+    issue: Issue
+    host: str
+    workspace: str
+    session: Option<str>
+    pid: str
+    event: str
+    at: Option<i64>
+    message: std.json.Value
+    input: i64
+    output: i64
+    total: i64
+    seen_input: i64
+    seen_output: i64
+    seen_total: i64
+    turns: i64
+    attempt: i64
+    started: i64
+}
+
+pub struct Retry { id: str, identifier: str, attempt: i64, due: u64, error: str, host: str, workspace: str }
+
+@derive(Copy)
+pub struct Totals { input: i64 = 0, output: i64 = 0, total: i64 = 0, seconds: i64 = 0 }
+
+/// `next_ms` is absent while a poll runs. `Retry.due` counts milliseconds from now here.
+pub struct Snap { running: Vec<Entry>, retrying: Vec<Retry>, totals: Totals, limits: std.json.Value, next_ms: Option<u64>, interval: i64 }
+
+priv fn truthy(v: std.json.Value) -> bool { !v.is_null() && v.as_bool() != .Some(false) }
+
+priv fn first_path(v: std.json.Value, paths: Vec<Vec<str>>) -> std.json.Value {
+    for p in paths {
+        let x = dig(v, p)
+        if truthy(x) { return x }
+    }
+    .Null
+}
+
+priv fn first_key(v: std.json.Value, keys: Vec<str>) -> std.json.Value {
+    for k in keys {
+        let x = field(v, k)
+        if truthy(x) { return x }
+    }
+    .Null
+}
+
+/// A count, also when it was sent as text that starts with one.
+priv fn count_of(v: std.json.Value) -> Option<i64> {
+    if v.as_i64() is .Some(n) { return if n >= 0 { .Some(n) } else { .None } }
+    let s = (v.as_str() ?? "").trim()
+    let n: u64 = 0
+    while n < s.len() && s.byte(n) >= 48 && s.byte(n) <= 57 { n += 1 }
+    if n == 0 { .None } else { .Some(cut(s, 0, n).parse_i64() ?? 0) }
+}
+
+priv fn first_count(v: std.json.Value, keys: Vec<str>) -> Option<i64> {
+    for k in keys { if count_of(field(v, k)) is .Some(n) { return .Some(n) } }
+    .None
+}
+
+priv fn counts_tokens(v: std.json.Value) -> bool {
+    v.is_object() && (first_count(v, ["input_tokens", "output_tokens", "total_tokens", "prompt_tokens", "completion_tokens", "inputTokens", "outputTokens", "totalTokens", "promptTokens", "completionTokens"]) is .Some(_))
+}
+
+/// Usage totals of the thread so far; the per-request usage beside them is left alone.
+priv fn usage_in(data: std.json.Value) -> std.json.Value {
+    let sources: Vec<std.json.Value> = [field(data, "usage"), field(data, "payload")]
+    let paths: Vec<Vec<str>> = [["params", "msg", "payload", "info", "total_token_usage"], ["params", "msg", "info", "total_token_usage"], ["params", "tokenUsage", "total"], ["tokenUsage", "total"]]
+    for s in sources {
+        for p in paths {
+            let v = dig(s, p)
+            if counts_tokens(v) { return v }
+        }
+    }
+    for s in sources {
+        if text_of(s, "method") != "turn/completed" { continue }
+        let direct = field(s, "usage")
+        if !truthy(direct) { direct = dig(s, ["params", "usage"]) }
+        if counts_tokens(direct) { return direct }
+    }
+    .Null
+}
+
+/// Rate limits anywhere inside `v`, or null.
+pub fn limits_in(v: std.json.Value) -> std.json.Value {
+    if v.is_object() {
+        let direct = field(v, "rate_limits")
+        if is_limits(direct) { return direct }
+        if is_limits(v) { return v.clone() }
+        for p in pairs_of(v) {
+            let found = limits_in(p.1)
+            if !found.is_null() { return found }
+        }
+    }
+    if v.is_array() {
+        for x in items_of(v) {
+            let found = limits_in(x)
+            if !found.is_null() { return found }
+        }
+    }
+    .Null
+}
+
+priv fn is_limits(v: std.json.Value) -> bool {
+    v.is_object() && truthy(first_key(v, ["limit_id", "limit_name"])) && (has_key(v, "primary") || has_key(v, "secondary") || has_key(v, "credits"))
+}
+
+/// Applies one Codex update to `e`. Answers the tokens it added.
+pub fn integrate(mut e: Entry, event: str, at: i64, data: std.json.Value) -> Totals {
+    let usage = usage_in(data)
+    let input = first_count(usage, ["input_tokens", "prompt_tokens", "promptTokens", "inputTokens"])
+    let output = first_count(usage, ["output_tokens", "completion_tokens", "outputTokens", "completionTokens"])
+    let total = first_count(usage, ["total_tokens", "total", "totalTokens"])
+    let added = Totals { input: grown(input, e.seen_input), output: grown(output, e.seen_output), total: grown(total, e.seen_total) }
+    e.input += added.input
+    e.output += added.output
+    e.total += added.total
+    e.seen_input += added.input
+    e.seen_output += added.output
+    e.seen_total += added.total
+    let session = field(data, "session_id").as_str()
+    if session is .Some(id) {
+        if event == "session_started" && e.session != .Some(id.clone()) { e.turns += 1 }
+        e.session = .Some(id)
+    }
+    if field(data, "codex_app_server_pid").as_str() is .Some(pid) { e.pid = pid }
+    e.event = event.clone()
+    e.at = .Some(at)
+    e.message = first_key(data, ["payload", "raw"])
+    added
+}
+
+priv fn grown(now: Option<i64>, seen: i64) -> i64 {
+    match now { .Some(n) => if n > seen { n - seen } else { 0 }, .None => 0 }
+}
+
+priv fn shown(v: std.json.Value) -> str { v.as_str() ?? inspect(v) }
+
+priv fn shorten(s: str, max: u64) -> str {
+    if s.len() <= max { return s.clone() }
+    let out = ""
+    let n: u64 = 0
+    for c in s.chars() {
+        if n == max { break }
+        out.push_char(c)
+        n += 1
+    }
+    "$out..."
+}
+
+priv fn inline(s: str) -> str {
+    let words = s.replace("\n", " ").replace("\t", " ").replace("\r", " ").split(" ").filter({ w => !w.is_empty() })
+    shorten(scrub(std.text.join(words, " ")), 80)
+}
+
+/// Drops terminal escapes and control bytes.
+pub fn printable(s: str) -> str {
+    let out = ""
+    let escape: u64 = 0
+    for c in s.chars() {
+        let n: u32 = c
+        if escape == 1 {
+            escape = if n == 91 { 2 } else { 0 }
+            continue
+        }
+        if escape == 2 {
+            if (n >= 48 && n <= 57) || n == 59 { continue }
+            escape = 0
+            continue
+        }
+        if n == 27 {
+            escape = 1
+            continue
+        }
+        if n < 32 || n == 127 { continue }
+        out.push_char(c)
+    }
+    out
+}
+
+/// One line saying what Codex last did.
+pub fn humanize(event: str, message: std.json.Value) -> str {
+    let inner = message.clone()
+    if message.is_object() && !(field(message, "method").is_str() || field(message, "session_id").is_str() || field(message, "reason").is_str()) {
+        let p = field(message, "payload")
+        if truthy(p) { inner = p }
+    }
+    shorten(printable(scrub(say_event(event, message, inner) ?? say_payload(inner))), 140)
+}
+
+priv fn say_event(event: str, message: std.json.Value, p: std.json.Value) -> Option<str> {
+    if event == "session_started" { return .Some(match field(p, "session_id").as_str() { .Some(id) => "session started ($id)", .None => "session started" }) }
+    if event == "turn_input_required" { return .Some("turn blocked: waiting for user input") }
+    if event == "approval_auto_approved" {
+        let method = field(p, "method").as_str()
+        let base = match method { .Some(m) => "${say_method(m, p)} (auto-approved)", .None => "approval request auto-approved" }
+        return .Some(match field(message, "decision").as_str() { .Some(d) => "$base: $d", .None => base })
+    }
+    if event == "tool_input_auto_answered" {
+        let base = "${say_method("item/tool/requestUserInput", p)} (auto-answered)"
+        return .Some(match field(message, "answer").as_str() { .Some(a) => "$base: ${inline(a)}", .None => base })
+    }
+    if event == "tool_call_completed" { return .Some(say_tool("dynamic tool call completed", p)) }
+    if event == "tool_call_failed" { return .Some(say_tool("dynamic tool call failed", p)) }
+    if event == "unsupported_tool_call" { return .Some(say_tool("unsupported dynamic tool call rejected", p)) }
+    if event == "turn_ended_with_error" { return .Some("turn ended with error: ${say_reason(message)}") }
+    if event == "startup_failed" { return .Some("startup failed: ${say_reason(message)}") }
+    if event == "turn_failed" { return .Some(say_method("turn/failed", p)) }
+    if event == "turn_cancelled" { return .Some("turn cancelled") }
+    if event == "malformed" { return .Some("malformed JSON event from codex") }
+    .None
+}
+
+priv fn say_error(v: std.json.Value) -> str { field(v, "message").as_str() ?? inspect(v) }
+
+priv fn say_reason(v: std.json.Value) -> str {
+    if !v.is_object() { return say_error(v) }
+    let reason = field(v, "reason")
+    if reason.is_null() { inline(inspect(v)) } else { say_error(reason) }
+}
+
+priv fn say_payload(p: std.json.Value) -> str {
+    if p.is_object() {
+        if field(p, "method").as_str() is .Some(m) { return say_method(m, p) }
+        if field(p, "session_id").as_str() is .Some(id) { return "session started ($id)" }
+        if has_key(p, "error") { return "error: ${say_error(field(p, "error"))}" }
+    }
+    printable(shown(p).replace("\n", " ")).trim()
+}
+
+priv fn suffixed(base: str, text: str) -> str { if text.is_empty() { base.clone() } else { "$base ($text)" } }
+
+priv fn say_tool(base: str, p: std.json.Value) -> str { suffixed(base, (tool_of(p).as_str() ?? "").trim()) }
+
+priv fn tool_of(p: std.json.Value) -> std.json.Value { first_path(p, [["params", "tool"], ["params", "name"]]) }
+
+priv fn say_usage(v: std.json.Value) -> str {
+    let parts: Vec<str> = []
+    let groups: Vec<(str, Vec<str>)> = [
+        ("in", ["input_tokens", "prompt_tokens", "inputTokens", "promptTokens"]),
+        ("out", ["output_tokens", "completion_tokens", "outputTokens", "completionTokens"]),
+        ("total", ["total_tokens", "total", "totalTokens"]),
+    ]
+    for g in groups { if whole(first_key(v, g.1)) is .Some(n) { parts.push("${g.0} ${grouped(n)}") } }
+    std.text.join(parts, ", ")
+}
+
+priv fn whole(v: std.json.Value) -> Option<i64> {
+    if v.as_i64() is .Some(n) { return .Some(n) }
+    match v.as_str() { .Some(s) => { let n = s.trim().parse_i64() catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }; .Some(n) }, .None => .None }
+}
+
+/// Digits in groups of three.
+pub fn grouped(n: i64) -> str {
+    let digits = if n < 0 { "${0 - n}" } else { "$n" }
+    let out = ""
+    for i in 0..digits.len() {
+        if i > 0 && (digits.len() - i) % 3 == 0 { out.push(",") }
+        out.push(cut(digits, i, i + 1))
+    }
+    if n < 0 { "-$out" } else { out }
+}
+
+priv fn say_stream(label: str, p: std.json.Value) -> str {
+    let paths: Vec<Vec<str>> = [["params", "delta"], ["params", "msg", "delta"]]
+    for k in ["textDelta", "outputDelta", "text", "summaryText"] {
+        paths.push(["params", k.clone()])
+        paths.push(["params", "msg", k.clone()])
+    }
+    paths.push(["params", "msg", "content"])
+    for k in ["delta", "textDelta", "outputDelta", "text", "summaryText", "content"] { paths.push(["params", "msg", "payload", k.clone()]) }
+    let text = (first_path(p, paths).as_str() ?? "").trim()
+    if text.is_empty() { label.clone() } else { "$label: ${inline(text)}" }
+}
+
+/// `thing/otherThing_kind` as plain words.
+priv fn say_kind(v: std.json.Value) -> str {
+    if v.is_null() { return "item" }
+    let out = ""
+    let small = false
+    for c in shown(v).chars() {
+        let n: u32 = c
+        if small && n >= 65 && n <= 90 { out.push(" ") }
+        small = (n >= 97 && n <= 122) || (n >= 48 && n <= 57)
+        out.push_char(c)
+    }
+    out.replace("_", " ").replace("/", " ").lower().trim()
+}
+
+priv fn say_command(v: std.json.Value) -> str {
+    if v.is_object() {
+        let name = first_key(v, ["parsedCmd", "command", "cmd"])
+        let args = first_key(v, ["args", "argv"])
+        if name.is_str() && args.is_array() {
+            let all: Vec<std.json.Value> = [name]
+            for a in items_of(args) { all.push(a.clone()) }
+            return say_command(jlist(all))
+        }
+        return say_command(if truthy(name) { name } else { args })
+    }
+    if v.is_array() {
+        let words: Vec<str> = []
+        for x in items_of(v) { match x.as_str() { .Some(s) => words.push(s), .None => return "" } }
+        return inline(std.text.join(words, " "))
+    }
+    inline(v.as_str() ?? "")
+}
+
+priv fn say_bucket(v: std.json.Value) -> str {
+    let used = field(v, "usedPercent")
+    if !used.is_number() { return "" }
+    match field(v, "windowDurationMins").as_i64() { .Some(m) => "${shown(used)}% / ${m}m", .None => "${shown(used)}% used" }
+}
+
+priv fn say_limits(v: std.json.Value) -> str {
+    let parts: Vec<str> = []
+    for k in ["primary", "secondary"] {
+        let text = say_bucket(field(v, k))
+        if !text.is_empty() { parts.push("$k $text") }
+    }
+    if parts.is_empty() { "n/a" } else { std.text.join(parts, "; ") }
+}
+
+priv fn say_item(state: str, p: std.json.Value) -> str {
+    let item = dig(p, ["params", "item"])
+    let details: Vec<str> = []
+    let id = field(item, "id").as_str() ?? ""
+    if !id.is_empty() { details.push(if id.len() > 12 { cut(id, 0, id.floor_char_boundary(12)) } else { id }) }
+    let status = text_of(item, "status").replace("_", " ").replace("-", " ").lower().trim()
+    if !status.is_empty() { details.push(status) }
+    suffixed("item $state: ${say_kind(field(item, "type"))}", std.text.join(details, ", "))
+}
+
+priv fn say_method(method: str, p: std.json.Value) -> str {
+    if method.starts_with("codex/event/") { return say_wrapped(cut(method, 12, method.len()), p) }
+    let streams: Vec<(str, str)> = [
+        ("item/agentMessage/delta", "agent message streaming"), ("item/plan/delta", "plan streaming"),
+        ("item/reasoning/summaryTextDelta", "reasoning summary streaming"), ("item/reasoning/summaryPartAdded", "reasoning summary section added"),
+        ("item/reasoning/textDelta", "reasoning text streaming"), ("item/commandExecution/outputDelta", "command output streaming"),
+        ("item/fileChange/outputDelta", "file change output streaming"),
+    ]
+    for s in streams { if s.0 == method { return say_stream(s.1, p) } }
+    if method == "thread/started" { return suffixed("thread started", dig(p, ["params", "thread", "id"]).as_str() ?? "") }
+    if method == "turn/started" { return suffixed("turn started", dig(p, ["params", "turn", "id"]).as_str() ?? "") }
+    if method == "turn/completed" {
+        let status = first_path(p, [["params", "turn", "status"]])
+        let base = "turn completed (${if status.is_null() { "completed" } else { shown(status) }})"
+        return suffixed(base, say_usage(first_path(p, [["params", "usage"], ["params", "tokenUsage"], ["usage"]])))
+    }
+    if method == "turn/failed" { return match dig(p, ["params", "error", "message"]).as_str() { .Some(m) => "turn failed: $m", .None => "turn failed" } }
+    if method == "turn/cancelled" { return "turn cancelled" }
+    if method == "turn/diff/updated" {
+        let lines = (dig(p, ["params", "diff"]).as_str() ?? "").split("\n").filter({ l => !l.is_empty() }).len()
+        return if lines > 0 { "turn diff updated ($lines lines)" } else { "turn diff updated" }
+    }
+    if method == "turn/plan/updated" {
+        let plan = first_path(p, [["params", "plan"], ["params", "steps"], ["params", "items"]])
+        return if plan.is_array() || plan.is_null() { "plan updated (${items_of(plan).len()} steps)" } else { "plan updated" }
+    }
+    if method == "thread/tokenUsage/updated" { return suffixed("thread token usage updated", say_usage(first_path(p, [["params", "tokenUsage", "total"], ["usage"]]))) }
+    if method == "item/started" { return say_item("started", p) }
+    if method == "item/completed" { return say_item("completed", p) }
+    if method == "item/commandExecution/requestApproval" {
+        let command = dig(p, ["params", "parsedCmd"])
+        if command.is_null() { command = first_path(p, [["params", "command"], ["params", "cmd"], ["params", "argv"], ["params", "args"]]) }
+        return suffixed("command approval requested", say_command(command))
+    }
+    if method == "item/fileChange/requestApproval" {
+        let n = first_path(p, [["params", "fileChangeCount"], ["params", "changeCount"]]).as_i64() ?? 0
+        return if n > 0 { "file change approval requested ($n files)" } else { "file change approval requested" }
+    }
+    if method == "item/tool/requestUserInput" || method == "tool/requestUserInput" {
+        let question = first_path(p, [["params", "question"], ["params", "prompt"]]).as_str() ?? ""
+        return if question.trim().is_empty() { "tool requires user input" } else { "tool requires user input: ${inline(question)}" }
+    }
+    if method == "account/updated" {
+        let mode = first_path(p, [["params", "authMode"]])
+        return "account updated (auth ${if mode.is_null() { "unknown" } else { shown(mode) }})"
+    }
+    if method == "account/rateLimits/updated" { return "rate limits updated: ${say_limits(dig(p, ["params", "rateLimits"]))}" }
+    if method == "account/chatgptAuthTokens/refresh" { return "account auth token refresh requested" }
+    if method == "item/tool/call" {
+        let tool = tool_of(p).as_str() ?? ""
+        return if tool.trim().is_empty() { "dynamic tool call requested" } else { "dynamic tool call requested ($tool)" }
+    }
+    suffixed(method, dig(p, ["params", "msg", "type"]).as_str() ?? "")
+}
+
+priv fn say_wrapped(kind: str, p: std.json.Value) -> str {
+    let plain: Vec<(str, str)> = [
+        ("mcp_startup_complete", "mcp startup complete"), ("task_started", "task started"), ("user_message", "user message received"),
+        ("agent_reasoning_section_break", "reasoning section break"), ("turn_diff", "turn diff updated"),
+        ("exec_command_output_delta", "command output streaming"), ("mcp_tool_call_begin", "mcp tool call started"), ("mcp_tool_call_end", "mcp tool call completed"),
+    ]
+    for x in plain { if x.0 == kind { return x.1.clone() } }
+    let streams: Vec<(str, str)> = [
+        ("agent_message_delta", "agent message streaming"), ("agent_message_content_delta", "agent message content streaming"),
+        ("agent_reasoning_delta", "reasoning streaming"), ("reasoning_content_delta", "reasoning content streaming"),
+    ]
+    for x in streams { if x.0 == kind { return say_stream(x.1, p) } }
+    let msg = dig(p, ["params", "msg"])
+    let inner = dig(msg, ["payload", "type"]).as_str()
+    if kind == "token_count" || ((kind == "item_started" || kind == "item_completed") && inner == .Some("token_count")) {
+        return suffixed("token count update", say_usage(first_path(p, [["params", "msg", "payload", "info", "total_token_usage"], ["params", "msg", "info", "total_token_usage"], ["params", "tokenUsage", "total"]])))
+    }
+    if kind == "item_started" || kind == "item_completed" {
+        return suffixed(kind.replace("_", " "), match inner { .Some(t) => say_kind(js(t)), .None => "" })
+    }
+    if kind == "mcp_startup_update" {
+        let server = field(msg, "server")
+        let state = dig(msg, ["status", "state"])
+        return "mcp startup: ${if truthy(server) { shown(server) } else { "mcp" }} ${if truthy(state) { shown(state) } else { "updated" }}"
+    }
+    if kind == "agent_reasoning" {
+        let paths: Vec<Vec<str>> = []
+        let bases: Vec<Vec<str>> = [["params"], ["params", "msg"], ["params", "msg", "payload"]]
+        for at in bases {
+            for k in ["reason", "summaryText", "summary", "text"] {
+                let path: Vec<str> = at.clone()
+                path.push(k.clone())
+                paths.push(path)
+            }
+        }
+        let text = (first_path(p, paths).as_str() ?? "").trim()
+        return if text.is_empty() { "reasoning update" } else { "reasoning update: ${inline(text)}" }
+    }
+    if kind == "exec_command_begin" {
+        let command = say_command(first_key(msg, ["command", "parsed_cmd"]))
+        return if command.is_empty() { "command started" } else { command }
+    }
+    if kind == "exec_command_end" { return match first_key(msg, ["exit_code", "exitCode"]).as_i64() { .Some(n) => "command completed (exit $n)", .None => "command completed" } }
+    suffixed(kind, field(msg, "type").as_str() ?? "")
+}
+
+/// UTC text of `us` microseconds, to the second.
+pub fn second_text(us: i64) -> str { std.time.format_rfc3339(std.time.Timestamp { ns: us / 1000000 * 1000000000 }) }
+
+priv fn maybe(s: str) -> std.json.Value { if s.is_empty() { .Null } else { js(s) } }
+
+priv fn running_view(e: Entry) -> Vec<(str, std.json.Value)> {
+    [
+        ("state", js(e.issue.state)), ("worker_host", maybe(e.host)), ("workspace_path", maybe(e.workspace)),
+        ("session_id", maybe(e.session ?? "")), ("turn_count", ji(e.turns)), ("last_event", maybe(e.event)),
+        ("last_message", if e.event.is_empty() { std.json.Value.Null } else { js(humanize(e.event, e.message)) }),
+        ("started_at", js(second_text(e.started))),
+        ("last_event_at", match e.at { .Some(t) => js(second_text(t)), .None => std.json.Value.Null }),
+        ("tokens", jobj([("input_tokens", ji(e.input)), ("output_tokens", ji(e.output)), ("total_tokens", ji(e.total))])),
+    ]
+}
+
+priv fn retry_view(r: Retry, now: i64) -> Vec<(str, std.json.Value)> {
+    [
+        ("attempt", ji(r.attempt)), ("due_at", js(second_text(now + (r.due / 1000 * 1000000).to_i64()))), ("error", maybe(r.error)),
+        ("worker_host", maybe(r.host)), ("workspace_path", maybe(r.workspace)),
+    ]
+}
+
+priv fn named(id: str, identifier: str, rest: Vec<(str, std.json.Value)>) -> std.json.Value {
+    merged(jobj([("issue_id", js(id)), ("issue_identifier", js(identifier))]), jobj(rest))
+}
+
+pub fn state_view(s: Snap, now: i64) -> std.json.Value {
+    jobj([
+        ("generated_at", js(second_text(now))),
+        ("counts", jobj([("running", ju(s.running.len())), ("retrying", ju(s.retrying.len()))])),
+        ("running", jlist(s.running.map({ e => named(e.issue.id, e.issue.identifier, running_view(e)) }))),
+        ("retrying", jlist(s.retrying.map({ r => named(r.id, r.identifier, retry_view(r, now)) }))),
+        ("codex_totals", jobj([("input_tokens", ji(s.totals.input)), ("output_tokens", ji(s.totals.output)), ("total_tokens", ji(s.totals.total)), ("seconds_running", ji(s.totals.seconds))])),
+        ("rate_limits", s.limits.clone()),
+    ])
+}
+
+/// One issue in detail, or nothing when no worker or retry has it. `root` holds the workspaces.
+pub fn issue_view(s: Snap, identifier: str, root: str, now: i64) -> Option<std.json.Value> {
+    let running = s.running.find({ e => e.issue.identifier == identifier })
+    let retry = s.retrying.find({ r => r.identifier == identifier })
+    if running is .None && retry is .None { return .None }
+    let id = ""
+    let host = ""
+    let path = ""
+    let attempt: i64 = 0
+    let failed = ""
+    if retry is .Some(r) {
+        id = r.id.clone()
+        host = r.host.clone()
+        path = r.workspace.clone()
+        attempt = r.attempt
+        failed = r.error.clone()
+    }
+    let events: Vec<std.json.Value> = []
+    if running is .Some(e) {
+        id = e.issue.id.clone()
+        if !e.host.is_empty() { host = e.host.clone() }
+        if !e.workspace.is_empty() { path = e.workspace.clone() }
+        if e.at is .Some(t) { events.push(jobj([("at", js(second_text(t))), ("event", maybe(e.event)), ("message", js(humanize(e.event, e.message)))])) }
+    }
+    if path.is_empty() { path = "$root/$identifier" }
+    .Some(jobj([
+        ("issue_identifier", js(identifier)), ("issue_id", js(id)), ("status", js(if running is .Some(_) { "running" } else { "retrying" })),
+        ("workspace", jobj([("path", js(path)), ("host", maybe(host))])),
+        ("attempts", jobj([("restart_count", ji(if attempt > 0 { attempt - 1 } else { 0 })), ("current_retry_attempt", ji(attempt))])),
+        ("running", match running { .Some(e) => jobj(running_view(e)), .None => std.json.Value.Null }),
+        ("retry", match retry { .Some(r) => jobj(retry_view(r, now)), .None => std.json.Value.Null }),
+        ("logs", jobj([("codex_session_logs", jlist([]))])), ("recent_events", jlist(events)), ("last_error", maybe(failed)), ("tracked", jobj([])),
+    ]))
+}

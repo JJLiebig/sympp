@@ -1,0 +1,89 @@
+namespace sympp.requests
+
+test "parking rejects indirect cycles atomically and preserves prior fields" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sympp.db.Sqlite, sympp.domain.Pcre } {
+        let ctx = sympp.Context { db: sympp.db.open(":memory:")?, offline: true }
+        defer ctx.db.close()
+        sympp.schema.migrate(ctx.db)?
+        let attrs = sympp.parse(r#"{"id":"first","repo":"owner/repo","base_branch":"origin/main","title":" First ","work_type":"feature","human_description":"Goal","desired_dispatch_shape":"single_package","constraints":{"approved_scope":"Explicit scope","limit":3}}"#)
+        let first = create(ctx,attrs)?
+        assert sympp.text(first,"base_branch") == "main"
+        assert sympp.text(first,"approved_scope") == "Explicit scope"
+        assert sympp.parse(sympp.text(first,"constraints")) == sympp.parse(r#"{"limit":3}"#)
+        sympp.put(mut attrs,"id",sympp.s("second"))
+        let _ = create(ctx,attrs)?
+        let _ = call(ctx,"set_report",sympp.parse(r#"{"work_request_id":"first","parking":{"summary":"second request","blocked_step":"Launch","targets":[{"kind":"work_request","id":"second"}]}}"#))?
+        let _ = call(ctx,"set_report",sympp.parse(r#"{"work_request_id":"second","brief":"Keep this"}"#))?
+        let cycle = sympp.parse(r#"{"work_request_id":"second","brief":null,"parking":{"summary":"first request","blocked_step":"Start","targets":[{"kind":"work_request","id":"first"}]}}"#)
+        let result = try call(ctx,"set_report",cycle)
+        assert result.is_err()
+        assert result.err().unwrap_or(sympp.err("unexpected_success")).code == "blocker_cycle"
+        let report = sympp.parse(sympp.text(request(ctx,"second")?,"report"))
+        assert sympp.text(sympp.get(report,"brief"),"text") == "Keep this"
+        let _ = call(ctx,"set_report",sympp.parse(r#"{"work_request_id":"first","parking":null}"#))?
+        let resumed = sympp.parse(sympp.text(request(ctx,"first")?,"report"))
+        assert !open_interval(sympp.get(resumed,"parking"))
+        assert blockers(resumed).is_empty()
+    }
+}
+
+test "failed chief audit rolls back completion and deletion together" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sympp.db.Sqlite, sympp.domain.Pcre } {
+        let ctx = sympp.Context { db: sympp.db.open(":memory:")?, offline: true,
+            terminal: sympp.parse(r#"{"core_id":"test","terminal_id":"desk","labels":{"sympp.role":"chief"}}"#) }
+        defer ctx.db.close()
+        sympp.schema.migrate(ctx.db)?
+        let attrs = sympp.parse(r#"{"id":"wr1","repo":"a/b","base_branch":"main","title":"Audit","work_type":"docs","human_description":"Audit test","desired_dispatch_shape":"single_package"}"#)
+        let _ = create(ctx,attrs)?
+        let args = sympp.parse(r#"{"work_request_id":"wr1","then":"delete"}"#)
+        ctx.db.script("CREATE TRIGGER fail_audit BEFORE INSERT ON sympp_operator_audit_events BEGIN SELECT RAISE(ABORT,'test'); END;")?
+        assert (try call(ctx,"complete_work_request",args)).is_err()
+        assert phase(ctx,"wr1")? == "intake"
+        ctx.db.script("DROP TRIGGER fail_audit")?
+        let deleted = call(ctx,"complete_work_request",args)?
+        assert sympp.text(deleted,"phase") == "deleted"
+        assert ctx.db.one("SELECT id FROM sympp_work_requests WHERE id='wr1'",[])?.is_null()
+        let log = ctx.db.one("SELECT * FROM sympp_operator_audit_events WHERE target_work_request_id='wr1'",[])?
+        assert sympp.text(log,"actor_id") == "test/desk"
+        assert sympp.text(log,"reason") == "chief_work_request_completed"
+    }
+}
+
+test "an unavailable observation cannot repeat an impossible blocker notification" {
+    let prior = sympp.parse(r#"{"resumed_at":null,"targets":[{"kind":"pr","id":"a/b#1","state":"impossible"}]}"#)
+    let unknown = sympp.parse(r#"{"kind":"pr","id":"a/b#1","state":"unknown"}"#)
+    let next = remember([unknown],prior)
+    assert !wake(known_state(next[0]),"impossible")
+    assert wake(known_state(next[0]),"cleared")
+    let report = sympp.obj([("parking",sympp.obj([("targets",sympp.arr(next)),("resumed_at",.Null)]))])
+    let exposed = public_report(report)
+    assert !exposed.encode().contains("last_known_state")
+    let visible = blockers(exposed)
+    assert sympp.text(visible[0],"state") == "waiting"
+    assert sympp.get(visible[0],"unknown") == .Bool(true)
+}
+
+test "an open ask keeps a report watched without polling its merged PR" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sympp.db.Sqlite, sympp.domain.Pcre } {
+        let ctx = sympp.Context { db: sympp.db.open(":memory:")?, offline: true }
+        defer ctx.db.close()
+        sympp.schema.migrate(ctx.db)?
+        let attrs = sympp.parse(r#"{"id":"wr2","repo":"a/b","base_branch":"main","title":"Report","work_type":"docs","human_description":"Track wait","desired_dispatch_shape":"single_package"}"#)
+        let _ = create(ctx,attrs)?
+        let now = sympp.now()
+        let _ = ctx.db.exec("""
+            INSERT INTO sympp_asks(id,work_request_id,question,state,inserted_at,updated_at)
+            VALUES ('ask1','wr2','Proceed?','open',?1,?1)
+            """,[sympp.s(now)])?
+        let args = sympp.parse(r#"{"work_request_id":"wr2","parking":{"summary":"approval","blocked_step":"Release","targets":[{"kind":"ask","id":"ask1"},{"kind":"pr","id":"a/b#5"}]}}"#)
+        let _ = call(ctx,"set_report",args)?
+        let before = watch(ctx)?
+        assert pr_entries(before) == ["a/b#5"]
+        let changes = publish(ctx,before,sympp.parse(r#"{"a/b#5":{"ok":{"merged":true}}}"#))?
+        assert changes.len() == 1
+        let after = watch(ctx)?
+        assert after.len() == 1
+        assert pr_entries(after).is_empty()
+        assert sympp.get(after[0],"targets").len() == 2
+    }
+}

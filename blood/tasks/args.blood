@@ -1,0 +1,168 @@
+namespace sympp.tasks
+
+/// A refused command line or a task that could not finish. main prints it as
+/// `sympp: message` on stderr and exits 1.
+pub struct Raise { pub message: str }
+
+pub fn refuse(message: str) -> Raise { Raise { message: message.clone() } }
+
+@derive(Copy, std.Eq)
+pub enum Kind { Text, Integer, Flag }
+
+/// The arguments of one task. A repeated option keeps its last value, and an
+/// argument that fits no option lands in `rest` or `invalid`, never dropped.
+pub struct Options {
+    pub values: Map<str, str>
+    pub rest: Vec<str>
+    pub invalid: Vec<(str, Option<str>)>
+}
+
+pub fn Options.text(o: Options, name: str) -> Option<str> { o.values.lookup(name) }
+pub fn Options.has(o: Options, name: str) -> bool { o.values.contains(name) }
+pub fn Options.is_on(o: Options, name: str) -> bool { (o.values.lookup(name) ?? "") == "true" }
+pub fn Options.is_blank(o: Options, name: str) -> bool {
+    let .Some(value) = o.values.lookup(name) else { return false }
+    value.trim().is_empty()
+}
+pub fn Options.is_clean(o: Options) -> bool { o.rest.is_empty() && o.invalid.is_empty() }
+
+priv fn kind_of(switches: Vec<(str, Kind)>, name: str) -> Option<Kind> {
+    for (known, kind) in switches {
+        if known == name { return .Some(kind) }
+    }
+    .None
+}
+
+priv fn is_number(text: str) -> bool {
+    let digits = if text.starts_with("-") || text.starts_with("+") { text[1..].clone() } else { text.clone() }
+    if digits.is_empty() || !std.text.is_ascii_digit(digits.byte(0)) { return false }
+    (try std.num.parse_f64(digits)).is_ok()
+}
+
+// A following argument is a value unless it looks like another option.
+priv fn is_value(arg: str) -> bool {
+    !arg.starts_with("-") || arg == "-" || arg.starts_with("- ") || is_number(arg)
+}
+
+/// Accepts `--name value`, `--name=value`, `--flag`, `--no-flag` and, with
+/// `short_help`, `-h`. Follows Elixir's strict OptionParser.
+pub fn parse(args: Vec<str>, switches: Vec<(str, Kind)>, short_help: bool) -> Options {
+    let out = Options { values: Map.new(), rest: [], invalid: [] }
+    let queue: Vec<str> = args.clone()
+    let i: u64 = 0
+    while i < queue.len() {
+        let arg = queue[i].clone()
+        i += 1
+        if arg == "--" {
+            while i < queue.len() {
+                out.rest.push(queue[i].clone())
+                i += 1
+            }
+            break
+        }
+        if is_value(arg) {
+            out.rest.push(arg)
+            continue
+        }
+        let at = arg.find("=") ?? arg.len()
+        let option = arg[0..at].clone()
+        let given: Option<str> = if at < arg.len() { .Some(arg[at + 1..].clone()) } else { .None }
+        let name = ""
+        let negated = false
+        let kind: Option<Kind> = .None
+        if option.starts_with("--") {
+            name = option[2..].clone()
+            kind = kind_of(switches, name)
+            if kind.is_none() && name.starts_with("no-") {
+                let positive = name[3..].clone()
+                if (kind_of(switches, positive) ?? .Text) == .Flag {
+                    name = positive
+                    kind = .Some(.Flag)
+                    negated = true
+                }
+            }
+        } else if short_help {
+            if option == "-h" {
+                name = "help"
+                kind = .Some(.Flag)
+            } else if !option[1..].contains("-") && !option.contains("_") {
+                // `-hx` is `-h -x`; a value belongs to the last letter.
+                let expanded: Vec<str> = []
+                for c in option[1..].chars() { expanded.push("-${std.text.from_scalar(c)}") }
+                let last = expanded.pop() ?? ""
+                if expanded.len() > 0 {
+                    expanded.push(if given is .Some(value) { "$last=$value" } else { last.clone() })
+                    for j in i..queue.len() { expanded.push(queue[j].clone()) }
+                    queue = expanded
+                    i = 0
+                    continue
+                }
+            }
+        }
+        let .Some(found) = kind else {
+            out.invalid.push((option, .None))
+            continue
+        }
+        if found == .Flag {
+            let value = given.clone() ?? (if negated { "false" } else { "true" })
+            if (negated && given.is_some()) || (value != "true" && value != "false") {
+                out.invalid.push((option, .Some(value.clone())))
+            } else {
+                out.values.insert(name, value.clone())
+            }
+            continue
+        }
+        let value = given.clone()
+        if value.is_none() && i < queue.len() && is_value(queue[i]) {
+            value = .Some(queue[i].clone())
+            i += 1
+        }
+        let text = value.clone() ?? ""
+        if value.is_some() && (found == .Text || is_integer(text)) {
+            out.values.insert(name, text.clone())
+        } else {
+            out.invalid.push((option, value.clone()))
+        }
+    }
+    out
+}
+
+priv fn is_integer(text: str) -> bool {
+    let digits = if text.starts_with("-") || text.starts_with("+") { text[1..].clone() } else { text.clone() }
+    if digits.is_empty() { return false }
+    for i in 0..digits.len() {
+        if !std.text.is_ascii_digit(digits.byte(i)) { return false }
+    }
+    true
+}
+
+/// Quotes text the way diagnostics have always shown it, so control
+/// characters in a child's output cannot rewrite the terminal. Stops after
+/// 4,096 characters and says so.
+pub fn quoted(text: str) -> str {
+    let out = "\""
+    let left: u64 = 4096
+    let end = "\""
+    for c in text.chars() {
+        if left == 0 {
+            end = "\" <> ..."
+            break
+        }
+        left -= 1
+        if c == 34 { out.push("\\\"") }
+        else if c == 92 { out.push("\\\\") }
+        else if c == 10 { out.push("\\n") }
+        else if c == 13 { out.push("\\r") }
+        else if c == 9 { out.push("\\t") }
+        else if c == 27 { out.push("\\e") }
+        else if c < 32 || c == 127 { out.push("\\x${std.enc.hex_str_in([c.to_u8()], .Upper)}") }
+        else { out.push(std.text.from_scalar(c)) }
+    }
+    out.push(end)
+    out.replace("#{", "\\#{")
+}
+
+pub fn info(line: str) needs { std.sys.Stdio } {
+    // A closed stdout must not fail the task.
+    let _ = try std.sys.Stdio.write_out("$line\n")
+}

@@ -1,0 +1,218 @@
+/// The terminal view of one run.
+namespace sympp.upstream
+
+priv const BOLD: str = "\u{1b}[1m"
+priv const DIM: str = "\u{1b}[2m"
+priv const RED: str = "\u{1b}[31m"
+priv const GREEN: str = "\u{1b}[32m"
+priv const YELLOW: str = "\u{1b}[33m"
+priv const BLUE: str = "\u{1b}[34m"
+priv const MAGENTA: str = "\u{1b}[35m"
+priv const CYAN: str = "\u{1b}[36m"
+priv const GRAY: str = "\u{1b}[90m"
+priv const RATE_MS: u64 = 5000
+/// Columns taken by every cell but the last, and by the gaps and the dot.
+priv const FIXED: u64 = 76
+
+/// What the last frame showed. `port` is the one the HTTP side listens on.
+pub struct Board { on: bool, refresh: u64, render: u64, samples: Vec<(u64, i64)>, second: u64, rate: i64, shown: str, shown_at: u64, waiting: bool, port: Option<i64> }
+
+pub fn new_board() -> Board { Board { on: false, refresh: 1000, render: 16, samples: [], second: 0, rate: 0, shown: "", shown_at: 0, waiting: false, port: .None } }
+
+priv fn paint(s: str, color: str) -> str { "$color$s\u{1b}[0m" }
+
+/// Shows `snap` when it changed since the last frame and that frame is old enough.
+pub fn draw(mut b: Board, snap: Snap, frames: std.sync.Channel<str>) needs { sympp.Runtime, std.sys.Tty, Daemon } {
+    let s = settings() catch { Fault { .. } => return () }
+    b.on = s.dashboard_enabled
+    if !b.on { return () }
+    b.refresh = s.refresh_ms.to_u64()
+    b.render = s.render_ms.to_u64()
+    let now = now_ms()
+    b.samples.push((now, snap.totals.total))
+    b.samples.retain({ x => x.0 + RATE_MS >= now })
+    if now / 1000 != b.second || b.shown_at == 0 {
+        b.second = now / 1000
+        let from = b.samples[0]
+        let added = snap.totals.total - from.1
+        b.rate = if now > from.0 && added > 0 { added * 1000 / (now - from.0).to_i64() } else { 0 }
+    }
+    let frame = render(snap, s, b.rate, b.port, columns(), wall_us())
+    if frame == b.shown {
+        b.waiting = false
+        return ()
+    }
+    b.waiting = b.shown_at > 0 && now < b.shown_at + b.render
+    if b.waiting { return () }
+    if std.sync.Channel.try_send(frames, frame.clone()) is .Err(_) {
+        b.waiting = true
+        return ()
+    }
+    b.shown = frame
+    b.shown_at = now
+}
+
+/// The longest wait before the next frame.
+pub fn frame_ms(b: Board, idle: u64) -> u64 {
+    if !b.on { return idle }
+    let most = if b.waiting { b.render } else { b.refresh }
+    if most < idle { most } else { idle }
+}
+
+/// Writes frames until `frames` is closed. A terminal that stops reading holds up only this task.
+pub fn paint_frames(frames: std.sync.Channel<str>, tell: std.sync.Sink<News>) needs { std.sys.Stdio } {
+    loop {
+        let frame = std.sync.Channel.recv(frames) catch { std.sync.ChannelClosed {} => break }
+        std.sys.Stdio.write_out("\u{1b}[H\u{1b}[2J$frame\n") ?? ()
+    }
+    let _ = tell.send(.Painted)
+}
+
+pub fn offline_frame() -> str {
+    "${paint("╭─ SYMPHONY STATUS", BOLD)}\n${paint("│ app_status=offline", RED)}\n╰─"
+}
+
+priv fn columns() -> u64 needs { std.sys.Tty, std.sys.Env } {
+    let out = std.os.from_raw(1)
+    let size = try { std.sys.Tty.winsize(out)?.cols.to_u64() } catch { std.sys.IoError { .. } => 0 }
+    let _ = std.os.into_raw(move out)
+    if size > 0 { return size }
+    let named = match std.sys.Env.var("COLUMNS") { .Some(v) => v.trim(), .None => return FIXED + 44 }
+    let n = named.parse_i64() ?? 0
+    if n > 0 { n.to_u64() } else { 115 }
+}
+
+pub fn render(snap: Snap, s: Settings, rate: i64, port: Option<i64>, width: u64, now: i64) -> str {
+    let bar = paint(" | ", GRAY)
+    let last: u64 = if width > FIXED + 12 { width - FIXED } else { 12 }
+    let next = match snap.next_ms { .Some(ms) => paint("${(ms + 999) / 1000}s", CYAN), .None => paint("checking now…", CYAN) }
+    let slug = s.project_slug ?? ""
+    let t = snap.totals
+    let lines: Vec<str> = [
+        paint("╭─ SYMPHONY STATUS", BOLD),
+        "${paint("│ Agents: ", BOLD)}${paint("${snap.running.len()}", GREEN)}${paint("/", GRAY)}${paint("${s.max_agents}", GRAY)}",
+        "${paint("│ Throughput: ", BOLD)}${paint("${grouped(rate)} tps", CYAN)}",
+        "${paint("│ Runtime: ", BOLD)}${paint(minutes(t.seconds), MAGENTA)}",
+        "${paint("│ Tokens: ", BOLD)}${paint("in ${grouped(t.input)}", YELLOW)}$bar${paint("out ${grouped(t.output)}", YELLOW)}$bar${paint("total ${grouped(t.total)}", YELLOW)}",
+        "${paint("│ Rate Limits: ", BOLD)}${limits_text(snap.limits)}",
+        "${paint("│ Project: ", BOLD)}${if slug.is_empty() { paint("n/a", GRAY) } else { paint("https://linear.app/project/$slug/issues", CYAN) }}",
+    ]
+    if port is .Some(p) { if p > 0 { lines.push("${paint("│ Dashboard: ", BOLD)}${paint("http://${link_host(s.host)}:$p/", CYAN)}") } }
+    lines.push("${paint("│ Next refresh: ", BOLD)}$next")
+    lines.push(paint("├─ Running", BOLD))
+    lines.push("│")
+    let head: Vec<str> = [cell("ID", 8), cell("STAGE", 14), cell("PID", 8), cell("AGE / TURN", 12), cell("TOKENS", 10), cell("SESSION", 14), cell("EVENT", last)]
+    lines.push("│   ${paint(std.text.join(head, " "), GRAY)}")
+    lines.push("│   ${paint("─".repeat(FIXED - 4 + last), GRAY)}")
+    let running = snap.running.clone()
+    running.sort_by_key({ e => e.issue.identifier.clone() })
+    for e in running { lines.push(running_line(e, last, now)) }
+    if running.is_empty() { lines.push("│  ${paint("No active agents", GRAY)}") }
+    lines.push("│")
+    lines.push(paint("├─ Backoff queue", BOLD))
+    lines.push("│")
+    let retrying = snap.retrying.clone()
+    retrying.sort_by_key({ r => r.due })
+    for r in retrying { lines.push(retry_line(r)) }
+    if retrying.is_empty() { lines.push("│  ${paint("No queued retries", GRAY)}") }
+    lines.push("╰─")
+    std.text.join(lines, "\n")
+}
+
+priv fn minutes(seconds: i64) -> str { "${seconds / 60}m ${seconds % 60}s" }
+
+priv fn link_host(host: str) -> str {
+    let h = host.trim()
+    if h.is_empty() || h == "0.0.0.0" || h == "::" || h == "[::]" { return "127.0.0.1" }
+    if h.contains(":") && !h.starts_with("[") { "[$h]" } else { h }
+}
+
+priv fn squeeze(s: str) -> str {
+    let words = s.replace("\n", " ").replace("\t", " ").replace("\r", " ").split(" ").filter({ w => !w.is_empty() })
+    printable(std.text.join(words, " "))
+}
+
+priv fn count_chars(s: str) -> u64 {
+    let n: u64 = 0
+    for c in s.chars() { n += 1 }
+    n
+}
+
+priv fn first_chars(s: str, max: u64) -> str {
+    let out = ""
+    let n: u64 = 0
+    for c in s.chars() {
+        if n == max { break }
+        out.push_char(c)
+        n += 1
+    }
+    out
+}
+
+/// `s` on one line, cut or padded to `width`.
+priv fn cell(s: str, width: u64) -> str {
+    let flat = squeeze(s)
+    let text = if flat.len() <= width { flat } else { "${first_chars(flat, width - 3)}..." }
+    let n = count_chars(text)
+    if n < width { "$text${" ".repeat(width - n)}" } else { text }
+}
+
+priv fn running_line(e: Entry, last: u64, now: i64) -> str {
+    let color = BLUE
+    let age = if now > e.started { (now - e.started) / 1000000 } else { 0 }
+    let turns = if e.turns > 0 { " / ${e.turns}" } else { "" }
+    let id = e.session ?? "n/a"
+    let session = if count_chars(id) > 10 { "${first_chars(id, 4)}...${cut(id, id.floor_char_boundary(id.len() - 6), id.len())}" } else { id }
+    let tokens = grouped(e.total)
+    let pad = if tokens.len() < 10 { " ".repeat(10 - tokens.len()) } else { "" }
+    let said = if e.event.is_empty() { "no codex message yet" } else { humanize(e.event, e.message) }
+    let cells: Vec<str> = [
+        paint("●", color), paint(cell(e.issue.identifier, 8), CYAN), paint(cell(e.issue.state, 14), color),
+        paint(cell(if e.pid.is_empty() { "n/a" } else { e.pid.clone() }, 8), YELLOW), paint(cell("${minutes(age)}$turns", 12), MAGENTA),
+        paint("$pad$tokens", YELLOW), paint(cell(session, 14), CYAN), paint(cell(said, last), color),
+    ]
+    "│ ${std.text.join(cells, " ")}"
+}
+
+priv fn retry_line(r: Retry) -> str {
+    let failed = squeeze(r.error.replace("\\r\\n", " ").replace("\\r", " ").replace("\\n", " "))
+    if failed.len() > 96 { failed = "${first_chars(failed, 96)}..." }
+    let why = if failed.is_empty() { "" } else { " ${paint("error=$failed", DIM)}" }
+    let ms = "${1000 + r.due % 1000}"
+    "│  ${paint("↻", YELLOW)} ${paint(squeeze(r.identifier), RED)} ${paint("attempt=${r.attempt}", YELLOW)}${paint(" in ", DIM)}${paint("${r.due / 1000}.${cut(ms, 1, 4)}s", CYAN)}$why"
+}
+
+priv fn limits_text(v: std.json.Value) -> str {
+    if v.is_null() { return paint("unavailable", GRAY) }
+    let bar = paint(" | ", GRAY)
+    let id = first_key(v, ["limit_id", "limit_name"])
+    "${paint(squeeze(shown(id)), YELLOW)}$bar${paint("primary ${bucket_text(field(v, "primary"))}", CYAN)}$bar${paint("secondary ${bucket_text(field(v, "secondary"))}", CYAN)}$bar${paint(credits_text(field(v, "credits")), GREEN)}"
+}
+
+priv fn bucket_text(v: std.json.Value) -> str {
+    if !truthy(v) { return "n/a" }
+    if !v.is_object() { return shown(v) }
+    let base = ""
+    let left = field(v, "remaining").as_i64()
+    let most = field(v, "limit").as_i64()
+    if left is .Some(n) { base = match most { .Some(m) => "${grouped(n)}/${grouped(m)}", .None => "remaining ${grouped(n)}" } }
+    else if most is .Some(m) { base = "limit ${grouped(m)}" }
+    else if v.len() == 0 { base = "n/a" }
+    else {
+        base = inspect(v)
+        if base.len() > 40 { base = "${first_chars(base, 40)}..." }
+    }
+    let reset = first_key(v, ["reset_in_seconds", "resetInSeconds", "reset_at", "resetAt", "resets_at", "resetsAt"])
+    if reset.is_null() { return base }
+    "$base reset ${match reset.as_i64() { .Some(n) => "${grouped(n)}s", .None => shown(reset) }}"
+}
+
+priv fn credits_text(v: std.json.Value) -> str {
+    if !truthy(v) { return "credits n/a" }
+    if !v.is_object() { return "credits ${shown(v)}" }
+    if field(v, "unlimited").as_bool() == .Some(true) { return "credits unlimited" }
+    if field(v, "has_credits").as_bool() != .Some(true) { return "credits none" }
+    let balance = field(v, "balance")
+    if balance.as_i64() is .Some(n) { return "credits ${grouped(n)}" }
+    match balance.as_f64() { .Some(x) => "credits ${std.text.fmt_f64_fixed(x, 2)}", .None => "credits available" }
+}

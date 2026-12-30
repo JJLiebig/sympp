@@ -1,0 +1,65 @@
+namespace sympp.gh;
+
+test "Background spending honors the newest budget across connections" {
+    provide { sympp.db.Sqlite } {
+        let db = start()?
+        defer db.close()
+        let other = start()?
+        defer other.close()
+        let headers: Vec<(str,str)> = [("x-ratelimit-resource","graphql"), ("x-ratelimit-reset","300"), ("x-ratelimit-limit","100"), ("x-ratelimit-remaining","9")]
+        record(db, "key", headers, false, 100)?
+        record(other, "key", [("x-ratelimit-resource","graphql"), ("x-ratelimit-reset","300"), ("x-ratelimit-limit","100"), ("x-ratelimit-remaining","15")], false, 110)?
+        assert (try allow(other, "key", "graphql", false, 150)).is_err()
+        allow(db, "key", "core", false, 150)?
+        allow(other, "key", "graphql", true, 150)?
+        allow(other, "key", "graphql", false, 300000)?
+    }
+}
+
+test "Late responses cannot shorten a rate limit pause" {
+    provide { sympp.db.Sqlite } {
+        let db = start()?
+        defer db.close()
+        assert refused(403, [], sympp.obj([("message", sympp.s("API rate limit"))]))
+        assert !refused(403, [], sympp.obj([("message", sympp.s("forbidden"))]))
+        assert (try record(db, "limited", [], true, 1000)).is_err()
+        assert (try record(db, "limited", [("retry-after", "1")], true, 1200)).is_err()
+        record(db, "limited", [], false, 2200)?
+        assert (try allow(db, "limited", "core", true, 30000)).is_err()
+        allow(db, "other", "core", true, 30000)?
+        allow(db, "limited", "graphql", false, 31000)?
+        assert (try record(db, "limited", [], true, 31000)).is_err()
+        assert (try allow(db, "limited", "graphql", false, 90000)).is_err()
+        record(db, "limited", [], false, 91000)?
+        assert (try record(db, "limited", [], true, 92000)).is_err()
+        allow(db, "limited", "graphql", false, 122000)?
+    }
+}
+
+test "A stacking read never starts a provider request beyond its sweep budget" {
+    provide { std.sys.Clock.Fixed } {
+        assert remaining_ms(12000000000)? == 10000
+        assert remaining_ms(1250000000)? == 1250
+        assert (try remaining_ms(999999)).is_err()
+    }
+}
+
+priv fn update_budget(index: u64) -> bool needs { sympp.db.Sqlite } {
+    let db = start() catch { sympp.Error { .. } => return false }
+    defer db.close()
+    let headers: Vec<(str, str)> = [("x-ratelimit-limit", "100"), ("x-ratelimit-reset", "100"), ("x-ratelimit-remaining", "$index")]
+    record(db, "parallel", headers, false, 1) catch { sympp.Error { .. } => return false }
+    true
+}
+
+test "Concurrent responses preserve the smallest remaining budget" {
+    provide { sympp.db.Sqlite, std.tasks.PoolTasks } {
+        let db = start()?
+        defer db.close()
+        let indices: Vec<u64> = [90, 71, 5, 42]
+        let updates = std.tasks.par_map(indices.view_of(), update_budget)
+        assert !updates.contains(false)
+        assert (try allow(db, "parallel", "core", false, 5)).is_err()
+        allow(db, "parallel", "core", true, 5)?
+    }
+}

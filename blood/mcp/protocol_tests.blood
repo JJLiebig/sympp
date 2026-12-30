@@ -1,0 +1,134 @@
+namespace sympp.mcp
+
+priv fn initialize() -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\",\"clientInfo\":{},\"capabilities\":{}}}"
+}
+
+priv fn data_of(body: str) -> std.json.Value {
+    sympp.get(sympp.get(sympp.parse(body), "error"), "data")
+}
+
+test "only standalone initialization changes stdio state and notification replies are dropped" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sympp.db.Sqlite, sympp.domain.Pcre } {
+        let db = sympp.db.open(":memory:")?
+        defer db.close()
+        let ctx = sympp.Context { db: db.clone(), database: ":memory:", mode: "stdio" }
+        let initialized = false
+        let call = "{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"resources/list\"}"
+        let first = stdio(ctx, mut initialized, "[${initialize()},$call]")?
+        assert sympp.text(data_of(first), "reason") == "initialize_must_be_standalone"
+        assert !initialized
+        assert sympp.text(data_of(stdio(ctx, mut initialized, call)?), "reason") == "server_not_initialized"
+        let response = stdio(ctx, mut initialized, initialize())?
+        assert initialized
+        assert sympp.text(sympp.get(sympp.parse(response), "result"), "protocolVersion") == "2025-03-26"
+        let batch_reply = stdio(ctx, mut initialized, "[{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"},$call,3]")?
+        let items = sympp.items(sympp.parse(batch_reply))
+        assert items.len() == 2
+        assert sympp.get(sympp.get(items[0], "result"), "resources").len() == 1
+        assert sympp.text(sympp.get(sympp.get(items[1], "error"), "data"), "reason") == "request_must_be_object"
+    }
+}
+
+test "owner gating matches the contract for every advertised tool" {
+    provide { std.sys.Host } {
+        let manifest = sympp.parse(std.sys.Fs.read_text("../mcp_contract.json")?)
+        let gated = sympp.items(sympp.get(sympp.get(manifest, "tool_sets"), "owner_gated_tools"))
+        for tool in sympp.items(tools()) {
+            let name = sympp.text(tool, "name")
+            assert owner_gated(name) == gated.contains(sympp.s(name))
+        }
+    }
+}
+
+test "catalog validates required types while dropping tolerated keys" {
+    let bad = try validate("set_blocker", sympp.parse("{\"work_package_id\":\"wp\",\"active\":\"false\"}"))
+    let .Err(error) = bad else {
+        assert false
+        return
+    }
+    assert error.code == "invalid_active"
+    let clean = validate("read_work_request", sympp.parse("{\"work_request_id\":\"wr\",\"other\":\"ignored\"}"))?
+    assert clean == sympp.obj([("work_request_id", sympp.s("wr"))])
+}
+
+test "HTTP refuses batches and lost sessions and persists each failed tool once without arguments" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sympp.db.Sqlite, sympp.domain.Pcre } {
+        let ctx = sympp.Context { db: sympp.db.open(":memory:")?, database: ":memory:", mode: "http", http: true }
+        defer ctx.db.close()
+        ctx.db.script("CREATE TABLE sympp_failed_calls(day, tool, reason, layer, count INTEGER, last_at, UNIQUE(day, tool, reason, layer))")?
+        let anchor = start()?
+        let call = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"unsupported\",\"arguments\":{\"id\":\"private-marker\"}}}"
+        let headers = sympp.obj([])
+        let missing = http(ctx, headers, call)?
+        assert missing.status == 400
+        assert sympp.text(data_of(missing.body), "reason") == "missing_session_id"
+        let init = http(ctx, headers, initialize())?
+        assert init.status == 200 && init.session.len() == 43
+        sympp.put(mut headers, "mcp-session-id", sympp.s(init.session))
+        let accepted = http(ctx, headers, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")?
+        assert accepted.status == 202 && accepted.body.is_empty() && accepted.session == init.session
+        let rejected = http(ctx, headers, "[$call,$call]")?
+        assert rejected.status == 400 && sympp.text(data_of(rejected.body), "reason") == "batch_not_supported"
+        let unknown = http(ctx, headers, call)?
+        assert unknown.status == 200 && sympp.text(data_of(unknown.body), "code") == "method_not_found"
+        anchor.close()
+        let fresh = start()?
+        defer fresh.close()
+        let stale = http(ctx, headers, call)?
+        assert stale.status == 404 && sympp.text(data_of(stale.body), "reason") == "unknown_state_key"
+        let failures = summary(ctx, sympp.obj([("tool", sympp.s("unknown"))]))?
+        assert sympp.get(failures, "total") == sympp.n(5)
+        let rows = sympp.items(sympp.get(failures, "failures"))
+        assert rows.len() == 4
+        assert sympp.text(rows[0], "reason") == "batch_not_supported"
+        assert !failures.encode().contains("private-marker")
+    }
+}
+
+test "TOON redacts nested credentials and summarizes progress payloads" {
+    let payload = sympp.parse("{\"child\":[{\"grant_verifier\":\"private-marker\"}],\"progress_event\":{\"payload\":{\"hidden\":\"private-marker\"}}}")
+    let text = encode(payload)
+    assert !text.contains("private-marker")
+    assert text.contains("[REDACTED]")
+    assert text.contains("key_count: 1")
+}
+
+test "unknown tools and missing authorization cannot reveal an existing target" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sympp.db.Sqlite, sympp.domain.Pcre } {
+        let ctx = sympp.Context { db: sympp.db.open(":memory:")? }
+        defer ctx.db.close()
+        ctx.db.script("CREATE TABLE sympp_work_packages(id, status); INSERT INTO sympp_work_packages VALUES ('wp','planned');")?
+        let args = sympp.obj([("work_package_id", sympp.s("wp"))])
+        let denied = tool_error(ctx, .Null, "set_blocker", args, sympp.err("read_only_outside_herdr"))
+        let unknown = tool_error(ctx, .Null, "unknown", args, sympp.err("method_not_found"))
+        let authorized = tool_error(ctx, .Null, "set_blocker", args, sympp.err("missing_active"))
+        assert data_of(denied.encode()).get("state")? == .Null
+        assert data_of(unknown.encode()).get("state")? == .Null
+        assert data_of(authorized.encode()).get("state")? == .Str("planned")
+    }
+}
+
+test "SQLite health strips URI options and checks the opened ledger through symlinks" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sympp.db.Sqlite, sympp.domain.Pcre } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("ledger file.sqlite3")?
+        let uri = "file:${path.replace(" ", "%20")}?mode=rwc"
+        let ctx = sympp.Context { db: sympp.db.open(uri)?, database: uri, explicit_database: true }
+        defer ctx.db.close()
+        let ledger = sympp.get(health(ctx), "ledger")
+        assert sympp.get(ledger, "reachable") == .Bool(true)
+        assert sympp.text(sympp.get(ledger, "identity"), "display_path") == path
+        ctx.http = true
+        let result = readiness(ctx, true)?
+        assert sympp.text(result, "status") == "ok"
+        assert !result.encode().contains("mode=rwc")
+        ctx.http = false
+        ctx.database = dir.join("alias")?
+        std.sys.Fs.symlink(path, ctx.database)?
+        assert reachable(ctx)
+        ctx.database = dir.join("another-ledger")?
+        assert !reachable(ctx)
+    }
+}

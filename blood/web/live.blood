@@ -1,0 +1,391 @@
+namespace sympp.web
+
+const RETENTION_MS: u64 = 1_800_000
+const OPEN_DELAY_NS: u64 = 5_000_000_000
+
+/// What the state, refresh and issue routes answer: a status and a body. `sympp upstream` supplies the
+/// running orchestrator; every other command runs none.
+pub service Orchestrator {
+    fn state() -> (u64, std.json.Value);
+    fn refresh() -> (u64, std.json.Value);
+    fn issue(identifier: str) -> (u64, std.json.Value);
+    /// The server is stopping: nothing may wait for the orchestrator any more.
+    fn ended();
+}
+
+pub layer NoOrchestrator: Orchestrator needs { std.sys.Clock } {
+    fn state() -> (u64, std.json.Value) {
+        (200, sympp.obj([("generated_at", sympp.s("${sympp.now()[0..19]}Z")), ("error", problem("snapshot_unavailable", "Snapshot unavailable"))]))
+    }
+    fn refresh() -> (u64, std.json.Value) { (503, sympp.obj([("error", problem("orchestrator_unavailable", "Orchestrator is unavailable"))])) }
+    fn issue(identifier: str) -> (u64, std.json.Value) { (404, sympp.obj([("error", problem("issue_not_found", "Issue not found"))])) }
+    fn ended() {}
+}
+
+priv fn problem(code: str, message: str) -> std.json.Value { sympp.obj([("code", sympp.s(code)), ("message", sympp.s(message))]) }
+
+priv fn answered(answer: (u64, std.json.Value)) -> sympp.transport.Reply { sympp.transport.json(answer.0, answer.1) }
+
+/// The board, sign-in and API routes behind the transport server.
+pub layer Live(state: std.sync.Shared<State>): sympp.transport.App needs { sympp.Runtime, std.os.Libc, sympp.FileMode, sympp.transport.Hub, Orchestrator } {
+    fn body_limit(req: sympp.transport.Request) -> u64 {
+        std.sync.Shared.with(state) { s => limit(s, req) }
+    }
+    fn handle(ctx: sympp.Context, req: sympp.transport.Request) -> sympp.transport.Reply {
+        std.sync.Shared.with(state) { s =>
+            if req.method != "POST" { return respond(s, ctx, req) }
+            let before = changes(ctx)
+            let reply = respond(s, ctx, req)
+            if changes(ctx) != before { wake(s) }
+            reply
+        }
+    }
+    fn after(ctx: sympp.Context, work: std.json.Value) {
+        std.sync.Shared.with(state) { s => finish_work(s, ctx, work) }
+    }
+    fn refresh(ctx: sympp.Context, key: std.json.Value) {
+        sympp.observer.refresh(ctx, sympp.text(key, "scope"), "", false) catch { e => warn("review refresh", e) }
+    }
+    fn jobs(ctx: sympp.Context) -> Vec<str> {
+        let names = sympp.jobs(ctx)
+        for _ in SURFACES { names.push("web:build") }
+        names.push("web:watch")
+        names.push("web:deployments")
+        names.push("web:open")
+        // The cockpit's wait loop and the packaged service both run retention.
+        names.push("web:retention")
+        names
+    }
+    fn job(ctx: sympp.Context, name: str) {
+        std.sync.Shared.with(state) { s =>
+            match name {
+                "web:build" => builder(s, ctx),
+                "web:watch" => watch(s, ctx),
+                "web:deployments" => deployments(ctx),
+                "web:open" => opener(s, ctx),
+                "web:retention" => retention(ctx),
+                _ => sympp.job(ctx, name),
+            }
+        }
+    }
+}
+
+priv fn unix_millis() -> i64 needs { std.sys.Clock } { std.time.wall_ns() / 1_000_000 }
+
+/// Refuses the body of a request the gate will refuse. A sign-in code is only looked at, not used.
+priv fn limit(state: State, req: sympp.transport.Request) -> u64 needs { std.sys.Clock } {
+    let maybe = !offered_code(req).is_empty()
+    match gate(state.factory, req, maybe, unix_millis()) {
+        // Neither sign-in route reads a body.
+        .Refused(_) | .IssueCode | .SignIn => return 0,
+        .Local | .Remote => (),
+    }
+    if mcp_path(req.path) { sympp.transport.mcp_body_limit() } else { 8_000_000 }
+}
+
+pub fn mcp_path(path: str) -> bool {
+    let parts = segments(path)
+    parts == ["mcp"] || parts == ["mcp", "readiness"] || parts == ["mcp", "client-lease"]
+}
+
+priv fn respond(state: State, ctx: sympp.Context, req: sympp.transport.Request) -> sympp.transport.Reply needs { sympp.Runtime, sympp.transport.Hub, Orchestrator } {
+    let now = unix_millis()
+    let verdict = gate(state.factory, req, false, now)
+    let code = offered_code(req)
+    // The code is spent only when nothing else admits the request.
+    if verdict == .Refused(401) && !code.is_empty() && consume_code(state, code) { verdict = gate(state.factory, req, true, now) }
+    match verdict {
+        .Refused(status) => sympp.transport.text(status, "application/json; charset=utf-8", "{\"error\":\"unauthorized\"}"),
+        .IssueCode => {
+            let .Ok(value) = try issue_code(state) else { return failure(500, "dashboard_unavailable", "Dashboard API unavailable") }
+            let reply = sympp.transport.json(200, sympp.obj([("code", sympp.s(value))]))
+            reply.headers.push(("cache-control", "no-store"))
+            reply
+        },
+        .SignIn => sympp.transport.Reply {
+            status: 204,
+            headers: [("cache-control", "no-store"), ("set-cookie", session_cookie(state.factory.board_key, req.scheme == "https", now))],
+        },
+        .Local => routed(state, ctx, req, false),
+        .Remote => routed(state, ctx, req, true),
+    }
+}
+
+priv fn routed(state: State, ctx: sympp.Context, req: sympp.transport.Request, remote: bool) -> sympp.transport.Reply needs { sympp.Runtime, sympp.transport.Hub, Orchestrator } {
+    if mcp_path(req.path) { return sympp.transport.mcp(ctx, req, remote, dashboard_ready(state.options)) }
+    if static_file(state.options.static_dir, req) is .Some(reply) { return reply }
+    let .Ok(input) = try params(req) else { return plain_error(if req.body_state == 1 { 413 } else { 400 }) }
+    let .Ok(parts) = try decode_path(req.path) else { return plain_error(400) }
+    let route = route_to(req.method, parts, input)
+    let reply = dispatch(state, ctx, req, route, parts, input, remote)
+    if !secured(route, parts) { return reply }
+    for h in [("referrer-policy", "strict-origin-when-cross-origin"), ("content-security-policy", "base-uri 'self'; frame-ancestors 'self';"),
+        ("x-content-type-options", "nosniff"), ("x-permitted-cross-domain-policies", "none")] { reply.headers.push(h.clone()) }
+    if shares_cors(req.method, route, parts) {
+        for h in cors(state.factory, req) { reply.headers.push(h.clone()) }
+    }
+    reply
+}
+
+priv fn route_to(method: str, parts: Vec<str>, input: std.json.Value) -> Route {
+    let known = if parts.len() > 4 && (parts[3] == "operator" || parts[3] == "herdr") { sympp.operator.route_method(parts[3..].to_vec()) } else { "" }
+    match_route(method, parts, sympp.text(input, "surface") == "archived", known)
+}
+
+/// The route and decoded path that `routed` will take. `.Missing` for a malformed request, which it refuses.
+pub fn route_of(req: sympp.transport.Request) -> (Route, Vec<str>) {
+    let .Ok(input) = try params(req) else { return (.Missing, []) }
+    let .Ok(parts) = try decode_path(req.path) else { return (.Missing, []) }
+    (route_to(req.method, parts, input), parts)
+}
+
+/// The router's page and dashboard routes send browser security headers. Its fallbacks do not.
+priv fn secured(route: Route, parts: Vec<str>) -> bool {
+    match route {
+        .State | .Refresh | .Issue | .Missing => false,
+        .NotAllowed => if parts.len() < 5 { false }
+            else if parts[3] == "herdr" { parts.len() == 7 || (parts.len() == 5 && parts[4] == "work-requests") }
+            else { parts.len() == 7 && parts[4] == "asks" && parts[6] == "delivery" },
+        _ => true,
+    }
+}
+
+/// Operator routes and herdr reads, but never herdr writes or delivery status.
+priv fn shares_cors(method: str, route: Route, parts: Vec<str>) -> bool {
+    if route == .Preflight { return true }
+    if parts.len() < 5 { return false }
+    parts[3] == "operator" || (parts[3] == "herdr" && route != .NotAllowed && method != "POST" && parts[4] != "asks")
+}
+
+priv fn dashboard_ready(options: Options) -> bool needs { std.sys.Fs } {
+    !options.dashboard_origin.trim().is_empty() || (std.sys.Fs.exists("${options.static_dir}/index.html") ?? false)
+}
+
+priv fn failure(status: u64, code: str, message: str) -> sympp.transport.Reply {
+    sympp.transport.json(status, sympp.obj([("error", sympp.obj([("code", sympp.s(code)), ("message", sympp.s(message))]))]))
+}
+
+priv fn unauthorized() -> sympp.transport.Reply { failure(401, "unauthorized", "Unauthorized") }
+
+priv fn storage_failure(code: str) -> sympp.transport.Reply {
+    if code == "database_busy" { failure(503, code, "The board is busy. Try again.") }
+    else { failure(503, "storage_failed", "Dashboard ledger storage failed") }
+}
+
+priv fn dispatch(state: State, ctx: sympp.Context, req: sympp.transport.Request, route: Route, parts: Vec<str>, input: std.json.Value, remote: bool) -> sympp.transport.Reply needs { sympp.Runtime, sympp.transport.Hub, Orchestrator } {
+    match route {
+        .Shell => shell(state.options, req),
+        .Preflight => sympp.transport.Reply { status: 204 },
+        .Config => {
+            if !browser(state.factory, req, remote) { return unauthorized() }
+            let config = runtime_config()
+            if (try build_view(state, ctx, "priority")) is .Ok(built) { sympp.put(mut config, "dashboard", built.payload) }
+            sympp.transport.json(200, config)
+        },
+        .Board(surface) => {
+            let allowed = if surface == "herdr" { consumer(req, remote) } else { browser(state.factory, req, remote) }
+            if allowed { board_reply(state, ctx, req, surface, representation(surface, input, req)) } else { unauthorized() }
+        },
+        .BoardEvents => {
+            if !browser(state.factory, req, remote) { return unauthorized() }
+            stream("board", "", .Some(""))
+        },
+        .OperatorEvents => if browser(state.factory, req, remote) { stream("operator", READY, .None) } else { unauthorized() },
+        .HerdrEvents => {
+            if !consumer(req, remote) { return unauthorized() }
+            match input.get_view("work_request_id") {
+                .Some(.Str(id)) => stream("detail", READY, .Some(id.clone())),
+                _ => stream("herdr", READY, .None),
+            }
+        },
+        .Operator => operate(state, ctx, req, parts, input, remote),
+        .State => answered(Orchestrator.state()),
+        .Refresh => answered(Orchestrator.refresh()),
+        .Issue => answered(Orchestrator.issue(parts[2])),
+        .NotAllowed => failure(405, "method_not_allowed", "Method not allowed"),
+        .Missing => failure(404, "not_found", "Route not found"),
+    }
+}
+
+// A client may have read its data before it subscribed, so a new stream always asks it to read again.
+const READY: str = "event: ready\ndata: {}\n\nevent: invalidated\ndata: {}\n\n"
+
+/// An event stream. `review` names the scope whose reviews stay fresh while it is open.
+priv fn stream(topic: str, first: str, review: Option<str>) -> sympp.transport.Reply {
+    let refresh: std.json.Value = match review { .Some(scope) => sympp.obj([("scope", sympp.s(scope))]), .None => .Null }
+    sympp.transport.Reply {
+        stream: .Some(sympp.transport.Stream { first: first.clone(), topics: [topic.clone()], refresh, refresh_ms: 60000 }),
+    }
+}
+
+priv fn board_reply(state: State, ctx: sympp.Context, req: sympp.transport.Request, surface: str, requested: Representation) -> sympp.transport.Reply needs { sympp.Runtime, sympp.transport.Hub } {
+    if requested == .Unacceptable {
+        return sympp.transport.Reply { status: 406, headers: [("vary", "accept-encoding"), ("cache-control", "private, no-cache, no-transform")] }
+    }
+    let reviewed = surface == "deferred" || surface == "hydrated" || surface == "herdr"
+    let started = std.sys.Clock.now()
+    if reviewed { sympp.observer.refresh(ctx, "", "", true) catch { e => warn("review refresh", e) } }
+    // The observer waits up to its two second budget and returns early once every review is read.
+    let waiting = reviewed && std.sys.Clock.now() >= started + READ_BUDGET_NS
+    let reply = view_reply(read_view(state, ctx, surface_index(surface), requested), surface, req)
+    if waiting && !has_header(reply, "retry-after") { reply.headers.push(("retry-after", "1")) }
+    reply
+}
+
+priv fn has_header(reply: sympp.transport.Reply, name: str) -> bool {
+    for h in reply.headers { if h.0 == name { return true } }
+    false
+}
+
+priv fn view_reply(move answer: Answer, surface: str, req: sympp.transport.Request) -> sympp.transport.Reply {
+    let (body, etag, stale, gzip) = match move answer {
+        .Ready { body, etag, stale, gzip } => (body, etag, stale, gzip),
+        .Building => return building(),
+        .Failed(code) => return storage_failure(code),
+    }
+    let browser = surface != "herdr"
+    // Browser validators describe the same board across encodings and generated_at values.
+    let tag = if browser { "W/$etag" } else { etag.clone() }
+    let same = if browser { none_match(req, tag) || none_match(req, etag) } else {
+        sympp.transport.header_values(req, "if-none-match").contains(etag)
+    }
+    let reply = if same {
+        body.release()
+        // Herdr sees bodies but no headers, so a 304 would hide that a refresh is pending.
+        if stale && surface == "herdr" { return building() }
+        sympp.transport.Reply { status: 304 }
+    } else {
+        let payload: sympp.transport.Body = if stale && surface == "herdr" {
+            let updated = std.sync.Shared.with(body) { bytes =>
+                let prefix = "{\"refresh_pending\":true,"
+                let out = std.bytes.Bytes.with_capacity(bytes.len() + prefix.len())
+                out.push_str(prefix)
+                out.push_bytes(bytes.view_range(1, bytes.len()))
+                out
+            }
+            body.release()
+            .Owned(updated)
+        } else { .Shared(move body) }
+        sympp.transport.Reply { headers: [("content-type", "application/json; charset=utf-8")], body: payload }
+    }
+    reply.headers.push(("etag", tag))
+    if browser {
+        reply.headers.push(("vary", "accept-encoding"))
+        reply.headers.push(("cache-control", "private, no-cache, no-transform"))
+        if gzip && !same { reply.headers.push(("content-encoding", "gzip")) }
+    } else { reply.headers.push(("cache-control", "private, no-cache")) }
+    if stale {
+        reply.headers.push(("x-sympp-board-refresh", "pending"))
+        reply.headers.push(("retry-after", "1"))
+    }
+    reply
+}
+
+priv fn building() -> sympp.transport.Reply {
+    let reply = sympp.transport.json(202, sympp.obj([("status", sympp.s("building"))]))
+    reply.headers.push(("cache-control", "no-store"))
+    reply.headers.push(("retry-after", "1"))
+    reply
+}
+
+/// Operator and herdr actions and details, answered by sympp.operator.
+priv fn operate(state: State, ctx: sympp.Context, req: sympp.transport.Request, parts: Vec<str>, input: std.json.Value, remote: bool) -> sympp.transport.Reply needs { sympp.Runtime, sympp.transport.Hub } {
+    let write = req.method == "POST"
+    let allowed = if parts[3] == "operator" { browser(state.factory, req, remote) } else if write { native(req, remote) } else { consumer(req, remote) }
+    if !allowed { return unauthorized() }
+    if !write && parts[3] == "herdr" && parts[4] == "work-requests" {
+        sympp.observer.refresh(ctx, parts[5], "", false) catch { e => warn("review refresh", e) }
+    }
+    let metadata = sympp.obj([("method", sympp.s(req.method)), ("path", sympp.s(req.path)), ("host", sympp.s(req.host)), ("remote_ip", sympp.s(req.peer))])
+    let method = if write { "POST" } else { "GET" }
+    let (status, payload) = sympp.operator.route(ctx, method, parts[3..].to_vec(), input, metadata) catch {
+        e => return if e.code == "database_busy" || (!write && parts[3] == "herdr" && e.code == "database_error") { storage_failure(e.code) } else { failure(500, "dashboard_unavailable", "Dashboard API unavailable") }
+    }
+    let work: Vec<std.json.Value> = []
+    if write && status < 300 {
+        publish_invalidated()
+        if delivery_work(mut payload) is .Some(item) { work.push(item) }
+    }
+    let reply = sympp.transport.json(status, payload)
+    reply.after = work
+    if parts[parts.len() - 1] == "delivery" { reply.headers.push(("cache-control", "no-store")) }
+    reply
+}
+
+/// The terminal delivery to run once the answer is sent. Internal fields leave the payload.
+priv fn delivery_work(mut payload: std.json.Value) -> Option<std.json.Value> {
+    let delivery = sympp.get(payload, "delivery")
+    let .Object { keys, values } = delivery else { return .None }
+    let public: Vec<(str, std.json.Value)> = []
+    for i in 0..keys.len() {
+        if keys.get(i) != "assignment_refresh_failed" { public.push((keys.get(i).clone(), values.get(i).clone())) }
+    }
+    sympp.put(mut payload, "delivery", sympp.obj(public))
+    if sympp.text(delivery, "state") != "pending" { return .None }
+    let ask = sympp.text(payload, "ask_id")
+    let id = if ask.is_empty() { sympp.text(payload, "decision_id") } else { ask.clone() }
+    .Some(sympp.obj([("kind", sympp.s(if ask.is_empty() { "decision" } else { "ask" })), ("id", sympp.s(id)), ("delivery", delivery)]))
+}
+
+priv fn finish_work(state: State, ctx: sympp.Context, work: std.json.Value) needs { sympp.Runtime, sympp.transport.Hub } {
+    if sympp.text(work, "kind") == "detach" {
+        sympp.ownership.retry_detach(ctx, work)
+        wake(state)
+        return
+    }
+    sympp.asks.deliver(ctx, sympp.text(work, "kind"), sympp.text(work, "id"), sympp.get(work, "delivery")) catch { e => warn("answer delivery", e) }
+    publish_invalidated()
+    publish_board(state)
+}
+
+priv fn warn(what: str, e: sympp.Error) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("sympp $what failed: ${e.code}")
+}
+
+/// Fetches the deployment observations that cached boards asked for. The watcher sees the result.
+priv fn deployments(ctx: sympp.Context) needs { sympp.Runtime, sympp.transport.Hub } {
+    while !sympp.transport.Hub.wait(250) {
+        let _ = sympp.board.refresh_deployments(ctx) catch { e => { warn("deployment refresh", e); false } }
+    }
+}
+
+priv fn retention(ctx: sympp.Context) needs { sympp.Runtime, sympp.transport.Hub } {
+    while !sympp.transport.Hub.wait(RETENTION_MS) {
+        sympp.operator.retention(ctx, false) catch { e => warn("retention", e) }
+    }
+}
+
+/// Opens the board five seconds after the first agent connects, unless one is already open.
+/// It may open again once every agent has left.
+priv fn opener(state: State, ctx: sympp.Context) needs { sympp.Runtime, sympp.transport.Hub } {
+    if ctx.offline { return }
+    let origin = trim_slashes((std.sys.Env.var_non_empty("SYMPP_DASHBOARD_ORIGIN") ?? state.options.dashboard_origin.clone()).trim())
+    let due: u64 = 0
+    let handled = false
+    while !sympp.transport.Hub.wait(1000) {
+        if (sympp.ownership.active_count(ctx) ?? 0) == 0 {
+            due = 0
+            handled = false
+            continue
+        }
+        let now = std.sys.Clock.now()
+        if handled { continue }
+        if due == 0 { due = now + OPEN_DELAY_NS }
+        if now < due { continue }
+        handled = true
+        let port = state.port.load(.Acquire)
+        if port == 0 || sympp.transport.Hub.subscribers("board") > 0 || !opens(state.options, ctx) { continue }
+        let reason = sympp.tasks.open_url(if origin.is_empty() { "http://127.0.0.1:$port/sympp/board" } else { "$origin/sympp/board" })
+        if !reason.is_empty() { std.sys.Stdio.eprintln("sympp dashboard browser open skipped: $reason") }
+    }
+}
+
+priv fn opens(options: Options, ctx: sympp.Context) -> bool needs { sympp.Runtime } {
+    if options.open_dashboard is .Some(choice) { return choice }
+    if std.sys.Env.var("SYMPP_OPEN_DASHBOARD") is .Some(raw) {
+        let value = std.text.ascii_lower_str(raw.trim())
+        return value == "1" || value == "true" || value == "yes" || value == "on"
+    }
+    let settings = sympp.operator.settings(ctx) ?? .Null
+    sympp.get(settings, "open_dashboard_on_boot").as_bool() ?? false
+}

@@ -1,0 +1,104 @@
+namespace sympp.asks
+
+priv fn bad_prompt(message: str) -> sympp.Error {
+    sympp.detail("invalid_decision_prompt", sympp.obj([("message", .Str(message.clone()))]))
+}
+
+priv fn check_fields(input: std.json.Value, allowed: Vec<str>, message: str) fails { sympp.Error } {
+    let .Object { keys, .. } = input else { fail bad_prompt(message) }
+    for key in keys.view_of() {
+        if !allowed.contains(key) { fail bad_prompt("contains unknown keys") }
+    }
+}
+
+priv fn prompt_text(input: std.json.Value, key: str) -> str fails { sympp.Error } {
+    let value = sympp.domain.trim(sympp.text(input, key))
+    if value.is_empty() { fail bad_prompt("must contain nonblank strings") }
+    value
+}
+
+priv fn optional_text(mut output: std.json.Value, input: std.json.Value, key: str) fails { sympp.Error } {
+    if sympp.get(input, key) is .Null { return }
+    sympp.put(mut output, key, .Str(prompt_text(input, key)?))
+}
+
+priv fn option(input: std.json.Value) -> std.json.Value fails { sympp.Error } {
+    check_fields(input, ["id", "label", "answer", "description", "pros", "cons", "recommended"], "options must be maps")?
+    let id = prompt_text(input, "id")?
+    if id == "__custom_redirect__" { fail bad_prompt("contains a reserved option id") }
+    let output = sympp.obj([("id", .Str(id)), ("label", .Str(prompt_text(input, "label")?)), ("answer", .Str(prompt_text(input, "answer")?))])
+    optional_text(mut output, input, "description")?
+    for key in ["pros", "cons"] {
+        let value = sympp.get(input, key)
+        if value is .Null { continue }
+        let .List(entries) = value else { fail bad_prompt("must contain string lists") }
+        let result: Vec<std.json.Value> = []
+        for entry in entries.view_of() {
+            let .Str(line) = entry else { fail bad_prompt("must contain string lists") }
+            if sympp.domain.trim(line).is_empty() { fail bad_prompt("must contain string lists") }
+            result.push(.Str(sympp.domain.trim(line)))
+        }
+        sympp.put(mut output, key, sympp.arr(result))
+    }
+    if input.get_view("recommended").is_some() {
+        let .Bool(flag) = sympp.get(input, "recommended") else { fail bad_prompt("recommended must be a boolean") }
+        sympp.put(mut output, "recommended", .Bool(flag))
+    }
+    output
+}
+
+priv fn normalize_prompt(input: std.json.Value) -> std.json.Value fails { sympp.Error } {
+    if input is .Null { return .Null }
+    check_fields(input, ["tl_dr", "details", "options", "custom_redirect_label"], "must be a map")?
+    let summary = prompt_text(input, "tl_dr")?
+    let details = prompt_text(input, "details")?
+    let options = sympp.items(sympp.get(input, "options"))
+    if options.is_empty() || options.len() > 4 { fail bad_prompt("must contain 1 to 4 options") }
+    let normalized: Vec<std.json.Value> = []
+    let ids: Set<str> = Set.new()
+    let recommended: u64 = 0
+    for entry in options {
+        let item = option(entry)?
+        ids.insert(sympp.text(item, "id"))
+        if sympp.get(item, "recommended") is .Bool(true) { recommended += 1 }
+        normalized.push(move item)
+    }
+    if ids.len() != normalized.len() { fail bad_prompt("must contain unique option ids") }
+    if recommended > 1 { fail bad_prompt("at most one option may be recommended") }
+    let output = sympp.obj([("tl_dr", .Str(summary)), ("details", .Str(details)), ("options", sympp.arr(normalized))])
+    optional_text(mut output, input, "custom_redirect_label")?
+    output
+}
+
+priv fn choice_answer(prompt: std.json.Value, choice: str) -> str fails { sympp.Error } {
+    if prompt is .Null {
+        return match choice {
+            "narrow" => "Narrow the scope before continuing."
+            "redirect" => "No. Change direction before continuing."
+            _ => "Continue with the proposed direction."
+        }
+    }
+    if choice.is_empty() { fail sympp.err("missing_answer") }
+    for entry in sympp.items(sympp.get(prompt, "options")) {
+        if sympp.text(entry, "id") == choice { return sympp.text(entry, "answer") }
+    }
+    fail sympp.err("invalid_answer_choice")
+}
+
+priv fn answer_text(stored: std.json.Value, params: std.json.Value) -> str fails { sympp.Error } {
+    let prompt = normalize_prompt(stored) ?? std.json.Value.Null
+    let choice = sympp.domain.trim(sympp.text(params, "answer_choice"))
+    let note = sympp.domain.trim(sympp.text(params, "answer_note"))
+    if prompt is .Null {
+        let free = sympp.domain.trim(sympp.text(params, "answer"))
+        if !free.is_empty() { return free }
+        if choice.is_empty() && note.is_empty() { fail sympp.err("missing_answer") }
+        if choice == "redirect" && note.is_empty() { fail sympp.err("missing_custom_redirect_note") }
+    }
+    if choice == "__custom_redirect__" {
+        if note.is_empty() { fail sympp.err("missing_custom_redirect_note") }
+        return note
+    }
+    let base = choice_answer(prompt, choice)?
+    if note.is_empty() { base } else { "$base $note" }
+}

@@ -1,0 +1,10 @@
+namespace sympp.domain;
+
+test "citation lookarounds preserve captured text" {
+    provide { Pcre } {
+        let found = regex_scan(r"(?<!\w)ref:(\w+)", "pré ref:a pref:b ref:c")
+        assert(found.len() == 2)
+        assert(found[1][1] == "c")
+        assert(!regex_match("(", "invalid"))
+    }
+}

@@ -1,0 +1,299 @@
+namespace sympp.web
+
+const COOKIE: str = "sympp_board"
+const SESSION_SECONDS: i64 = 2_592_000
+
+/// Outcome of the factory access gate, before any routing or body parsing.
+@derive(Eq, Show, Copy)
+pub enum Gate {
+    /// Loopback, or service mode is off. The per-route guards still apply.
+    Local
+    /// An authenticated remote operator.
+    Remote
+    IssueCode
+    SignIn
+    Refused { status: u64 }
+}
+
+/// The facts the gate needs besides the request.
+pub struct Factory {
+    pub service: bool = false
+    pub token_hash: Vec<u8> = []
+    pub board_key: Vec<u8> = []
+    pub hostname: str = ""
+    pub dashboard_origin: str = ""
+}
+
+/// Loopback as the gate and the MCP endpoint see it, IPv4-mapped peers included.
+priv fn loopback(ip: std.sys.IpAddr) -> bool {
+    match ip {
+        .V4(a) => a.addr >> 24 == 127
+        .V6(a) => (a.hi == 0 && a.lo == 1) || (mapped(a) && (a.lo >> 24) & 255 == 127)
+    }
+}
+
+/// Loopback as the operator routes see it: IPv4-mapped peers are not local.
+priv fn plain_loopback(peer: str) -> bool {
+    match try std.sys.IpAddr.parse(peer) {
+        .Ok(.V4(a)) => a.addr >> 24 == 127
+        .Ok(.V6(a)) => a.hi == 0 && a.lo == 1
+        .Err(_) => false
+    }
+}
+
+priv fn mapped(a: std.sys.Ipv6Addr) -> bool {
+    a.hi == 0 && a.lo >> 32 == 0xffff
+}
+
+priv fn tailnet(ip: std.sys.IpAddr) -> bool {
+    match ip {
+        .V4(a) => a.addr >> 22 == 0x191
+        .V6(a) => a.hi >> 16 == 0xfd7a_115c_a1e0 || (mapped(a) && (a.lo & 0xffff_ffff) >> 22 == 0x191)
+    }
+}
+
+/// A Host value that cannot be an arbitrary name rebound to a tailnet address.
+priv fn tailnet_host(host: str, hostname: str) -> bool {
+    let name = std.text.lower(host)
+    while name.ends_with(".") { name = name[0..name.len() - 1].clone() }
+    if (try std.sys.IpAddr.parse(name)).ok() is .Some(ip) { return tailnet(ip) || loopback(ip) }
+    name == "localhost" || name.ends_with(".localhost") || name.ends_with(".ts.net")
+        || (!hostname.is_empty() && name == std.text.lower(hostname))
+}
+
+priv fn forwarded(req: sympp.transport.Request) -> bool {
+    for h in req.headers {
+        if h.0 == "forwarded" || h.0 == "x-real-ip" || h.0.starts_with("x-forwarded-") { return true }
+    }
+    false
+}
+
+/// Exactly one value for the header, or an empty string.
+priv fn only(req: sympp.transport.Request, name: str) -> str {
+    let values = sympp.transport.header_values(req, name)
+    if values.len() == 1 { values[0].clone() } else { "" }
+}
+
+/// The request's own origin as a browser writes it, without a default port.
+priv fn request_origin(req: sympp.transport.Request) -> str {
+    let host = if req.host.contains(":") { "[${req.host}]" } else { req.host.clone() }
+    if req.port == default_port(req.scheme) { "${req.scheme}://$host" } else { "${req.scheme}://$host:${req.port}" }
+}
+
+priv fn default_port(scheme: str) -> u64 {
+    if scheme == "https" { 443 } else { 80 }
+}
+
+priv fn cookie_origin(req: sympp.transport.Request) -> bool {
+    req.method == "GET" || req.method == "HEAD" || only(req, "origin") == request_origin(req)
+}
+
+priv fn cookie_path(path: str) -> bool {
+    let parts = segments(path)
+    if parts.is_empty() { return true }
+    if parts[0] == "sympp" || parts[0] == "assets" { return true }
+    if parts.len() == 1 { return parts[0] == "favicon.ico" || parts[0] == "splusplus-logo.png" }
+    parts.len() >= 4 && parts[0] == "api" && parts[1] == "v1" && parts[2] == "sympp" && parts[3] == "operator"
+}
+
+/// Path segments, still percent-encoded, with empty ones dropped.
+pub fn segments(path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in path.split("/") { if !part.is_empty() { out.push(part.clone()) } }
+    out
+}
+
+priv fn valid_token(req: sympp.transport.Request, token_hash: Vec<u8>) -> bool {
+    let value = only(req, "authorization")
+    if token_hash.len() != 32 || !value.starts_with("Bearer ") { return false }
+    let digest = std.crypto.sha256(std.bytes.of_str(value[7..value.len()]))
+    std.crypto.ct_eq(digest, token_hash)
+}
+
+/// The one-time code offered to the sign-in route, or an empty string.
+pub fn offered_code(req: sympp.transport.Request) -> str {
+    let value = only(req, "authorization")
+    if req.method != "POST" || !is_session_path(req.path) || !value.starts_with("Board ") { return "" }
+    value[6..value.len()].clone()
+}
+
+priv fn is_session_path(path: str) -> bool {
+    segments(path) == ["api", "v1", "sympp", "board-session"]
+}
+
+/// Decides who may go on. `code_ok` says that the offered sign-in code was good.
+pub fn gate(factory: Factory, req: sympp.transport.Request, code_ok: bool, now: i64) -> Gate {
+    if !factory.service { return .Local }
+    let .Ok(peer) = try std.sys.IpAddr.parse(req.peer) else { return .Refused(401) }
+    if loopback(peer) { return .Local }
+    let proxied = forwarded(req)
+    if tailnet(peer) && !proxied && tailnet_host(req.host, factory.hostname) {
+        let read = req.method == "GET" || req.method == "HEAD" || req.method == "OPTIONS"
+        let plain = sympp.transport.header_values(req, "origin").is_empty()
+        return if read || plain || cookie_origin(req) { admitted(req) } else { .Refused(403) }
+    }
+    if !(valid_token(req, factory.token_hash) || code_ok || valid_cookie(factory, req, now)) { return .Refused(401) }
+    if proxied { .Refused(403) } else { admitted(req) }
+}
+
+priv fn admitted(req: sympp.transport.Request) -> Gate {
+    if req.method == "POST" {
+        if is_session_path(req.path) { return .SignIn }
+        if segments(req.path) == ["api", "v1", "sympp", "board-sign-in-code"] { return .IssueCode }
+    }
+    .Remote
+}
+
+priv fn valid_cookie(factory: Factory, req: sympp.transport.Request, now: i64) -> bool {
+    cookie_path(req.path) && cookie_origin(req) && verify_session(factory.board_key, cookie(req, COOKIE), now)
+}
+
+/// A repeated cookie resolves as in Plug: the first one in a header, the last header.
+priv fn cookie(req: sympp.transport.Request, name: str) -> str {
+    let found = ""
+    for line in sympp.transport.header_values(req, "cookie") {
+        for item in line.split(";") {
+            if (try std.text.split_once(item, "=")).ok() is .Some(pair) {
+                if pair.before.trim() == name {
+                    found = pair.after.trim()
+                    break
+                }
+            }
+        }
+    }
+    found
+}
+
+// Phoenix.Token derives this signing key once per service token.
+// Keep the bearer digest separate from the cookie signing key.
+priv fn board_key(token_hash: Vec<u8>) -> Vec<u8> {
+    if token_hash.len() != 32 { return [] }
+    std.crypto.pbkdf2_hmac_sha256(token_hash, std.bytes.of_str("sympp-board"), 1000, 32) ?? []
+}
+
+// Plug.Crypto signs the Erlang external term {"operator", issued_ms, 86400}.
+// Its default age is in the payload. The factory verifies with a 30-day limit.
+// Modern Unix millisecond timestamps occupy six little-endian magnitude bytes.
+priv fn sign_session(key: Vec<u8>, now: i64) -> str {
+    if key.len() != 32 { return "" }
+    let term = std.bytes.Bytes.new()
+    term.push_bytes([131, 104, 3, 109]) // version, three-tuple, binary
+    term.push_u32_be(8)
+    term.push_str("operator")
+    term.push_bytes([110, 6, 0]) // SMALL_BIG_EXT, six bytes, positive
+    let ms = now.to_u64()
+    term.push_u32_le((ms & 0xffff_ffff).to_u32())
+    term.push_u16_le((ms >> 32).to_u16())
+    term.push_byte(98) // INTEGER_EXT
+    term.push_u32_be(86400)
+    let signed = "SFMyNTY.${std.enc.base64_str(term.view_of(), .UrlNoPad)}"
+    let mac = std.crypto.hmac_sha256(key, std.bytes.of_str(signed))
+    "$signed.${std.enc.base64_str(mac, .UrlNoPad)}"
+}
+
+priv fn verify_session(key: Vec<u8>, value: str, now: i64) -> bool {
+    if key.len() != 32 || !value.starts_with("SFMyNTY.") { return false }
+    let parts = value.split(".")
+    if parts.len() != 3 || parts[1].len() != 40 { return false }
+    let term = std.enc.base64_decode_vec(std.bytes.of_str(parts[1]), .UrlNoPad) ?? return false
+    if term.len() != 30 { return false }
+    // Only extract the timestamp. Compare the entire canonical signed cookie
+    // so no other Erlang term, role, algorithm or signature is accepted.
+    let lo = std.bytes.load_u32_le(term, 19).to_u64()
+    let hi = std.bytes.load_u16_le(term, 23).to_u64()
+    let issued = (lo | (hi << 32)).to_i64()
+    let expected = sign_session(key, issued)
+    std.crypto.ct_eq(std.bytes.of_str(value), std.bytes.of_str(expected))
+        && issued <= now && now - issued < SESSION_SECONDS * 1000
+}
+
+priv fn session_cookie(key: Vec<u8>, https: bool, now: i64) -> str {
+    let secure = if https { "; secure" } else { "" }
+    let ends = std.time.utc(std.time.Timestamp { ns: (now + SESSION_SECONDS * 1000) * 1_000_000 })
+    let expires = std.time.format_civil(ends, "%a, %d %b %Y %H:%M:%S GMT")
+    "$COOKIE=${sign_session(key, now)}; path=/; expires=$expires; max-age=$SESSION_SECONDS$secure; HttpOnly; SameSite=Strict"
+}
+
+// Per-route guards. The gate and the operator routes read "local" and
+// "forwarded" differently, so these do not share the helpers above.
+
+priv fn local_name(host: str) -> bool {
+    let name = std.text.lower(host)
+    name == "localhost" || name == "127.0.0.1" || name == "::1" || name == "[::1]" || name.ends_with(".localhost")
+}
+
+priv fn proxied_operator(req: sympp.transport.Request) -> bool {
+    for name in ["forwarded", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-real-ip"] {
+        if !sympp.transport.header_values(req, name).is_empty() { return true }
+    }
+    false
+}
+
+/// Herdr reads and event streams.
+pub fn consumer(req: sympp.transport.Request, remote: bool) -> bool {
+    remote || (plain_loopback(req.peer) && local_name(req.host) && !proxied_operator(req))
+}
+
+/// Operator routes used by the browser board.
+pub fn browser(factory: Factory, req: sympp.transport.Request, remote: bool) -> bool {
+    remote || (consumer(req, false) && same_origin(factory, req))
+}
+
+/// Herdr writes: a local JSON process, never a page.
+pub fn native(req: sympp.transport.Request, remote: bool) -> bool {
+    if !consumer(req, remote) || !json_request(req) { return false }
+    if remote { return true }
+    for h in req.headers {
+        if h.0 == "origin" || h.0.starts_with("sec-fetch-") || h.0.starts_with("x-forwarded-") { return false }
+    }
+    true
+}
+
+priv fn json_request(req: sympp.transport.Request) -> bool {
+    std.text.lower(only(req, "content-type").split(";")[0].trim()) == "application/json"
+}
+
+priv struct Origin { scheme: str, host: str, port: u64 }
+
+priv fn parse_origin(text: str) -> Option<Origin> {
+    let .Ok(url) = try std.url.parse(text) else { return .None }
+    if url.host.is_empty() { return .None }
+    let scheme = std.text.lower(url.scheme)
+    let port = if url.port is .Some(p) { p.to_u64() } else { default_port(scheme) }
+    .Some(Origin { scheme: scheme, host: std.text.lower(url.host), port: port })
+}
+
+priv fn same_origin(factory: Factory, req: sympp.transport.Request) -> bool {
+    let site = sympp.transport.header(req, "sec-fetch-site")
+    let origins = sympp.transport.header_values(req, "origin")
+    if origins.is_empty() { return same_origin_metadata(req, site) }
+    let .Some(origin) = parse_origin(origins[0]) else { return false }
+    let direct = site.is_empty() || site == "none" || site == "same-origin"
+    if local_name(origin.host) && origin.host == std.text.lower(req.host) && origin.scheme == req.scheme && origin.port == req.port {
+        return direct
+    }
+    dashboard_origin(factory, origins[0]) && (direct || site == "same-site")
+}
+
+priv fn same_origin_metadata(req: sympp.transport.Request, site: str) -> bool {
+    let mode = sympp.transport.header(req, "sec-fetch-mode")
+    let dest = sympp.transport.header(req, "sec-fetch-dest")
+    if site == "none" { return mode.is_empty() || mode == "navigate" }
+    site == "same-origin" && (mode == "cors" || mode == "same-origin") && (dest.is_empty() || dest == "empty")
+}
+
+/// Whether `origin` is the configured development dashboard. Only a local http origin can be.
+priv fn dashboard_origin(factory: Factory, origin: str) -> bool {
+    let .Some(expected) = parse_origin(factory.dashboard_origin) else { return false }
+    let .Some(actual) = parse_origin(origin) else { return false }
+    expected.scheme == "http" && local_name(expected.host)
+        && actual.scheme == expected.scheme && actual.host == expected.host && actual.port == expected.port
+}
+
+/// CORS headers for the development dashboard, or none.
+pub fn cors(factory: Factory, req: sympp.transport.Request) -> Vec<(str, str)> {
+    let origin = sympp.transport.header(req, "origin")
+    if origin.is_empty() || !consumer(req, false) || !dashboard_origin(factory, origin) { return [] }
+    [("access-control-allow-origin", origin.clone()), ("access-control-allow-methods", "GET, POST, OPTIONS"),
+        ("access-control-allow-headers", "accept, content-type"), ("vary", "origin")]
+}

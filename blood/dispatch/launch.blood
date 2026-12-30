@@ -1,0 +1,46 @@
+namespace sympp.dispatch
+
+priv fn shell_safe(arg: str) -> bool {
+    for c in arg.chars() {
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+            || c == '_' || c == '@' || c == '%' || c == '+' || c == '=' || c == ':'
+            || c == ',' || c == '.' || c == '/' || c == '-') {
+            return false
+        }
+    }
+    !arg.is_empty()
+}
+
+priv fn shell_arg(arg: str) -> str {
+    if shell_safe(arg) { return arg.clone() }
+    let escaped = arg.replace("'", r"'\''")
+    "'$escaped'"
+}
+
+priv fn launch_target(pkg: std.json.Value, path: str) -> std.json.Value {
+    let pid = sympp.text(pkg, "id")
+    let labels = sympp.obj([("sympp.role",sympp.s("worker")),("sympp.work_package_id",sympp.s(pid))])
+    if sympp.get(pkg, "review_id") != .Null {
+        sympp.put(mut labels, "sympp.review_id", sympp.get(pkg, "review_id"))
+    }
+    sympp.obj([("machine", sympp.get(pkg, "launch_machine")), ("cwd", sympp.s(path)),
+        ("name", sympp.s(sympp.ownership.worker_name(pid))), ("labels", move labels)])
+}
+
+priv fn launch_line(target: std.json.Value, file: str, agent: str, local: str) -> str {
+    let machine = sympp.text(target, "machine")
+    let line = "hc run --bg"
+    if machine != local { line.push(" --on ${shell_arg(machine)}") }
+    let cwd = shell_arg(sympp.text(target, "cwd"))
+    let name = shell_arg(sympp.text(target, "name"))
+    line.push(" --cwd $cwd --name $name")
+    let labels = sympp.get(target, "labels")
+    for key in ["sympp.role", "sympp.work_package_id", "sympp.review_id"] {
+        if sympp.get(labels, key) != .Null {
+            let label = "$key=${sympp.text(labels,key)}"
+            line.push(" --label ${shell_arg(label)}")
+        }
+    }
+    let prompt = if shell_safe(file) { "\"Read $file\"" } else { shell_arg("Read $file") }
+    "$line -- ${shell_arg(agent)} $prompt"
+}
