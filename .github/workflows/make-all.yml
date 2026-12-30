@@ -274,6 +274,7 @@ jobs:
 
   publish-runtime:
     needs: make-all
+    concurrency: publish-runtime-${{ github.sha }}
     if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.make-all.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
@@ -284,6 +285,14 @@ jobs:
           name: blood-linux-x86_64
       - name: Publish the qualified Linux package
         env:
+          GH_REPO: ${{ github.repository }}
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release upload sympp-runtime-stable "$ARCHIVE" "$ARCHIVE.sha256" --repo "$GITHUB_REPOSITORY" --clobber
+          tag=sympp-runtime-stable
+          assets=$(gh release view "$tag" --json assets --jq '.assets[] | select(.state == "uploaded") | .name')
+          if grep -Fxq "$ARCHIVE" <<< "$assets" && grep -Fxq "$ARCHIVE.sha256" <<< "$assets"; then
+            echo "Already published $ARCHIVE and its checksum."
+            exit 0
+          fi
+          # Replace an incomplete pair together since a rebuild can produce different bytes.
+          gh release upload "$tag" "$ARCHIVE" "$ARCHIVE.sha256" --clobber
