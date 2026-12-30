@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { basename, extname, join, resolve, sep } from 'node:path';
 import { test as base } from '@e2e-dev/web';
 import { Factory, type Client } from './factory.js';
+import { blood } from './backend.js';
 import { Provider } from './delivery.js';
 
 // This fixture runs only on the hosted runner. No transcripts or model are used.
@@ -16,7 +17,7 @@ export class BrowserCandidate {
   async start() {
     this.client = await this.factory.client();
     const endpoint = new URL(await this.factory.endpoint);
-    const staticRoot = resolve('elixir/priv/static');
+    const staticRoot = blood ? resolve(blood, '../../../priv/static') : resolve('priv/static');
     this.server = createServer(async (request, response) => {
       const path = new URL(request.url!, 'http://127.0.0.1:20373').pathname;
       if (path.startsWith('/api/')) {

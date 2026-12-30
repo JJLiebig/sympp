@@ -13,9 +13,9 @@ test('PR selection covers Windows consumers and leaves ordinary source/docs on L
   for (const path of ['docs/testing.md', 'README.md', 'blood/main.blood', 'packages/sympp/scripts/start.js']) {
     assert.equal(windowsFrontend('pull_request', [path]), false, path);
   }
-  for (const path of ['elixir/assets/src/main.tsx', 'elixir/assets/package-lock.json',
+  for (const path of ['assets/src/fresh/main.tsx', 'assets/package-lock.json',
     'integrations/herdr-next/install.mjs', 'packages/sympp/herdr/dist/sympp-herdr.mjs',
-    'elixir/mise.toml', 'package-lock.json', '.github/workflows/make-all.yml']) {
+    'mise.toml', 'package-lock.json', '.github/workflows/make-all.yml']) {
     assert.equal(windowsFrontend('pull_request', [path]), true, path);
   }
   for (const event of ['push', 'workflow_dispatch']) {

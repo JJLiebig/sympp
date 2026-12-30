@@ -105,7 +105,7 @@ pub fn cockpit_started(options: Cockpit, port: u64, setting: bool, is_offline: b
 }
 
 /// Builds the board's static files when the cockpit serves them itself and
-/// they are missing. `root` is the elixir directory.
+/// they are missing.
 pub fn cockpit_assets(options: Cockpit, root: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Raise } {
     let index = std.path.join(root, "priv/static/index.html")
     if options.dashboard_origin.is_some() || kind_at(index).is_some() { return }
