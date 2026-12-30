@@ -26,6 +26,8 @@ pub struct Entry {
     etag: str
     /// Unix microseconds after which time alone changes the view. 0 is never.
     expires_us: i64 = 0
+    recheck_us: i64 = 0
+    checkout: sympp.board.Checkout = sympp.board.Checkout {}
     /// Values read outside the ledger, checked by board.inputs_current.
     inputs: std.json.Value = .Null
 }
@@ -55,7 +57,11 @@ pub enum Answer {
 
 pub fn Slot.fresh(slot: Slot, generation: str, now_us: i64) -> bool {
     let .Some(entry) = slot.entry else { return false }
-    entry.generation == generation && (entry.expires_us == 0 || entry.expires_us > now_us)
+    entry.valid(generation, now_us) && (entry.recheck_us == 0 || entry.recheck_us > now_us)
+}
+
+priv fn Entry.valid(entry: Entry, generation: str, now: i64) -> bool {
+    entry.generation == generation && (entry.expires_us == 0 || entry.expires_us > now)
 }
 
 priv fn release_entry(move entry: Option<Entry>) {
@@ -161,7 +167,7 @@ priv fn entry_of(surface: str, generation: str, move built: sympp.board.Snapshot
         Alternate { kind: .Gzip, body: std.sync.Shared.new(move gzip), etag: etag.clone() }
     }
     let body = std.sync.Shared.new(move bytes)
-    Entry { generation: generation.clone(), body, alternate: .Some(move alternate), etag, expires_us: built.expires_us, inputs: built.inputs }
+    Entry { generation: generation.clone(), body, alternate: .Some(move alternate), etag, expires_us: built.expires_us, recheck_us: built.recheck_us, checkout: built.checkout, inputs: built.inputs }
 }
 
 /// The payload without values that change on every read, so an unchanged board keeps its ETag.
@@ -323,6 +329,34 @@ priv fn builder(state: State, ctx: sympp.Context) needs { sympp.Runtime, sympp.t
     }
 }
 
+/// Reinstall the same encoded bodies only for a periodic repository check.
+/// A real deadline may have passed while Git was running.
+priv fn renew(mut slot: Slot, generation: str, started: i64, now: i64) -> bool {
+    if !(slot.entry is .Some(e) && e.valid(generation, now)) { return false }
+    let .Some(entry) = std.mem.replace(mut slot.entry, .None) else { return false }
+    entry.recheck_us = sympp.board.next_check(started)
+    let _ = slot.succeed(move entry)
+    true
+}
+
+priv fn renew_view(state: State, ctx: sympp.Context, index: u64, generation: str) -> bool needs { sympp.Runtime } fails { sympp.Error } {
+    let started = now_us()
+    let check: Option<(sympp.board.Checkout, std.json.Value, u64)> = std.sync.Mutex.with(state.cells) { mut c =>
+        if c.ledger != ledger_of(ctx) { return Option.None }
+        let .Some(entry) = c.slots[index].entry else { return Option.None }
+        if entry.recheck_us == 0 || entry.recheck_us > started || entry.checkout.key.is_empty() || !entry.valid(generation, started) { return Option.None }
+        Option.Some((entry.checkout.clone(), entry.inputs.clone(), c.slots[index].installs))
+    }
+    let .Some((checkout, inputs, installs)) = check else { return false }
+    if !sympp.board.unchanged(ctx, SURFACES[index], checkout, inputs)? { return false }
+    // Check the ledger again after potentially slow external reads.
+    if revisions(ctx)?[index] != generation { return false }
+    let now = now_us()
+    std.sync.Mutex.with(state.cells) { mut c =>
+        c.ledger == ledger_of(ctx) && c.slots[index].installs == installs && renew(mut c.slots[index], generation, started, now)
+    }
+}
+
 priv fn build(state: State, ctx: sympp.Context, index: u64) needs { sympp.Runtime, sympp.transport.Hub } {
     let surface = SURFACES[index]
     let claimed: Option<str> = std.sync.Mutex.with(state.cells) { mut c =>
@@ -330,6 +364,7 @@ priv fn build(state: State, ctx: sympp.Context, index: u64) needs { sympp.Runtim
         match c.slots[index].build { .Some(b) => Option.Some(b.generation.clone()), .None => Option.None }
     }
     let .Some(generation) = claimed else { return }
+    if renew_view(state, ctx, index, generation) ?? false { return }
     let news = match try build_view(state, ctx, surface) {
         .Ok(built) => {
             let entry = entry_of(surface, generation, built)
