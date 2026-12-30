@@ -114,7 +114,10 @@ test "Herdr summaries signal pending refreshes and invalidate an open archive on
     assert prior.body.to_str()?.contains("\"refresh_pending\":true")
     assert fresh.status == 200 && value(fresh, "etag") != tag
     assert !fresh.body.to_str()?.contains("review_signal")
-    assert sympp.get(sympp.parse(fresh.body.to_str()?), "work_request_details") == sympp.get(sympp.parse(summary.body.to_str()?), "work_request_details")
+    let before = sympp.items(sympp.get(sympp.parse(summary.body.to_str()?), "work_request_details"))[0]
+    let after = sympp.items(sympp.get(sympp.parse(fresh.body.to_str()?), "work_request_details"))[0]
+    assert sympp.text(before, "detail_revision") != sympp.text(after, "detail_revision")
+    assert sympp.get(before, "work_packages") == sympp.get(after, "work_packages")
 }
 
 test "a negotiated browser download survives a rebuild and revalidates across encodings" {

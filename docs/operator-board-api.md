@@ -9,6 +9,23 @@ Unlike the browser board, it also lists archived requests in
 `work_request_details`, with `phase: "archived"`, `archived_at` and their
 packages, so the panel can show them and offer Restore.
 
+`GET /api/v1/sympp/herdr/dashboard?archived=summary` keeps the same request
+and package order, live details, cards and runtime. Each archived entry in
+`work_request_details` has `archived_summary: true` and retains `work_request`,
+`asks` and `decisions_to_review`. It omits `product_tree`. Its `work_packages`
+include only the non-null native values of `id`, `title`, `repo`, `repo_display`,
+`sequence`, `group`, `status`, `dispatched_at`, `inserted_at` and `delivery`.
+When the user opens an archived request, fetch its full graph and package
+signals from `GET /api/v1/sympp/herdr/work-requests/:work_request_id`.
+Each archived summary carries an opaque `detail_revision` for its packages
+and graph. Refetch the open request when its revision changes. A review
+already underway can report a result after the request is archived.
+
+Omitting `archived` or passing any other value returns the full board. Keep
+the ETag for each variant separately. Each board carries its own validator
+in both the header and body, even when the archive is empty. After Restore,
+the summary route includes the restored request in full.
+
 ## Access
 
 In factory service mode, direct Tailscale peers (`100.64.0.0/10` and
@@ -445,7 +462,7 @@ These existing POST routes require local operator authorization:
 
 | Route suffix under `/api/v1/sympp/operator/work-requests/:id` | Preconditions and consequences |
 | --- | --- |
-| `/complete` | Operator override; no delivery or inactive-worker precondition. Sets `operator_completed_at`, so the phase is `done`; withdraws open asks, clears package blockers and queues terminal package worktree cleanup. Does not stop workers or merge PRs. Confirm the override when work is still running. An archived goal returns `work_request_archived` (409) with `next_action: "restore"`. |
+| `/complete` | Confirm before overriding work in progress. Sets `operator_completed_at` and marks the goal `done`. Ends planned packages as skipped and dispatched or ready packages as abandoned. Withdraws open asks, clears package blockers and queues worktree cleanup. The observer stops dispatched workers with a recorded launch machine on a later pass. No PRs are merged. An archived goal returns `work_request_archived` (409) with `next_action: "restore"`. |
 | `/archive` | Requires phase `done` or `unresolved`; otherwise returns `not_completed`. Hides the goal, withdraws its open asks and queues terminal package worktree cleanup. History remains. Archiving again is a no-op. |
 | `/delete` | Requires only that the goal exists; archive and completion are **not** backend prerequisites. Permanently removes the goal and dependent ledger history and ownership rows and queues linked worktree cleanup, including nonterminal packages. Confirm deletion and finish or stop active work first; it is not a safe unconditional one-click action. |
 | `/release` | Ends the goal's live ownership (`finish_reason: released_by_operator`) so another Herdr terminal's next owner-gated write takes it. Use it for an owner that crashed on a machine the factory can't see. HTTP 200 with `{ok:true, work_request_id, released:<worked_on>, refresh}`; a goal with no live owner returns `{error:{code:"not_owned",message}}` (409). |

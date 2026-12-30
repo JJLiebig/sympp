@@ -1,3 +1,5 @@
+import { boardUrl } from "./model.js";
+
 // Native JSON actions share the backend's persisted operator contracts.
 // Operator actions (answers, decisions, Finish, Release, task phase, cards) live under this path.
 export const OPERATOR = "/api/v1/sympp/herdr";
@@ -62,10 +64,17 @@ export async function postAction(endpoint, path, body, fetcher = fetch) {
 
 // A copied ledger can retain live WR IDs and terminal addresses; focusing or typing into a terminal
 // belongs to the currently connected factory.
-export async function requireAgentAccess(endpoint, fetcher = fetch) {
-  const response = await fetcher(`${endpoint}/api/v1/sympp/herdr/dashboard`, { headers: { accept: "application/json" } });
+export async function requireAgentAccess(endpoint, fetcher = fetch, latest = () => null) {
+  const url = boardUrl(endpoint);
+  const headers = { accept: "application/json" };
+  const onlineTag = (snapshot) => snapshot?.board.offline === false && !snapshot.building ? snapshot.etag : null;
+  const tag = onlineTag(latest());
+  let response = await fetcher(url, { headers: tag ? { ...headers, "If-None-Match": tag } : headers });
+  if (tag && response.status === 304 && onlineTag(latest()) === tag) return;
+  // A pending refresh can hide the runtime on a conditional GET. Ask for the full snapshot once.
+  if (tag && response.status === 202 && latest()) response = await fetcher(url, { headers });
   const payload = await response.json().catch(() => null);
-  if (!response.ok || payload?.runtime?.offline !== false) {
+  if (!response.ok || response.status === 202 || payload?.runtime?.offline !== false) {
     throw new Error(payload?.runtime?.offline === true ? "Agent access is disabled in an offline copy." : "Couldn't verify agent access. Refresh sympp and try again.");
   }
 }
@@ -149,7 +158,7 @@ export function settle(list, payload, since) {
 // The read as it looks once every action in `list` took effect.
 export function project(payload, list) {
   if (!list.length || !Array.isArray(payload?.work_request_details)) return payload;
-  const shown = JSON.parse(JSON.stringify(payload));
+  const shown = { ...payload, work_request_details: payload.work_request_details.slice() };
   for (const { act } of list) if (!holds(shown, act)) OUTCOMES[`${act.kind}/${act.step}`].apply(shown, act);
   return shown;
 }
@@ -161,7 +170,43 @@ const requestOf = (payload, id) => details(payload).find((detail) => detail.work
 const decisionOf = (payload, id) => details(payload).flatMap((detail) => detail.decisions_to_review ?? []).find((d) => d.id === id);
 const packageOf = (payload, id) => details(payload).flatMap((detail) => detail.work_packages ?? []).find((pkg) => (pkg.work_package_id || pkg.id) === id);
 const cardOf = (payload, id) => (payload.cards ?? []).find((card) => card.id === id);
-const dropDecision = (payload, id) => details(payload).forEach((detail) => { detail.decisions_to_review = (detail.decisions_to_review ?? []).filter((d) => d.id !== id); });
+
+// Only the projected details array is private. Copy each changed row and its edited child;
+// untouched rows retain their identity so the panel can reuse their parsed jobs.
+function editRequest(payload, id) {
+  const rows = details(payload);
+  const index = rows.findIndex((detail) => detail.work_request?.id === id);
+  const detail = rows[index];
+  rows[index] = { ...detail, work_request: { ...detail.work_request } };
+  return rows[index];
+}
+
+function updateItem(payload, field, item, fields) {
+  for (const [index, detail] of details(payload).entries()) {
+    const items = detail[field];
+    const position = items?.indexOf(item) ?? -1;
+    if (position < 0) continue;
+    const next = items.slice();
+    next[position] = { ...item, ...fields };
+    payload.work_request_details[index] = { ...detail, [field]: next };
+    return;
+  }
+}
+
+function removeItem(rows, field, id) {
+  let next = rows;
+  rows.forEach((row, index) => {
+    const values = row[field];
+    if (!values && field === "asks") return;
+    const remaining = (values ?? []).filter((item) => item.id !== id);
+    if (remaining.length === values?.length) return;
+    if (next === rows) next = rows.slice();
+    next[index] = { ...row, [field]: remaining };
+  });
+  return next;
+}
+
+const dropDecision = (payload, id) => { payload.work_request_details = removeItem(details(payload), "decisions_to_review", id); };
 const phaseIs = (detail, value) => detail?.work_request?.phase === value;
 // Restoring only clears the archive; the factory then reads the phase off the task as it stands.
 function restoredPhase(detail) {
@@ -178,7 +223,10 @@ const close = (detail, fields) => { Object.assign(detail.work_request, fields); 
 const OUTCOMES = {
   "asks/answer": {
     holds: (p, act) => !holders(p).some((holder) => (holder.asks ?? []).some((ask) => ask.id === act.id && (ask.state ?? "open") === "open")),
-    apply: (p, act) => holders(p).forEach((holder) => { if (holder.asks) holder.asks = holder.asks.filter((ask) => ask.id !== act.id); }),
+    apply: (p, act) => {
+      p.work_request_details = removeItem(details(p), "asks", act.id);
+      if (p.cards) p.cards = removeItem(p.cards, "asks", act.id);
+    },
   },
   "decisions/ack": {
     holds: (p, act) => (decisionOf(p, act.id)?.review_state ?? "acknowledged") !== "recorded",
@@ -191,31 +239,34 @@ const OUTCOMES = {
   // The factory types the feedback into the terminal that made the call; until then it shows as being sent.
   "decisions/feedback": {
     holds: (p, act) => (decisionOf(p, act.id)?.review_state ?? "feedback") !== "recorded",
-    apply: (p, act) => Object.assign(decisionOf(p, act.id), { review_state: "feedback", feedback: act.text, ack_route: null, feedback_route: null, dismiss_route: null }),
+    apply: (p, act) => updateItem(p, "decisions_to_review", decisionOf(p, act.id), { review_state: "feedback", feedback: act.text, ack_route: null, feedback_route: null, dismiss_route: null }),
   },
   "work-packages/finish": {
     holds: (p, act) => { const pkg = packageOf(p, act.id); return !pkg || pkg.status === "ended" || Boolean(pkg.delivery?.outcome); },
-    apply: (p, act) => Object.assign(packageOf(p, act.id), { status: "ended", progress: null, delivery: { outcome: "finished", recorded_at: p.generated_at } }),
+    apply: (p, act) => updateItem(p, "work_packages", packageOf(p, act.id), { status: "ended", progress: null, delivery: { outcome: "finished", recorded_at: p.generated_at } }),
   },
   "cards/dismiss": {
     holds: (p, act) => (cardOf(p, act.id)?.state ?? "dismissed") === "dismissed",
-    apply: (p, act) => { cardOf(p, act.id).state = "dismissed"; },
+    apply: (p, act) => {
+      const target = cardOf(p, act.id);
+      p.cards = p.cards.map((card) => card === target ? { ...card, state: "dismissed" } : card);
+    },
   },
   "work-requests/release": {
     holds: (p, act) => requestOf(p, act.id)?.work_request.worked_on?.liveness !== "unknown",
-    apply: (p, act) => { requestOf(p, act.id).work_request.worked_on = null; },
+    apply: (p, act) => { editRequest(p, act.id).work_request.worked_on = null; },
   },
   "work-requests/complete": {
     holds: (p, act) => { const detail = requestOf(p, act.id); return !detail || phaseIs(detail, "done") || phaseIs(detail, "archived"); },
-    apply: (p, act) => close(requestOf(p, act.id), { phase: "done", completed_at: p.generated_at }),
+    apply: (p, act) => close(editRequest(p, act.id), { phase: "done", completed_at: p.generated_at }),
   },
   "work-requests/archive": {
     holds: (p, act) => { const detail = requestOf(p, act.id); return !detail || phaseIs(detail, "archived"); },
-    apply: (p, act) => close(requestOf(p, act.id), { phase: "archived", archived_at: p.generated_at, worked_on: null }),
+    apply: (p, act) => close(editRequest(p, act.id), { phase: "archived", archived_at: p.generated_at, worked_on: null }),
   },
   "work-requests/restore": {
     holds: (p, act) => !phaseIs(requestOf(p, act.id), "archived"),
-    apply: (p, act) => { const detail = requestOf(p, act.id); Object.assign(detail.work_request, { phase: restoredPhase(detail), archived_at: null }); },
+    apply: (p, act) => { const detail = editRequest(p, act.id); Object.assign(detail.work_request, { phase: restoredPhase(detail), archived_at: null }); },
   },
   "work-requests/delete": {
     holds: (p, act) => !requestOf(p, act.id),

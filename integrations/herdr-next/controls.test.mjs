@@ -154,10 +154,12 @@ test('an offline copy with identical job IDs cannot authorize an agent jump', as
   t.after(() => new Promise(resolve => server.close(resolve)));
   const endpoint = `http://127.0.0.1:${server.address().port}`;
   await C.requireAgentAccess(endpoint);
+  const original = { etag: '"online"', board: { offline: false } };
+  const focus = () => C.requireAgentAccess(endpoint, fetch, () => original);
   mode = true;
-  await assert.rejects(C.requireAgentAccess(endpoint), /offline copy/);
+  await assert.rejects(focus(), /offline copy/);
   mode = null;
-  await assert.rejects(C.requireAgentAccess(endpoint), /verify agent access/);
+  await assert.rejects(focus(), /verify agent access/);
 });
 
 const H = '/api/v1/sympp/herdr';
@@ -223,4 +225,26 @@ test("a task's steps go to the factory in the order taken, and a step undone bef
   assert.equal(drawn(payload, list).jobs.find((job) => job.id === 'wr-recap').phase, 'done');
   await step('archive');
   assert.deepEqual(sent.at(-1), 'archive', 'archiving again is a new step, not a second click');
+});
+
+test('stacked edits leave the source board and earlier projections intact', () => {
+  const payload = variantPayload('busy');
+  const before = structuredClone(payload);
+  const actions = (paths) => paths.map((path) => ({ act: C.actionOf(H + '/' + path, { text: 'Try again' }) }));
+  const list = actions(['asks/q1/answer', 'work-requests/wr-pr/archive']);
+  const first = C.project(payload, list);
+  const snapshot = structuredClone(first);
+  list.push(...actions([
+    'work-requests/wr-pr/restore', 'work-packages/wp-queued/finish',
+    'decisions/dec-order/feedback', 'decisions/dec-toast/ack', 'decisions/dec-share/dismiss',
+    'asks/ask-flicker/answer', 'cards/card-tokens/dismiss', 'work-requests/wr-upstream/release',
+  ]));
+  const projected = C.project(payload, list);
+  const rendered = M.parseBoard(projected, { payload, board: M.parseBoard(payload) });
+  assert.deepEqual(rendered, M.parseBoard(projected));
+  assert.equal(rendered.jobs[0].phase, 'active');
+  assert.equal(rendered.jobs[0].packages.find((pkg) => pkg.id === 'wp-queued').stage, 'ended');
+  assert.equal(rendered.jobs[0].decisions[0].feedback, 'Try again');
+  assert.deepEqual(first, snapshot);
+  assert.deepEqual(payload, before);
 });

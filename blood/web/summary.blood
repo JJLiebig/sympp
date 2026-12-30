@@ -16,12 +16,15 @@ priv fn shelf_row(detail: std.json.Value) -> std.json.Value {
     if detail.get_view("work_packages") is .Some(.List { items }) {
         for i in 0..items.len() { packages.push(package_summary(items.get(i))) }
     }
+    // An in-flight review may land after archive without changing the package status.
+    let content = sympp.arr([sympp.get(detail, "work_packages"), sympp.get(detail, "product_tree")])
     sympp.obj([
         ("work_request", sympp.get(detail, "work_request")),
         ("work_packages", sympp.arr(move packages)),
         ("asks", sympp.get(detail, "asks")),
         ("decisions_to_review", sympp.get(detail, "decisions_to_review")),
         ("archived_summary", .Bool(true)),
+        ("detail_revision", sympp.s(sympp.domain.sha256_url(content.encode()))),
     ])
 }
 

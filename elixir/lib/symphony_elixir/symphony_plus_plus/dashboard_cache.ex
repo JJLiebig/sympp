@@ -22,7 +22,8 @@ defmodule SymphonyElixir.SymphonyPlusPlus.DashboardCache do
 
   @type browser_snapshot :: %{identity: binary(), gzip: binary()}
 
-  @typep response :: {:ok | :stale, browser_snapshot() | binary(), binary()} | {:error, term()} | :building
+  @typep native_snapshot :: %{full: binary(), summary: binary(), summary_etag: binary()}
+  @typep response :: {:ok | :stale, browser_snapshot() | native_snapshot(), binary()} | {:error, term()} | :building
 
   @spec json(module(), atom(), projection()) :: response()
   def json(Repo, surface, fun) do
@@ -728,20 +729,42 @@ defmodule SymphonyElixir.SymphonyPlusPlus.DashboardCache do
     # Snapshot metadata stays outside the digest. Herdr's fetch only exposes the body.
     content = payload |> Map.drop([:generated_at, :etag]) |> DeploymentObservation.change_identity() |> Jason.encode!()
     digest = :crypto.hash(:sha256, content) |> Base.encode16(case: :lower)
-    etag = "\"#{digest}\""
-    {:ok, representations(surface, payload, etag), etag}
+    representations(surface, payload, digest)
   end
 
   defp encode(error, _surface), do: error
 
-  defp representations(:herdr, payload, etag), do: Jason.encode!(Map.put(payload, :etag, etag))
+  defp representations(:herdr, payload, digest) do
+    # One generation and one projection for both variants. Keep the native
+    # validators distinct even when there are no archived requests.
+    etag = ~s("#{digest}")
+    summary_etag = ~s("summary-#{digest}")
+    full = Jason.encode!(Map.put(payload, :etag, etag))
+    rows = Enum.map(payload.work_request_details, &archive_summary/1)
+    summary = Jason.encode!(Map.merge(payload, %{etag: summary_etag, work_request_details: rows}))
+    {:ok, %{full: full, summary: summary, summary_etag: summary_etag}, etag}
+  end
 
-  defp representations(_surface, payload, _etag) do
+  defp representations(_surface, payload, digest) do
     # Build both binaries once in the projection worker. Readers and stale
     # fallbacks share this exact pair until the next snapshot replaces it.
     body = Jason.encode!(payload)
-    %{identity: body, gzip: gzip(body)}
+    {:ok, %{identity: body, gzip: gzip(body)}, ~s("#{digest}")}
   end
+
+  defp archive_summary(%{work_request: %{phase: "archived"}} = row) do
+    fields = [:id, :title, :repo, :repo_display, :sequence, :group, :status, :dispatched_at, :inserted_at, :delivery]
+    detail = Jason.encode_to_iodata!([row.work_packages, row.product_tree])
+    revision = :crypto.hash(:sha256, detail) |> Base.url_encode64(padding: false)
+
+    row
+    |> Map.delete(:product_tree)
+    |> Map.put(:archived_summary, true)
+    |> Map.put(:detail_revision, revision)
+    |> Map.update!(:work_packages, fn packages -> Enum.map(packages, &Map.take(&1, fields)) end)
+  end
+
+  defp archive_summary(row), do: row
 
   defp gzip(body) do
     stream = :zlib.open()

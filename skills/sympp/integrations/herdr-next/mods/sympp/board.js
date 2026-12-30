@@ -1,5 +1,5 @@
-import { readStarts } from "./controls.js";
-import { boardUrl, httpError, networkError, parseBoard } from "./model.js";
+import { OPERATOR, readStarts } from "./controls.js";
+import { boardUrl, detailError, httpError, networkError, parseBoard } from "./model.js";
 import { request } from "./transport.js";
 
 // The loaded mod owns the reads. The factory's writes affect every reader at its origin,
@@ -34,7 +34,7 @@ async function fetchBoard(connection, cached, since, stillCurrent) {
     if (authorization) headers.Authorization = authorization;
     response = await request(boardUrl(endpoint), { headers });
   } catch (caught) {
-    return { error: caught.userMessage || networkError(endpoint), unreachable: caught.status === undefined };
+    return { error: caught.userMessage || networkError(endpoint), unreachable: caught.unreachable === true };
   }
   if (!stillCurrent()) return null;
   if (response.status === 202) {
@@ -54,6 +54,16 @@ async function fetchBoard(connection, cached, since, stillCurrent) {
   } catch (caught) {
     return { error: caught.message };
   }
+}
+
+// One task's packages and dependencies, through the view's own request so a remote factory's origin and
+// credentials are checked again.
+export async function readTask(endpoint, id, fetcher) {
+  const response = await fetcher(`${endpoint}${OPERATOR}/work-requests/${encodeURIComponent(id)}`);
+  if (!response.ok) throw new Error(detailError(response.status));
+  const payload = await response.json().catch(() => null);
+  if (!Array.isArray(payload?.work_packages)) throw new Error("sympp returned an unreadable response. Try again.");
+  return { work_packages: payload.work_packages, product_tree: payload.product_tree };
 }
 
 export function readBoard(connection, cx, { unconditional, after, needed }) {

@@ -43,8 +43,9 @@ export function normalizeEndpoint(value) {
   return /^https?:\/\/(?:\[[0-9a-f:.]+\]|[a-z0-9._-]+)(?::[0-9]{1,5})?$/i.test(base) ? base : null;
 }
 
+// Archived tasks come summarised; a sympp that doesn't know the option sends them whole.
 export function boardUrl(endpoint) {
-  return endpoint ? `${endpoint}${BOARD_PATH}` : null;
+  return endpoint ? `${endpoint}${BOARD_PATH}?archived=summary` : null;
 }
 
 export function dashboardUrl(endpoint, explicit) {
@@ -78,6 +79,12 @@ export function httpError(status) {
   return `sympp answered ${status}.`;
 }
 
+// Why an opened task's own read failed.
+export function detailError(status) {
+  if (status === 401 || status === 403) return httpError(status);
+  return status === 404 ? "sympp no longer has this task." : `sympp answered ${status}. Try again.`;
+}
+
 export function networkError(endpoint) {
   const host = (normalizeEndpoint(endpoint) ?? "").replace(/^https?:\/\//i, "");
   return `Can't reach sympp at ${host || "the configured endpoint"}. Check the connection and retry.`;
@@ -103,13 +110,21 @@ export function isStale(state, now) {
 
 /// ---------- Board ----------
 
-export function parseBoard(payload) {
+const jobDetails = (payload) => payload.work_request_details.filter((detail) => detail?.work_request?.id);
+
+export function parseBoard(payload, base = null) {
   if (!payload || typeof payload !== "object" || !Array.isArray(payload.work_request_details)) {
     throw new Error("sympp answered with something other than a board.");
   }
   const now = ms(payload.generated_at) ?? Date.now();
-  const jobs = payload.work_request_details.filter((detail) => detail?.work_request?.id).map((detail) => buildJob(detail, now));
-  return { now, jobs, cards: cardsOf(payload.cards), offline: typeof payload.runtime?.offline === "boolean" ? payload.runtime.offline : null,
+  // Jobs depend only on their detail and the snapshot clock. Match by identity, not position
+  // (a pending delete shifts the list) or ID (a pending action can change that same job).
+  const cache = base?.board.now === now ? base : null;
+  if (cache?.payload === payload) return cache.board;
+  const previous = cache && new Map(jobDetails(cache.payload).map((detail, i) => [detail, cache.board.jobs[i]]));
+  const jobs = jobDetails(payload).map((detail) => previous?.get(detail) ?? buildJob(detail, now));
+  const cards = cache && cache.payload.cards === payload.cards ? cache.board.cards : cardsOf(payload.cards);
+  return { now, jobs, cards, offline: typeof payload.runtime?.offline === "boolean" ? payload.runtime.offline : null,
     reposRoot: typeof payload.runtime?.repos_root === "string" && payload.runtime.repos_root ? payload.runtime.repos_root : null };
 }
 
@@ -180,6 +195,9 @@ function buildJob(detail, now) {
     state: settled ? "settled" : live.length > 0 || needs.length > 0 || phase === "unresolved" || request.blockers?.some((blocker) => !blocker.hold) ? "live" : "resting",
     lastMoveAt: Math.max(createdAt, ...packages.map((pkg) => pkg.since ?? 0)),
     deployFailed: deployFailed(request.deployments),
+    // The board's own entry when it only summarises this archived task: its packages carry no PR,
+    // review or worker until the task is opened (wholeJob).
+    summary: detail.archived_summary === true ? detail : null,
     phases,
     moving: movingOf(packages, asks),
   };
@@ -187,6 +205,21 @@ function buildJob(detail, now) {
   job.lane = laneOf(job, now);
   job.brief = report.brief ? report.brief.text : draftBrief(job);
   return job;
+}
+
+// A summarised task with its packages' signals and dependencies from its own read (`full`). The board
+// is read more often, so everything it does say stays: labels, asks, decisions and package states.
+export function wholeJob(job, full, now) {
+  const idOf = (pkg) => pkg.work_package_id || pkg.id;
+  const signals = new Map(full.work_packages.map((pkg) => [idOf(pkg), pkg]));
+  return buildJob({ ...job.summary, archived_summary: false, product_tree: full.product_tree,
+    work_packages: job.summary.work_packages.map((pkg) => ({ ...signals.get(idOf(pkg)), ...pkg })) }, now);
+}
+
+// What must change on the board before an opened archived task is worth reading again.
+export function summaryRevision({ summary }) {
+  // A review or worker can finish after Complete, with no change to the shelf's package fields.
+  return summary.detail_revision ?? JSON.stringify([summary.work_request.archived_at, summary.work_packages]);
 }
 
 // The terminal working on a task, package or card, as the factory last observed it: live, not

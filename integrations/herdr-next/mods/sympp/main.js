@@ -42,7 +42,7 @@ import * as Chrome from "./chrome.js";
 import * as S from "./studio.js";
 import { scopeTitle } from "./scope.js";
 import { request, remoteAuthorization, remoteRequest } from "./transport.js";
-import { boardConnection, currentConnection, readBoard } from "./board.js";
+import { boardConnection, currentConnection, readBoard, readTask } from "./board.js";
 import { button, message } from "./ui.js";
 import * as O from "./overview.js";
 import * as Lv from "./scopeview.js";
@@ -195,6 +195,7 @@ export default class Lens extends View {
     this.loadRemote = loadRemote;
     this.request = this.loadRemote ? remoteRequest(endpoint, this.loadRemote, () => this.connection?.authorization) : request;
     this.connection = null;
+    this.detail = null;
     this.net = M.initialFetch();
     this.payload = null;
     this.seeded = false;
@@ -252,6 +253,7 @@ export default class Lens extends View {
   clearBoard() {
     this.net = M.initialFetch();
     this.payload = null;
+    this.detail = null;
     this.seeded = false;
     this.readSince = 0;
     this.taken = [];
@@ -532,10 +534,53 @@ export default class Lens extends View {
       this.buildPreview(cx);
     }
     this.net = { ...this.net, attemptAt: null };
+    if (this.detail) this.detail.read = null;
     this.checkedFor = null;
     this.outage = false;
     this.read(cx, true);
     cx.notify();
+  }
+
+  // ---------- Archived tasks ----------
+
+  // The task a view opens. An archived one the board only summarises is read in full on opening, and
+  // again only when the board says it changed or the person refreshes; drawing it never repeats a
+  // failed read. `partial` until its packages are known, `error` when the last read of them failed.
+  openedJob(board, id, cx) {
+    const job = board.jobs.find((j) => j.id === id) ?? null;
+    if (!job?.summary || !job.packages.length) {
+      this.detail = null;
+      return { job, partial: false, error: null };
+    }
+    const connection = this.connection;
+    if (this.detail?.id !== id || this.detail.connection !== connection) this.detail = { id, connection, read: null, full: null, error: null };
+    // The board's entry is one object until a read or an action changes it, so a redraw compares nothing else.
+    if (this.detail.summary !== job.summary) Object.assign(this.detail, { summary: job.summary, revision: M.summaryRevision(job), job: null });
+    // A restored task comes whole with the next board, and a confirmed action settles first.
+    const settling = this.detail.full && this.taken.length;
+    if (this.detail.read !== this.detail.revision && job.phase === "archived" && !settling && currentConnection(connection) && !connection.factory.writes) {
+      this.readDetail(cx);
+    }
+    const detail = this.detail;
+    if (detail.full) detail.job ??= M.wholeJob(job, detail.full, board.now);
+    return { job: detail.job ?? job, partial: !detail.full, error: detail.error };
+  }
+
+  // Each read is its own object: one replaced meanwhile (the task left, another connection, a refresh)
+  // never lands, and one that a write overtook is read again.
+  readDetail(cx) {
+    const detail = this.detail = { ...this.detail, read: this.detail.revision, error: null };
+    const { id, connection } = detail, { factory } = connection;
+    const boundary = factory.lastWrite;
+    cx.spawn(async (cx) => {
+      let outcome;
+      try { outcome = { full: await readTask(connection.endpoint, id, this.request), job: null }; }
+      catch (caught) { outcome = { error: caught.userMessage ?? caught.message }; }
+      if (this.closed || this.detail !== detail) return;
+      if (!currentConnection(connection) || factory.writes || factory.lastWrite !== boundary) detail.read = null;
+      else Object.assign(detail, outcome);
+      try { cx.notify(); } catch { /* closed meanwhile */ }
+    });
   }
 
   openDashboard(cx) {
@@ -547,6 +592,8 @@ export default class Lens extends View {
   // Moving to a level. Following focus never takes the keyboard; the person's own moves do.
   go(path, cx, { pkg = null, follow = false } = {}) {
     this.path = { topic: path.topic ?? null, space: path.space ?? null, job: path.job ?? null };
+    // Keep details only while the task is open.
+    if (this.detail?.id !== this.path.job) this.detail = null;
     this.following = follow;
     this.cursor = null;
     this.pkgSel = pkg;
@@ -1196,7 +1243,9 @@ export default class Lens extends View {
     if (since !== null) C.settle(this.taken, payload, since);
     if (board && payload === this.payload && this.net.data && this.taken.length === pending) return this.net.data;
     this.payload = payload;
-    return this.taken.length || !board ? M.parseBoard(C.project(payload, this.taken)) : board;
+    if (!this.taken.length && board) return board;
+    const latest = this.connection?.latest;
+    return M.parseBoard(C.project(payload, this.taken), latest?.payload === payload ? latest : null);
   }
 
   redraw(cx) {
@@ -1299,7 +1348,12 @@ export default class Lens extends View {
     const op = this.ops[key] = { pending: true, error: null };
     cx.spawn(async (cx) => {
       try {
-        await C.requireAgentAccess(this.endpoint, this.request);
+        const connection = this.connection;
+        await C.requireAgentAccess(this.endpoint, this.request, () => {
+          if (!connection || this.connection !== connection || connection.endpoint !== this.endpoint ||
+              !currentConnection(connection) || connection.denied || connection.disconnected) return null;
+          return connection.latest;
+        });
         if (!this.running(address)) throw new Error("That agent isn't running where Herdr can reach it.");
         const split = address.indexOf("/");
         const destination = M.agentDestination({ address, machine: split < 0 ? null : address.slice(0, split) }, panes(), spaces());
@@ -1436,14 +1490,14 @@ export default class Lens extends View {
 
     if (this.pinned) {
       this.registerTab(cx, this.pinned);
-      const job = board.jobs.find((j) => j.id === this.pinned);
+      const { job, ...detail } = this.openedJob(board, this.pinned, cx);
       if (!job) {
         return this.root(t, [message(t, "This job isn't here", "It isn't on this sympp board. It may have been archived, or this tab belongs to another factory.", [
           button(t, "retry-missing", this.reading ? "Reading…" : "Refresh", (cx) => this.retry(cx), { strong: true }),
           ...(this.dashboard ? [button(t, "dashboard-missing", "Open dashboard", (cx) => this.openDashboard(cx))] : []),
         ]), O.floatingStatus(this, t, now)]);
       }
-      return this.root(t, Lv.taskLevel(this, t, job, { board, bindings, terminals: terminals(), now, tab: true, topic: null }));
+      return this.root(t, Lv.taskLevel(this, t, job, { board, bindings, terminals: terminals(), now, tab: true, topic: null, detail }));
     }
 
     this.schedulePlacement(cx);
@@ -1457,10 +1511,10 @@ export default class Lens extends View {
     const needs = M.verdictCounts(board.jobs, board.cards).needs;
 
     if (this.level === "job") {
-      const job = board.jobs.find((j) => j.id === path.job);
+      const { job, ...detail } = this.openedJob(board, path.job, cx);
       if (job) {
         const home = desk.find((x) => x.id === (path.topic ?? this.place.home(job)) && x.kind === "topic") ?? null;
-        return this.root(t, Lv.taskLevel(this, t, job, { board, bindings, terminals: terminals(), now, topic: home }));
+        return this.root(t, Lv.taskLevel(this, t, job, { board, bindings, terminals: terminals(), now, topic: home, detail }));
       }
       return this.root(t, [O.levelBar(this, t, trail, { now, needs, slim: true }), message(t, "Reading new job…", null)]);
     }

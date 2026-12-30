@@ -5,8 +5,12 @@ export async function request(url, options = {}) {
   try {
     // Caller-supplied headers also keep Herdr fetch from following cross-origin redirects.
     response = await fetch(url, { ...options, headers: { accept: "application/json", ...options.headers } });
-  } catch {
-    throw failure("Couldn't reach sympp. Check the connection and retry.");
+  } catch (caught) {
+    // Herdr rejects oversized responses before exposing a status. Its error includes the URL.
+    if ((options.method ?? "GET") === "GET" && /^response body from .+ exceeded the \d+ byte limit$/.test(caught?.message)) {
+      throw failure("This response is too large for Herdr. Open the sympp dashboard in your browser.");
+    }
+    throw Object.assign(failure("Couldn't reach sympp. Check the connection and retry."), { unreachable: true });
   }
   if (response.redirected || response.url !== url) {
     throw Object.assign(failure("sympp redirected the request. Check the local sympp connection."), { status: response.status });
