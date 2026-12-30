@@ -49,10 +49,8 @@ export class OfflineCopy {
     await appendFile(receipt, JSON.stringify({ phase: 'request', command: 'python3', args }) + '\n');
     const result = await new Promise<{ code: number | null; stdout: string; stderr: string }>((resolveResult, reject) => {
       const child = spawn('python3', [resolve('scripts/sympp_offline_snapshot.py'), ...args], {
-        cwd: resolve('elixir'),
         env: { ...backendEnv(this.root, this.bin), HOME: this.home, USERPROFILE: this.home, TMPDIR: this.root,
-          MIX_ENV: 'dev', MIX_HOME: process.env.MIX_HOME,
-          MIX_ARCHIVES: process.env.MIX_ARCHIVES, LANG: 'C.UTF-8', ELIXIR_ERL_OPTIONS: '+S 2:2 +fnu' },
+          LANG: 'C.UTF-8' },
         timeout: 60_000, stdio: ['ignore', 'pipe', 'pipe'],
       });
       let stdout = '', stderr = '';
@@ -70,7 +68,7 @@ export class OfflineCopy {
 
   snapshot(source: Factory, replace = false) {
     return this.command(['snapshot', source.database, this.database, '--sandbox-root', this.home,
-      ...(replace ? ['--replace'] : []), '--migrate', backend, 'sympp.offline_migrate']);
+      ...(replace ? ['--replace'] : []), '--migrate', backend(), 'sympp.offline_migrate']);
   }
 }
 

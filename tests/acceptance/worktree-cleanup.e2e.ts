@@ -4,7 +4,7 @@ import { mkdir, readFile, rename, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from '../support/authority.js';
-import { blood, childPath } from '../support/backend.js';
+import { childPath } from '../support/backend.js';
 import type { Client } from '../support/factory.js';
 import { git, repository, workPackage } from '../support/worktree-git.js';
 
@@ -17,7 +17,7 @@ async function checkout(client: Client, repo: { origin: string; checkout: string
   return result.worktree.path as string;
 }
 
-if (blood) test('startup retries archived cleanup after a failed write and a foreign checkout substitution', async ({ processes }) => {
+test('startup retries archived cleanup after a failed write and a foreign checkout substitution', async ({ processes }) => {
   const { root } = processes;
   const repo = await repository(root, 'source');
   const foreign = await repository(root, 'foreign');
@@ -63,7 +63,7 @@ if (blood) test('startup retries archived cleanup after a failed write and a for
   expect(await readFile(join(moved, 'keep'), 'utf8')).toBe('foreign');
 });
 
-if (blood) test('Cargo cleanup isolates private builds from shared builds and external targets', async ({ processes }) => {
+test('Cargo cleanup isolates private builds from shared builds and external targets', async ({ processes }) => {
   const { root } = processes;
   const repo = await repository(root, 'source');
   const shared = join(root, 'shared');

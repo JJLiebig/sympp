@@ -5,7 +5,7 @@ import { cp, mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from 'no
 import { tmpdir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import { expect, test as base } from 'e2e';
-import { backend, backendEnv, blood } from './backend.js';
+import { backend, backendEnv } from './backend.js';
 import { UpstreamProvider } from './upstream-provider.js';
 
 const acknowledgement = '--i-understand-that-this-will-be-running-without-the-usual-guardrails';
@@ -58,16 +58,12 @@ export class UpstreamRuntime {
     this.generation++;
     this.logsRoot = join(this.root, `run-${this.generation}`);
     const log = createWriteStream(this.logPath, { flags: 'a' });
-    // Public CLI entrypoint; no TestSupport, ExUnit, application overrides or state injection.
-    const cli = blood ? ['upstream'] : ['run', '--no-start', '--no-compile', '-e',
-      'File.cd!(System.fetch_env!("ACCEPTANCE_CWD")); SymphonyElixir.CLI.main(System.argv())', '--'];
-    const child = spawn(backend, [...cli,
+    const child = spawn(backend(), ['upstream',
       ...(args ? [...args, '--logs-root', this.logsRoot]
         : [acknowledgement, '--port', '0', '--logs-root', this.logsRoot, this.workflow])], {
-      cwd: blood ? this.root : resolve('elixir'), detached: true, stdio: 'pipe',
+      cwd: this.root, detached: true, stdio: 'pipe',
       env: { ...backendEnv(this.root), HOME: join(this.root, 'home'), USERPROFILE: join(this.root, 'home'),
-        MIX_ENV: 'dev', MIX_HOME: process.env.MIX_HOME, MIX_ARCHIVES: process.env.MIX_ARCHIVES,
-        LANG: 'C.UTF-8', ELIXIR_ERL_OPTIONS: '+S 2:2 +fnu', SYMPP_OPEN_DASHBOARD: 'false',
+        LANG: 'C.UTF-8', SYMPP_OPEN_DASHBOARD: 'false',
         ACCEPTANCE_UPSTREAM: this.provider.endpoint, ACCEPTANCE_WORKSPACES: this.workspaces, ACCEPTANCE_CWD: this.root,
         ACCEPTANCE_LINEAR_KEY: 'controlled-endpoint-only', TMPDIR: this.root },
     });
@@ -78,7 +74,7 @@ export class UpstreamRuntime {
     child.stderr.pipe(log, { end: false });
     child.once('close', () => log.end());
     if (args) return;
-    // The public CLI redirects Logger to disk, including Phoenix's ephemeral port.
+    // The CLI logs its ephemeral port to disk.
     await expect.poll(async () => {
       const match = (await this.runtimeLog()).match(/Running SymphonyElixirWeb.Endpoint.*127\.0\.0\.1:(\d+)/);
       if (match) this.endpoint = `http://127.0.0.1:${match[1]}`;
@@ -105,12 +101,10 @@ export class UpstreamRuntime {
       .map((name) => readFile(join(directory, name), 'utf8')))).join('\n');
   }
   async api(operation: string, args: any) {
-    const cli = blood ? ['provider-api'] : ['run', '--no-start', '--no-compile', resolve('tests/support/provider-api.exs')];
-    const child = spawn(backend, [...cli, this.workflow, operation, JSON.stringify(args)], {
-      cwd: resolve('elixir'), stdio: 'pipe',
+    const child = spawn(backend(), ['provider-api', this.workflow, operation, JSON.stringify(args)], {
+      stdio: 'pipe',
       env: { ...backendEnv(this.root), HOME: join(this.root, 'home'), USERPROFILE: join(this.root, 'home'),
-        MIX_ENV: 'dev', MIX_HOME: process.env.MIX_HOME, MIX_ARCHIVES: process.env.MIX_ARCHIVES,
-        LANG: 'C.UTF-8', ELIXIR_ERL_OPTIONS: '+S 2:2 +fnu', ACCEPTANCE_WORKSPACES: this.workspaces,
+        LANG: 'C.UTF-8', ACCEPTANCE_WORKSPACES: this.workspaces,
         ACCEPTANCE_LINEAR_KEY: 'controlled-endpoint-only', TMPDIR: this.root },
     });
     let output = '';

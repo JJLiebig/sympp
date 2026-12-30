@@ -2,7 +2,7 @@ import { mkdir, readdir, readFile, readlink, rename, stat, symlink, writeFile } 
 import { createServer, type ServerResponse } from 'node:http';
 import { join, resolve } from 'node:path';
 import { expect } from 'e2e';
-import { blood, childPath } from '../support/backend.js';
+import { childPath } from '../support/backend.js';
 import { issue } from '../support/upstream-provider.js';
 import { test } from '../support/upstream-runtime.js';
 
@@ -191,7 +191,7 @@ test('upstream CLI requires operator acknowledgement before starting', async ({ 
   await expect.poll(() => readFile(u.logPath, 'utf8')).toContain('without any guardrails');
 });
 
-for (const remote of blood ? [false, true] : [false]) {
+for (const remote of [false, true]) {
   test(`upstream refuses replaced workspaces before hooks, launch and continuation (${remote ? 'SSH peer' : 'local'})`, async ({ upstream: u }) => {
     const outside = join(u.root, 'outside');
     await mkdir(outside);
