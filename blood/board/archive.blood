@@ -33,7 +33,13 @@ priv fn archive_rows(ctx: sympp.Context, loaded: Loaded, archive: Option<view st
     if rev.is_empty() { return History {} }
     let key = "${ctx.file} ${ctx.database} $rev"
     let saved: Option<History> = std.sync.Mutex.with(cache) { mut slot =>
-        if slot.key == key { Option.Some(slot.history.clone()) } else { Option.None }
+        if slot.key != key { return Option.None }
+        if ids.len() >= slot.history.events.len() { return Option.Some(slot.history.clone()) }
+        let subset = History {}
+        for id in ids {
+            if slot.history.events.get_view(id) is .Some(events) { subset.events.insert(id.clone(), events.to_owned()) }
+        }
+        Option.Some(subset)
     }
     if move saved is .Some(history) { return history }
     let result = History { events: package_events(ctx, ids, true)? }
