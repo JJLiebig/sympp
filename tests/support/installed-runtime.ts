@@ -22,8 +22,7 @@ export class Installed {
       APPDATA: join(root, 'profile', 'AppData', 'Roaming'), LOCALAPPDATA: join(root, 'profile', 'AppData', 'Local'),
       CODEX_HOME: join(root, 'codex'), CLAUDE_CONFIG_DIR: join(root, 'claude'),
       TEMP: join(root, 'tmp'), TMP: join(root, 'tmp'), npm_config_cache: join(root, 'npm-cache'),
-      SYMPP_HOME: join(root, 'runtime'), SYMPP_DATABASE: join(root, 'runtime', 'ledger.sqlite3'),
-      SYMPP_RUNTIME_FILE: join(root, 'runtime', 'runtime.json'), SYMPP_OPEN_DASHBOARD: '0',
+      SYMPP_HOME: join(root, 'client'),
       DISABLE_TELEMETRY: '1', DO_NOT_TRACK: '1',
     });
     if (process.platform !== 'win32') this.env.PATH = childPath(root, this.bin);
