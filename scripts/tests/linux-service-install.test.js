@@ -219,4 +219,34 @@ test('update streams factory phases, installs an exact CI runtime, and builds on
     assert.match(fs.readFileSync(home + '/service/current/bin/symphony_elixir', 'utf8'), builds ? /^source release$/ : /# CI release$/);
     t.diagnostic(`${mode}: ${Math.round(performance.now() - started)}ms (controlled runtime and build commands)`);
   }
+
+  // The last local update left a healthy factory on revision. Its checkout can advance independently.
+  const update = async files => {
+    for (const file of files) {
+      const target = path.join(repo, file);
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      fs.writeFileSync(target, 'changed');
+    }
+    git('add', '.'); git('commit', '-qm', 'update');
+    env.REVISION = git('rev-parse', 'HEAD');
+    return require('node:util').promisify(require('node:child_process').execFile)(
+      process.execPath, [bundle + '/sympp-command.js', 'update'], { env });
+  };
+  const release = fs.readlinkSync(home + '/service/current');
+  const desktop = await update([
+    'integrations/herdr-next/mods/sympp/main.js', 'integrations/herdr-next/panel.test.mjs',
+    'packages/sympp/scripts/sympp-command.js', 'packages/sympp/scripts/setup-sympp.js',
+    'packages/sympp/tests/launcher/remote.test.js',
+    'packages/sympp/scripts/update-sympp-service.sh', 'scripts/tests/linux-service-install.test.js',
+  ]);
+  assert.match(desktop.stdout, /factory: runtime unchanged/);
+  assert.equal(git('-C', managed, 'config', 'sympp.serviceRevision'), env.REVISION);
+  assert.equal(fs.readFileSync(state, 'utf8'), revision);
+  assert.equal(fs.readlinkSync(home + '/service/current'), release);
+  assert.equal(fs.existsSync(root + '/builds'), false);
+
+  // The running process still predates both the desktop changes and this server change.
+  const mixed = await update(['elixir/lib/app.ex']);
+  assert.match(mixed.stdout, /factory: building/);
+  assert.equal(fs.readFileSync(state, 'utf8'), env.REVISION);
 });
