@@ -268,6 +268,7 @@ const SUMMARY = ['id', 'title', 'repo', 'repo_display', 'sequence', 'group', 'st
 export function summarised(payload) {
   return { ...payload, work_request_details: payload.work_request_details.map((detail) => (detail.work_request.phase !== 'archived' ? detail : {
     work_request: detail.work_request, asks: detail.asks ?? [], decisions_to_review: detail.decisions_to_review ?? [], archived_summary: true,
+    detail_revision: detail.detail_revision,
     work_packages: (detail.work_packages ?? []).map((p) => Object.fromEntries(SUMMARY.filter((key) => key in p).map((key) => [key, p[key]]))),
   })) };
 }

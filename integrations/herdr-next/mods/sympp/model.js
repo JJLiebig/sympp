@@ -218,7 +218,8 @@ export function wholeJob(job, full, now) {
 
 // What must change on the board before an opened archived task is worth reading again.
 export function summaryRevision({ summary }) {
-  return JSON.stringify([summary.work_request.archived_at, summary.work_packages]);
+  // A review or worker can finish after Complete, with no change to the shelf's package fields.
+  return summary.detail_revision ?? JSON.stringify([summary.work_request.archived_at, summary.work_packages]);
 }
 
 // The terminal working on a task, package or card, as the factory last observed it: live, not

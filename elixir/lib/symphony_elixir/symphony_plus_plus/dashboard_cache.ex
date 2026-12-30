@@ -754,10 +754,13 @@ defmodule SymphonyElixir.SymphonyPlusPlus.DashboardCache do
 
   defp archive_summary(%{work_request: %{phase: "archived"}} = row) do
     fields = [:id, :title, :repo, :repo_display, :sequence, :group, :status, :dispatched_at, :inserted_at, :delivery]
+    detail = Jason.encode_to_iodata!([row.work_packages, row.product_tree])
+    revision = :crypto.hash(:sha256, detail) |> Base.url_encode64(padding: false)
 
     row
     |> Map.delete(:product_tree)
     |> Map.put(:archived_summary, true)
+    |> Map.put(:detail_revision, revision)
     |> Map.update!(:work_packages, fn packages -> Enum.map(packages, &Map.take(&1, fields)) end)
   end
 
