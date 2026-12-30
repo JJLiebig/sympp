@@ -50,18 +50,26 @@ test("remote bridge authenticates, never repeats a mutation the factory may have
     res.writeHead(200, { "content-type": "application/json", "mcp-session-id": "remote-session" });
     res.end(JSON.stringify({ jsonrpc: "2.0", id: JSON.parse(body).id, result: { protocolVersion: "2025-03-26", extra: "preserved" } }));
   });
-  server.listen(0, "0.0.0.0");
+  server.listen(0, "127.0.0.1");
   await once(server, "listening");
   t.after(() => { server.closeAllConnections(); server.close(); });
-  const nic = Object.values(os.networkInterfaces()).flat().find(x => x.family === "IPv4" && !x.internal)?.address;
-  assert.ok(nic, "a non-loopback interface exercises remote URL admission");
+  // Resolve only the fixture hostname locally so the bridge still sees a remote origin.
+  const resolver = path.join(root, "resolver.cjs");
+  fs.writeFileSync(resolver, `
+    const dns = require("node:dns");
+    const lookup = dns.lookup;
+    dns.lookup = (host, options, callback) => {
+      require("node:assert/strict").equal(host, "factory.invalid");
+      return lookup("127.0.0.1", options, callback);
+    };
+  `);
   const tokenFile = path.join(root, "token");
   fs.writeFileSync(tokenFile, "fixture-token");
   async function run(token, tool = "list_work_requests", expectedSuccess = true, args = {}) {
     fs.writeFileSync(tokenFile, token);
-    const child = spawn(process.execPath, [path.resolve(__dirname, "../../scripts/start-sympp-mcp-bridge.js")], {
-      env: { ...process.env, HC_TERMINAL_ID: "", HERDR_ENV: "", SYMPP_REPO_ROOT: "must-not-use", SYMPP_POWERSHELL: "must-not-start",
-        SYMPP_HOME: path.join(root, "runtime-must-not-exist"), SYMPP_SERVER_URL: `http://${nic}:${server.address().port}`, SYMPP_SERVER_TOKEN_FILE: tokenFile },
+    const child = spawn(process.execPath, ["--require", resolver, path.resolve(__dirname, "../../scripts/start-sympp-mcp-bridge.js")], {
+      env: { ...process.env, HC_TERMINAL_ID: "", HERDR_ENV: "", SYMPP_REPO_ROOT: "must-not-use",
+        SYMPP_HOME: path.join(root, "runtime-must-not-exist"), SYMPP_SERVER_URL: `http://factory.invalid:${server.address().port}`, SYMPP_SERVER_TOKEN_FILE: tokenFile },
       stdio: ["pipe", "pipe", "pipe"], windowsHide: true, cwd: root,
     });
     t.after(() => child.kill());
@@ -78,6 +86,7 @@ test("remote bridge authenticates, never repeats a mutation the factory may have
   const { replies } = await run("fixture-token");
   assert.equal(replies[1].result.extra, "preserved");
   const tool = received.find(r => r.body?.method === "tools/call");
+  assert.equal(tool.headers.host, `factory.invalid:${server.address().port}`);
   assert.equal(tool.headers["mcp-session-id"], "remote-session");
   assert.equal(tool.body.params._meta?.herdr, undefined, "outside Herdr no terminal identity accompanies the request");
   assert.deepEqual(received.map(r => r.url), ["/mcp/readiness", "/mcp", "/mcp"]);
