@@ -6,9 +6,9 @@ import { tmpdir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { test as base } from 'e2e';
-import { backend, backendEnv, blood } from './backend.js';
+import { backend, backendEnv } from './backend.js';
 
-// `watcher` runs the factory runtime with its Observer (tests/support/watcher.exs)
+// `watcher` runs the factory runtime with its Observer
 // against the given loopback GitHub endpoint, instead of the cockpit. `env` adds
 // named factory settings, such as a repository root, to the allowlist.
 export type CandidateOptions = { database?: string; offline?: boolean; watcher?: string; env?: Record<string, string> };
@@ -32,11 +32,10 @@ export class Candidate {
     this.log = createWriteStream(this.logPath);
     const args = transport === 'stdio'
       ? ['sympp.mcp', '--database', this.database, '--repo-root', resolve('.')]
-      : options.watcher ? (blood ? ['watcher'] : ['run', '--no-start', resolve('tests/support/watcher.exs')])
+      : options.watcher ? ['watcher']
       : ['sympp.cockpit', '--database', this.database, '--port', '0', '--no-open-dashboard',
         '--dashboard-origin', 'http://127.0.0.1:1'];
-    this.process = spawn(backend, args, {
-      cwd: resolve('elixir'),
+    this.process = spawn(backend(), args, {
       // Deliberate allowlist: no live provider, host authentication, or plugin settings.
       env: {
         ...backendEnv(root, provider?.bin),
@@ -48,11 +47,7 @@ export class Candidate {
         HOME: this.home,
         USERPROFILE: this.home,
         TMPDIR: root,
-        MIX_ENV: 'dev',
-        MIX_HOME: process.env.MIX_HOME,
-        MIX_ARCHIVES: process.env.MIX_ARCHIVES,
         LANG: 'C.UTF-8',
-        ELIXIR_ERL_OPTIONS: '+S 2:2 +fnu',
         ...options.env,
       },
       stdio: 'pipe',
@@ -62,7 +57,7 @@ export class Candidate {
     lines.on('line', (line) => {
       this.log.write(`${line}\n`);
       if (this.ticks[0]?.line === line) this.ticks.shift()!.resolve();
-      // Mix/log output is not a protocol response. Unknown response fields are tolerated.
+      // Log output is not a protocol response. Unknown response fields are tolerated.
       if (!line.startsWith('{') && !line.startsWith('[')) return;
       this.protocolLineCount++;
       let response: any;
