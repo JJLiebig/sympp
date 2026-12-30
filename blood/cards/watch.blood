@@ -5,40 +5,45 @@ pub fn card_id(key: str) -> str {
     "card_${hash[0..16]}"
 }
 
-priv fn git(cwd: str, args: Vec<str>) -> str needs { sympp.Runtime } {
+priv fn git(cwd: str, args: Vec<str>) -> str needs { sympp.Runtime } fails { sympp.Error } {
     let argv: Vec<str> = ["-C", cwd.clone()]
     for arg in args { argv.push(arg.clone()) }
-    let output = sympp.process.run("git", argv, "", [], "", 2000) catch {
-        sympp.Error { .. } => return ""
-    }
+    let output = sympp.process.run("git", argv, "", [], "", 2000)?
+    // Git exits 128 outside a checkout. A signal reports 128 plus the signal number.
+    if output.status > 128 { fail sympp.err("process_failed") }
     if output.status == 0 { output.stdout.trim() } else { "" }
 }
 
-priv fn base_branch(cwd: str) -> std.json.Value needs { sympp.Runtime } {
-    let head = git(cwd, ["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"])
+priv fn base_branch(cwd: str) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
+    let head = git(cwd, ["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"])?
     if head.starts_with("origin/") && head.len() > 7 { return .Str(head[7..head.len()].clone()) }
     for branch in ["main", "master"] {
-        if git(cwd, ["rev-parse", "--verify", "--quiet", "refs/remotes/origin/$branch"]) != "" {
+        if git(cwd, ["rev-parse", "--verify", "--quiet", "refs/remotes/origin/$branch"])? != "" {
             return .Str(branch.clone())
         }
     }
     .Null
 }
 
-// Cache repository metadata (including misses) for five minutes on the observer
-// connection. The local branch can change on every sweep.
+// Cache confirmed results for five minutes. Retry interrupted commands on the
+// next sweep, and read the local branch every time.
 priv fn checkout(ctx: sympp.Context, cwd: str) -> std.json.Value needs { sympp.Runtime } fails { sympp.Error } {
     let now = std.sys.Clock.now() / 1000000
     let row = ctx.db.one("SELECT repository, base_branch FROM temp.card_repos WHERE cwd=? AND read_at+300000>?", [.Str(cwd.clone()), sympp.n(now)])?
     if row.is_null() {
-        let repo = sympp.domain.github_repository(git(cwd, ["remote", "get-url", "origin"]))
-        let base: std.json.Value = if repo == "" { .Null } else { base_branch(cwd) }
+        let origin = git(cwd, ["remote", "get-url", "origin"]) catch {
+            sympp.Error { .. } => return .Null
+        }
+        let repo = sympp.domain.github_repository(origin)
+        let base: std.json.Value = if repo == "" { .Null } else {
+            base_branch(cwd) catch { sympp.Error { .. } => return .Null }
+        }
         let _ = ctx.db.exec("INSERT OR REPLACE INTO temp.card_repos VALUES(?,?,?,?)",
             [.Str(cwd.clone()), sympp.s(repo), base.clone(), sympp.n(now)])?
         row = sympp.obj([("repository", sympp.s(repo)), ("base_branch", base)])
     }
     if sympp.text(row, "repository") == "" { return .Null }
-    let branch = git(cwd, ["symbolic-ref", "--quiet", "--short", "HEAD"])
+    let branch = git(cwd, ["symbolic-ref", "--quiet", "--short", "HEAD"]) ?? ""
     if branch != "" { sympp.put(mut row, "branch", .Str(branch)) }
     row
 }
