@@ -20,7 +20,6 @@ Usage: node integrations/herdr-next/install.mjs --endpoint <dashboard-origin> [o
   --home <folder>        Herdr-app home (default: HERDR_APP_HOME or ~/.config/herdr-app)
   --open <overview|panel> Open a native tab or a pane beside the focused terminal
   --app <executable>     Herdr-app executable (default: herdr-app)
-  --factory <runtime>    Local factory runtime record (default: SYMPP_RUNTIME_FILE or SYMPP_HOME/runtime/codex-plugin.json)
   --session <name>       Explicit local core session for agent navigation
   --replace              Replace a previously installed mod with this version
   --check                Check the sympp mod with Herdr-app and roll back on failure
@@ -81,8 +80,7 @@ async function main() {
   let values;
   try {
     ({ values } = parseArgs({ options: {
-      server: { type: 'string' }, endpoint: { type: 'string' }, factory: { type: 'string' }, home: { type: 'string' },
-      open: { type: 'string' }, app: { type: 'string' }, session: { type: 'string' },
+      server: { type: 'string' }, endpoint: { type: 'string' }, home: { type: 'string' },      open: { type: 'string' }, app: { type: 'string' }, session: { type: 'string' },
       replace: { type: 'boolean' }, lab: { type: 'boolean' }, help: { type: 'boolean' },
       check: { type: 'boolean' }, 'token-file': { type: 'string' },
     } }));
@@ -95,8 +93,8 @@ async function main() {
     emit({ error: 'This skill carries the default sympp panel. Use the repository installer for the lab.' });
     return 2;
   }
-  if (values.server && (values.endpoint || values.factory || values.lab)) {
-    emit({ error: '--server cannot be combined with --endpoint, --factory or --lab' });
+  if (values.server && (values.endpoint || values.lab)) {
+    emit({ error: '--server cannot be combined with --endpoint or --lab' });
     return 2;
   }
   const remoteSetup = values.server ? (await import(pathToFileURL(join(helperScripts, 'sympp-remote.js')).href)).default : null;
@@ -143,10 +141,8 @@ async function main() {
   let props = {};
   if (!values.lab) {
     const session = values.session || process.env.HC_SESSION;
-    const factory = values.factory || process.env.SYMPP_RUNTIME_FILE || (process.env.SYMPP_HOME && join(process.env.SYMPP_HOME, 'runtime', 'codex-plugin.json'));
-    const hosts = { local: { ...(factory ? { runtime: resolve(factory) } : {}), node: process.execPath, helper, ...(session ? { session } : {}) } };
+    const hosts = { local: { node: process.execPath, helper, ...(session ? { session } : {}) } };
     props = { endpoint, hosts, remote: Boolean(remote || values['token-file']) };
-    if (remote || values['token-file']) delete hosts.local.runtime;
   }
   const connectionWrites = [];
   if (!values.lab) {
