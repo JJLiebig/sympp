@@ -50,4 +50,4 @@ release: fetch assets
 	tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$$(git log -1 --format=%ct)" \
 		-czf $(ARCHIVE) -C .. blood/bin/sympp elixir/priv/static \
 		-C blood/bin/metadata blood/SOURCE_REVISION
-	sha256sum $(ARCHIVE)
+	cd $(dir $(ARCHIVE)) && sha256sum $(notdir $(ARCHIVE)) > $(notdir $(ARCHIVE)).sha256

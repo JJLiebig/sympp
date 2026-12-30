@@ -10,6 +10,9 @@ on:
 permissions:
   contents: read
 
+env:
+  ARCHIVE: sympp-runtime-${{ github.sha }}-linux-x64.tar.gz
+
 jobs:
   windows-paths:
     name: Qualification selection
@@ -95,10 +98,10 @@ jobs:
         id: build
         run: |
           set -o pipefail
-          make -C blood release 2>&1 | tee evidence/release.log
-          grep -E '^[0-9a-f]{64}  bin/sympp-linux-x86_64\.tar\.gz$' evidence/release.log > evidence/sha256.txt
+          make -C blood release ARCHIVE="bin/$ARCHIVE" 2>&1 | tee evidence/release.log
+          cp "blood/bin/$ARCHIVE.sha256" evidence/sha256.txt
           mkdir "$RUNNER_TEMP/deployed"
-          tar -xzf blood/bin/sympp-linux-x86_64.tar.gz -C "$RUNNER_TEMP/deployed"
+          tar -xzf "blood/bin/$ARCHIVE" -C "$RUNNER_TEMP/deployed"
           echo "SYMPP_BLOOD_BIN=$RUNNER_TEMP/deployed/blood/bin/sympp" >> "$GITHUB_ENV"
           npm ci --ignore-scripts
       - name: Verify the unpacked service and board assets without a checkout on PATH
@@ -141,7 +144,9 @@ jobs:
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: blood-linux-x86_64
-          path: blood/bin/sympp-linux-x86_64.tar.gz
+          path: |
+            blood/bin/${{ env.ARCHIVE }}
+            blood/bin/${{ env.ARCHIVE }}.sha256
           if-no-files-found: error
 
   windows-frontend:
@@ -266,3 +271,28 @@ jobs:
           }
           console.log('Every required qualification passed.');
           NODE
+
+  publish-runtime:
+    needs: make-all
+    concurrency: publish-runtime-${{ github.sha }}
+    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.make-all.result == 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: blood-linux-x86_64
+      - name: Publish the qualified Linux package
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag=sympp-runtime-stable
+          assets=$(gh release view "$tag" --json assets --jq '.assets[] | select(.state == "uploaded") | .name')
+          if grep -Fxq "$ARCHIVE" <<< "$assets" && grep -Fxq "$ARCHIVE.sha256" <<< "$assets"; then
+            echo "Already published $ARCHIVE and its checksum."
+            exit 0
+          fi
+          # Replace an incomplete pair together since a rebuild can produce different bytes.
+          gh release upload "$tag" "$ARCHIVE" "$ARCHIVE.sha256" --clobber
