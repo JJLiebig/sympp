@@ -21,9 +21,13 @@ if (process.env.SYMPP_INSTALLED_ACCEPTANCE === '1') {
       let body = '';
       for await (const chunk of req) body += chunk;
       const { id, method } = JSON.parse(body);
+      if (method === 'notifications/initialized') return res.writeHead(202).end();
+      if (method === 'tools/list') return res.end(JSON.stringify({ jsonrpc: '2.0', id, result: {
+        tools: [{ name: 'sympp.health', description: 'Check the factory', inputSchema: { type: 'object' } }],
+      } }));
       if (method !== 'initialize') return res.writeHead(400).end();
       res.writeHead(200, { 'content-type': 'application/json', 'mcp-session-id': 'desktop' });
-      res.end(JSON.stringify({ jsonrpc: '2.0', id, result: { protocolVersion: '2025-03-26', serverInfo: { name: 'desktop-peer', version: '1' }, capabilities: {} } }));
+      res.end(JSON.stringify({ jsonrpc: '2.0', id, result: { protocolVersion: '2025-03-26', serverInfo: { name: 'desktop-peer', version: '1' }, capabilities: { tools: {} } } }));
     });
     peer.listen(0, '127.0.0.1');
     await once(peer, 'listening');
@@ -34,7 +38,8 @@ if (process.env.SYMPP_INSTALLED_ACCEPTANCE === '1') {
     const claudeFile = join(installed.env.CLAUDE_CONFIG_DIR!, '.claude.json');
     await writeFile(claudeFile, JSON.stringify({ other: true, mcpServers: { notes: { command: 'notes.exe' } } }));
     expect(existsSync(installed.env.CODEX_HOME!)).toBe(false);
-    expect((await setup(bundle)).code).toBe(0);
+    const first = await setup(bundle);
+    expect(first.code, first.stdout + first.stderr).toBe(0);
     const configFile = join(installed.env.CODEX_HOME!, 'config.toml');
     const unrelated = 'model = "example-model"\n';
     await writeFile(configFile, unrelated + await readFile(configFile, 'utf8'));
@@ -65,7 +70,8 @@ if (process.env.SYMPP_INSTALLED_ACCEPTANCE === '1') {
     expect((await setup(bundle)).code).toBe(0);
     const copied = await installed.install('claude-code', saved, true);
     expect((await setup(copied)).code).toBe(0);
-    const moved = JSON.parse(await installed.ok(process.platform === 'win32' ? 'codex.exe' : 'codex', ['mcp', 'get', 'sympp', '--json']));
+    const executable = process.platform === 'win32' ? 'codex.exe' : 'codex';
+    const moved = JSON.parse(await installed.ok(executable, ['mcp', 'get', 'sympp', '--json']));
     expect(moved.transport.args).toContain(join(copied, 'scripts/start-sympp-mcp-bridge.js'));
     const codex = await installed.codexRegistration();
     const claudeServer = JSON.parse(await readFile(claudeFile, 'utf8')).mcpServers.sympp;
@@ -83,6 +89,21 @@ if (process.env.SYMPP_INSTALLED_ACCEPTANCE === '1') {
       } finally {
         expect(await bridge.close()).toBe(0);
       }
+    }
+    // Let Codex itself launch the managed bridge without starting a model turn.
+    const app = new Stdio(executable, ['app-server'], installed.env, installed.project);
+    try {
+      await app.request('initialize', { clientInfo: { name: 'sympp-registration-test', version: '1' }, capabilities: { experimentalApi: true } });
+      const thread = await app.request('thread/start', { ephemeral: true });
+      expect(thread.error).toBeUndefined();
+      const status = await app.request('mcpServerStatus/list', {
+        threadId: thread.result.thread.id, serverName: 'sympp', detail: 'toolsAndAuthOnly',
+      });
+      expect(status.error).toBeUndefined();
+      const sympp = status.result.data.find((entry: any) => entry.name === 'sympp');
+      expect(sympp?.tools['sympp.health'], sympp?.toolsError).toBeDefined();
+    } finally {
+      await app.close();
     }
     expect((await readFile(configFile, 'utf8')).startsWith(unrelated)).toBe(true);
 

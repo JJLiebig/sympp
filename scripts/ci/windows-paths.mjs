@@ -7,6 +7,13 @@ export function windowsFrontend(event, paths = []) {
     || ['mise.toml', 'package.json', 'package-lock.json', '.npmrc', '.gitattributes', '.gitmodules'].includes(path));
 }
 
+export function desktopClients(event, paths = []) {
+  return event !== 'pull_request' || paths.some(path =>
+    /^(\.github\/workflows\/|packages\/sympp\/|skills\/sympp\/|scripts\/ci\/|tests\/support\/)/.test(path)
+    || ['tests/acceptance/installed-runtime.e2e.ts', 'scripts/package-portable-skills.mjs',
+      'e2e.config.ts', 'mise.toml', 'package.json', 'package-lock.json', '.npmrc', '.gitattributes'].includes(path));
+}
+
 function documentationPath(path) {
   return /^(?:(?:docs|elixir\/docs|packages\/sympp\/skills|skills\/sympp\/references|\.codex\/skills)\/.+\.md|skills\/sympp\/(?:SKILL|connection)\.md)$/.test(path)
     || /^docs\/.+\.(?:excalidraw|svg)$/.test(path)
@@ -37,9 +44,9 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     paths.push(path);
     docsOnly &&= modes.every(mode => mode === '100644' || mode === '000000') && documentationPath(path);
   }
-  const result = { frontend: !docsOnly && windowsFrontend(event, paths), docs_only: docsOnly };
+  const result = { frontend: !docsOnly && windowsFrontend(event, paths), desktop: !docsOnly && desktopClients(event, paths), docs_only: docsOnly };
   for (const [job, needed] of Object.entries(result)) {
     appendFileSync(process.env.GITHUB_OUTPUT, `${job}=${needed}\n`);
   }
-  console.log(`frontend=${result.frontend} docs_only=${result.docs_only}`);
+  console.log(`frontend=${result.frontend} desktop=${result.desktop} docs_only=${result.docs_only}`);
 }
