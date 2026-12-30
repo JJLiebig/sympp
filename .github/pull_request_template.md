@@ -18,6 +18,6 @@
 
 #### Test Plan
 
-- [ ] `make -C elixir all`
-- [ ] `make -C elixir ci-full` when release/full validation is required
+- [ ] `make all`
+- [ ] `make release` for Linux packaging changes
 - [ ] <!-- Additional targeted checks (list below) -->
