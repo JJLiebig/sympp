@@ -716,6 +716,32 @@ test('opening an archived task reads its packages once and again only when that 
   assert.equal(served.details.length, 4);
 });
 
+test('an open archive picks up a review that finished after Complete without a package status change', async (t) => {
+  const served = factory(t);
+  const row = served.payload.work_request_details.find((d) => d.work_request.id === 'wr-old');
+  row.detail_revision = 'first';
+  const pkg = row.work_packages[0];
+  Object.assign(pkg, { status: 'ended', progress: 'ended', delivery: { outcome: 'abandoned' },
+    review_signal: { type: 'review-suite', status: 'in_progress' } });
+  const tab = open({ endpoint: 'http://127.0.0.1:4027', job: 'wr-old' });
+  await tab.finish();
+  tab.draw();
+  await tab.finish();
+  tab.draw();
+  assert.equal(tab.view.currentJob.packages[0].review.status, 'in_progress');
+  pkg.review_signal.status = 'failed';
+  row.detail_revision = 'second';
+  tab.view.net = { ...tab.view.net, attemptAt: null };
+  tab.view.connection.latest.receivedAt = 0;
+  tab.view.tick(tab.cx);
+  await tab.finish();
+  tab.draw();
+  await tab.finish();
+  tab.draw();
+  assert.equal(tab.view.currentJob.packages[0].review.status, 'failed');
+  assert.equal(served.details.length, 2);
+});
+
 test('the keys follow the rows on screen and never open a task on a closed shelf', async (t) => {
   const served = factory(t);
   const panel = open({ endpoint: 'http://127.0.0.1:4025', role: 'panel' });

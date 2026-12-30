@@ -49,11 +49,14 @@ to review, each with its action. Goals lists every goal with what is moving.
 A goal opens on its own screen with its phases; back returns to the list.
 The phone always shows the present, without a replay bar.
 
-A goal can be marked done, archived or deleted from its menu, and a shelf can
-be archived in one go. None of these stops a running worker or merges a pull
-request. The board rereads the ledger as soon as it changes, and checks every
-few minutes in case a change signal was missed; if a read fails it keeps what
-it last showed and says the connection is lost.
+Use a goal's menu to mark it done, archive it or delete it. You can also
+archive a whole shelf. Marking a goal done skips planned work and abandons
+work in progress. The observer then stops workers it can locate by their
+recorded launch machine. None of these actions merges a pull request.
+
+The board rereads the ledger as soon as it changes and checks every few
+minutes in case it missed a change. If a read fails, it keeps the last
+view and says the connection is lost.
 
 An answered question leaves the board at once. The board says when the answer
 reached the terminal that asked. If it never arrives, for example because the
