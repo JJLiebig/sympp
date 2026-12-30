@@ -99,46 +99,90 @@ test "a sign-in code works once, within a minute" {
     }
 }
 
-test "a remote browser signs in with a one-time code and then reads the board" {
+test "remote HTTP separates MCP and board sessions across service token rotation" {
     provide { std.sys.Host, std.os.Libc, sympp.FileMode, sympp.db.Sqlite, sympp.domain.Pcre } { provide { std.sys.Env.Snapshot, std.tasks.PoolTasks } {
         let core = sympp.transport.core()?
         defer sympp.transport.release(move core)
         let shared = state(Options { service: true, token_hash: std.crypto.sha256(std.bytes.of_str("synthetic-token")).to_vec() })
         defer release(move shared)
-        let ctx = sympp.Context { db: sympp.db.open(":memory:")?, http: true, offline: true }
+        let sessions = sympp.mcp.start()?
+        defer sessions.close()
+        let ctx = sympp.Context { db: sympp.db.open(":memory:")?, database: ":memory:", http: true, mode: "http" }
+        defer ctx.db.close()
+        sympp.schema.migrate(ctx.db)?
+        let feed = "/api/v1/sympp/operator/events"
+        let bearer = "Authorization: Bearer synthetic-token"
+        let cookie = ""
         provide { sympp.transport.Live(core), NoOrchestrator, Live(shared) } {
             let send = "/api/v1/sympp/board-sign-in-code"
             let enter = "/api/v1/sympp/board-session"
-            let feed = "/api/v1/sympp/operator/events"
-            assert sympp.transport.App.body_limit(remote("POST", send, "", "")) == 0
-            assert sympp.transport.request(ctx, remote("POST", send, "", "")).body.to_str()? == "{\"error\":\"unauthorized\"}"
-            let asked = remote("POST", send, "authorization", "Bearer synthetic-token")
+            let denied = agent_init("")?
+            assert sympp.transport.App.body_limit(denied) == 0
+            assert sympp.transport.request(ctx, denied).status == 401
+            let forwarded = agent_init("$bearer\r\nX-Forwarded-For: 127.0.0.1")?
+            assert sympp.transport.request(ctx, forwarded).status == 403
+            assert sessions.one("SELECT 1 FROM sessions", [])?.is_null()
+            let agent = agent_init(bearer)?
+            assert sympp.transport.App.body_limit(agent) >= agent.body.len()
+            let started = sympp.transport.request(ctx, agent)
+            assert started.status == 200 && sympp.mcp.holds(ctx.database, value(started, "mcp-session-id"))
+
+            assert sympp.transport.App.body_limit(remote("POST", send, "")?) == 0
+            assert sympp.transport.request(ctx, remote("POST", send, "")?).body.to_str()? == "{\"error\":\"unauthorized\"}"
+            let asked = remote("POST", send, bearer)?
             assert sympp.transport.App.body_limit(asked) == 0
             let issued = sympp.transport.request(ctx, asked)
             assert issued.status == 200 && value(issued, "cache-control") == "no-store"
             let code = "Board ${sympp.text(sympp.parse(issued.body.to_str()?), "code")}"
             // Sizing the body must not spend the code.
-            assert sympp.transport.App.body_limit(remote("POST", enter, "authorization", code)) == 0
+            assert sympp.transport.App.body_limit(remote("POST", enter, "Authorization: $code")?) == 0
             // Sign-in ignores a body, so one that transport dropped does not matter.
-            let unread = remote("POST", enter, "authorization", code)
+            let unread = remote("POST", enter, "Authorization: $code")?
             unread.body_state = 1
             let entered = sympp.transport.request(ctx, unread)
             assert entered.status == 204
-            assert sympp.transport.request(ctx, remote("POST", enter, "authorization", code)).status == 401
-            let cookie = value(entered, "set-cookie").split(";")[0].clone()
-            let opened = sympp.transport.request(ctx, remote("GET", feed, "cookie", cookie))
+            assert sympp.transport.request(ctx, remote("POST", enter, "Authorization: $code")?).status == 401
+            cookie = "Cookie: ${value(entered, "set-cookie").split(";")[0]}"
+            let opened = sympp.transport.request(ctx, remote("GET", feed, cookie)?)
             let topics = match opened.stream { .Some(s) => s.topics.clone(), .None => [] }
             assert opened.status == 200 && topics == ["operator"]
-            assert sympp.transport.request(ctx, remote("GET", "/mcp", "cookie", cookie)).status == 401
-            assert sympp.transport.request(ctx, remote("GET", feed, "", "")).status == 401
+            let browser = "$cookie\r\nOrigin: http://factory.example:4000"
+            let board = agent_init(browser)?
+            assert sympp.transport.request(ctx, board).status == 401
+            assert sympp.transport.request(ctx, remote("GET", feed, "")?).status == 401
+            let saved = sympp.transport.request(ctx, remote_json(SETTINGS, browser, r#"{"open_dashboard_on_boot":false}"#)?)
+            assert saved.status == 200
+            assert sympp.get(sympp.get(sympp.parse(saved.body.to_str()?), "settings"), "open_dashboard_on_boot") == .Bool(false)
+            let spoof = remote_json(SETTINGS, "$cookie\r\nOrigin: http://other.example", r#"{"open_dashboard_on_boot":true}"#)?
+            assert sympp.transport.request(ctx, spoof).status == 401
+            assert sympp.get(sympp.operator.settings(ctx)?, "open_dashboard_on_boot") == .Bool(false)
         }
-        ctx.db.close()
+        let rotated = state(Options { service: true, token_hash: std.crypto.sha256("replacement").to_vec() })
+        defer release(move rotated)
+        provide { sympp.transport.Live(core), NoOrchestrator, Live(rotated) } {
+            assert sympp.transport.request(ctx, agent_init(bearer)?).status == 401
+            assert sympp.transport.request(ctx, remote("GET", feed, cookie)?).status == 401
+            assert sympp.transport.request(ctx, remote("GET", feed, "Authorization: Bearer replacement")?).status == 200
+        }
     } }
 }
 
-priv fn remote(method: str, path: str, name: str, content: str) -> sympp.transport.Request {
-    let headers: Vec<(str, str)> = if name.is_empty() { [] } else { [(name.clone(), content.clone())] }
-    sympp.transport.Request { method: method.clone(), path: path.clone(), headers, peer: "203.0.113.2", host: "factory.example", port: 4000 }
+priv fn agent_init(headers: str) -> sympp.transport.Request fails { NotFound } {
+    let body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\",\"clientInfo\":{},\"capabilities\":{}}}"
+    remote_json("/mcp", headers, body)?
+}
+
+priv fn remote_json(path: str, headers: str, body: str) -> sympp.transport.Request fails { NotFound } {
+    let extra = if headers.is_empty() { "" } else { "\r\n$headers" }
+    let req = remote("POST", path, "Content-Type: application/json\r\nContent-Length: ${body.len()}$extra")?
+    req.body = body.clone()
+    req
+}
+
+priv fn remote(method: str, path: str, headers: str) -> sympp.transport.Request fails { NotFound } {
+    let extra = if headers.is_empty() { "" } else { "$headers\r\n" }
+    let wire = "$method $path HTTP/1.1\r\nHost: factory.example:4000\r\n$extra\r\n"
+    sympp.transport.head_of(wire, "203.0.113.2") ?? fail NotFound {}
 }
 
 test "a board on an unreadable ledger reports the failure instead of building forever" {
