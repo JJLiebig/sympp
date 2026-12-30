@@ -88,6 +88,8 @@ jobs:
           echo "$PWD/compiler" >> "$GITHUB_PATH"
           test -x "$(dirname "$(readlink -f /usr/bin/clang)")/ld.lld"
           echo "BLOOD_CC=/usr/bin/clang" >> "$GITHUB_ENV"
+      - name: Test release retention with synthetic assets
+        run: python3 scripts/tests/runtime-retention.test.py
       - name: Check and test native sources
         run: |
           set -o pipefail
@@ -302,12 +304,18 @@ jobs:
 
   publish-runtime:
     needs: make-all
-    concurrency: publish-runtime-${{ github.sha }}
+    concurrency:
+      group: publish-runtime-stable
+      queue: max
     if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.make-all.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@9f698171ed81b15d1823a05fc7211befd50c8ae0 # v6.0.3
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/ci
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: blood-linux-x86_64
@@ -324,3 +332,7 @@ jobs:
           fi
           # Replace an incomplete pair together since a rebuild can produce different bytes.
           gh release upload "$tag" "$ARCHIVE" "$ARCHIVE.sha256" --clobber
+      - name: Prune old Linux runtime pairs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/ci/prune-runtime.py
