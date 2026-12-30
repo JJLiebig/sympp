@@ -118,6 +118,10 @@ The **refreshed bundle** maps a saved service ref of `blood` to `main`.
 It installs the published main package and keeps the ledger and token.
 Leave the live trial branch and unit alone.
 
+If the old SSH launcher omitted the factory port, the factory stays unchanged.
+Run `sympp update` once more after the skill refresh. The refreshed launcher
+checks the saved port (default `19998`) against the service before fetching.
+
 If the skill step was skipped, blocked or stalled, run
 `npx skills update sympp -g` interactively, then retry `sympp update`.
 An older installed updater can still follow its old ref and build behavior.

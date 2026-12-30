@@ -11,10 +11,15 @@ function origin(value) {
   return url.origin;
 }
 
-function serverConnection(host, run = spawnSync) {
-  const port = process.env.SYMPP_REMOTE_PORT || "19998";
-  const factoryHome = process.env.SYMPP_REMOTE_HOME;
+function remotePort(value) {
+  const port = value || "19998";
   if (!/^\d+$/.test(port) || +port < 1 || +port > 65535) throw new Error("Invalid remote factory port.");
+  return String(Number(port));
+}
+
+function serverConnection(host, run = spawnSync) {
+  const port = remotePort(process.env.SYMPP_REMOTE_PORT);
+  const factoryHome = process.env.SYMPP_REMOTE_HOME;
   if (factoryHome && !factoryHome.startsWith("/")) throw new Error("Remote factory home must be absolute.");
   if (!host || host.startsWith("-") || /[\s\0]/.test(host)) throw new Error("Provide an SSH host alias or an HTTP loopback origin.");
   if (host.startsWith("http://")) {
@@ -52,4 +57,4 @@ function privateWrite(file, body) {
 function remoteConnection(endpoint, tokenFile) {
   return { origin: origin(endpoint), token: tokenFile ? fs.readFileSync(tokenFile, "utf8").trim() : "" };
 }
-module.exports = { serverConnection, privateWrite, remoteConnection };
+module.exports = { remotePort, serverConnection, privateWrite, remoteConnection };

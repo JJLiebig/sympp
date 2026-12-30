@@ -157,7 +157,10 @@ async function update() {
   if (server.startsWith('http://')) {
     const endpoint = new URL(server);
     if (process.platform === 'linux' && ['127.0.0.1', 'localhost'].includes(endpoint.hostname)) await factory('bash', ['-s', '--', service, endpoint.port || '80'], script);
-  } else await factory('ssh', ['-o', 'BatchMode=yes', server, `bash -s -- ${quote(service)}`], script);
+  } else {
+    const port = require("./sympp-remote.js").remotePort(saved.setup.remote?.SYMPP_REMOTE_PORT);
+    await factory('ssh', ['-o', 'BatchMode=yes', server, `bash -s -- ${quote(service)} ${quote(port)}`], script);
+  }
   if (failures.length) throw new Error(failures.join(' '));
 }
 if (require.main === module) {

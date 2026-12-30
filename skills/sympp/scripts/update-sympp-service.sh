@@ -17,13 +17,16 @@ log_path = 'the factory install.log'
 def failed(kind, value, traceback):
     print('factory: failed during ' + phase + '; inspect ' + log_path, file=sys.stderr, flush=True)
 sys.excepthook = failed
+if len(sys.argv) < 3:
+    raise SystemExit('The old launcher omitted the factory port. Run sympp update again after the skill refresh.')
 unit = sys.argv[1] + '.service'
 raw = subprocess.check_output(['systemctl', '--user', 'show', unit, '-p', 'Environment', '--value'], text=True)
 values = dict(item.split('=', 1) for item in shlex.split(raw) if '=' in item)
 log_path = values.get('SYMPP_HOME', '') + '/logs/install.log'
 if not values.get('SYMPP_HOME') or not values.get('SYMPP_SERVICE_HOST'):
     raise SystemExit('Factory service is not installed. Run its installer first.')
-if len(sys.argv) > 2 and sys.argv[2] != values.get('SYMPP_BACKEND_PORT', '19998'):
+port = values.get('SYMPP_BACKEND_PORT', '19998')
+if sys.argv[2] != port:
     raise SystemExit('Selected factory service does not match the saved server port. Rerun setup with its service name.')
 allowed = ['PATH', 'SYMPP_HOME', 'SYMPP_DATABASE', 'SYMPP_REPOS_ROOT', 'SYMPP_BACKEND_PORT', 'SYMPP_SERVICE_HOST', 'SYMPP_WORKFLOW_FILE', 'SYMPP_SERVICE_REF']
 env = dict(os.environ, **{key: values[key] for key in allowed if key in values})
@@ -55,7 +58,6 @@ if subprocess.check_output(['git', '-C', str(source), 'status', '--porcelain'], 
 subprocess.run(['git', '-C', str(source), 'fetch', '--quiet', 'origin', ref], check=True, env={**env, 'GIT_TERMINAL_PROMPT': '0'})
 target = subprocess.check_output(['git', '-C', str(source), 'rev-parse', 'FETCH_HEAD^{commit}'], text=True).strip()
 pid = subprocess.check_output(['systemctl', '--user', 'show', unit, '-p', 'MainPID', '--value'], text=True).strip()
-port = values.get('SYMPP_BACKEND_PORT', '19998')
 sockets = subprocess.check_output(['ss', '-H', '-ltnpe', 'sport = :' + port], text=True)
 local_addresses = {'127.0.0.1:' + port, '0.0.0.0:' + port, '*:' + port, '[::]:' + port}
 listeners = [line for line in sockets.splitlines() if line.split()[3] in local_addresses and 'v6only:1' not in line]

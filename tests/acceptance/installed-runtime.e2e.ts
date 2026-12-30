@@ -333,7 +333,7 @@ const fs = require('node:fs');
 const args = process.argv.slice(2);
 if (args.join(' ') === '-G trial') console.log('hostname trial.example');
 else if (args.join(' ') === '-o BatchMode=yes trial cat ~/.agents/splusplus/remote-token') console.log('fixture-only');
-else if (args.join(' ') === "-o BatchMode=yes trial bash -s -- 'trial-unit'") fs.writeFileSync('received', fs.readFileSync(0));
+else if (args.join(' ') === "-o BatchMode=yes trial bash -s -- 'trial-unit' '23123'") fs.writeFileSync('received', fs.readFileSync(0));
 else process.exit(1);
 `);
     env.SYMPP_REMOTE_SERVICE = 'trial-unit';
