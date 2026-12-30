@@ -53,6 +53,17 @@ jobs:
       - uses: actions/checkout@9f698171ed81b15d1823a05fc7211befd50c8ae0 # v6.0.3
         with:
           persist-credentials: false
+      - name: Record candidate identity
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          mkdir evidence
+          git rev-parse HEAD > evidence/checkout-sha.txt
+          git rev-parse 'HEAD^{tree}' > evidence/checkout-tree.txt
+          git cat-file commit HEAD | sed -n '/^$/q; /^parent /p' > evidence/checkout-parents.txt
+          printf 'head=%s\nbase=%s\nrun=%s\n' "$HEAD_SHA" "$BASE_SHA" "$GITHUB_RUN_ID" > evidence/inputs.txt
+          echo "ACCEPTANCE_CHECKOUT_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
       - uses: jdx/mise-action@dba19683ed58901619b14f395a24841710cb4925 # v4.1.0
         with:
           install: false
@@ -77,23 +88,15 @@ jobs:
           echo "BLOOD_CC=/usr/bin/clang" >> "$GITHUB_ENV"
       - name: Check and test native sources
         run: |
-          make -C blood check test
-          git diff --exit-code -- blood/package.lock
-      - name: Build the application and record identity
-        id: build
-        env:
-          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-        run: |
-          mkdir evidence
-          git rev-parse HEAD > evidence/checkout-sha.txt
-          git rev-parse 'HEAD^{tree}' > evidence/checkout-tree.txt
-          git cat-file commit HEAD | sed -n '/^$/q; /^parent /p' > evidence/checkout-parents.txt
           set -o pipefail
-          make -C blood release | tee "$RUNNER_TEMP/release.log"
-          grep -E '^[0-9a-f]{64}  bin/sympp-linux-x86_64\.tar\.gz$' "$RUNNER_TEMP/release.log" > evidence/sha256.txt
-          printf 'head=%s\nbase=%s\nrun=%s\n' "$HEAD_SHA" "$BASE_SHA" "$GITHUB_RUN_ID" > evidence/inputs.txt
-          echo "ACCEPTANCE_CHECKOUT_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+          make -C blood check test 2>&1 | tee evidence/native.log
+          git diff --exit-code -- blood/package.lock
+      - name: Build and unpack the application
+        id: build
+        run: |
+          set -o pipefail
+          make -C blood release 2>&1 | tee evidence/release.log
+          grep -E '^[0-9a-f]{64}  bin/sympp-linux-x86_64\.tar\.gz$' evidence/release.log > evidence/sha256.txt
           mkdir "$RUNNER_TEMP/deployed"
           tar -xzf blood/bin/sympp-linux-x86_64.tar.gz -C "$RUNNER_TEMP/deployed"
           echo "SYMPP_BLOOD_BIN=$RUNNER_TEMP/deployed/blood/bin/sympp" >> "$GITHUB_ENV"
@@ -121,6 +124,9 @@ jobs:
         run: |
           npm --prefix elixir/assets run build:herdr
           npm exec -- e2e-web install chromium --with-deps
+          # The browser fixture serves static files from the checkout path.
+          mv elixir/priv/static "$RUNNER_TEMP/checkout-static"
+          ln -s "$RUNNER_TEMP/deployed/elixir/priv/static" elixir/priv/static
           trap 'mv .e2e evidence/browser' EXIT
           npm exec -- e2e run --target browser
           node scripts/acceptance/check-report.mjs
