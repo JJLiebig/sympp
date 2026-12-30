@@ -49,3 +49,10 @@ Thumbs.db
 /priv/static/assets/
 /priv/static/index.html
 /priv/static/splusplus-logo.png
+
+# Existing factory checkouts retain these generated files after the board moves.
+/elixir/assets/*.tsbuildinfo
+/elixir/priv/static/.vite/
+/elixir/priv/static/assets/
+/elixir/priv/static/index.html
+/elixir/priv/static/splusplus-logo.png
