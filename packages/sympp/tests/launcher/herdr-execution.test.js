@@ -175,10 +175,7 @@ test("hand-started MCP bridges report native identity and require an authenticat
     selected.HC_SOCKET === "private-core-selector" ? connect() : require(cli).connectCore(undefined, process.execPath, [peer, otherCore]));
   const pipe = process.platform === "win32" ? `\\\\.\\pipe\\sympp-observed-${process.pid}` : path.join(root, "probe.sock");
   const bridge = require("../../scripts/start-sympp-mcp-bridge.js");
-  await bridge.ensureLivenessProbe();
-  const leaseFile = bridge.createLocalLease(path.join(root, "runtime.json"), { backend: { managed:true } }, { runtimeKey:"fixture" }, "fixture");
-  const lease = JSON.parse(fs.readFileSync(leaseFile, "utf8"));
-  const probe = { pipe:lease.process_liveness_pipe, token:lease.process_liveness_token };
+  const probe = await bridge.ensureLivenessProbe();
   const token = probe.token;
   let mode = "valid";
   const sockets = new Set();
