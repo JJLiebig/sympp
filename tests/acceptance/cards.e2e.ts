@@ -1,5 +1,5 @@
 import { expect } from 'e2e';
-import { mkdir } from 'node:fs/promises';
+import { mkdir, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { Client } from '../support/factory.js';
 import { head, installReviewSuite, pr, test, type Provider, type Terminal } from '../support/delivery.js';
@@ -20,6 +20,24 @@ async function observe(factory: { tick: (name: 'sweep' | 'terminals') => Promise
 const live = (provider: Provider, terminal: Terminal) => provider.terminal({ ...terminal, state: 'live' });
 const branchPr = (number: number, sha: string, branch: string, patch: object = {}) =>
   pr(number, sha, { headRefName: branch, baseRefName: 'main', ...patch });
+
+test('a card appears on the next sweep after an interrupted Git lookup', async ({ watched: { factory, provider, root } }) => {
+  const parent = await factory.client();
+  await parent.request('Card parent');
+  await parent.call('set_report', { brief: 'Watching the checkout.' });
+  await mkdir(join(root, 'checkouts'));
+  const child = await checkout(root, 'child', 'feature/retry');
+  live(provider, { address: 'c1', cwd: child.dir, parent: parent.terminal!, title: 'New branch' });
+
+  // Interrupt the provider immediately so the test never waits for a timeout.
+  const git = join(root, 'provider-bin', 'git');
+  await writeFile(git, '#!/bin/sh\nkill -TERM "$$"\n', { mode: 0o755 });
+  await observe(factory);
+  expect(await cards(parent)).toEqual({});
+  await unlink(git);
+  await observe(factory);
+  expect((await cards(parent))['New branch']).toMatchObject({ state: 'working', branch: 'feature/retry', base_branch: 'main' });
+});
 
 test('a terminal working for an orchestrator or chief gets a card that follows its branch, PR, review and merge; workers never do', async ({ watched: { factory, provider, root } }) => {
   const orchestrator = await factory.client();

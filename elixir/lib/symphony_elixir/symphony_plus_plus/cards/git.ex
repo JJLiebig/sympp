@@ -5,11 +5,13 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Cards.Git do
   the terminals it lists.
 
   The repository (origin remote) and base branch (`origin/HEAD`) are cached
-  per cwd for 5 minutes, including misses. The current branch of a GitHub
+  per cwd for 5 minutes, including confirmed misses. The next sweep retries
+  interrupted commands and timeouts. The current branch of a GitHub
   checkout is read on every call. Without `origin/HEAD` the base is
   `origin/main` or `origin/master` when that ref exists, else empty.
   """
 
+  alias SymphonyElixir.SymphonyPlusPlus.GitHub.GhCliClient
   alias SymphonyElixir.SymphonyPlusPlus.RepoIdentity
 
   @cache_key {__MODULE__, :repositories}
@@ -38,16 +40,18 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Cards.Git do
 
       _missing_or_old ->
         entry = read_repository(git, cwd)
-        :persistent_term.put(@cache_key, Map.put(cache, cwd, {entry, now}))
+        if entry != :unavailable, do: :persistent_term.put(@cache_key, Map.put(cache, cwd, {entry, now}))
         entry
     end
   end
 
   defp read_repository(git, cwd) do
     with {:ok, origin} <- run(git, cwd, ["remote", "get-url", "origin"]),
-         {:ok, {owner, name}} <- RepoIdentity.github_repository(origin) do
-      {:ok, {owner <> "/" <> name, base(git, cwd)}}
+         {:ok, {owner, name}} <- RepoIdentity.github_repository(origin),
+         branch when branch != :unavailable <- base(git, cwd) do
+      {:ok, {owner <> "/" <> name, branch}}
     else
+      :unavailable -> :unavailable
       _not_github -> :error
     end
   end
@@ -55,11 +59,18 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Cards.Git do
   defp base(git, cwd) do
     case run(git, cwd, ["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"]) do
       {:ok, "origin/" <> base} when base != "" -> base
-      _unset -> Enum.find(["main", "master"], &remote_branch?(git, cwd, &1))
+      :unavailable -> :unavailable
+      _unset -> Enum.find_value(["main", "master"], &remote_branch(git, cwd, &1))
     end
   end
 
-  defp remote_branch?(git, cwd, name), do: match?({:ok, _sha}, run(git, cwd, ["rev-parse", "--verify", "--quiet", "refs/remotes/origin/" <> name]))
+  defp remote_branch(git, cwd, name) do
+    case run(git, cwd, ["rev-parse", "--verify", "--quiet", "refs/remotes/origin/" <> name]) do
+      {:ok, _sha} -> name
+      :unavailable -> :unavailable
+      :error -> nil
+    end
+  end
 
   # A detached HEAD has no branch.
   defp branch(git, cwd) do
@@ -70,13 +81,11 @@ defmodule SymphonyElixir.SymphonyPlusPlus.Cards.Git do
   end
 
   defp run(git, cwd, args) do
-    task = Task.async(fn -> System.cmd(git, ["-C", cwd | args], stderr_to_stdout: true) end)
-
-    case Task.yield(task, @timeout_ms) || Task.shutdown(task, :brutal_kill) do
-      {:ok, {output, 0}} -> {:ok, String.trim(output)}
-      _failed -> :error
+    case GhCliClient.system_cmd(git, ["-C", cwd | args], timeout: @timeout_ms) do
+      {:ok, output} -> {:ok, String.trim(output)}
+      # Git exits 128 outside a checkout. A signal reports 128 plus the signal number.
+      {:error, {status, _output}} when is_integer(status) and status <= 128 -> :error
+      {:error, _unavailable} -> :unavailable
     end
-  rescue
-    _error -> :error
   end
 end
