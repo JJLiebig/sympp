@@ -217,7 +217,9 @@ time.monotonic = lambda: real_clock() + elapsed
   assert.equal(read(current + '/priv/static/index.html'), 'board');
   assert.equal(read(current + '/blood/SOURCE_REVISION'), revision);
   const previous = fs.readlinkSync(current);
-  const oldWorkflow = managed + '/elixir/WORKFLOW.md';
+  const oldWorkflow = root + '/saved workflow.md';
+  fs.symlinkSync(managed, root + '/source-alias');
+  fs.symlinkSync(root + '/source-alias/elixir/WORKFLOW.md', oldWorkflow);
   const trial = read(unit).replace(env.SYMPP_WORKFLOW_FILE, oldWorkflow).replace('SYMPP_SERVICE_REF=main', 'SYMPP_SERVICE_REF=blood');
   fs.writeFileSync(unit, trial);
   git('-C', managed, 'config', 'sympp.serviceRef', 'blood');
@@ -367,6 +369,10 @@ time.monotonic = lambda: real_clock() + elapsed
   assert.deepEqual(requests, []);
   await change(['blood/app.blood']);
   assert.equal(read(root + '/running'), revision);
+  git('tag', '-a', 'stable', '-m', 'published commit');
+  await setup({ SYMPP_SERVICE_REF: 'stable' });
+  assert.equal(read(root + '/running'), revision);
+  assert.match((await update()).stdout, /factory: already current/);
   assert.match((await install()).stdout, /factory: ready/);
   assert.equal(read(repo + '/.git/config'), developerConfig);
   assert.equal(read(root + '/running'), revision);

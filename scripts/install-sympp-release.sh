@@ -144,10 +144,13 @@ else:
 READY
 }
 if [[ "${1:-}" == --managed ]]; then
-  git -C "$repo_root" checkout --quiet --detach "$service_revision"
-  if [[ "${SYMPP_WORKFLOW_FILE:-}" == "$repo_root/elixir/WORKFLOW.md" && -f "$repo_root/WORKFLOW.md" ]]; then
+  workflow="${SYMPP_WORKFLOW_FILE:-}"
+  [[ "$workflow" == /* ]] || workflow="$SYMPP_HOME/$workflow"
+  if [[ "$workflow" -ef "$repo_root/elixir/WORKFLOW.md" ]] &&
+      git -C "$repo_root" cat-file -e "$service_revision:WORKFLOW.md" 2>/dev/null; then
     export SYMPP_WORKFLOW_FILE="$repo_root/WORKFLOW.md"
   fi
+  git -C "$repo_root" checkout --quiet --detach "$service_revision"
 fi
 echo 'factory: restarting'
 if { write_unit &&

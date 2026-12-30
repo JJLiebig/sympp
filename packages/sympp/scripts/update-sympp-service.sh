@@ -53,7 +53,7 @@ if not (source / '.git').is_dir():
 if subprocess.check_output(['git', '-C', str(source), 'status', '--porcelain'], text=True).strip():
     raise SystemExit('Factory checkout has local changes. Commit or remove them before updating.')
 subprocess.run(['git', '-C', str(source), 'fetch', '--quiet', 'origin', ref], check=True, env={**env, 'GIT_TERMINAL_PROMPT': '0'})
-target = subprocess.check_output(['git', '-C', str(source), 'rev-parse', 'FETCH_HEAD'], text=True).strip()
+target = subprocess.check_output(['git', '-C', str(source), 'rev-parse', 'FETCH_HEAD^{commit}'], text=True).strip()
 pid = subprocess.check_output(['systemctl', '--user', 'show', unit, '-p', 'MainPID', '--value'], text=True).strip()
 port = values.get('SYMPP_BACKEND_PORT', '19998')
 sockets = subprocess.check_output(['ss', '-H', '-ltnpe', 'sport = :' + port], text=True)

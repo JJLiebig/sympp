@@ -15,7 +15,7 @@ else
   git_status="$(git -C "$source_root" status --porcelain)"
   [[ -z "$git_status" ]] || { echo 'Service source checkout has local changes.' >&2; exit 1; }
   git -C "$source_root" fetch origin "$ref"
-  target="$(git -C "$source_root" rev-parse FETCH_HEAD)"
+  target="$(git -C "$source_root" rev-parse FETCH_HEAD^{commit})"
 fi
 if ! installer="$(git -C "$source_root" show "$target:scripts/install-sympp-release.sh" 2>/dev/null)"; then
   echo 'This ref lacks the release installer. Retry setup with SYMPP_SERVICE_REF=main.' >&2
