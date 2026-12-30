@@ -11,8 +11,10 @@ Read the procedure for your role:
 - Orchestrator: owns one WorkRequest's plan, workers and delivery. [orchestrator](references/symphony-orchestrator/procedure.md)
 - Worker: implements one assignment and hands back a PR. [worker](references/symphony-worker/procedure.md)
 
-Ledger work needs the `sympp` MCP tools. If they are missing, the chief asks "This machine
-or a server (SSH host)?"; other agents ask their parent. Run `node <installed-skill>/scripts/setup-sympp.js`
-(add `--server <ssh-host>` for a server), then open a fresh agent session. Never
-fall back to CLI business commands, direct SQLite or private state files.
-Setup, updates and recovery: [connection](connection.md).
+Ledger work requires the `sympp` MCP tools. Workers make no sympp MCP calls
+and return results to their parent. Never fall back to CLI business commands,
+direct SQLite or private state files.
+
+If tools are missing, the orchestrator asks its parent. The chief confirms which
+running Linux factory to use and follows [connection setup and recovery](connection.md).
+Use its SSH host on Windows, macOS or Linux, or loopback on the factory itself.
