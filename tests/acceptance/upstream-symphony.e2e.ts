@@ -238,7 +238,12 @@ test('upstream runs one setup and one retry for overlapping workspace starts', a
     if (!address || typeof address === 'string') throw new Error('Missing gate address');
     await u.configure({
       agent: { max_concurrent_agents: 3 },
-      hooks: { after_create: `'${process.execPath}' -e 'fetch("http://127.0.0.1:${address.port}").then(r => process.exit(r.ok ? 0 : 17))'` },
+      hooks: { after_create: `set -e
+        here=$PWD
+        cd ..
+        /bin/mv "$here" "$here.saved-$$"
+        /bin/mkdir "$here"
+        '${process.execPath}' -e 'fetch("http://127.0.0.1:${address.port}").then(r => process.exit(r.ok ? 0 : 17))'` },
     });
     const p = u.provider;
     p.issues = [issue('SAME/1')];

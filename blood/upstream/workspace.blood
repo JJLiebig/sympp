@@ -202,27 +202,31 @@ pub fn prepare_workspace(issue: IssueRef, host: str, run: u64) -> str needs { st
             fail fault("%File.Error{reason: :${posix(kind)}, path: ${inspect_str(path)}, action: \"make directory (with -p)\"}")
         }
     }
-    if !created && !pending_setup(workspace)? { return workspace }
-    // A crash releases the claim, leaving the marker for the next start.
-    let lock = std.sys.Fs.open(workspace, .ReadNonBlockNoFollow) catch { std.sys.IoError { kind, .. } => fail fault(":${posix(kind)}") }
-    defer std.sys.Fs.close_quiet(move lock)
-    std.sys.Fs.lock(lock, .ExclusiveNonBlocking) catch {
+    // A hook may replace the directory. Lock its sibling marker until setup succeeds or the owner exits.
+    try {
+        let running = marker(workspace, "running")
+        let failed = marker(workspace, "failed")
+        let (path, how): (str, std.sys.OpenHow) = if std.sys.Fs.exists(running)? {
+            (running, .ReadNonBlockNoFollow)
+        } else if std.sys.Fs.exists(failed)? {
+            (failed, .ReadNonBlockNoFollow)
+        } else {
+            if !created || s.after_create.is_none() { return workspace }
+            (running, .CreateNew)
+        }
+        let lock = std.sys.Fs.open(path, how)?
+        defer std.sys.Fs.close_quiet(move lock)
+        std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?
+        // Another owner may have finished between opening the marker and taking the lock.
+        if std.sys.Fs.stat_fd(lock)?.file_id() != std.sys.Fs.lstat(path)?.file_id() { return workspace }
+        if s.after_create is .Some(command) { run_hook(command, workspace, issue, "after_create", "", run)? }
+        clear_markers(workspace)
+    } catch {
         std.sys.IoError { kind, .. } => {
-            if kind == .WouldBlock { return workspace }
-            fail fault(":${posix(kind)}")
+            if kind != .WouldBlock && kind != .NotFound { fail fault(":${posix(kind)}") }
         }
+        _ => ?
     }
-    let pending = pending_setup(workspace)?
-    if !created && !pending { return workspace }
-    if s.after_create is .Some(command) {
-        if !pending {
-            let path = marker(workspace, "running")
-            let fd = std.sys.Fs.open(path, .CreateNew) catch { std.sys.IoError { kind, .. } => fail fault(":${posix(kind)}") }
-            std.sys.Fs.close_quiet(move fd)
-        }
-        run_hook(command, workspace, issue, "after_create", "", run)?
-    }
-    clear_markers(workspace)
     workspace
 }
 
@@ -238,12 +242,6 @@ priv fn marker(workspace: str, status: str) -> str {
 priv fn clear_markers(workspace: str) needs { std.sys.Fs } {
     std.sys.Fs.remove(marker(workspace, "failed")) ?? ()
     std.sys.Fs.remove(marker(workspace, "running")) ?? ()
-}
-
-priv fn pending_setup(workspace: str) -> bool needs { std.sys.Fs } fails { Fault } {
-    try {
-        std.sys.Fs.exists(marker(workspace, "running"))? || std.sys.Fs.exists(marker(workspace, "failed"))?
-    } catch { std.sys.IoError { kind, .. } => fail fault(":${posix(kind)}") }
 }
 
 priv fn halted(h: Halt, hook: str, timeout_ms: i64) -> Fault {
