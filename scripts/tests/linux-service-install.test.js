@@ -70,6 +70,56 @@ test('failed activation restores the previous release, unit and readiness settin
   assert.equal(fs.readFileSync(unit, 'utf8'), previousUnit);
 });
 
+test('update shows the Skills prompt live and reports a declined or blocked update separately from the factory', { skip: process.platform !== 'linux', timeout: 15000 }, async t => {
+  const { spawn } = require('node:child_process');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sympp-skill-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const connection = path.join(root, '.local/share/sympp/connection.json');
+  fs.mkdirSync(path.dirname(connection), { recursive: true });
+  fs.writeFileSync(connection, JSON.stringify({ setup: { server: 'fixture', hosts: 'codex', cwd: root } }));
+  fs.copyFileSync(path.resolve(__dirname, '../../packages/sympp/scripts/sympp-command.js'), path.join(root, 'sympp-command.js'));
+  fs.writeFileSync(path.join(root, 'setup-sympp.js'), '');
+  fs.writeFileSync(path.join(root, 'update-sympp-service.sh'), 'echo "factory: ready"');
+  fs.writeFileSync(path.join(root, 'ssh'), '#!/bin/sh\nexec sh -s\n', { mode: 0o755 });
+  fs.writeFileSync(path.join(root, 'npx'), [
+    '#!/bin/sh',
+    '[ "$*" = "skills update sympp -g" ] || exit 2',
+    '[ -t 0 ] || { echo "SKILLS_AUDIT_BLOCKED" >&2; exit 1; }',
+    'printf "Review required\\n" >&2',
+    'printf "Install the update for sympp anyway?"',
+    'read -r answer',
+    'if [ "$answer" = y ]; then echo "Updated 1 skill(s)"; else echo "Skipped sympp"; fi',
+  ].join('\n'), { mode: 0o755 });
+  const env = { ...process.env, HOME: root, PATH: root + path.delimiter + process.env.PATH };
+  for (const answer of ['n', 'y', null]) {
+    const child = answer
+      ? spawn('script', ['-qefc', 'node sympp-command.js update', '/dev/null'], { cwd: root, env })
+      : spawn(process.execPath, ['sympp-command.js', 'update'], { cwd: root, env });
+    t.after(() => child.kill());
+    let output = '', replied = false;
+    const observe = chunk => {
+      output += chunk;
+      if (answer && !replied && output.includes('Review required') && output.includes('anyway?')) {
+        replied = true;
+        child.stdin.write(answer + '\n');
+      }
+    };
+    child.stdout.on('data', observe);
+    child.stderr.on('data', observe);
+    const [code] = await require('node:events').once(child, 'close');
+    assert.equal(replied, Boolean(answer), output);
+    assert.equal(code, answer === 'y' ? 0 : 1, output);
+    assert.match(output, /factory: ready/);
+    if (answer === 'y') assert.match(output, /skill: updated/);
+    else {
+      assert.match(output, answer ? /Skipped sympp/ : /SKILLS_AUDIT_BLOCKED/);
+      assert.match(output, /skill: not updated/);
+      assert.match(output, /setup: using installed skill/);
+      assert.match(output, /npx skills update sympp -g/);
+    }
+  }
+});
+
 test('update streams factory phases, installs an exact CI runtime, and builds on a miss', { skip: process.platform !== 'linux', timeout: 30000 }, async t => {
   const { spawn } = require('node:child_process');
   const crypto = require('node:crypto');

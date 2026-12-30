@@ -3,6 +3,8 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const { spawn, spawnSync } = require("node:child_process");
+const { once } = require("node:events");
+const { stripVTControlCharacters } = require("node:util");
 const quote = value => "'" + value.replaceAll("'", "'\\''") + "'";
 const missingConnection = "sympp has no saved connection. Run sympp --help to see setup options for this machine.";
 
@@ -80,6 +82,29 @@ async function board() {
   if (result.error || result.status !== 0) throw new Error("Could not open the board in your default browser.");
   process.stdout.write("board: opened\n");
 }
+async function updateSkill(env) {
+  // Skills reads approval from the terminal. A declined update can still exit zero.
+  const interactive = process.stdin.isTTY && process.stdout.isTTY;
+  const options = {
+    cwd: os.homedir(), env, windowsHide: !interactive,
+    stdio: [interactive ? 'inherit' : 'ignore', 'pipe', 'pipe'],
+  };
+  const child = process.platform === 'win32'
+    ? spawn('powershell.exe', ['-NoProfile', '-Command', '& npx.cmd skills update sympp -g; exit $LASTEXITCODE'], options)
+    : spawn('npx', ['skills', 'update', 'sympp', '-g'], options);
+  let output = '';
+  for (const stream of ['stdout', 'stderr']) {
+    child[stream].setEncoding('utf8').on('data', chunk => {
+      process[stream].write(chunk);
+      output += chunk;
+    });
+  }
+  const [code] = await once(child, 'close');
+  const text = stripVTControlCharacters(output);
+  if (code !== 0 || /Failed to check skills|No installed skills found|No global skills tracked|No project skills|cannot be (?:checked|updated) automatically|Skipped sympp\b|SKILLS_SKILL_SKIPPED/i.test(text)) return false;
+  process.stdout.write(/already up to date|are up to date/i.test(text) ? 'skill: already current\n' : 'skill: updated\n');
+  return true;
+}
 async function update() {
   const file = path.join(os.homedir(), '.local', 'share', 'sympp', 'connection.json');
   if (!fs.existsSync(file)) throw new Error(missingConnection);
@@ -113,22 +138,24 @@ async function update() {
       resolve();
     });
   });
-  const step = (label, command, args, options = {}) => {
-    const result = spawnSync(command, args, { env, encoding: 'utf8', windowsHide: true, ...options });
-    const skillCheckFailed = label === 'skill' && /Failed to check skills|No installed skills found|No global skills tracked|No project skills|cannot be (?:checked|updated) automatically|Skipped/i.test((result.stdout || '') + (result.stderr || ''));
-    if (result.error || result.status !== 0 || skillCheckFailed) {
-      process.stderr.write((result.stdout || '') + (result.stderr || ''));
-      failures.push(label === 'setup'
-        ? setupRetry
-        : 'skill failed. Run npx skills update sympp -g, then retry sympp update.');
-      return;
-    }
-    process.stdout.write(`${label}: updated\n`);
-  };
-  if (process.platform === 'win32') step('skill', 'powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', '& npx.cmd skills update sympp -g; exit $LASTEXITCODE'], { cwd: os.homedir() });
-  else step('skill', 'npx', ['skills', 'update', 'sympp', '-g'], { cwd: os.homedir() });
-  // Spawn after the skill update so setup comes from the newly installed bundle.
-  step('setup', process.execPath, [path.join(__dirname, 'setup-sympp.js'), ...setupArgs], { cwd });
+  const skillReady = await updateSkill(env).catch(error => {
+    process.stderr.write(error.message + '\n');
+    return false;
+  });
+  if (!skillReady) {
+    process.stderr.write('skill: not updated\n');
+    failures.push('Skill update incomplete. Run npx skills update sympp -g in a terminal to review it, then retry sympp update.');
+  }
+  // Reload setup from whichever bundle is installed, even when the skill update failed.
+  const setup = spawnSync(process.execPath, [path.join(__dirname, 'setup-sympp.js'), ...setupArgs], {
+    cwd, env, encoding: 'utf8', windowsHide: true,
+  });
+  if (setup.error || setup.status !== 0) {
+    process.stderr.write((setup.stdout || '') + (setup.stderr || '') + 'setup: failed\n');
+    failures.push(setupRetry);
+  } else {
+    process.stdout.write(skillReady ? 'setup: updated\n' : 'setup: using installed skill\n');
+  }
   if (server) {
     const script = fs.readFileSync(path.join(__dirname, 'update-sympp-service.sh'), 'utf8');
     const service = saved.setup.remote?.SYMPP_REMOTE_SERVICE || 'sympp';
