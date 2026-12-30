@@ -66,7 +66,8 @@ priv fn banner() -> str {
         "This Symphony implementation is a low key engineering preview.",
         "Codex will run without any guardrails.",
         "Symphony is not a supported product and is presented as-is.",
-        "To proceed, run blood/bin/sympp upstream $ACKNOWLEDGE",
+        "To proceed, insert this flag after upstream in your original command:",
+        "$ACKNOWLEDGE",
     ]
     let width: u64 = 0
     for l in lines { if l.len() > width { width = l.len() } }
