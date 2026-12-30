@@ -112,10 +112,10 @@ priv fn unverified(e: sympp.Error) -> Raise {
 
 priv fn check_mode(marked: bool) needs { std.sys.Env } fails { Raise } {
     if marked && !offline() {
-        fail refuse("This ledger is an offline snapshot. Start it with the installed sympp-offline.ps1 -Action View.")
+        fail refuse("This ledger is an offline snapshot. Run SYMPP_OFFLINE_SANDBOX=1 /path/to/sympp sympp.cockpit --database <snapshot> --port 0.")
     }
     if offline() && !marked {
-        fail refuse("Offline mode requires a marked snapshot. Run the installed sympp-offline.ps1 -Action Snapshot first.")
+        fail refuse("Offline mode requires a marked snapshot. Run python3 scripts/sympp_offline_snapshot.py snapshot --help for copy instructions.")
     }
 }
 
@@ -147,9 +147,9 @@ pub fn verify_connection(db: sympp.db.Db) needs { std.sys.Env, sympp.db.Sqlite }
 /// Checks the arguments and the snapshot. The caller opens and migrates the returned path.
 pub fn offline_migrate(args: Vec<str>) -> str needs { std.sys.Fs, std.sys.Env, sympp.db.Sqlite } fails { Raise } {
     if args.len() != 2 || args[0] != "--database" {
-        fail refuse("Usage: mix sympp.offline_migrate --database <staged-snapshot>")
+        fail refuse("Usage: SYMPP_OFFLINE_SANDBOX=1 /path/to/sympp sympp.offline_migrate --database <staged-snapshot>")
     }
-    verify_snapshot(args[1])?
     if !offline() { fail refuse("Offline snapshot migration requires SYMPP_OFFLINE_SANDBOX=1.") }
+    verify_snapshot(args[1])?
     args[1].clone()
 }
