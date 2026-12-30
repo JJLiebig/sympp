@@ -278,7 +278,7 @@ test('creating a job sends its intake and reads the saved job back through the s
   assert.ok(panel.view.net.data.jobs.some((job) => job.id === created));
 });
 
-test('a board over the Herdr response limit keeps its validator without starting the factory', async (t) => {
+test('a board over the Herdr response limit keeps its validator', async (t) => {
   const tags = [];
   t.mock.method(globalThis, 'fetch', async (url, options) => {
     tags.push(options.headers['If-None-Match']);
@@ -286,13 +286,11 @@ test('a board over the Herdr response limit keeps its validator without starting
     return { ...response(url), json: async () => ({ ...boardPayload(), etag: '"stable"' }) };
   });
   const panel = open({ endpoint: 'http://127.0.0.1:4026', role: 'panel' });
-  const start = t.mock.method(panel.view, 'startServer', () => {});
   await panel.finish();
   panel.view.retry(panel.cx);
   await panel.finish();
   assert.match(panel.view.net.error, /too large for Herdr/);
   assert.doesNotMatch(panel.view.net.error, /127\.0\.0\.1|private/);
-  assert.equal(start.mock.callCount(), 0);
   panel.view.retry(panel.cx);
   await panel.finish();
   assert.deepEqual(tags, [undefined, '"stable"', '"stable"']);
@@ -484,79 +482,34 @@ test('credential rotation starts a separate read and a refusal invalidates the a
   assert.equal(reads.length, calls, 'credentials never follow an endpoint change');
 });
 
-test('a runtime origin switch clears the old board before the next GET', async (t) => {
-  const dir = await mkdtemp(join(tmpdir(), 'sympp-panel-runtime-'));
-  t.after(() => rm(dir, { recursive: true, force: true }));
-  const runtime = join(dir, 'runtime.json');
+test('an unreachable direct endpoint offers Retry and reads cold once it answers', async (t) => {
+  let available = false;
+  const tags = [];
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    tags.push([new URL(url).origin, options.headers['If-None-Match']]);
+    if (!available) throw new Error('offline');
+    return { ...response(url), json: async () => ({ ...boardPayload(), etag: '"stable"' }) };
+  });
+  // Connections saved by earlier versions also name a factory runtime record.
   const endpoint = 'http://127.0.0.1:4011';
-  const moved = 'http://127.0.0.1:4012';
-  const record = (url) => writeFile(runtime, JSON.stringify({ backend: { url } }));
-  await record(endpoint);
-  let tab, boardAtSwitch;
-  const reads = [];
-  t.mock.method(globalThis, 'fetch', async (url, options) => {
-    const origin = new URL(url).origin;
-    reads.push([origin, options.headers['If-None-Match']]);
-    if (origin === moved) boardAtSwitch = tab.view.net.data;
-    return { ...response(url), json: async () => ({ ...boardPayload(), etag: '"origin-board"' }) };
-  });
-  const props = { endpoint, role: 'panel', hosts: { local: { runtime } } };
-  const panel = open(props);
+  const panel = open({ endpoint, role: 'panel', hosts: { local: { node: 'node', helper: 'helper.js', runtime: '/retired/codex-plugin.json' } } });
   await panel.finish();
-  await panel.view.close();
-  tab = open({ job: 'wr-pr' });
-  await tab.finish();
-  assert.equal(tab.view.endpoint, endpoint);
-  assert.ok(tab.view.net.data);
+  assert.match(panel.draw().text, /Couldn't read sympp\n.*Couldn't reach sympp/);
+  assert.ok(panel.draw().has('retry-first'));
 
-  await record(moved);
-  tab.view.retry(tab.cx);
-  await tab.finish();
-  assert.equal(tab.view.endpoint, moved);
-  assert.equal(boardAtSwitch, null, 'the previous board is cleared before reading the new origin');
-  assert.deepEqual(reads, [[endpoint, undefined], [moved, undefined]]);
-  const reopened = open(props);
-  assert.equal(reopened.view.net.data, null, 'the old origin cannot supply controls during runtime resolution');
-  await reopened.finish();
-  assert.equal(reopened.view.endpoint, moved);
-});
-
-test('a changed runtime process at the same origin gets a cold read while an old response is still pending', async (t) => {
-  const dir = await mkdtemp(join(tmpdir(), 'sympp-panel-reconnect-'));
-  t.after(() => rm(dir, { recursive: true, force: true }));
-  const runtime = join(dir, 'runtime.json');
-  const endpoint = 'http://127.0.0.1:4013';
-  const record = (pid) => writeFile(runtime, JSON.stringify({ backend: { url: endpoint, pid } }));
-  await record(100);
-  const oldRead = { started: Promise.withResolvers(), release: Promise.withResolvers() };
-  const gets = [];
-  t.mock.method(globalThis, 'fetch', async (url, options) => {
-    gets.push(options.headers['If-None-Match']);
-    const title = gets.length < 3 ? 'First factory' : 'Replacement factory';
-    if (gets.length === 2) {
-      oldRead.started.resolve();
-      await oldRead.release.promise;
-    }
-    const payload = { ...boardPayload(), etag: '"previous"' };
-    payload.work_request_details[0].work_request.title = title;
-    return { ...response(url), json: async () => payload };
-  });
-  const panel = open({ endpoint, role: 'panel', hosts: { local: { runtime } } });
+  available = true;
+  panel.draw().click('retry-first');
   await panel.finish();
+  assert.ok(jobTitle(panel.view));
+  available = false;
   panel.view.retry(panel.cx);
-  await oldRead.started.promise;
-
-  await record(101);
-  const tab = open({ endpoint, job: 'wr-pr', hosts: { local: { runtime } } });
-  await tab.finish();
-  oldRead.release.resolve();
   await panel.finish();
-  assert.deepEqual(gets, [undefined, '"previous"', undefined]);
-  assert.equal(jobTitle(tab.view), 'Replacement factory');
-  const reopened = open({ endpoint, job: 'wr-pr' });
-  await reopened.finish();
-  assert.equal(jobTitle(reopened.view), 'Replacement factory');
-  assert.equal(gets.length, 3, 'the late read cannot warm the replacement factory');
+  available = true;
+  panel.view.retry(panel.cx);
+  await panel.finish();
+  assert.equal(panel.view.net.error, null);
+  assert.deepEqual(tags.map(([origin]) => origin), Array(4).fill(endpoint));
+  assert.deepEqual(tags.map(([, tag]) => tag), [undefined, undefined, '"stable"', undefined], 'a local port can answer for another factory after an outage');
 });
 
 test('a failed refresh retains the board in the current view and the next one', async (t) => {

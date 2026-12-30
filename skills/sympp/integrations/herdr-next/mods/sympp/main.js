@@ -15,8 +15,7 @@
 //   scope?: { topic: "<desk topic id>" | null, space: "<space id>" | null },
 //   studio?: { job: "<work request id>", pkg: "<work package id>" },
 //   dashboardUrl?, repoTopics?: { "owner/repo" | "repo": "<desk topic id or name>" },
-//   hosts?: { local: { node, helper, session?, runtime? }, "machine": { node, helper, session? } } }
-// With local.runtime (the factory's runtime record) a view starts that sympp when it doesn't answer.
+//   hosts?: { local: { node, helper, session? }, "machine": { node, helper, session? } } }
 // Hosts may also be configured explicitly in shared("sympp.hosts"). Another machine without a host runs
 // the sympp skill's helper installed there (model.js). A copy without an endpoint uses the
 // connection the last connected copy shared ("sympp.connection"), so a scripted studio needs only its ids.
@@ -81,25 +80,10 @@ function claudeSession(address, pid) {
 }
 
 const STAGES = ["build", "checks", "review", "merge"];
-// A copy starting sympp records when ("sympp.starting"); other copies leave it to that one meanwhile.
-const STARTING = "sympp.starting";
-const START_WAIT = 60e3;
 // How often an open view renews its sympp client lease; sympp drops one unrenewed for 10 minutes.
 const LEASE = 60e3;
 // How long a row a Blocked label jumped to stays lit.
 const GLOW_MS = 1600;
-
-async function runtimeConnection(path) {
-  try {
-    const runtime = JSON.parse(await fs.readFile(path, "utf8"));
-    const endpoint = M.normalizeEndpoint(runtime.backend?.url);
-    const pid = runtime.backend?.pid;
-    const epoch = pid ? `${pid}:${runtime.publication?.backend?.process_start_time_utc_ticks ?? ""}` : null;
-    return endpoint ? { endpoint, epoch } : null;
-  } catch {
-    return null;
-  }
-}
 
 async function remoteConfig() {
   return JSON.parse(await fs.readFile(`${appHome()}/sympp-remote.json`, "utf8"));
@@ -144,16 +128,14 @@ export default class Lens extends View {
     const own = p ?? props() ?? {};
     const stored = own.endpoint ? null : shared(CONNECTION);
     const given = stored && typeof stored === "object" ? { ...stored, ...own } : own;
-    const runtime = given.remote ? null : given.hosts?.local?.runtime;
     const endpoint = M.normalizeEndpoint(given.endpoint);
     const loadRemote = given.remote ? remoteConfig : null;
     if (own.role === "chief" || own.role === "chief-menu") {
       const factoryRoot = async () => {
-        const current = runtime ? await runtimeConnection(runtime) : { endpoint };
-        if (!current?.endpoint) return null;
+        if (!endpoint) return null;
         try {
-          const authorization = loadRemote ? await remoteAuthorization(current.endpoint, loadRemote) : undefined;
-          return boardConnection(current.endpoint, current.epoch, authorization).latest?.board.reposRoot ?? null;
+          const authorization = loadRemote ? await remoteAuthorization(endpoint, loadRemote) : undefined;
+          return boardConnection(endpoint, authorization).latest?.board.reposRoot ?? null;
         } catch {
           return null;
         }
@@ -174,7 +156,6 @@ export default class Lens extends View {
     this.dashboard = M.dashboardUrl(this.endpoint, given.dashboardUrl);
     this.repoTopics = given.repoTopics && typeof given.repoTopics === "object" ? given.repoTopics : null;
     this.hosts = given.hosts ?? null;
-    this.runtime = runtime;
     this.loadRemote = loadRemote;
     this.request = this.loadRemote ? remoteRequest(endpoint, this.loadRemote, () => this.connection?.authorization) : request;
     this.connection = null;
@@ -224,8 +205,8 @@ export default class Lens extends View {
     }).catch(() => {});
     this.leaseId = `herdr-app-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
     this.leasedAt = 0;
-    // Resolve a runtime record or remote authorization before showing its board or controls.
-    this.resolving = Boolean(runtime || this.loadRemote);
+    // Resolve remote authorization before showing its board or controls.
+    this.resolving = Boolean(this.loadRemote);
     if (!this.resolving) this.useConnection(boardConnection(endpoint), cx, true);
     cx.timer.every(TICK, (cx) => this.tick(cx));
     this.tick(cx);
@@ -249,10 +230,6 @@ export default class Lens extends View {
     if (this.connection === connection) return;
     this.connection = connection;
     this.clearBoard();
-    if (connection) {
-      this.endpoint = connection.endpoint;
-      this.dashboard = M.dashboardUrl(this.endpoint, this.given.dashboardUrl);
-    }
     const cached = restore ? connection?.latest : null;
     if (!cached || cached.building) return;
     this.seeded = true;
@@ -283,7 +260,7 @@ export default class Lens extends View {
   // Data timer: the board when due, and agent checks for whichever view has agents to reach.
   // Otherwise it repaints now and then so ages move.
   tick(cx) {
-    if (!this.endpoint && !this.runtime) return;
+    if (!this.endpoint) return;
     const now = Date.now();
     // A copy that starts with the app (the sympp panel) ticks before Herdr has a window.
     const active = appWindow()?.active !== false;
@@ -309,7 +286,7 @@ export default class Lens extends View {
   read(cx, force = false) {
     const factory = this.connection?.factory;
     const boundary = factory?.lastWrite ?? 0;
-    if (this.closed || (!this.endpoint && !this.runtime)) return false;
+    if (this.closed || !this.endpoint) return false;
     if (!force && (factory?.writes || (this.reading && this.readBoundary === boundary))) return false;
     this.reading = true;
     this.readBoundary = boundary;
@@ -319,16 +296,12 @@ export default class Lens extends View {
     cx.spawn(async (cx) => {
       let outcome;
       try {
-        const runtime = this.runtime ? await runtimeConnection(this.runtime) : null;
-        const endpoint = runtime?.endpoint ?? this.endpoint;
-        const authorization = this.loadRemote ? await remoteAuthorization(endpoint, this.loadRemote) : undefined;
+        const authorization = this.loadRemote ? await remoteAuthorization(this.endpoint, this.loadRemote) : undefined;
         if (!stillReading()) return;
         this.resolving = false;
-        const connection = boardConnection(endpoint, runtime?.epoch, authorization);
-        if (!connection) { cx.notify(); return; }
-        const unverified = Boolean(this.runtime && !runtime && !this.connection);
+        const connection = boardConnection(this.endpoint, authorization);
         if (this.connection !== connection) {
-          this.useConnection(connection, cx, !force && !unverified && !this.connection && !this.net.error);
+          this.useConnection(connection, cx, !force && !this.connection && !this.net.error);
           cx.notify();
         }
         const factory = connection.factory;
@@ -336,11 +309,11 @@ export default class Lens extends View {
         this.readBoundary = factory.lastWrite;
         const cached = connection.latest;
         const active = appWindow()?.active !== false;
-        const recent = !unverified && cached && !cached.building && cached.since >= after && !connection.pending && !connection.disconnected &&
+        const recent = cached && !cached.building && cached.since >= after && !connection.pending && !connection.disconnected &&
           cached.since > factory.lastWrite && (!this.net.error || cached.since > this.readSince) &&
           Date.now() - cached.receivedAt < M.nextDelay({ data: cached.board }, active);
         if (recent && cached.since === this.readSince) return;
-        outcome = recent ? cached : await readBoard(connection, cx, { unconditional: unverified, after, needed: stillReading });
+        outcome = recent ? cached : await readBoard(connection, cx, { after, needed: stillReading });
         if (!stillReading() || !outcome || !currentConnection(connection)) return;
         if (outcome.board && (factory.writes || outcome.since < factory.lastWrite)) return;
       } catch (caught) {
@@ -367,7 +340,6 @@ export default class Lens extends View {
       }
       if (outcome.denied && this.net.data) this.clearBoard();
       this.net = M.fetchFailed(this.net, outcome.error, now);
-      if (outcome.unreachable) this.startServer(cx);
       return;
     }
 
@@ -377,8 +349,6 @@ export default class Lens extends View {
     this.net = M.fetchSucceeded(this.net, board, outcome.receivedAt);
     if (outcome.building) this.net = M.fetchBuilding(this.net, now);
     this.updatePlacement();
-    this.outage = false;
-    this.startFailed = false;
     this.holdLease(board, now, cx);
     if (this.ownConnection) this.shareConnection();
     if ((shared(DASHBOARD) ?? null) !== this.dashboard) setShared(DASHBOARD, this.dashboard);
@@ -391,29 +361,6 @@ export default class Lens extends View {
         needs: j.needs.length > 0, failed: j.packages.some((p) => p.failed && p.stage !== "ended") };
     });
     if (JSON.stringify(shared(BOARD)) !== JSON.stringify(live)) setShared(BOARD, live);
-  }
-
-  // A local sympp that doesn't answer starts through its helper, once per outage (Retry asks again), and
-  // only from one copy at a time: the others see the shared start and wait for it.
-  startServer(cx) {
-    const host = this.hosts?.local;
-    if (this.given.remote || !host?.runtime || this.starting || this.outage) return;
-    const at = shared(STARTING);
-    if (typeof at === "number" && Date.now() - at < START_WAIT) return;
-    this.outage = true;
-    this.starting = true;
-    this.startFailed = false;
-    setShared(STARTING, Date.now());
-    cx.spawn(async (cx) => {
-      let result = null;
-      try { result = await exec(host.node, [host.helper, "start", "--runtime", host.runtime]); } catch { result = null; }
-      this.starting = false;
-      this.startFailed = result?.code !== 0;
-      setShared(STARTING, 0);
-      this.net = { ...this.net, attemptAt: null };
-      this.read(cx, true);
-      try { cx.notify(); } catch { /* closed while starting */ }
-    });
   }
 
   // While a view is open sympp counts Herdr as a client, so it stays up after the last agent session
@@ -500,7 +447,6 @@ export default class Lens extends View {
     this.net = { ...this.net, attemptAt: null };
     if (this.detail) this.detail.read = null;
     this.checkedFor = null;
-    this.outage = false;
     this.read(cx, true);
     cx.notify();
   }
@@ -1307,8 +1253,7 @@ export default class Lens extends View {
     }
     if (!this.net.data) {
       if (!this.net.error) return this.root(t, [message(t, "Reading sympp…", null)]);
-      if (!this.given.remote && (this.starting || Date.now() - (shared(STARTING) || 0) < START_WAIT)) return this.root(t, [message(t, "Starting sympp…", null)]);
-      return this.root(t, [message(t, this.startFailed ? "Couldn't start sympp" : "Couldn't read sympp", this.startFailed ? null : this.net.error, [
+      return this.root(t, [message(t, "Couldn't read sympp", this.net.error, [
         button(t, "retry-first", this.reading ? "Reading…" : "Retry", (cx) => this.retry(cx), { strong: true }),
         ...(this.dashboard ? [button(t, "dashboard-first", "Open dashboard", (cx) => this.openDashboard(cx))] : []),
       ])]);

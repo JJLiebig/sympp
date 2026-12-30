@@ -6,11 +6,11 @@ import { request } from "./transport.js";
 // while a parsed board belongs only to the connection and credentials that obtained it.
 const factories = new Map();
 
-export function boardConnection(endpoint, epoch = null, authorization) {
+export function boardConnection(endpoint, authorization) {
   if (!endpoint) return null;
   let factory = factories.get(endpoint);
-  if (!factory || (epoch !== null && factory.epoch !== epoch)) {
-    factory = { epoch, writes: 0, lastWrite: 0, local: null, remote: null };
+  if (!factory) {
+    factory = { writes: 0, lastWrite: 0, local: null, remote: null };
     factories.set(endpoint, factory);
   }
   const scope = authorization === undefined ? "local" : "remote";
@@ -66,7 +66,7 @@ export async function readTask(endpoint, id, fetcher) {
   return { work_packages: payload.work_packages, product_tree: payload.product_tree };
 }
 
-export function readBoard(connection, cx, { unconditional, after, needed }) {
+export function readBoard(connection, cx, { after, needed }) {
   const { factory } = connection;
   const boundary = factory.lastWrite;
   const inFlight = connection.pending;
@@ -74,11 +74,11 @@ export function readBoard(connection, cx, { unconditional, after, needed }) {
     if (inFlight.since === null || inFlight.since >= after) return inFlight.promise;
     // Refresh may follow a write from another client, which leaves our local boundary unchanged.
     return inFlight.promise.then(() => needed() && currentConnection(connection) && !factory.writes
-      ? readBoard(connection, cx, { unconditional, after, needed }) : null);
+      ? readBoard(connection, cx, { after, needed }) : null);
   }
 
   // Remote reads have rechecked the configured origin and credentials. Local ports can be reassigned.
-  const cold = unconditional || (connection.disconnected && connection.scope === "local");
+  const cold = connection.disconnected && connection.scope === "local";
   const cached = cold ? null : connection.latest;
   const stillCurrent = () => currentConnection(connection) && !factory.writes && factory.lastWrite === boundary;
   const pending = { boundary, since: null, promise: null };
