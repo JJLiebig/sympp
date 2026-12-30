@@ -67,9 +67,7 @@ jobs:
       - uses: jdx/mise-action@dba19683ed58901619b14f395a24841710cb4925 # v4.1.0
         with:
           install: false
-          working_directory: elixir
       - name: Install Node for the board and clients
-        working-directory: elixir
         run: |
           mise install node
           echo "$(mise where node)/bin" >> "$GITHUB_PATH"
@@ -122,11 +120,8 @@ jobs:
         env:
           SYMPP_BROWSER_ACCEPTANCE: '1'
         run: |
-          npm --prefix elixir/assets run build:herdr
+          npm --prefix assets run build:herdr
           npm exec -- e2e-web install chromium --with-deps
-          # The browser fixture serves static files from the checkout path.
-          mv elixir/priv/static "$RUNNER_TEMP/checkout-static"
-          ln -s "$RUNNER_TEMP/deployed/elixir/priv/static" elixir/priv/static
           trap 'mv .e2e evidence/browser' EXIT
           npm exec -- e2e run --target browser
           node scripts/acceptance/check-report.mjs
@@ -157,18 +152,15 @@ jobs:
         uses: jdx/mise-action@dba19683ed58901619b14f395a24841710cb4925 # v4.1.0
         with:
           install: false
-          working_directory: elixir
       - name: Install Node only
-        working-directory: elixir
         run: mise install node
       - name: Select Node binary
-        working-directory: elixir
         shell: pwsh
         run: (mise where node) >> $env:GITHUB_PATH
       - name: Check native Herdr integration
         run: node --test integrations/herdr-next/*.test.mjs
       - name: Build candidate browser and inspector
-        working-directory: elixir/assets
+        working-directory: assets
         run: |
           npm ci
           npm run build
@@ -180,7 +172,7 @@ jobs:
     runs-on: ubuntu-latest
     defaults:
       run:
-        working-directory: elixir/assets
+        working-directory: assets
     steps:
       - name: Checkout
         uses: actions/checkout@9f698171ed81b15d1823a05fc7211befd50c8ae0 # v6.0.3
@@ -189,10 +181,9 @@ jobs:
         uses: jdx/mise-action@dba19683ed58901619b14f395a24841710cb4925 # v4.1.0
         with:
           install: false
-          working_directory: elixir
 
       - name: Install Node only
-        working-directory: elixir
+        working-directory: .
         run: |
           mise install node
           echo "$(mise where node)/bin" >> "$GITHUB_PATH"
@@ -207,7 +198,7 @@ jobs:
         uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
         with:
           path: ~/.npm
-          key: ${{ runner.os }}-npm-${{ hashFiles('elixir/assets/package-lock.json') }}
+          key: ${{ runner.os }}-npm-${{ hashFiles('assets/package-lock.json') }}
 
       - name: Install frontend dependencies
         run: npm ci

@@ -51,7 +51,7 @@ pub fn host(bind: (str, u64), workers: u64, core: std.sync.Shared<sympp.transpor
     for place in default_ledgers() { places.push(sympp.tasks.expanded(place) catch { sympp.tasks.Raise { .. } => fail err("storage_failed") }) }
     let ledger = new_ledger()
     defer release_ledger(move ledger)
-    let web = sympp.web.state(sympp.web.Options { static_dir: std.path.join(root, "elixir/priv/static") })
+    let web = sympp.web.state(sympp.web.Options { static_dir: std.path.join(root, "priv/static") })
     defer sympp.web.release(move web)
     provide { sympp.transport.Live(core) } { provide { Mounted(web, ledger, places, base) } {
         sympp.transport.serve(core, sympp.transport.Config { context: base.clone(), binds: [bind.clone()], workers }) { ports =>

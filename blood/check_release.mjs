@@ -37,7 +37,7 @@ try {
       const response = await fetch(origin + path);
       assert.equal(response.status, 200, path);
       const bytes = Buffer.from(await response.arrayBuffer());
-      assert.ok(bytes.equals(await readFile(join(root, 'elixir/priv/static', path))), path);
+      assert.ok(bytes.equals(await readFile(join(root, 'priv/static', path))), path);
     }
   } finally {
     server.kill('SIGTERM');
