@@ -27,12 +27,23 @@ temp/
 
 # Build outputs and dependency caches.
 node_modules/
-_build/
-deps/
 cover/
 dist/
 .cache/
-.elixir_ls/
+
+# Generated files in existing checkouts must not block an update retry.
+/elixir/_build/
+/elixir/deps/
+/elixir/.elixir_ls/
+/elixir/.fetch/
+/elixir/doc/
+/elixir/output/
+/elixir/bin/
+/elixir/erl_crash.dump
+/elixir/status.txt
+/elixir/.codex/original-user-prompt.txt
+/elixir/*.ez
+/elixir/symphony_elixir-*.tar
 
 # Editor / OS temporary files.
 .DS_Store

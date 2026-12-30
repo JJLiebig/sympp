@@ -8,12 +8,11 @@ export function windowsFrontend(event, paths = []) {
 }
 
 function documentationPath(path) {
-  return /^(?:(?:docs|elixir\/docs|packages\/sympp\/skills|skills\/sympp\/references|\.codex\/skills)\/.+\.md|skills\/sympp\/(?:SKILL|connection)\.md)$/.test(path)
+  return /^(?:(?:docs|packages\/sympp\/skills|skills\/sympp\/references|\.codex\/skills)\/.+\.md|skills\/sympp\/(?:SKILL|connection)\.md)$/.test(path)
     || /^docs\/.+\.(?:excalidraw|svg)$/.test(path)
     || ['AGENTS.md', 'DESIGN.md', 'PRODUCT.md', 'README.md', 'SPEC.md',
-      'elixir/AGENTS.md', 'elixir/README.md', 'integrations/herdr-next/README.md',
+      'integrations/herdr-next/README.md',
       'packages/sympp/README.md', '.github/pull_request_template.md',
-      'scripts/benchmarks/sympp-dashboard/README.md',
       'plugins/symphony-plus-plus/skills/sympp-moved/SKILL.md',
       'plugins/symphony-plus-plus-mcp/skills/sympp-moved/SKILL.md'].includes(path);
 }

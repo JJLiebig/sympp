@@ -1,6 +1,6 @@
 // Pure sympp Lens model: the native hydrated board in, plain view data out. No GPUI, no Herdr imports,
 // so every transformation here can be asserted on its own. Semantics follow the standalone board
-// (elixir/assets/src/fresh/model.ts, report.tsx, board.tsx); nothing here is a second ledger.
+// (assets/src/fresh/model.ts, report.tsx, board.tsx); nothing here is a second ledger.
 
 export const BOARD_PATH = "/api/v1/sympp/herdr/dashboard";
 export const DASHBOARD_PATH = "/sympp";

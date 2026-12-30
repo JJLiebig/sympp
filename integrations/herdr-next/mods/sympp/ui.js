@@ -90,7 +90,7 @@ export function message(t, title, body, actions = []) {
 
 export const SANS = "Geist";
 
-// The dashboard's signal colours (elixir/assets/src/fresh/fresh.css), with deeper twins for light themes.
+// The dashboard's signal colours (assets/src/fresh/fresh.css), with deeper twins for light themes.
 const DARK = { build: "#6ea8fe", checks: "#e5b454", review: "#b794f6", merge: "#7bd88f", you: "#ff7a45", fail: "#ff5c6c" };
 const LIGHT = { build: "#2563eb", checks: "#b7791f", review: "#7c3aed", merge: "#15803d", you: "#ea580c", fail: "#dc2626" };
 export const signal = () => (settings()?.dark === false ? LIGHT : DARK);

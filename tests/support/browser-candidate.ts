@@ -17,7 +17,7 @@ export class BrowserCandidate {
   async start() {
     this.client = await this.factory.client();
     const endpoint = new URL(await this.factory.endpoint);
-    const staticRoot = blood ? resolve(blood, '../../../priv/static') : resolve('priv/static');
+    const staticRoot = resolve(blood, '../../../priv/static');
     this.server = createServer(async (request, response) => {
       const path = new URL(request.url!, 'http://127.0.0.1:20373').pathname;
       if (path.startsWith('/api/')) {

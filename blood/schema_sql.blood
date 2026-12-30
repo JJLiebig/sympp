@@ -1,7 +1,7 @@
 namespace sympp.schema
 
 // SQLite statements captured from Ecto's :query telemetry while migrating
-// a new ledger. Keep versions aligned with elixir/priv/symphony_plus_plus/repo/migrations.
+// a new ledger. Preserve published versions for existing ledgers.
 // Data-dependent steps and transactions live in schema.blood. The group
 // cutover uses SQLite DROP COLUMN to retain other columns and indexes.
 priv fn migrations() -> Vec<(str, str)> {

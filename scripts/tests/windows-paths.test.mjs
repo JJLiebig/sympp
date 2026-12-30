@@ -104,7 +104,7 @@ test('only nonempty docs and skill text diffs qualify, and pushes always qualify
     git('init', '-q');
     git('config', 'user.name', 'CI test');
     git('config', 'user.email', 'ci@example.invalid');
-    const base = commit('elixir/WORKFLOW.md', 'runtime config');
+    const base = commit('WORKFLOW.md', 'runtime config');
     commit('packages/sympp/skills/symphony-worker/SKILL.md', 'skill');
     const procedure = 'skills/sympp/references/symphony-worker/procedure.md';
     const docs = commit(procedure, 'generated procedure');
@@ -114,13 +114,13 @@ test('only nonempty docs and skill text diffs qualify, and pushes always qualify
     assert.throws(() => readFileSync(output), { code: 'ENOENT' });
 
     for (const path of ['docs/design/factory-workflow.excalidraw', 'docs/design/factory-workflow.svg',
-      'scripts/benchmarks/sympp-dashboard/README.md', 'plugins/symphony-plus-plus/skills/sympp-moved/SKILL.md',
+      'plugins/symphony-plus-plus/skills/sympp-moved/SKILL.md',
       'plugins/symphony-plus-plus-mcp/skills/sympp-moved/SKILL.md']) {
       commit(path, 'documentation');
     }
     expect({ PR_BASE_SHA: docs, PR_HEAD_SHA: git('rev-parse', 'HEAD') }, true);
 
-    commit('elixir/WORKFLOW.md', 'changed runtime config');
+    commit('WORKFLOW.md', 'changed runtime config');
     const mixed = commit('docs/testing.md', 'docs update');
     expect({ PR_BASE_SHA: docs, PR_HEAD_SHA: mixed }, false);
     expect({ GITHUB_EVENT_NAME: 'push', PUSH_BEFORE_SHA: base, GITHUB_SHA: docs }, false);
