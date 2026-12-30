@@ -19,6 +19,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       frontend: ${{ steps.paths.outputs.frontend }}
+      desktop: ${{ steps.paths.outputs.desktop }}
       docs_only: ${{ steps.paths.outputs.docs_only }}
     steps:
       - name: Checkout candidate and PR history
@@ -144,6 +145,44 @@ jobs:
             blood/bin/${{ env.ARCHIVE }}.sha256
           if-no-files-found: error
 
+  desktop:
+    name: Windows installed remote client
+    needs: windows-paths
+    if: ${{ needs.windows-paths.outputs.desktop == 'true' }}
+    runs-on: windows-latest
+    timeout-minutes: 15
+    env:
+      E2E_OAUTH_CREDENTIALS: '{}'
+      E2E_TELEMETRY_DISABLED: '1'
+      SYMPP_INSTALLED_ACCEPTANCE: '1'
+    steps:
+      - uses: actions/checkout@9f698171ed81b15d1823a05fc7211befd50c8ae0 # v6.0.3
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: mise.toml
+          package-manager-cache: false
+      - name: Install Windows Codex
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP 'codex.zip'
+          Invoke-WebRequest 'https://github.com/JJLiebig/codex/releases/download/codex-plus-plus-v0.160.1-fork.2/codex-plus-plus-0.160.1-fork.2-x86_64-pc-windows-msvc.zip' -OutFile $archive
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne 'b94586943af5eaea75c6a8ac912e5f47f757e96faebd0585357bb403356960b9') { throw 'Codex archive checksum mismatch' }
+          $bin = Join-Path $env:RUNNER_TEMP 'native-hosts'
+          Expand-Archive $archive $bin
+          (Get-ChildItem $bin -Recurse -Filter codex.exe | Select-Object -First 1).DirectoryName >> $env:GITHUB_PATH
+      - run: npm install --global @anthropic-ai/claude-code@2.1.292
+      - run: npm ci --ignore-scripts
+      - run: npm exec -- e2e run tests/acceptance/installed-runtime.e2e.ts --target api
+      - run: node tests/support/installed-report.ts tests/acceptance/installed-runtime.e2e.ts
+      - name: Preserve installed client evidence
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: installed-windows
+          path: .e2e
+          include-hidden-files: true
+
   windows-frontend:
     name: Windows frontend build
     needs: windows-paths
@@ -229,6 +268,7 @@ jobs:
       - windows-paths
       - portable-package-check
       - blood-linux
+      - desktop
       - windows-frontend
       - frontend
     if: ${{ always() }}
@@ -243,10 +283,11 @@ jobs:
           if (selection?.result !== 'success') {
             throw new Error(`windows-paths: ${selection?.result ?? 'missing'}`);
           }
-          const { docs_only: docsOnly, frontend } = selection.outputs ?? {};
+          const { docs_only: docsOnly, desktop, frontend } = selection.outputs ?? {};
           const qualifications = {
             'portable-package-check': false,
             'blood-linux': docsOnly === 'true',
+            desktop: desktop === 'false',
             'windows-frontend': frontend === 'false',
             frontend: docsOnly === 'true',
           };
