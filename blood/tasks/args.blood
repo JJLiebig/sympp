@@ -1,7 +1,7 @@
 namespace sympp.tasks
 
 /// A refused command line or a task that could not finish. main prints it as
-/// `** (Mix) message` on stderr and exits 1.
+/// `sympp: message` on stderr and exits 1.
 pub struct Raise { pub message: str }
 
 pub fn refuse(message: str) -> Raise { Raise { message: message.clone() } }

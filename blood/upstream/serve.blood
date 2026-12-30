@@ -5,7 +5,7 @@ namespace sympp.upstream
 priv const SIGNAL_MS: u64 = 200
 priv const DRAIN_NS: u64 = 5000000000
 priv const PAINT_NS: u64 = 500000000
-priv const USAGE: str = "Usage: symphony [--logs-root <path>] [--port <port>] [path-to-WORKFLOW.md]"
+priv const USAGE: str = "Usage: blood/bin/sympp upstream --i-understand-that-this-will-be-running-without-the-usual-guardrails [--logs-root <path>] [--port <port>] [path-to-WORKFLOW.md]"
 priv const ACKNOWLEDGE: str = "--i-understand-that-this-will-be-running-without-the-usual-guardrails"
 
 priv struct Options { port: Option<i64>, logs: str, workflow: str }
@@ -65,8 +65,8 @@ priv fn banner() -> str {
     let lines: Vec<str> = [
         "This Symphony implementation is a low key engineering preview.",
         "Codex will run without any guardrails.",
-        "SymphonyElixir is not a supported product and is presented as-is.",
-        "To proceed, start with `$ACKNOWLEDGE` CLI argument",
+        "Symphony is not a supported product and is presented as-is.",
+        "To proceed, run blood/bin/sympp upstream $ACKNOWLEDGE",
     ]
     let width: u64 = 0
     for l in lines { if l.len() > width { width = l.len() } }
@@ -228,7 +228,7 @@ priv fn web(server: Option<std.sync.Shared<sympp.transport.Core>>, host: str, po
         provide { Observed(desk, out) } {
             let served = try sympp.host((host.clone(), port), SEATS, core) { ports =>
                 let _ = tell.send(.Listening { port: ports[0].to_i64() })
-                info("Running SymphonyElixirWeb.Endpoint at ${if host.contains(":") { "[$host]" } else { host.clone() }}:${ports[0]} (http)")
+                info("Running Symphony at ${if host.contains(":") { "[$host]" } else { host.clone() }}:${ports[0]} (http)")
             }
             if served is .Err(e) { reason = match e.internal { "Address already in use" => ":eaddrinuse", "Permission denied" => ":eacces", _ => ":${e.code}" } }
         }

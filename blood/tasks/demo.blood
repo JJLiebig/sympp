@@ -3,7 +3,7 @@ namespace sympp.tasks
 priv const DEMO_NOW: str = "2026-01-02T03:04:05.000000Z"
 priv const DEMO_REPO: str = "nextide/demo-operator"
 
-priv const DEMO_USAGE: str = "Usage: mix sympp.demo_ledger --database <sqlite-path> [--scenario <name>] [--force]\n\nCreates a deterministic, synthetic local operator ledger for cockpit visual QA.\nScenarios: simple, multi-repo, superseded, large. Defaults to simple.\nFails when the database already exists unless --force is provided."
+priv const DEMO_USAGE: str = "Usage: blood/bin/sympp sympp.demo_ledger --database <sqlite-path> [--scenario <name>] [--force]\n\nCreates a deterministic, synthetic local operator ledger for cockpit visual QA.\nScenarios: simple, multi-repo, superseded, large. Defaults to simple.\nFails when the database already exists unless --force is provided."
 
 pub struct Demo {
     pub database: str
@@ -41,7 +41,7 @@ pub fn demo_ledger(args: Vec<str>) -> Option<Demo> needs { std.sys.Fs, std.sys.E
     if !options.has("database") || options.is_blank("database") || !known.contains(scenario) { fail refuse(DEMO_USAGE) }
     let database = prepared(options.text("database") ?? "")?
     if !is_plain_path(database) {
-        fail refuse("mix sympp.demo_ledger requires --database to be a durable local SQLite filesystem path.")
+        fail refuse("blood/bin/sympp sympp.demo_ledger requires --database to be a durable local SQLite filesystem path.")
     }
     if kind_at(database).is_some() {
         if !options.is_on("force") {
@@ -63,7 +63,7 @@ priv struct Seed {
     repo: str = "nextide/demo-operator"
     description: str = ""
     scope: str = "Exercise board/detail rendering with deterministic non-secret data."
-    globs: Vec<str> = ["elixir/lib/**", "docs/**"]
+    globs: Vec<str> = ["blood/**", "docs/**"]
     review: str = "normal"
 }
 
@@ -97,7 +97,7 @@ priv fn insert(ctx: sympp.Context, table: str, row: Vec<(str, std.json.Value)>) 
 
 priv fn seed_request(ctx: sympp.Context, id: str, title: str, repo: str, work_type: str, shape: str) needs { sympp.Runtime } fails { sympp.Error } {
     let constraints = sympp.obj([
-        ("allowed_paths", texts(["elixir/lib/**", "docs/**"])),
+        ("allowed_paths", texts(["blood/**", "docs/**"])),
         ("compatibility_stance", sympp.s("Clarify before assuming backward compatibility.")),
         ("forbidden_paths", texts([".env", "secrets/**"])),
         ("synthetic_demo", .Bool(true)),
@@ -490,8 +490,9 @@ pub fn seed_demo(ctx: sympp.Context, demo: Demo) -> str needs { sympp.Runtime } 
         ]))?
     }
     fix_timestamps(ctx)?
+    let binary = std.sys.Process.self_path() ?? "blood/bin/sympp"
     let report = sympp.obj([
-        ("cockpit_hint", .Str("mix sympp.cockpit --database '${demo.database.replace("'", "''")}'")),
+        ("cockpit_hint", .Str("${sympp.upstream.shell_quote(binary)} sympp.cockpit --database ${sympp.upstream.shell_quote(demo.database)}")),
         ("cockpit_path", sympp.s("/sympp/board")), ("database", sympp.s(demo.database)),
         ("scenario", sympp.s(demo.scenario)),
         ("seed", sympp.obj([("work_packages", texts(package_ids)), ("work_requests", texts(request_ids))])),

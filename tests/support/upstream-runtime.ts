@@ -80,7 +80,7 @@ export class UpstreamRuntime {
     if (args) return;
     // The public CLI redirects Logger to disk, including Phoenix's ephemeral port.
     await expect.poll(async () => {
-      const match = (await this.runtimeLog()).match(/Running SymphonyElixirWeb.Endpoint.*127\.0\.0\.1:(\d+)/);
+      const match = (await this.runtimeLog()).match(/Running Symphony at 127\.0\.0\.1:(\d+)/);
       if (match) this.endpoint = `http://127.0.0.1:${match[1]}`;
       return !!match;
     }, { timeout: 30000 }).toBe(true);
