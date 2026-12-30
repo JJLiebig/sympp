@@ -183,33 +183,46 @@ pub fn prepare_workspace(issue: IssueRef, host: str, run: u64) -> str needs { st
     let workspace = workspace_for(issue.identifier, host, s)?
     if !host.is_empty() { return prepare_remote(workspace, issue, host, run, s)? }
     check_workspace(workspace, s.root)?
-    let is_dir = dir_at(workspace)
-    let created = !is_dir || claim_failed_setup(workspace, s.hook_timeout_ms)
-    if !is_dir {
-        try {
-            std.sys.Fs.remove_tree(workspace)?
-            std.sys.Fs.make_dir_all(workspace)?
-        } catch {
-            std.sys.IoError { kind, path } => {
-                oops("Workspace creation failed ${issue_log(issue)} worker_host=local error=could not make directory (with -p) ${inspect_str(path)}: ${posix(kind)}")
-                fail fault("%File.Error{reason: :${posix(kind)}, path: ${inspect_str(path)}, action: \"make directory (with -p)\"}")
-            }
-        }
-    }
-    if !created { return workspace }
-    match s.after_create {
-        .None => clear_markers(workspace)
-        .Some(command) => {
-            mark(workspace, "running")?
-            try { run_hook(command, workspace, issue, "after_create", "", run)? } catch {
-                Fault { text } => {
-                    mark(workspace, "failed")?
-                    fail fault(text)
+    let created = try {
+        if dir_at(workspace) { false } else {
+            std.sys.Fs.make_dir_all(std.path.parent(workspace) ?? "/")?
+            // Only replace a stale file. Another start may already have created the directory.
+            if std.sys.Fs.exists(workspace)? && !dir_at(workspace) { std.sys.Fs.remove(workspace)? }
+            match try std.sys.Fs.create_dir_mode(workspace, 0o777) {
+                .Ok(_) => true
+                .Err(e) => {
+                    if e.kind != .Exists || !dir_at(workspace) { fail e }
+                    false
                 }
             }
-            clear_markers(workspace)
+        }
+    } catch {
+        std.sys.IoError { kind, path } => {
+            oops("Workspace creation failed ${issue_log(issue)} worker_host=local error=could not make directory (with -p) ${inspect_str(path)}: ${posix(kind)}")
+            fail fault("%File.Error{reason: :${posix(kind)}, path: ${inspect_str(path)}, action: \"make directory (with -p)\"}")
         }
     }
+    if !created && !pending_setup(workspace)? { return workspace }
+    // A crash releases the claim, leaving the marker for the next start.
+    let lock = std.sys.Fs.open(workspace, .ReadNonBlockNoFollow) catch { std.sys.IoError { kind, .. } => fail fault(":${posix(kind)}") }
+    defer std.sys.Fs.close_quiet(move lock)
+    std.sys.Fs.lock(lock, .ExclusiveNonBlocking) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == .WouldBlock { return workspace }
+            fail fault(":${posix(kind)}")
+        }
+    }
+    let pending = pending_setup(workspace)?
+    if !created && !pending { return workspace }
+    if s.after_create is .Some(command) {
+        if !pending {
+            let path = marker(workspace, "running")
+            let fd = std.sys.Fs.open(path, .CreateNew) catch { std.sys.IoError { kind, .. } => fail fault(":${posix(kind)}") }
+            std.sys.Fs.close_quiet(move fd)
+        }
+        run_hook(command, workspace, issue, "after_create", "", run)?
+    }
+    clear_markers(workspace)
     workspace
 }
 
@@ -227,30 +240,10 @@ priv fn clear_markers(workspace: str) needs { std.sys.Fs } {
     std.sys.Fs.remove(marker(workspace, "running")) ?? ()
 }
 
-priv fn mark(workspace: str, status: str) needs { std.sys.Fs } fails { Fault } {
-    clear_markers(workspace)
-    let path = marker(workspace, status)
-    std.sys.Fs.write(path, []) catch { std.sys.IoError { kind, .. } => fail fault("%File.Error{reason: :${posix(kind)}, path: ${inspect_str(path)}, action: \"write to file\"}") }
-}
-
-/// Takes over a failed setup by renaming its marker, so only one worker repeats it. A setup still
-/// marked as running past the hook limit was abandoned and counts as failed.
-priv fn claim_failed_setup(workspace: str, timeout_ms: i64) -> bool needs { std.sys.Fs, std.sys.Clock } {
-    let running = marker(workspace, "running")
-    let failed = marker(workspace, "failed")
-    let stat: Option<std.sys.Stat> = try { Option.Some(std.sys.Fs.stat(running)?) } catch { std.sys.IoError { .. } => Option.None }
-    if stat is .Some(found) {
-        let age = std.sys.Clock.wall().ns / 1000000000 - found.modified.ns / 1000000000
-        let limit = (timeout_ms + 999) / 1000
-        if age >= (if limit < 1 { 1 } else { limit }) {
-            std.sys.Fs.remove(running) ?? ()
-            std.sys.Fs.write(failed, []) ?? ()
-        }
-    }
+priv fn pending_setup(workspace: str) -> bool needs { std.sys.Fs } fails { Fault } {
     try {
-        std.sys.Fs.rename(failed, running)?
-        true
-    } catch { std.sys.IoError { .. } => false }
+        std.sys.Fs.exists(marker(workspace, "running"))? || std.sys.Fs.exists(marker(workspace, "failed"))?
+    } catch { std.sys.IoError { kind, .. } => fail fault(":${posix(kind)}") }
 }
 
 priv fn halted(h: Halt, hook: str, timeout_ms: i64) -> Fault {
@@ -320,9 +313,10 @@ priv fn prepare_remote(workspace: str, issue: IssueRef, host: str, run: u64, s: 
     if workspace.contains("\n") || workspace.contains("\r") || workspace.contains("\0") { fail fault("{:workspace_path_unreadable, ${inspect_str(workspace)}, :invalid_characters}") }
     let script = std.text.join([
         "set -eu", remote_assign("root", s.root), remote_assign("workspace", workspace),
-        "if [ -d \"$$workspace\" ]; then", "  created=0",
-        "elif [ -e \"$$workspace\" ]; then", "  rm -rf \"$$workspace\"", "  mkdir -p \"$$workspace\"", "  created=1",
-        "else", "  mkdir -p \"$$workspace\"", "  created=1", "fi", REMOTE_ENTER,
+        "created=0", "if [ ! -d \"$$workspace\" ]; then",
+        "  mkdir -p -- \"$$root\"", "  if [ -e \"$$workspace\" ] && [ ! -d \"$$workspace\" ]; then rm -f -- \"$$workspace\"; fi",
+        "  if mkdir -- \"$$workspace\"; then created=1; else [ -d \"$$workspace\" ] || exit 1; fi",
+        "fi", REMOTE_ENTER,
         "printf '%s\\t%s\\t%s\\n' '__SYMPHONY_WORKSPACE__' \"$$created\" \"$$(pwd -P)\"",
     ], "\n")
     let ran = exec_remote(host, script, s.hook_timeout_ms, run) catch { h => fail halted(h, "remote_command", s.hook_timeout_ms) }

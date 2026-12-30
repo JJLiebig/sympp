@@ -1,7 +1,8 @@
-import { mkdir, readdir, readFile, stat, writeFile } from 'node:fs/promises';
-import { createServer } from 'node:http';
+import { mkdir, readdir, readFile, readlink, rename, stat, symlink, writeFile } from 'node:fs/promises';
+import { createServer, type ServerResponse } from 'node:http';
 import { join, resolve } from 'node:path';
 import { expect } from 'e2e';
+import { blood, childPath } from '../support/backend.js';
 import { issue } from '../support/upstream-provider.js';
 import { test } from '../support/upstream-runtime.js';
 
@@ -188,6 +189,73 @@ test('upstream CLI requires operator acknowledgement before starting', async ({ 
   await u.start([u.workflow]);
   await expect.poll(() => u.process?.exitCode).toBe(1);
   await expect.poll(() => readFile(u.logPath, 'utf8')).toContain('without any guardrails');
+});
+
+for (const remote of blood ? [false, true] : [false]) {
+  test(`upstream refuses replaced workspaces before hooks, launch and continuation (${remote ? 'SSH peer' : 'local'})`, async ({ upstream: u }) => {
+    const outside = join(u.root, 'outside');
+    await mkdir(outside);
+    await writeFile(join(outside, 'keep'), 'untouched');
+    const swap = 'here=$PWD; cd .. && /bin/mv "$here" "$here.saved" && /bin/ln -s "$ACCEPTANCE_CWD/outside" "$here"';
+    await u.configure({
+      workspace: { root: remote ? '~/work' : u.workspaces },
+      agent: { max_concurrent_agents: 3 },
+      hooks: {
+        after_create: `case "$PWD" in */SETUP) ${swap} ;; esac`,
+        before_run: `case "$PWD" in */LAUNCH) ${swap} ;; *) echo before >> lifecycle.txt ;; esac`,
+      },
+    });
+    if (remote) {
+      // The candidate's isolated PATH has no system ssh. Execute its one shell argument locally.
+      await writeFile(join(childPath(u.root), 'ssh'), '#!/bin/sh\n[ "$1 $2" = "-T peer" ] || exit 1\nPATH=/usr/bin:/bin exec /bin/sh -c "$3"\n', { mode: 0o755 });
+      await mkdir(u.workspaces);
+      await symlink(u.workspaces, join(u.root, 'home', 'work'));
+      const [header, config, ...rest] = (await readFile(u.workflow, 'utf8')).split('\n');
+      await u.writeWorkflow([header, JSON.stringify({ ...JSON.parse(config), worker: { ssh_hosts: ['peer'] } }), ...rest].join('\n'));
+    }
+    const p = u.provider;
+    p.issues = ['SETUP', 'LAUNCH', 'TURN'].map((id) => issue(id));
+    await u.start();
+    const worker = await u.worker('TURN');
+    expect(worker.cwd).toBe(join(u.workspaces, 'TURN'));
+    await rename(worker.cwd, worker.cwd + '.saved');
+    await symlink(outside, worker.cwd);
+    p.send(worker, { method: 'turn/completed', params: { turn: { id: 'turn-1', status: 'completed' } } });
+    await expect.poll(async () => (await u.state()).counts.retrying).toBe(3);
+    expect(p.workers).toHaveLength(1);
+    expect(worker.turns).toHaveLength(1);
+    for (const row of p.issues) expect(await readlink(join(u.workspaces, row.id))).toBe(outside);
+    expect(await readdir(outside)).toEqual(['keep']);
+  });
+}
+
+test('upstream runs one setup and one retry for overlapping workspace starts', async ({ upstream: u }) => {
+  const calls: ServerResponse[] = [];
+  const gate = createServer((_req, res) => { calls.push(res); });
+  await new Promise<void>((ready) => gate.listen(0, '127.0.0.1', ready));
+  try {
+    const address = gate.address();
+    if (!address || typeof address === 'string') throw new Error('Missing gate address');
+    await u.configure({
+      agent: { max_concurrent_agents: 3 },
+      hooks: { after_create: `'${process.execPath}' -e 'fetch("http://127.0.0.1:${address.port}").then(r => process.exit(r.ok ? 0 : 17))'` },
+    });
+    const p = u.provider;
+    p.issues = [issue('SAME/1')];
+    await u.start();
+    for (const [index, alias] of ['SAME_1', 'SAME:1'].entries()) {
+      await expect.poll(() => calls.length).toBe(index + 1);
+      // Distinct tracker IDs sanitize to the same checkout.
+      p.issues.push(issue(alias));
+      await expect.poll(() => p.workers.length).toBe(index + 1);
+      calls[index].writeHead(index === 0 ? 500 : 200).end();
+    }
+    await expect.poll(() => p.workers.length).toBe(3);
+    expect(calls).toHaveLength(2);
+  } finally {
+    gate.close();
+    gate.closeAllConnections();
+  }
 });
 
 test('upstream aborts failed bootstrap and run hooks, then recovers with safe cleanup', async ({ upstream: u }) => {
