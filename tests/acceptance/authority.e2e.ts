@@ -202,13 +202,22 @@ test('package documents stay redacted and blocker history is attributed to the o
     expect(error).toMatchObject({ code: -32602, message: 'Invalid params', data: { code: reason } });
   }
   const declaration = own({ active: true, summary: 'Recorded blocker sk-synthetic-progress-token', blocked_step: 'Audit' });
-  for (const args of [declaration, { ...declaration, target: { kind: 'work_request' } }]) {
+  const shape = /\btarget\b.*\bkind\b.*\bid\b.*clear.*active: false.*same target.*without a target.*blocker_id/;
+  for (const [target, hint] of [
+    [undefined, shape],
+    [{ kind: 'work_request' }, shape],
+    [{ kind: 'private-kind', id: 'private-id' }, /ask.*work_request.*work_package.*pr.*target\.kind/],
+    [{ kind: 'pr', id: 'https://github.com/private-id/repo/pull/1' }, /owner\/repo#number.*target\.id/],
+    [{ kind: 'ask', id: 'private-id/1' }, /target\.id.*ASCII letters.*digits/],
+    [{ kind: 'work_package', id: 'x'.repeat(241) }, /target\.id.*240 bytes/],
+  ] as const) {
+    const args = { ...declaration, target };
     const { error } = await orchestrator.tool('set_blocker', args);
     expect(error.message).toBe(`Invalid params: ${error.data.message}`);
-    expect(error.message).not.toContain('sk-synthetic-progress-token');
+    expect(error.message).not.toMatch(/sk-synthetic-progress-token|private-|xxx/);
     expect(error).toMatchObject({ code: -32602, data: {
       code: 'invalid_blocker_target', next_action: 'fix_arguments',
-      message: expect.stringMatching(/\btarget\b.*\bkind\b.*\bid\b.*clear.*active: false.*same target.*without a target.*blocker_id/),
+      message: expect.stringMatching(hint),
     } });
   }
   expect((await orchestrator.inspect(`/api/v1/sympp/operator/work-packages/${wp}`)).progress).toEqual(progressBefore);

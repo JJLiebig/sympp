@@ -32,9 +32,15 @@ priv fn record_tool(ctx: sympp.Context, args: std.json.Value) -> std.json.Value 
         flag = value
     }
     if flag {
-        if std.text.grapheme_count(sympp.text(attrs, "decision")) > 160 ||
-            std.text.grapheme_count(sympp.text(attrs, "rationale")) > 240 {
-            fail sympp.err("flagged_decision_too_long")
+        let limits: Vec<str> = []
+        for (field, limit) in [("decision", 160u64), ("rationale", 240u64)] {
+            if std.text.grapheme_count(sympp.text(attrs, field)) > limit {
+                limits.push("$field to $limit characters")
+            }
+        }
+        if !limits.is_empty() {
+            let message = "Shorten ${std.text.join(limits, " and ")} or fewer."
+            fail sympp.detail("flagged_decision_too_long", sympp.obj([("message", .Str(message))]))
         }
         sympp.put(mut attrs, "flagged", .Bool(true))
         sympp.put(mut attrs, "review_state", .Str("recorded"))
