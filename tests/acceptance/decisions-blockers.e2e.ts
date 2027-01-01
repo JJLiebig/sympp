@@ -193,7 +193,20 @@ test('choices refuse invalid input, commit attributed decisions once and survive
   await chief.reject('ask', { work_request_id: id, work_package_id: wp, question: 'Too late?' }, 'work_package_ended');
 
   const args = { work_request_id: id, decision: 'Keep <EU> & US.', rationale: 'Why', scope_impact: 'None', flag: true };
-  await owner.reject('record_decision', { ...args, decision: 'é'.repeat(161) }, 'flagged_decision_too_long');
+  const decision = 'e\u0301'.repeat(160);
+  const rationale = 'é'.repeat(240);
+  for (const [fields, limits] of [
+    [{ decision: decision + 'x' }, 'decision to 160 characters'],
+    [{ rationale: rationale + 'x' }, 'rationale to 240 characters'],
+    [{ decision: decision + 'x', rationale: rationale + 'x' }, 'decision to 160 characters and rationale to 240 characters'],
+  ] as const) {
+    const { error } = await owner.tool('record_decision', { ...args, ...fields });
+    const message = `Shorten ${limits} or fewer.`;
+    expect(error).toMatchObject({ code: -32602, message: `Invalid params: ${message}`,
+      data: { code: 'flagged_decision_too_long', message, next_action: 'fix_arguments' } });
+  }
+  await owner.call('record_decision', { ...args, decision, rationale });
+  await owner.call('record_decision', { ...args, decision: decision + 'x', rationale: rationale + 'x', flag: false });
   const flagged = (await owner.call('record_decision', args)).decision_log_entry.id;
   const review = async () => (await owner.inspect('/api/v1/sympp/herdr/dashboard')).work_request_details
     .find((detail: any) => detail.work_request.id === id).decisions_to_review.find((entry: any) => entry.id === flagged);

@@ -35,6 +35,31 @@ priv fn blocker_help() -> str {
     "Pass target as an object with kind and id. To clear, use active: false with the same target. For holds without a target, use blocker_id instead."
 }
 
+priv fn package_help(data: std.json.Value) -> str {
+    let index = sympp.get(data, "op_index").as_u64() ?? 0
+    let kinds = names_text(data, "allowed_kinds")
+    if !kinds.is_empty() { return "Fix ops[$index] and resend the whole edit. Use one of these for kind: $kinds." }
+    let corrections: Vec<str> = []
+    for issue in sympp.items(sympp.get(data, "validation_errors")) {
+        corrections.push(package_correction(issue))
+    }
+    "Fix ops[$index] and resend the whole edit. ${std.text.join(corrections, " | ")}"
+}
+
+priv fn package_correction(issue: std.json.Value) -> str {
+    let field = sympp.text(issue, "field")
+    let message = match sympp.text(issue, "reason") {
+        "cast" => match field {
+            "allowed_file_globs" | "forbidden_file_globs" => "must be a list of strings"
+            "review_requirement" => "must be an object"
+            _ => "must be a string"
+        }
+        "policy_template" => "must match kind"
+        _ => sympp.text(issue, "message")
+    }
+    "$field: $message"
+}
+
 priv fn class_message(code: i64) -> str {
     match code {
         -32602 => "The arguments are invalid."
@@ -65,6 +90,7 @@ priv fn detail_message(name: str, code: i64, reason: str, data: std.json.Value) 
         "ci_failing" => "CI is failing on this head; ci_override never skips failing checks."
         "unexpected_argument" => "Unknown arguments: ${names_text(data, "arguments")}."
         "invalid_field" if data.get_view("field").is_some() => "${sympp.text(data,"field")} has an invalid value."
+        "invalid_work_package" if name == "edit_plan" => package_help(data)
         "invalid_blocker_target" if name == "set_blocker" => blocker_help()
         _ if code == -32602 && reason.starts_with("missing_") => "${reason[8..reason.len()]} is required."
         _ if code == -32602 && reason.starts_with("invalid_") => "${reason[8..reason.len()]} has an invalid value."
@@ -93,7 +119,9 @@ priv fn conflict_message(name: str, reason: str, data: std.json.Value) -> str {
 priv fn rpc_message(name: str, code: i64, reason: str, data: std.json.Value) -> str {
     match code {
         -32602 if reason == "invalid_view" && name == "read_work_request" => "Invalid params: choose a view from overview, plan, board, package, request, ask, decision, flagged_decisions."
-        -32602 if reason == "invalid_blocker_target" && name == "set_blocker" => "Invalid params: ${blocker_help()}"
+        -32602 if (reason == "invalid_blocker_target" && name == "set_blocker") ||
+            (reason == "invalid_work_package" && name == "edit_plan") ||
+            (reason == "flagged_decision_too_long" && name == "record_decision") => "Invalid params: ${sympp.text(data, "message")}"
         -32602 if reason == "invalid_completion_action" => "Invalid params: then must be archive or delete."
         -32602 => "Invalid params"
         -32601 => "Method not found"

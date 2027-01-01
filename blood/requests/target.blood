@@ -4,24 +4,33 @@ priv fn target_ref(kind: str, id: str) -> std.json.Value {
     sympp.obj([("kind",sympp.s(kind)),("id",sympp.s(id))])
 }
 
+priv fn bad_target(message: str) -> sympp.Error {
+    sympp.detail("invalid_blocker_target", sympp.obj([("message", sympp.s(message))]))
+}
+
 pub fn normalize_target(input: std.json.Value) -> std.json.Value fails { sympp.Error } {
+    if input.get_view("kind").is_none() || input.get_view("id").is_none() { fail sympp.err("invalid_blocker_target") }
     let kind = sympp.text(input,"kind")
+    if kind != "pr" && kind != "ask" && kind != "work_request" && kind != "work_package" {
+        fail bad_target("Use ask, work_request, work_package or pr for target.kind.")
+    }
     let raw = sympp.text(input,"id")
-    if raw.len() > 240 { fail sympp.err("invalid_blocker_target") }
+    if raw.len() > 240 { fail bad_target("Keep target.id within 240 bytes.") }
     let id = raw.trim()
-    if id.is_empty() { fail sympp.err("invalid_blocker_target") }
     if kind == "pr" {
+        let hint = "Use owner/repo#number for target.id with a PR number from 1 to 2147483647."
         let parts = id.split("#")
-        if parts.len() != 2 { fail sympp.err("invalid_blocker_target") }
+        if parts.len() != 2 { fail bad_target(hint) }
         let repo = std.text.lower(sympp.domain.github_repository(parts[0]))
         let number = std.num.parse_i64(parts[1]) ?? 0
-        if repo.is_empty() || number <= 0 || number > 2147483647 { fail sympp.err("invalid_blocker_target") }
+        if repo.is_empty() || number <= 0 || number > 2147483647 { fail bad_target(hint) }
         return target_ref(kind,"$repo#$number")
     }
-    if kind != "ask" && kind != "work_request" && kind != "work_package" { fail sympp.err("invalid_blocker_target") }
+    let hint = "Give target.id a nonempty ID using only ASCII letters, digits, underscores, hyphens or dots."
+    if id.is_empty() { fail bad_target(hint) }
     for c in id.chars() {
         if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '-' || c == '.') {
-            fail sympp.err("invalid_blocker_target")
+            fail bad_target(hint)
         }
     }
     target_ref(kind,id)
