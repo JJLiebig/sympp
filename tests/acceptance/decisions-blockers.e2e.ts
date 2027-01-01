@@ -12,11 +12,18 @@ factoryTest('only the explicit Herdr choice amends the current agreement', async
   const owner = await factory.client();
   const chief = await factory.client(undefined, { 'sympp.role': 'chief' });
   const scope = 'Round times to the nearest minute. Leave the online report alone.';
-  const { work_request } = await chief.call('create_work_request', {
+  const { result: created } = await chief.tool('create_work_request', {
     title: 'Download times', repo: 'example/service', base_branch: 'main', work_type: 'feature',
     description: 'Fix missing rows in downloads.', constraints: { approved_scope: scope },
   });
+  const { work_request, note, next_action } = created.structuredContent;
   const work_request_id = work_request.id;
+  const receipt = created.content[0].text;
+  expect(receipt.split(note)).toHaveLength(2);
+  expect(receipt).toContain('status: created');
+  expect(receipt).toContain(`work_request:\n  id: ${work_request_id}`);
+  expect(receipt).toContain(next_action);
+  expect(receipt).not.toContain(scope);
   const proposal = { work_request_id, ...exportProposal, question: 'Should task-scheduler downloads include time zones?' };
   const { change, ...details } = proposal.scope_change;
   const open = async () => (await chief.call('ask', proposal)).ask;
@@ -33,7 +40,12 @@ factoryTest('only the explicit Herdr choice amends the current agreement', async
   const prompt = live.decision_prompt;
   const hidden = { ...prompt, options: prompt.options.map((o: any) => ({ ...o, answer: 'Change every report.' })) };
   await chief.reject('ask', { ...proposal, decision_prompt: hidden }, 'invalid_scope_change');
-  const ordinary = (await chief.call('ask', { work_request_id, question: proposal.question, decision_prompt: hidden })).ask;
+  const { result: asked } = await chief.tool('ask', { work_request_id, question: proposal.question, decision_prompt: hidden });
+  const ordinary = asked.structuredContent.ask;
+  expect(asked.content[0].text).toContain(`ask_id: ${ordinary.id}`);
+  expect(asked.content[0].text).toContain(asked.structuredContent.next_action);
+  expect(asked.content[0].text).not.toContain(proposal.question);
+  expect(asked.content[0].text).not.toContain('Change every report.');
   expect((await answer(ordinary.id, approval)).status).toBe(200);
   const resolved = await open();
   await chief.call('resolve_ask', { ask_id: resolved.id, to: 'answered', answer: change });

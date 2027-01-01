@@ -82,7 +82,7 @@ priv fn short_value(v: std.json.Value) -> std.json.Value {
     sympp.s("available in structuredContent")
 }
 
-priv fn short_result(v: std.json.Value) -> std.json.Value {
+priv fn short_result(name: str, v: std.json.Value) -> std.json.Value {
     let priority: Vec<str> = ["action", "next_action", "status", "uri"]
     let remaining: Vec<str> = []
     for key in fields(v) {
@@ -93,6 +93,7 @@ priv fn short_result(v: std.json.Value) -> std.json.Value {
         if item.is_object() {
             let out = take(item, ["status", "summary"])
             sympp.put(mut out, "result", sympp.s(remaining[0]))
+            if name == "ask" { sympp.put(mut out, "ask_id", sympp.get(item, "id")) }
             if v.get_view("next_action").is_some() { sympp.put(mut out, "next_action", sympp.get(v, "next_action")) }
             return out
         }
@@ -122,11 +123,11 @@ priv fn success(ctx: sympp.Context, name: str, raw: std.json.Value) -> std.json.
     let text = if name == "read_work_request" {
         toon(sympp.reads.board_text(payload))
     } else if !full && ctx.http {
-        encode(short_result(payload))
+        encode(short_result(name, payload))
     } else {
         encode(payload)
     }
-    if (name == "create_work_request" || (owner_gated(name) && name != "move_work_request")) &&
+    if owner_gated(name) && name != "move_work_request" &&
         sympp.ownership.role(ctx.terminal) == "chief" {
         let note = "Orchestrators own WorkRequests. This write ran without taking ownership."
         sympp.put(mut payload, "note", sympp.s(note))
