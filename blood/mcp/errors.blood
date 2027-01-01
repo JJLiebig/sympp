@@ -50,6 +50,8 @@ priv fn class_message(code: i64) -> str {
 priv fn detail_message(name: str, code: i64, reason: str, data: std.json.Value) -> str {
     let outcome = sympp.text(data, "outcome")
     match reason {
+        "review_owner_required" if name == "approve_review" => "Only the owning orchestrator can choose CONTINUE."
+        "chief_only" if name == "approve_review" => "Only a chief can grant EXCEPTION."
         "owned_by_other_terminal" => "Another terminal works on this WorkRequest."
         "work_request_archived" => "The WorkRequest is archived."
         "worktree_cleanup_failed" => "Check the worktree and its repository before retrying cleanup."
@@ -98,6 +100,7 @@ priv fn rpc_message(name: str, code: i64, reason: str, data: std.json.Value) -> 
         -32004 => "Not found"
         -32001 => "Unauthorized"
         -32003 if reason == "chief_only" && name == "complete_work_request" => "Only chiefs can archive or delete a WorkRequest."
+        -32003 if name == "approve_review" && (reason == "review_owner_required" || reason == "chief_only") => sympp.text(data, "message")
         -32003 => "Forbidden"
         -32009 => conflict_message(name, reason, data)
         _ if reason == "database_busy" => "Ledger busy"
