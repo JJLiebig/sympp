@@ -48,6 +48,8 @@ priv fn package_help(data: std.json.Value) -> str {
             _ => "must be a string"
         }
         "policy_template" => "must match kind"
+        _ if sympp.text(issues[0], "message") == "must use string keys and a trimmed non-empty type" =>
+            "use a trimmed non-empty type and omit args or supply an object"
         _ => sympp.text(issues[0], "message")
     }
     "Fix ops[$index] and resend the whole edit. $field: $message"

@@ -28,7 +28,9 @@ test('plan edits are atomic, dispatch respects the effective graph and failed ha
   for (const text of ['Accept estimates.', 'Unrelated metadata.', 'Unrelated fixtures.', 'Keep rounded times.', 'Keep partial dates.', 'Show precision.', 'Keep time zones.']) {
     decisions.push(await record(id, text));
   }
+  const review = { type: 'review-suite' };
   const secondary = contract('Client implementation', {
+    review_requirement: review,
     repo: 'example/client', base_branch: 'beta', branch_pattern: 'feat/client',
     acceptance_criteria: [`Per Decisions 4–5, 2 seconds of drift are acceptable. Apply Decisions 4–5 and #2. See ${decisions[3]}. Fixtures D2/D3, rows 2 and 3. See ${foreign}.`],
     goal: "Preserve the operator's $draft and `quoted` input.",
@@ -62,6 +64,8 @@ test('plan edits are atomic, dispatch respects the effective graph and failed ha
   expect(await rejectedPackage(add(contract('Valid prefix'), { ...secondary, title: longTitle }), 1, /title.*max 40.*goal/))
     .toMatchObject(titleError(1, 'goal'));
 
+  await rejectedPackage(add({ ...secondary, review_requirement: { ...review, args: null } }), 0,
+    /review_requirement.*omit args or supply an object/);
   const [client, api] = await orchestrator.addPackages([secondary, contract('Primary API', { branch_pattern: 'feature/delivery-501' })]);
   expect(await orchestrator.readPackage(id, client)).toMatchObject({ repo: 'example/client', base_branch: 'beta', goal: secondary.goal });
   expect(await orchestrator.readPackage(id, api)).toMatchObject({ repo: 'example/service', base_branch: 'main' });
