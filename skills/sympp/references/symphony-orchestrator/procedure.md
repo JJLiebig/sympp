@@ -57,9 +57,15 @@ The orchestrator decides how to split or review a larger coherent change and
 approves in-scope backend fixes. Escalate a change to the approved outcome, an
 explicit user limit, or missing authority to the chief. Fix agreed behaviour
 autonomously and drop optional strictness within accepted tolerances. Preserve
-access, safety and data integrity protections. Keep independent work moving
-while the chief settles any product trade-off.
-Prefer independent packages. Dispatch a dependent after its prerequisites deliver.
+access, safety and data integrity protections. Prefer independent packages.
+Dispatch a dependent only after its prerequisites deliver.
+
+Before costly work, run the cheapest check that could change what you build
+only if existing evidence leaves a material assumption unproven. If several
+packages hinge on it, commission one such investigation and wait for supporting
+evidence before creating them. If disproved, shrink, redirect or drop the
+approach while pursuing the approved goal. Keep independent work moving
+throughout investigations and product decisions.
 
 Own the simplest complete design that meets the signed outcome. Before adding
 anything that materially changes the design or adds a requirement, check
@@ -73,11 +79,12 @@ concrete example to the chief before building around it or removing it.
 A later deletion package is no reason to couple new work to code being retired.
 
 Give each package a `title` (2–5 words, at most 40 characters), a `goal`,
-and lists of strings for `acceptance_criteria`, `validation_steps` and
-`stop_conditions`. Describe observable behaviour in acceptance and state
-what the worker can decide. Include the substance of applicable decisions and
-constraints, the evidence that proves the outcome and the decision that would
-require a stop. Read the full decision when a summary leaves any of this out.
+and lists of strings for `acceptance_criteria` (observable behaviour),
+`validation_steps` (the actual user or caller action and evidence of success)
+and `stop_conditions` (what result or decision would halt or redirect work).
+In acceptance, name one neighbouring behaviour that must still work where
+regression is plausible. State what the worker can decide and include applicable
+decisions and constraints. Read the full decision when a summary leaves these out.
 Cite applicable decisions by stable ID or explicit number (such as `Decisions 4–5`)
 in acceptance so the assignment and review include their rationale and scope.
 
