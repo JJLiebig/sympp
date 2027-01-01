@@ -202,8 +202,12 @@ test('a review continuation belongs to the owner and only a chief can grant a fi
     convergence: { ...initial, accepted_findings_heads: 3, paused_head: first.head, recommendations: ['CONTINUE'] } };
   await review.answer(pause);
   await owner.reject('approve_review', { ...proceed, approved_outcome: ' ' }, 'missing_approved_outcome');
-  await other.reject('approve_review', proceed, 'review_owner_required');
-  await chief.reject('approve_review', proceed, 'review_owner_required');
+  const continueMessage = 'Only the owning orchestrator can choose CONTINUE.';
+  for (const caller of [other, chief]) {
+    expect((await caller.tool('approve_review', proceed)).error).toMatchObject({
+      code: -32003, message: continueMessage, data: { code: 'review_owner_required', message: continueMessage },
+    });
+  }
   const continued = { ...initial, accepted_findings_heads: 4, continue_used: true, decisions: [first] };
   const passed = { review: id, branch, done: true, status: 'done', accepted_head: head('c'), convergence: continued };
   // A standalone decision, even on a passing review at the PR head, grants nothing.
@@ -232,7 +236,10 @@ test('a review continuation belongs to the owner and only a chief can grant a fi
   expect(paused.approved_scope).toBeUndefined();
   expect(paused.selected_decisions).toMatchObject([{ sequence: 1, decision: 'Keep writes atomic.' }]);
   await owner.reject('approve_review', proceed, 'review_changed');
-  await owner.reject('approve_review', exception, 'chief_only');
+  const exceptionMessage = 'Only a chief can grant EXCEPTION.';
+  expect((await owner.tool('approve_review', exception)).error).toMatchObject({
+    code: -32003, message: exceptionMessage, data: { code: 'chief_only', message: exceptionMessage },
+  });
   await chief.reject('approve_review', { ...exception, consequence: ' ' }, 'missing_consequence');
   await chief.reject('approve_review', { ...exception, reason: ' ' }, 'missing_reason');
   await chief.reject('approve_review', { ...exception, reason: 'Remove raw_secret_fixture' }, 'sensitive_reason');
