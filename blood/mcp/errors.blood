@@ -39,20 +39,25 @@ priv fn package_help(data: std.json.Value) -> str {
     let index = sympp.get(data, "op_index").as_u64() ?? 0
     let kinds = names_text(data, "allowed_kinds")
     if !kinds.is_empty() { return "Fix ops[$index] and resend the whole edit. Use one of these for kind: $kinds." }
-    let issues = sympp.items(sympp.get(data, "validation_errors"))
-    let field = sympp.text(issues[0], "field")
-    let message = match sympp.text(issues[0], "reason") {
+    let corrections: Vec<str> = []
+    for issue in sympp.items(sympp.get(data, "validation_errors")) {
+        corrections.push(package_correction(issue))
+    }
+    "Fix ops[$index] and resend the whole edit. ${std.text.join(corrections, " | ")}"
+}
+
+priv fn package_correction(issue: std.json.Value) -> str {
+    let field = sympp.text(issue, "field")
+    let message = match sympp.text(issue, "reason") {
         "cast" => match field {
             "allowed_file_globs" | "forbidden_file_globs" => "must be a list of strings"
             "review_requirement" => "must be an object"
             _ => "must be a string"
         }
         "policy_template" => "must match kind"
-        _ if sympp.text(issues[0], "message") == "must use string keys and a trimmed non-empty type" =>
-            "use a trimmed non-empty type and omit args or supply an object"
-        _ => sympp.text(issues[0], "message")
+        _ => sympp.text(issue, "message")
     }
-    "Fix ops[$index] and resend the whole edit. $field: $message"
+    "$field: $message"
 }
 
 priv fn class_message(code: i64) -> str {

@@ -116,7 +116,7 @@ priv fn review_error(value: std.json.Value) -> str {
     if sympp.domain.redact_output(value) != value { return "must not contain secrets" }
     if value.encode().len() > 16384 { return "must not exceed 16384 encoded bytes" }
     if kind.trim() != kind || (expected == 2 && args.is_null()) {
-        return "must use string keys and a trimmed non-empty type"
+        return "use a trimmed non-empty type and omit args or supply an object"
     }
     ""
 }

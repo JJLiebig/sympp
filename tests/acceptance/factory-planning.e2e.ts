@@ -47,13 +47,11 @@ test('plan edits are atomic, dispatch respects the effective graph and failed ha
     expect(error.message).toBe(`Invalid params: ${error.data.message}`);
     expect(error.message).toContain(`ops[${index}]`);
     expect(error.message).toContain('resend the whole edit');
-    expect(error.message).not.toMatch(/é|private-kind|Valid prefix/);
+    expect(error.message).not.toMatch(/é|private-kind|Primary API/);
     return error.data;
   };
-  await rejectedPackage(add(contract('Valid prefix'), invalid), 1, /base_branch.*can't be blank/);
   const kindError = await rejectedPackage(add({ ...secondary, kind: 'private-kind' }), 0, /kind.*standard_pr.*hooks/);
   expect(kindError.allowed_kinds).toContain('standard_pr');
-  expect((await orchestrator.call('read_work_request', { work_request_id: id })).work_packages).toEqual([]);
 
   const longTitle = 'é'.repeat(41);
   const titleError = (op_index: number, field: string) => ({
@@ -61,12 +59,16 @@ test('plan edits are atomic, dispatch respects the effective graph and failed ha
   });
   expect(await orchestrator.reject('edit_plan', { ops: [{ op: 'update_request', title: longTitle }] }, 'invalid_work_request'))
     .toMatchObject(titleError(0, 'description'));
-  expect(await rejectedPackage(add(contract('Valid prefix'), { ...secondary, title: longTitle }), 1, /title.*max 40.*goal/))
-    .toMatchObject(titleError(1, 'goal'));
-
   await rejectedPackage(add({ ...secondary, review_requirement: { ...review, args: null } }), 0,
     /review_requirement.*omit args or supply an object/);
-  const [client, api] = await orchestrator.addPackages([secondary, contract('Primary API', { branch_pattern: 'feature/delivery-501' })]);
+  const primary = contract('Primary API', { branch_pattern: 'feature/delivery-501' });
+  const failedAdd = await rejectedPackage(add(primary, { ...invalid, title: longTitle }), 1,
+    /title.*max 40.*goal.*base_branch.*can't be blank/);
+  expect(failedAdd.validation_errors).toMatchObject([
+    ...titleError(1, 'goal').validation_errors, { field: 'base_branch', reason: 'required' },
+  ]);
+  expect((await orchestrator.call('read_work_request', { work_request_id: id })).work_packages).toEqual([]);
+  const [api, client] = await orchestrator.addPackages([primary, secondary]);
   expect(await orchestrator.readPackage(id, client)).toMatchObject({ repo: 'example/client', base_branch: 'beta', goal: secondary.goal });
   expect(await orchestrator.readPackage(id, api)).toMatchObject({ repo: 'example/service', base_branch: 'main' });
   await orchestrator.call('edit_plan', { ops: [
